@@ -1,0 +1,41 @@
+[package]
+name = "kalpa_runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bevy 0.20 host runtime for Kalpa (hot/cold AbstractMaterial COW sync, ChunkView push, CmdBuf, TalcLock ModHeap, ModLifecycleFlush, OncePre/OncePost)"
+
+[features]
+default = []
+# Enabled in Slice 2 so Slice 1 never compiles Cranelift.
+kratu-jit = ["dep:kratu", "dep:cranelift-jit", "dep:cranelift-module"]
+# Enabled in Slice 4 for Ed25519 Signed mode.
+signed-mods = ["dep:ed25519-dalek", "dep:sha2"]
+# Opt-in hotpath profiling (ZERO compile cost in normal builds).
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
+profiling-callgrind = ["profiling", "hotpath/hotpath-callgrind"]
+
+[dependencies]
+kalpa_abi.workspace = true
+kalpa_sync.workspace = true
+bevy.workspace = true
+talc.workspace = true
+parking_lot.workspace = true
+libloading.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true }
+
+kratu = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hotpath = { workspace = true, optional = true }
+
+# Note: Add `criterion.workspace = true` to [dev-dependencies] in Slice 4 only (prevents compiling Criterion in Slices 1-3).
+
+[lints]
+workspace = true

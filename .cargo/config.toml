@@ -1,0 +1,10 @@
+# Build-time and storage-bloat prevention for Kalpa (single shared target/).
+# On macOS, unpacked split-debuginfo avoids slow dsymutil runs and cuts link time.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]
+
+[build]
+incremental = true

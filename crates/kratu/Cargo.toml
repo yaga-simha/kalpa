@@ -1,0 +1,30 @@
+[package]
+name = "kratu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Kratu v0.1 declarative Bevy-ECS DSL compiler (cranelift-jit + standalone Bevy Rust transpiler, zero Bevy deps)"
+
+[features]
+default = []
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
+profiling-callgrind = ["profiling", "hotpath/hotpath-callgrind"]
+
+[dependencies]
+kalpa_abi.workspace = true
+logos.workspace = true
+rowan.workspace = true
+thiserror.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
+cranelift-jit.workspace = true
+hotpath = { workspace = true, optional = true }
+
+# Note: Add `criterion.workspace = true` to [dev-dependencies] in Slice 4 only (prevents compiling Criterion in Slices 1-3).
+
+[lints]
+workspace = true

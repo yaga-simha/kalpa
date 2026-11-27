@@ -1,0 +1,22 @@
+[package]
+name = "kratu_lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lightweight synchronous LSP for Kratu (zero tokio, zero salsa, zero Bevy deps)"
+
+[[bin]]
+name = "kratu-lsp"
+path = "src/main.rs"
+
+[dependencies]
+kratu.workspace = true
+kalpa_abi.workspace = true
+lsp-server.workspace = true
+lsp-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

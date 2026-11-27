@@ -1,0 +1,123 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kalpa_abi",
+    "crates/kalpa_sync",
+    "crates/kalpa_runtime",
+    "crates/kratu",
+    "crates/kratu_lsp",
+    "examples/sandbox",
+]
+# Isolated only because Zed extensions compile to wasm32-wasip1/wasip2 & tree-sitter uses C/JS toolchains.
+exclude = [
+    "editors/zed",
+    "editors/tree-sitter-kratu",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+improper_ctypes_definitions = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+ptr_as_ptr = "warn"
+cast_ptr_alignment = "warn"
+transmute_ptr_to_ptr = "warn"
+redundant_clone = "warn"
+
+# --- Compile-time & Storage Bloat Prevention ---
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Dedicated zero-bloat profiling profile for Apple Instruments (xctrace), samply, lldb,
+# hotpath, Criterion, and Linux Valgrind/Callgrind.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
+
+# --- Pinned, Minimal Workspace Dependencies ---
+[workspace.dependencies]
+kalpa_abi = { path = "crates/kalpa_abi" }
+kalpa_sync = { path = "crates/kalpa_sync" }
+kalpa_runtime = { path = "crates/kalpa_runtime" }
+kratu = { path = "crates/kratu" }
+
+# Slim headless-UI-free Bevy 0.20.1 feature set (Vertex+Fragment PBR + built-in WESL via bevy_shader + Gizmos + States + live file_watcher;
+# ZERO UI/feathers/scene/egui in kalpa_runtime! `examples/sandbox` additively enables native `bevy_feathers` for its starter app UI.)
+bevy = { version = "0.20.1", default-features = false, features = [
+    "std",
+    "async_executor",
+    "multi_threaded",
+    "bevy_asset",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_gizmos",
+    "bevy_gizmos_render",
+    "bevy_image",
+    "bevy_light",
+    "bevy_log",
+    "bevy_material",
+    "bevy_mesh",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_shader",
+    "bevy_state",
+    "bevy_window",
+    "bevy_winit",
+    "file_watcher",
+    "png",
+    "tonemapping_luts",
+    "zstd_rust",
+] }
+
+# Runtime & Allocator (Slice 1)
+talc = { version = "5", default-features = false }
+parking_lot = "0.12"
+libloading = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "env-filter"] }
+
+# Kratu Compiler & In-Memory JIT (Slice 2; ZERO bevy* deps!)
+logos = "0.15"
+rowan = "0.16"
+cranelift-codegen = "0.135.10"
+cranelift-frontend = "0.135.10"
+cranelift-module = "0.135.10"
+cranelift-native = "0.135.10"
+cranelift-jit = "0.135.10"
+
+# Lightweight Zed LSP (crates/kratu_lsp; Slice 5; ZERO tokio, ZERO salsa, ZERO bevy*!)
+lsp-server = "0.10"
+lsp-types = "0.97"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Opt-In Profiling & Microbenchmarking (ZERO cost in default dev/test builds!)
+hotpath = { version = "0.32", default-features = false }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+# Signed Mode Authenticity (Slice 4 only)
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"

@@ -1,0 +1,10 @@
+[package]
+name = "kalpa_abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Frozen 13-slot C99/C11 narrow-waist ABI for Kalpa (zero external deps, #![no_std])"
+
+[lints]
+workspace = true

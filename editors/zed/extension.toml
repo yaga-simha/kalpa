@@ -1,0 +1,15 @@
+id = "kratu"
+name = "Kratu"
+version = "0.1.0"
+schema_version = 1
+authors = ["kalpa authors"]
+description = "Kratu (.kratu) syntax highlighting and intellisense (kratu-lsp) for Kalpa in Zed"
+repository = "https://github.com/yaga-simha/kalpa"
+
+[grammars.kratu]
+repository = "../tree-sitter-kratu"
+rev = "HEAD"
+
+[language_servers.kratu-lsp]
+name = "Kratu LSP"
+languages = ["Kratu"]
