@@ -1,19 +1,40 @@
 //! Quarantined FFI boundary (`ChunkView`, `CmdBuf`, `ModHeap`, `libloading`, `JITModule` lifecycle).
 
+mod chunk_push;
+mod cmd_replay;
+mod host_api;
+mod lifecycle_ffi;
+pub mod mod_heap;
+mod registry;
+
+#[cfg(test)]
+mod tests;
+
 use std::path::Path;
 
 use bevy::prelude::{App, World};
-use kalpa_abi::{HandleId, KalpaResult, SystemEntryFn};
+use kalpa_abi::{HandleId, HostCtx, KalpaHostApi, KalpaResult, LoadCtx, ModCtx, SystemEntryFn};
 
 use crate::types::{KalpaWorldExt, ModId, ModLoadError, OncePhase};
+
+/// C ABI initialization symbol resolved on native `.cdylib` helper modules.
+pub const KALPA_MODULE_INIT_SYMBOL: &[u8] = b"kalpa_module_init\0";
+
+/// Function pointer signature exported as `kalpa_module_init` by native `.cdylib` helper modules.
+pub type ModuleInitFn = unsafe extern "C" fn(
+    api: *const KalpaHostApi,
+    load_ctx: *mut LoadCtx,
+    host_ctx: *const HostCtx,
+    mod_ctx: *mut ModCtx,
+) -> KalpaResult;
 
 impl KalpaWorldExt for World {
     fn load_native_dll(
         &mut self,
-        _path: &Path,
-        _heap_limit_bytes: usize,
+        path: &Path,
+        heap_limit_bytes: usize,
     ) -> Result<ModId, ModLoadError> {
-        Err(ModLoadError::InitFailed(KalpaResult::ERR_UNSUPPORTED))
+        lifecycle_ffi::load_native_dll_impl(self, path, heap_limit_bytes)
     }
 
     #[cfg(feature = "kratu-jit")]
@@ -25,30 +46,39 @@ impl KalpaWorldExt for World {
         Err(ModLoadError::InitFailed(KalpaResult::ERR_UNSUPPORTED))
     }
 
-    fn unload_mod(&mut self, _id: ModId) -> Result<(), ModLoadError> {
-        Err(ModLoadError::InitFailed(KalpaResult::ERR_UNSUPPORTED))
+    fn unload_mod(&mut self, id: ModId) -> Result<(), ModLoadError> {
+        lifecycle_ffi::unload_mod_impl(self, id)
     }
 
-    fn enqueue_once_fn(&mut self, _schedule: &str, _phase: OncePhase, _entry: SystemEntryFn) {}
+    fn enqueue_once_fn(&mut self, schedule: &str, phase: OncePhase, entry: SystemEntryFn) {
+        lifecycle_ffi::enqueue_once_fn_impl(self, schedule, phase, entry);
+    }
 }
 
-pub(crate) fn init_ffi_resources(_app: &mut App) {}
+pub(crate) fn init_ffi_resources(app: &mut App) {
+    lifecycle_ffi::init_ffi_resources(app);
+}
 
-pub(crate) fn run_mod_lifecycle_flush(_world: &mut World) {}
+pub(crate) fn run_mod_lifecycle_flush(world: &mut World) {
+    lifecycle_ffi::run_mod_lifecycle_flush(world);
+}
 
-pub(crate) fn run_once_queue(_world: &mut World, _schedule_name: &'static str, _phase: OncePhase) {}
+pub(crate) fn run_once_queue(world: &mut World, schedule_name: &'static str, phase: OncePhase) {
+    lifecycle_ffi::run_once_queue_impl(world, schedule_name, phase);
+}
 
 pub(crate) fn once_queue_non_empty(
-    _world: &World,
-    _schedule_name: &'static str,
-    _phase: OncePhase,
+    world: &World,
+    schedule_name: &'static str,
+    phase: OncePhase,
 ) -> bool {
-    false
+    lifecycle_ffi::once_queue_non_empty_impl(world, schedule_name, phase)
 }
 
 pub(crate) fn dispatch_state_transition_systems(
-    _world: &mut World,
-    _exited: &[(HandleId, u32)],
-    _entered: &[(HandleId, u32)],
+    world: &mut World,
+    exited: &[(HandleId, u32)],
+    entered: &[(HandleId, u32)],
 ) {
+    lifecycle_ffi::dispatch_state_transition_systems_impl(world, exited, entered);
 }
