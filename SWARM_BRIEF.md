@@ -18,6 +18,8 @@
 
 ## Slice 1 — Frozen 13-Slot ABI, Shared `kalpa_sync`, UI-Free `KalpaPlugin` & `bevy_feathers` Starter `sandbox`
 
+**Status: COMPLETE** — Verified on `main` (`8c9c744`): 25/25 workspace tests passing (`kalpa_abi` 3, `kalpa_sync` 3, `kalpa_runtime` 14 unit + 5 `helper_dll_e2e`), `cargo fmt --all -- --check` + `clippy --all-targets` / `--workspace --lib --tests` (`-D warnings`) + `sandbox --features dev-dylib` + C99/C11 `kalpa_abi.h` clean, crate isolation verified (`kalpa_abi` 0 deps, no `bevy*` in `kalpa_abi`/`kratu`/`kratu_lsp`, no `egui`/`feathers`/`bevy_ui`/`bevy_scene`/`cranelift` in `kalpa_sync`/`kalpa_runtime`, 0 `egui` workspace-wide), 0 non-test panics/unwraps, `target/` = `5.7G`.
+
 ### Wave 0 (Sequential Contract Freeze — 1 Worker, `workspace: "inherit"`)
 - **`abi-and-runtime-contracts`** (`crates/kalpa_abi/**` + thin `crates/kalpa_sync/src/lib.rs` & `crates/kalpa_runtime/src/{lib,types}.rs` stubs, target `<550 LOC`)
   - **Read ONLY:** `crates/kalpa_abi/GEMINI.md`, `CONTRACTS.md §1 & §2.1–2.2 & §2.4`, `.agents/skills/kalpa-abi-and-runtime/SKILL.md`.
