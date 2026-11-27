@@ -4,8 +4,16 @@
 //! graduated standalone Kratu Rust plugins.
 #![forbid(unsafe_code)]
 
+pub mod material;
+mod sync;
+
+pub use material::{
+    AbstractMaterial, KalpaShaderExt, KalpaShaderKey, OwnedMaterialHandle, SurfaceMaterialCache,
+};
+
 use core::mem::{align_of, size_of};
 
+use bevy::pbr::MaterialPlugin;
 use bevy::prelude::*;
 use kalpa_abi::InlineStr;
 
@@ -200,7 +208,20 @@ impl Default for CameraParams {
 pub struct KalpaSyncPlugin;
 
 impl Plugin for KalpaSyncPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        if app.world().contains_resource::<AssetServer>() {
+            app.add_plugins(MaterialPlugin::<AbstractMaterial>::default());
+        }
+        app.init_resource::<SurfaceMaterialCache>().add_systems(
+            PostUpdate,
+            (
+                sync::sync_surface_materials,
+                sync::sync_meshes,
+                sync::sync_lights,
+                sync::sync_cameras,
+            ),
+        );
+    }
 }
 
 const _: () = {
@@ -211,3 +232,183 @@ const _: () = {
     assert!(size_of::<LightParams>() == 28 && align_of::<LightParams>() == 4);
     assert!(size_of::<CameraParams>() == 32 && align_of::<CameraParams>() == 4);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::camera::{ClearColorConfig, Projection};
+
+    #[test]
+    fn surface_material_key_normalizes_neg_zero() {
+        let a = SurfaceParams {
+            emissive: [-0.0, 0.0, -0.0, 1.0],
+            metallic: -0.0,
+            ..Default::default()
+        };
+        let b = SurfaceParams {
+            emissive: [0.0, 0.0, 0.0, 1.0],
+            metallic: 0.0,
+            ..Default::default()
+        };
+
+        let u_a = ShaderUniforms {
+            params: [[-0.0; 4]; 8],
+        };
+        let u_b = ShaderUniforms::default();
+
+        assert_eq!(
+            SurfaceMaterialKey::from_components(&a, Some(&u_a), None),
+            SurfaceMaterialKey::from_components(&b, Some(&u_b), None)
+        );
+    }
+
+    #[test]
+    fn static_dedup_cow_fork_and_stale_pruning() {
+        let mut app = App::new();
+        app.insert_resource(Assets::<AbstractMaterial>::default());
+        app.add_plugins(KalpaSyncPlugin);
+
+        let e1 = app.world_mut().spawn(SurfaceParams::default()).id();
+        let e2 = app.world_mut().spawn(SurfaceParams::default()).id();
+        app.update();
+
+        let h1 = app
+            .world()
+            .get::<MeshMaterial3d<AbstractMaterial>>(e1)
+            .expect("e1 material")
+            .0
+            .clone();
+        let h2 = app
+            .world()
+            .get::<MeshMaterial3d<AbstractMaterial>>(e2)
+            .expect("e2 material")
+            .0
+            .clone();
+        assert_eq!(
+            h1.id(),
+            h2.id(),
+            "static entities should share cached handle"
+        );
+        assert!(app.world().get::<OwnedMaterialHandle>(e1).is_none());
+        assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
+
+        // Mutate e1 -> should COW-fork once and leave e2 untouched.
+        app.world_mut()
+            .get_mut::<SurfaceParams>(e1)
+            .expect("e1 surface")
+            .metallic = 0.75;
+        app.update();
+
+        let h1_forked = app
+            .world()
+            .get::<MeshMaterial3d<AbstractMaterial>>(e1)
+            .expect("e1 forked")
+            .0
+            .clone();
+        assert_ne!(h1_forked.id(), h2.id());
+        assert!(app.world().get::<OwnedMaterialHandle>(e1).is_some());
+        {
+            let mats = app.world().resource::<Assets<AbstractMaterial>>();
+            assert!((mats.get(&h1_forked).expect("mat1").base.metallic - 0.75).abs() < 1e-6);
+            assert!((mats.get(&h2).expect("mat2").base.metallic - 0.0).abs() < 1e-6);
+        }
+
+        // Subsequent frame mutation on e1 updates in-place without allocating a new AssetId.
+        app.world_mut()
+            .get_mut::<SurfaceParams>(e1)
+            .expect("e1 surface")
+            .roughness = 0.2;
+        app.update();
+        let h1_after = app
+            .world()
+            .get::<MeshMaterial3d<AbstractMaterial>>(e1)
+            .expect("e1 after")
+            .0
+            .clone();
+        assert_eq!(h1_after.id(), h1_forked.id());
+        let mats = app.world().resource::<Assets<AbstractMaterial>>();
+        assert!((mats.get(&h1_after).expect("mat1").base.perceptual_roughness - 0.2).abs() < 1e-6);
+
+        // Drop shared handle h2 and flush asset storage -> cache lookup/prune removes stale entry.
+        drop(h1);
+        drop(h2);
+        app.world_mut().despawn(e2);
+        app.world_mut()
+            .resource_mut::<Assets<AbstractMaterial>>()
+            .remove(h1_forked.id());
+        let shared_id = app.world().resource::<SurfaceMaterialCache>().len();
+        assert_eq!(shared_id, 1);
+
+        // Removing the shared asset directly simulates GC drop -> get_or_insert prunes stale entry.
+        let e3 = app.world_mut().spawn(SurfaceParams::default()).id();
+        app.world_mut()
+            .resource_scope::<Assets<AbstractMaterial>, _>(|world, mut mats| {
+                let ids: Vec<_> = mats.ids().collect();
+                for id in ids {
+                    mats.remove(id);
+                }
+                let mut cache = world.resource_mut::<SurfaceMaterialCache>();
+                assert_eq!(cache.prune_stale(&mats), 1);
+                assert!(cache.is_empty());
+            });
+        app.update();
+        assert!(
+            app.world()
+                .get::<MeshMaterial3d<AbstractMaterial>>(e3)
+                .is_some()
+        );
+        assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
+    }
+
+    #[test]
+    fn syncs_meshes_lights_and_cameras_headlessly() {
+        let mut app = App::new();
+        app.insert_resource(Assets::<Mesh>::default());
+        app.add_plugins(KalpaSyncPlugin);
+
+        let mesh_e = app
+            .world_mut()
+            .spawn(MeshSource {
+                kind: 0,
+                dims: [2.0, 3.0, 4.0, 0.0],
+                ..Default::default()
+            })
+            .id();
+        let light_e = app
+            .world_mut()
+            .spawn(LightParams {
+                kind: 1,
+                intensity: 5000.0,
+                shadows_enabled: 0,
+                ..Default::default()
+            })
+            .id();
+        let cam_e = app
+            .world_mut()
+            .spawn(CameraParams {
+                fov_deg: 60.0,
+                active: 0,
+                ..Default::default()
+            })
+            .id();
+
+        app.update();
+
+        assert!(app.world().get::<Mesh3d>(mesh_e).is_some());
+        let dl = app
+            .world()
+            .get::<DirectionalLight>(light_e)
+            .expect("dir light");
+        assert!((dl.illuminance - 5000.0).abs() < 1e-6);
+        assert!(!dl.shadow_maps_enabled);
+
+        let cam = app.world().get::<Camera>(cam_e).expect("camera");
+        assert!(!cam.is_active);
+        assert!(matches!(cam.clear_color, ClearColorConfig::Custom(_)));
+        let proj = app.world().get::<Projection>(cam_e).expect("proj");
+        match proj {
+            Projection::Perspective(p) => assert!((p.fov - 60.0_f32.to_radians()).abs() < 1e-5),
+            _ => panic!("expected perspective projection"),
+        }
+    }
+}
