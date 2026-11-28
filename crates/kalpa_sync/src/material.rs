@@ -1,9 +1,35 @@
-//! Single-struct `AbstractMaterial` (`ExtendedMaterial<StandardMaterial, KalpaShaderExt>`)
-//! and `AssetId`-backed copy-on-write `SurfaceMaterialCache`.
+//! Single-struct [`AbstractMaterial`] (`ExtendedMaterial<StandardMaterial, KalpaShaderExt>`)
+//! and `AssetId`-backed copy-on-write [`SurfaceMaterialCache`].
+//!
+//! # Design Notes for Newcomers
+//!
+//! 1. **One Material Type for Everything (No Enum):**
+//!    [`AbstractMaterial`] extends Bevy's built-in [`StandardMaterial`] with [`KalpaShaderExt`].
+//!    Entities without custom shaders inherit Bevy's default PBR pipeline untouched; entities that
+//!    set [`SurfaceAssets::vert_shader`](crate::SurfaceAssets::vert_shader) or
+//!    [`SurfaceAssets::frag_shader`](crate::SurfaceAssets::frag_shader) override only those stages
+//!    inside `MaterialExtension::specialize`.
+//! 2. **Verified Bevy `0.20.1` `.wesl` Binding Layout (`@group(constants::MATERIAL_BIND_GROUP)`):**
+//!    - `@binding(100)`: `kalpa_params: array<vec4<f32>, 8>`
+//!    - `@binding(101)` / `@binding(102)`: `tex0` / `sampler0`
+//!    - `@binding(103)` / `@binding(104)`: `tex1` / `sampler1`
+//!    - `@binding(105)` / `@binding(106)`: `tex2` / `sampler2`
+//!    - `@binding(107)` / `@binding(108)`: `tex3` / `sampler3`
+//! 3. **Why `shader_handle_cache` Exists:**
+//!    Bevy's `#[bind_group_data(KalpaShaderKey)]` requires `KalpaShaderKey: Copy + Eq + Hash`,
+//!    whereas `Handle<Shader>` wraps an `Arc<StrongHandle>` and is **not** `Copy`. Storing
+//!    `Option<AssetId<Shader>>` in [`KalpaShaderKey`] and keeping a weak (`Weak<StrongHandle>`)
+//!    side-table lets `MaterialExtension::specialize` recover the live `Handle<Shader>` without
+//!    leaking strong reference counts or blocking hot-reloads.
+//! 4. **Zero-Leak Weak Caching Without `WeakHandle`:**
+//!    Bevy `0.20.1` removed `WeakHandle`. [`SurfaceMaterialCache`] stores bare
+//!    `AssetId<AbstractMaterial>` keys and upgrades them on demand via [`Assets::get_strong_handle`].
+//!    Once the last entity drops a shared handle, Bevy frees the material automatically and the
+//!    cache overwrites or prunes the stale `AssetId`.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use bevy::asset::{AssetId, StrongHandle};
 use bevy::pbr::{
@@ -21,51 +47,61 @@ use crate::SurfaceMaterialKey;
 pub type AbstractMaterial = ExtendedMaterial<StandardMaterial, KalpaShaderExt>;
 
 /// Pipeline specialization key extracted from [`KalpaShaderExt`].
+///
+/// Must remain `Copy + Eq + Hash` for Bevy's `AsBindGroup` pipeline cache, so shader handles are
+/// keyed by [`AssetId`] and resolved back to strong handles during `MaterialExtension::specialize`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KalpaShaderKey {
-    /// Optional custom vertex `.wesl` / `.wgsl` shader asset id.
+    /// Optional custom vertex `.wesl` / `.wgsl` shader asset ID.
     pub vert_shader: Option<AssetId<Shader>>,
-    /// Optional custom fragment `.wesl` / `.wgsl` shader asset id.
+    /// Optional custom fragment `.wesl` / `.wgsl` shader asset ID.
     pub frag_shader: Option<AssetId<Shader>>,
-    /// Face culling mode (`0=Back, 1=Front, 2=None`).
+    /// Face culling mode (`0 = Back`, `1 = Front`, `2 = None`).
     pub cull_mode: u8,
-    /// Shader specialization bitmask.
+    /// Shader specialization bitmask forwarded from [`SurfaceParams::shader_defs`](crate::SurfaceParams::shader_defs).
     pub shader_defs: u32,
 }
 
-fn shader_handle_cache() -> &'static Mutex<HashMap<AssetId<Shader>, Weak<StrongHandle>>> {
-    static CACHE: OnceLock<Mutex<HashMap<AssetId<Shader>, Weak<StrongHandle>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+type ShaderHandleMap = HashMap<AssetId<Shader>, Weak<StrongHandle>>;
+
+/// Locks the weak `AssetId<Shader> -> Weak<StrongHandle>` table, recovering cleanly from poison.
+fn lock_shader_cache() -> MutexGuard<'static, ShaderHandleMap> {
+    static CACHE: OnceLock<Mutex<ShaderHandleMap>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Records a weak reference to `handle`'s `StrongHandle` (if indexed) and returns its [`AssetId`].
 fn register_shader_handle(handle: Option<&Handle<Shader>>) -> Option<AssetId<Shader>> {
     let handle = handle?;
     let id = handle.id();
     if let Handle::Strong(arc) = handle {
-        let mut guard = shader_handle_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_shader_cache();
+        // Opportunistically sweep dead weak pointers so long-running sessions stay bounded.
         if guard.len() >= 64 {
-            guard.retain(|_, w| w.strong_count() > 0);
+            guard.retain(|_, weak| weak.strong_count() > 0);
         }
         guard.insert(id, Arc::downgrade(arc));
     }
     Some(id)
 }
 
+/// Upgrades a cached [`AssetId`] back into a live [`Handle`] for pipeline specialization.
 fn resolve_shader_handle(id: AssetId<Shader>) -> Option<Handle<Shader>> {
     match id {
         AssetId::Uuid { uuid } => Some(Handle::Uuid(uuid, core::marker::PhantomData)),
         AssetId::Index { .. } => {
-            let mut guard = shader_handle_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(arc) = guard.get(&id).and_then(Weak::upgrade) {
-                Some(Handle::Strong(arc))
-            } else {
-                guard.remove(&id);
-                None
-            }
+            let mut guard = lock_shader_cache();
+            guard
+                .get(&id)
+                .and_then(Weak::upgrade)
+                .map(Handle::Strong)
+                .or_else(|| {
+                    guard.remove(&id);
+                    None
+                })
         }
     }
 }
@@ -97,7 +133,7 @@ pub struct KalpaShaderExt {
     pub vert_shader: Option<Handle<Shader>>,
     /// Optional custom fragment shader handle applied during pipeline specialization.
     pub frag_shader: Option<Handle<Shader>>,
-    /// Face culling mode (`0=Back, 1=Front, 2=None`).
+    /// Face culling mode (`0 = Back`, `1 = Front`, `2 = None`).
     pub cull_mode: u8,
     /// Shader specialization bitmask.
     pub shader_defs: u32,
@@ -121,26 +157,23 @@ impl MaterialExtension for KalpaShaderExt {
         _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        if let Some(vert) = key
-            .bind_group_data
-            .vert_shader
-            .and_then(resolve_shader_handle)
-        {
+        let data = key.bind_group_data;
+        if let Some(vert) = data.vert_shader.and_then(resolve_shader_handle) {
             descriptor.vertex.shader = vert;
         }
         if let (Some(frag), Some(frag_state)) = (
-            key.bind_group_data
-                .frag_shader
-                .and_then(resolve_shader_handle),
+            data.frag_shader.and_then(resolve_shader_handle),
             descriptor.fragment.as_mut(),
         ) {
             frag_state.shader = frag;
         }
-        descriptor.primitive.cull_mode = cull_mode_from_u8(key.bind_group_data.cull_mode);
+        descriptor.primitive.cull_mode = cull_mode_from_u8(data.cull_mode);
         Ok(())
     }
 }
 
+/// Decodes Kalpa's wire face-culling byte (`0 = Back`, `1 = Front`, `2 = None`).
+#[inline]
 pub(crate) fn cull_mode_from_u8(cull_mode: u8) -> Option<Face> {
     match cull_mode {
         1 => Some(Face::Front),
@@ -150,50 +183,57 @@ pub(crate) fn cull_mode_from_u8(cull_mode: u8) -> Option<Face> {
 }
 
 /// Marker component indicating an entity owns a unique COW-forked [`AbstractMaterial`] handle.
+///
+/// Once attached, subsequent `PostUpdate` syncs mutate the entity's material asset **in-place**
+/// rather than allocating new materials or mutating any shared cache entry.
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnedMaterialHandle;
 
 /// Weak-reference deduplication cache for static/shared [`AbstractMaterial`] handles.
 ///
-/// Stores [`AssetId<AbstractMaterial>`] without holding strong refcounts and upgrades via
-/// [`Assets::get_strong_handle`], pruning stale entries on cache lookup.
+/// Stores `AssetId<AbstractMaterial>` without holding strong refcounts and upgrades live entries
+/// via [`Assets::get_strong_handle`], automatically replacing or pruning stale entries once no
+/// entity references them.
 #[derive(Resource, Default, Debug)]
 pub struct SurfaceMaterialCache {
     entries: HashMap<SurfaceMaterialKey, AssetId<AbstractMaterial>>,
 }
 
 impl SurfaceMaterialCache {
-    /// Looks up a live shared material handle by `key` or inserts a newly built material.
+    /// Returns a live shared handle matching `key`, or calls `build` to allocate and cache one.
     pub fn get_or_insert(
         &mut self,
         key: SurfaceMaterialKey,
         assets: &mut Assets<AbstractMaterial>,
         build: impl FnOnce() -> AbstractMaterial,
     ) -> Handle<AbstractMaterial> {
-        if let Some(&id) = self.entries.get(&key) {
-            if let Some(handle) = assets.get_strong_handle(id) {
-                return handle;
-            }
-            self.entries.remove(&key);
+        if let Some(handle) = self
+            .entries
+            .get(&key)
+            .copied()
+            .and_then(|id| assets.get_strong_handle(id))
+        {
+            return handle;
         }
         let handle = assets.add(build());
+        // Overwrites any stale AssetId left behind after Bevy freed an unreferenced material.
         self.entries.insert(key, handle.id());
         handle
     }
 
-    /// Prunes any cached entries whose underlying asset has already been dropped.
+    /// Removes all cached entries whose underlying asset has already been dropped; returns how many were pruned.
     pub fn prune_stale(&mut self, assets: &Assets<AbstractMaterial>) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, id| assets.contains(*id));
         before.saturating_sub(self.entries.len())
     }
 
-    /// Number of entries currently tracked by the cache.
+    /// Number of keys currently tracked by the cache.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` when the cache holds no entries.
+    /// Returns `true` when the cache holds no keys.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
