@@ -7,10 +7,17 @@ license.workspace = true
 publish = false
 description = "Slim, out-of-the-way Blender-dark-slate runtime overlay and POD ECS inspector for Kalpa + Kratu"
 
+[features]
+default = []
+# Opt-in hotpath profiling (ZERO compile cost in normal builds).
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
+
 [dependencies]
 kalpa_abi.workspace = true
 kalpa_sync.workspace = true
 kalpa_runtime.workspace = true
+hotpath = { workspace = true, optional = true }
 
 bevy = { workspace = true, features = [
     "bevy_feathers",

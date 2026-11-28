@@ -91,8 +91,12 @@ struct ActiveKratuScript {
 }
 
 /// Generic query alias selecting arbitrary cube data `D` alongside its mode-agnostic target tags.
-type CubeQuery<'w, 's, D> =
-    Query<'w, 's, (D, Option<&'static EntityName>, Option<&'static OrbitCube>)>;
+type CubeQuery<'w, 's, D> = Query<
+    'w,
+    's,
+    (D, Option<&'static EntityName>, Option<&'static OrbitCube>),
+    Or<(With<OrbitCube>, With<EntityName>)>,
+>;
 
 /// Query item tuple used by keyboard actions that update both material params and shader paths.
 type CubeSurfaceRow = (
@@ -126,8 +130,13 @@ fn resolve_assets_dir() -> Option<std::path::PathBuf> {
 /// `Startup` scene setup, and transport-gated `FixedUpdate` loops.
 fn main() {
     let mut app = App::new();
+    let log_plugin = bevy::log::LogPlugin {
+        filter: format!("{}cranelift_jit=warn", bevy::log::DEFAULT_FILTER),
+        ..default()
+    };
     #[cfg(target_arch = "wasm32")]
     let plugins = DefaultPlugins
+        .set(log_plugin)
         .set(AssetPlugin {
             meta_check: bevy::asset::AssetMetaCheck::Never,
             ..default()
@@ -141,7 +150,7 @@ fn main() {
             ..default()
         });
     #[cfg(not(target_arch = "wasm32"))]
-    let plugins = DefaultPlugins;
+    let plugins = DefaultPlugins.set(log_plugin);
     app.add_plugins((
         plugins,
         KalpaPlugin::default(),
@@ -176,6 +185,7 @@ fn name(s: &str) -> EntityName {
 
 /// Runs `f` for every hero cube (`OrbitCube` in default mode, `"hero_cube"` in `kratu-jit` mode),
 /// returning `true` if at least one matching entity existed.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn for_each_target_cube<D: bevy::ecs::query::IterQueryData>(
     query: &mut CubeQuery<D>,
     mut f: impl FnMut(D::Item<'_, '_>),
@@ -308,6 +318,7 @@ fn toggle_hologram(surf: &mut SurfaceParams, assets: &mut SurfaceAssets) {
 
 /// Handles sandbox-specific keyboard shortcuts: hologram shader toggle (`H`) and soft-reset (`R`,
 /// gated when VEd is collapsed so VEd's `R` script reload takes precedence while open).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn keyboard_shortcuts(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -375,10 +386,15 @@ fn orbit_cube(time: Res<Time>, mut query: Query<(&mut OrbitCube, &mut Transform)
 ///
 /// Mutating `ShaderUniforms` triggers a one-time COW fork in `kalpa_sync`, after which all
 /// subsequent frames update `Assets<AbstractMaterial>` in-place with zero heap/VRAM churn.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn update_shader_uniforms(time: Res<Time>, mut query: CubeQuery<&mut ShaderUniforms>) {
     let dt = time.delta_secs();
     for_each_target_cube(&mut query, |mut u| u.params[0][0] += dt);
 }
+
+#[cfg(all(test, feature = "profiling-alloc"))]
+#[global_allocator]
+static HOTPATH_ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
 #[cfg(test)]
 mod tests {
@@ -497,5 +513,28 @@ mod tests {
         let next_tf = *app.world().get::<Transform>(ent).expect("tf");
         assert_ne!(next_tf.translation, init_tf.translation);
         assert_ne!(next_tf.rotation, init_tf.rotation);
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn hotpath_profile_sandbox_frame() {
+        let _guard = hotpath::HotpathGuardBuilder::new("sandbox_main_profile")
+            .functions_limit(20)
+            .build();
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, KalpaPlugin::default()));
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<VedInputFocus>();
+        app.init_resource::<VedState>();
+        app.add_systems(Update, update_shader_uniforms);
+        app.world_mut()
+            .spawn((name("hero_cube"), ShaderUniforms::default()));
+        for i in 0..24 {
+            app.world_mut()
+                .spawn((name(&format!("pillar_{i}")), Transform::default()));
+        }
+        for _ in 0..120 {
+            app.update();
+        }
     }
 }

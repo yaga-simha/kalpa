@@ -145,6 +145,7 @@ type GameCamerasQuery<'w, 's> = Query<
 
 /// Initializes `VedEditorCamera` on `false -> true` transitions and applies orbit/pan/zoom/focus/fly controls.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_handle_detach_cam_input(
     mut commands: Commands,
     time: Option<Res<Time>>,
@@ -311,6 +312,7 @@ type DetachGameCamsQuery<'w, 's> = Query<
     (Without<VedEditorCamera>, Without<IsDefaultUiCamera>),
 >;
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_apply_detach_camera(
     state: Res<VedState>,
     mut disabled: ResMut<VedDisabledCameras>,
@@ -330,7 +332,9 @@ fn ved_apply_detach_camera(
         }
     } else {
         for mut cam in &mut editor_cams {
-            cam.is_active = false;
+            if cam.is_active {
+                cam.is_active = false;
+            }
         }
         if !disabled.previously_active.is_empty() {
             for entity in disabled.previously_active.drain() {

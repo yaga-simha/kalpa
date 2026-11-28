@@ -13,6 +13,9 @@ default = []
 dev-dylib = ["bevy/dynamic_linking"]
 # Enables live .kratu scripting via Cranelift JIT inside the sandbox.
 kratu-jit = ["kalpa_runtime/kratu-jit"]
+# Opt-in hotpath profiling (ZERO compile cost in normal builds).
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
 
 [dependencies]
 # Native `bevy_feathers` lives ONLY in the game/sandbox app (never in `kalpa_runtime`),
@@ -33,6 +36,7 @@ kalpa_abi.workspace = true
 kalpa_runtime.workspace = true
 kalpa_sync.workspace = true
 ved.workspace = true
+hotpath = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bevy = { workspace = true, features = ["multi_threaded", "file_watcher"] }

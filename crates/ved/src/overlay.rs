@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 //! VEd overlay chrome: `F12` toggle, `InputSnapshot` arbitration, transport pill, `LKG Active` banner, and `10 Hz` telemetry.
 
+use std::fmt::Write as _;
+
 use bevy::feathers::controls::FeathersTextInput;
 use bevy::input_focus::InputFocus;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::scene::bsn;
-use bevy::text::{EditableText, FontSize};
+use bevy::text::{EditableText, FontSize, TextEdit};
 use bevy::ui_widgets::{Activate, Button as UiWidgetButton};
 use kalpa_runtime::{
     InputSnapshot, KalpaDynamicSet, KalpaInputSet, KalpaWorldExt, KratuAssetRegistry,
@@ -49,6 +51,15 @@ struct VedDrawerRoot;
 /// Marker on the scrollable body inside the right drawer where tabs mount their retained trees.
 #[derive(Component)]
 pub(crate) struct VedDrawerBody;
+/// Marker on the persistent `Entity` tab filter bar isolated outside [`VedDrawerBody`].
+#[derive(Component)]
+pub(crate) struct VedEntityFilterBar;
+/// Marker on the persistent `EditableText` filter input inside [`VedEntityFilterBar`].
+#[derive(Component)]
+pub(crate) struct VedEntityFilterInput;
+/// Marker on the `"×"` clear button inside [`VedEntityFilterBar`].
+#[derive(Component)]
+pub(crate) struct VedEntityFilterClearBtn;
 /// Marker on the 3 tab selector buttons (`Entity`, `Systems`, `World`).
 #[derive(Component)]
 struct VedTabBtn(VedTab);
@@ -387,6 +398,81 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
                     }
                 });
 
+            // Persistent Entity Filter Bar (isolated outside `VedDrawerBody` so typing never
+            // despawns/respawns the input or rebuilds the inspector tree).
+            let bar_ent = drawer
+                .spawn((
+                    VedEntityFilterBar,
+                    Node {
+                        display: if state.active_tab == VedTab::Entity {
+                            Display::Flex
+                        } else {
+                            Display::None
+                        },
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                        padding: UiRect::axes(px(6), px(4)),
+                        border_radius: BorderRadius::all(px(4)),
+                        border: UiRect::all(px(1)),
+                        ..Default::default()
+                    },
+                    BackgroundColor(theme::BG_FIELD),
+                    BorderColor::all(theme::BORDER),
+                ))
+                .id();
+            let mut drawer_cmds = drawer.commands();
+            drawer_cmds.spawn((
+                ChildOf(bar_ent),
+                Text::new("Filter:"),
+                ved_font(11.0),
+                TextColor(theme::TEXT_MUTED),
+            ));
+            drawer_cmds
+                .queue_spawn_scene(bsn! { @FeathersTextInput })
+                .insert((
+                    ChildOf(bar_ent),
+                    VedEntityFilterInput,
+                    EditableText::new(state.entity_filter.as_str()),
+                ));
+            drawer_cmds
+                .spawn((
+                    ChildOf(bar_ent),
+                    VedEntityFilterClearBtn,
+                    UiWidgetButton,
+                    Node {
+                        display: if state.entity_filter.is_empty() {
+                            Display::None
+                        } else {
+                            Display::Flex
+                        },
+                        padding: UiRect::axes(px(6), px(2)),
+                        border_radius: BorderRadius::all(px(3)),
+                        ..Default::default()
+                    },
+                    BackgroundColor(theme::BG_SURFACE),
+                    Hovered::default(),
+                    children![(
+                        Text::new("×"),
+                        ved_font(11.0),
+                        TextColor(theme::TEXT_PRIMARY),
+                    )],
+                ))
+                .observe(
+                    |_ev: On<Activate>,
+                     mut state: ResMut<VedState>,
+                     mut q_input: Query<&mut EditableText, With<VedEntityFilterInput>>| {
+                        state.entity_filter.clear();
+                        for mut ed in &mut q_input {
+                            if ed.value() != "" {
+                                ed.queue_edit(TextEdit::SelectAll);
+                                ed.queue_edit(TextEdit::Insert("".into()));
+                            }
+                        }
+                    },
+                );
+
             // Scrollable Drawer Body (populated by active tab's retained UI)
             drawer.spawn((
                 VedDrawerBody,
@@ -490,6 +576,7 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
 }
 
 /// Arbitrates [`VedInputFocus`] in `PreUpdate` and masks [`InputSnapshot`] whenever VEd owns focus.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_arbitrate_input_focus(
     state: Res<VedState>,
     input_focus: Option<Res<InputFocus>>,
@@ -514,7 +601,9 @@ fn ved_arbitrate_input_focus(
     } else {
         VedInputFocus::Game
     };
-    *ved_focus = next_focus;
+    if *ved_focus != next_focus {
+        *ved_focus = next_focus;
+    }
 
     if let Some(ref mut snap) = snapshot {
         match next_focus {
@@ -559,6 +648,8 @@ type VedTextQuery<'w, 's> = Query<
 >;
 
 /// Handles the 6 global/overlay VEd hotkeys and syncs open/collapsed + tab highlight visuals.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_hotkeys_and_visibility(
     keys: Res<ButtonInput<KeyCode>>,
     ved_focus: Res<VedInputFocus>,
@@ -567,6 +658,8 @@ fn ved_hotkeys_and_visibility(
     mut commands: Commands,
     mut vis_q: VedVisQuery,
     mut tab_btns: Query<(&VedTabBtn, &mut BackgroundColor)>,
+    mut filter_bar_q: Query<&mut Node, With<VedEntityFilterBar>>,
+    mut last_visual: Local<Option<(bool, VedTab)>>,
 ) {
     if keys.just_pressed(KeyCode::F12) || keys.just_pressed(KeyCode::Backquote) {
         state.open = !state.open;
@@ -593,29 +686,67 @@ fn ved_hotkeys_and_visibility(
         }
     }
 
-    let (open_vis, collapsed_vis) = if state.open {
-        (Visibility::Visible, Visibility::Hidden)
-    } else {
-        (Visibility::Hidden, Visibility::Visible)
-    };
-    for (corner, top, drawer, mut vis) in &mut vis_q {
-        if corner.is_some() {
-            *vis = collapsed_vis;
-        } else if top.is_some() || drawer.is_some() {
-            *vis = open_vis;
+    let cur_visual = (state.open, state.active_tab);
+    if *last_visual == Some(cur_visual) {
+        return;
+    }
+    let prev = *last_visual;
+    *last_visual = Some(cur_visual);
+
+    if prev.is_none_or(|(was_open, _)| was_open != state.open) {
+        let (open_vis, collapsed_vis) = if state.open {
+            (Visibility::Visible, Visibility::Hidden)
+        } else {
+            (Visibility::Hidden, Visibility::Visible)
+        };
+        for (corner, top, drawer, mut vis) in &mut vis_q {
+            let target = if corner.is_some() {
+                collapsed_vis
+            } else if top.is_some() || drawer.is_some() {
+                open_vis
+            } else {
+                continue;
+            };
+            if *vis != target {
+                *vis = target;
+            }
         }
     }
-    for (btn, mut bg) in &mut tab_btns {
-        bg.0 = if btn.0 == state.active_tab {
-            theme::ACCENT_BLUE
+
+    if prev.is_none_or(|(_, prev_tab)| prev_tab != state.active_tab) {
+        for (btn, mut bg) in &mut tab_btns {
+            let target = if btn.0 == state.active_tab {
+                theme::ACCENT_BLUE
+            } else {
+                theme::BG_FIELD
+            };
+            if bg.0 != target {
+                bg.0 = target;
+            }
+        }
+        let filter_display = if state.active_tab == VedTab::Entity {
+            Display::Flex
         } else {
-            theme::BG_FIELD
+            Display::None
         };
+        for mut node in &mut filter_bar_q {
+            if node.display != filter_display {
+                node.display = filter_display;
+            }
+        }
     }
+}
+
+#[derive(Default)]
+struct Refresh10HzScratch {
+    corner: String,
+    fps: String,
+    lkg: String,
 }
 
 /// Updates `10 Hz` telemetry, top-pill state labels, and the automatic `LKG Active` error banner.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_refresh_10hz(
     time: Res<Time>,
     world_entities: &bevy::ecs::entity::Entities,
@@ -628,6 +759,7 @@ fn ved_refresh_10hz(
     mut lkg_target: ResMut<VedLatestLkgTarget>,
     mut text_q: VedTextQuery,
     mut lkg_banner: Query<&mut Visibility, With<VedLkgBanner>>,
+    mut scratch: Local<Refresh10HzScratch>,
 ) {
     let dt = time.delta_secs();
     if dt > 0.0 {
@@ -653,17 +785,27 @@ fn ved_refresh_10hz(
     telemetry.archetype_count = world_archetypes.len();
     telemetry.mat_cache_count = mat_cache.map_or(0, |m| m.len());
 
-    let fps_str = format!("{:.0} FPS · {:.1} ms", telemetry.fps, telemetry.frame_ms);
-    let corner_str = format!("{:.0} FPS · F12", telemetry.fps);
+    scratch.corner.clear();
+    let _ = write!(&mut scratch.corner, "{:.0} FPS · F12", telemetry.fps);
+
+    if state.open {
+        scratch.fps.clear();
+        let _ = write!(
+            &mut scratch.fps,
+            "{:.0} FPS · {:.1} ms",
+            telemetry.fps, telemetry.frame_ms
+        );
+    }
+
     let play_str = if transport.paused {
-        "Play (Space)".to_owned()
+        "Play (Space)"
     } else {
-        "Pause (Space)".to_owned()
+        "Pause (Space)"
     };
     let detach_str = if state.detach_cam {
-        "Detach Cam (C)".to_owned()
+        "Detach Cam (C)"
     } else {
-        "Game Cam (C)".to_owned()
+        "Game Cam (C)"
     };
 
     let first_failure = asset_reg.as_ref().and_then(|reg| {
@@ -676,51 +818,74 @@ fn ved_refresh_10hz(
         })
     });
 
-    let lkg_msg = first_failure.map(|(path, lkg_active, diag)| {
-        let loc = match diag.and_then(|d| d.line.map(|l| (l, d.col))) {
-            Some((l, Some(c))) => format!("{path}:{l}:{c}"),
-            Some((l, None)) => format!("{path}:{l}"),
-            None => path.to_owned(),
-        };
+    let has_lkg_failure = if let Some((path, lkg_active, diag)) = first_failure {
         let msg = diag.map_or("compile/load failed", |d| d.message.as_str());
         let tag = if lkg_active {
             "LKG Active"
         } else {
             "Load Failed"
         };
-        lkg_target.path = path.to_owned();
+        if lkg_target.path != path {
+            lkg_target.path.clear();
+            lkg_target.path.push_str(path);
+        }
         lkg_target.line = diag.and_then(|d| d.line);
         lkg_target.col = diag.and_then(|d| d.col);
-        format!("{tag} · {loc} — {msg}")
-    });
+        scratch.lkg.clear();
+        match diag.and_then(|d| d.line.map(|l| (l, d.col))) {
+            Some((l, Some(c))) => {
+                let _ = write!(&mut scratch.lkg, "{tag} · {path}:{l}:{c} — {msg}");
+            }
+            Some((l, None)) => {
+                let _ = write!(&mut scratch.lkg, "{tag} · {path}:{l} — {msg}");
+            }
+            None => {
+                let _ = write!(&mut scratch.lkg, "{tag} · {path} — {msg}");
+            }
+        }
+        true
+    } else {
+        false
+    };
 
     for (corner, fps_t, play_t, detach_t, lkg_t, mut text) in &mut text_q {
         if corner.is_some() {
-            text.0 = corner_str.clone();
+            if !state.open && text.0 != scratch.corner {
+                text.0.clone_from(&scratch.corner);
+            }
         } else if fps_t.is_some() {
-            text.0 = fps_str.clone();
+            if state.open && text.0 != scratch.fps {
+                text.0.clone_from(&scratch.fps);
+            }
         } else if play_t.is_some() {
-            text.0 = play_str.clone();
+            if state.open && text.0 != play_str {
+                text.0.clear();
+                text.0.push_str(play_str);
+            }
         } else if detach_t.is_some() {
-            text.0 = detach_str.clone();
-        } else if lkg_t.is_some()
-            && let Some(ref msg) = lkg_msg
-        {
-            text.0 = msg.clone();
+            if state.open && text.0 != detach_str {
+                text.0.clear();
+                text.0.push_str(detach_str);
+            }
+        } else if lkg_t.is_some() && has_lkg_failure && text.0 != scratch.lkg {
+            text.0.clone_from(&scratch.lkg);
         }
     }
 
-    let lkg_vis = if lkg_msg.is_some() {
+    let lkg_vis = if has_lkg_failure {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
     for mut v in &mut lkg_banner {
-        *v = lkg_vis;
+        if *v != lkg_vis {
+            *v = lkg_vis;
+        }
     }
 }
 
 /// Ticks transient toast notifications and opens/closes the clipboard fallback modal.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_update_toasts_and_clipboard(
     time: Res<Time>,
     mut commands: Commands,
@@ -731,24 +896,30 @@ fn ved_update_toasts_and_clipboard(
 ) {
     if let Some((msg, rem)) = state.last_toast.as_mut() {
         *rem -= time.delta_secs();
-        let text = msg.clone();
-        let expired = *rem <= 0.0;
-        if expired {
+        if *rem <= 0.0 {
             state.last_toast = None;
             for mut v in &mut toast_vis {
-                *v = Visibility::Hidden;
+                if *v != Visibility::Hidden {
+                    *v = Visibility::Hidden;
+                }
             }
         } else {
             for mut t in &mut toast_text {
-                t.0 = text.clone();
+                if t.0 != *msg {
+                    t.0.clone_from(msg);
+                }
             }
             for mut v in &mut toast_vis {
-                *v = Visibility::Visible;
+                if *v != Visibility::Visible {
+                    *v = Visibility::Visible;
+                }
             }
         }
     } else {
         for mut v in &mut toast_vis {
-            *v = Visibility::Hidden;
+            if *v != Visibility::Hidden {
+                *v = Visibility::Hidden;
+            }
         }
     }
 

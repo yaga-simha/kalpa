@@ -531,6 +531,7 @@ fn main() {
     app.add_plugins((
         DefaultPlugins
             .set(LogPlugin {
+                filter: format!("{}cranelift_jit=warn", bevy::log::DEFAULT_FILTER),
                 custom_layer: attach_kalpa_log_layer,
                 ..default()
             })
@@ -918,6 +919,7 @@ fn on_restore_files_btn(
 /// Handles `F1`–`F8` cartridge switching, `Tab` HUD collapse, `F9`/`.`/`O`/`R` transport,
 /// `F10` hot-patch toggle, and `F11` live disk asset cycling.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn handle_arcade_hotkeys(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -983,6 +985,7 @@ fn handle_arcade_hotkeys(
 
 /// Auto-hides the Arcade Studio HUD whenever VEd (`F12`) opens, restores it when VEd closes
 /// (if it was previously open), and syncs [`HudVisibility`] into the root HUD node's `Node::display`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn sync_hud_visibility(
     ved_state: Res<VedState>,
     mut hud_vis: ResMut<HudVisibility>,
@@ -1009,11 +1012,14 @@ fn sync_hud_visibility(
         Display::None
     };
     for mut node in &mut query {
-        node.display = target;
+        if node.display != target {
+            node.display = target;
+        }
     }
 }
 
 /// Highlights the currently active cartridge button using [`ButtonVariant::Primary`].
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn sync_cartridge_button_variants(
     active: Res<ActiveCartridge>,
     mut query: Query<(&CartridgeButton, &mut ButtonVariant)>,
@@ -1027,21 +1033,53 @@ fn sync_cartridge_button_variants(
 }
 
 /// Drains captured `tracing` events from [`KalpaLogLayer`] into [`LogRingBuffer`].
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn drain_kalpa_logs(drain: Option<Res<ArcadeLogDrain>>, mut ring: ResMut<LogRingBuffer>) {
     if let Some(drain) = drain {
         drain.0.drain_into(&mut ring);
     }
 }
 
+#[derive(Default)]
+struct HudStatusScratch {
+    initialized: bool,
+    lab: String,
+    header: String,
+    log: String,
+}
+
 /// Updates Live Lab status and bottom status/log bar text each frame when changed.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn refresh_hud_status_text(
     active: Res<ActiveCartridge>,
     transport: Res<SimTransport>,
     guard: Res<DiskMutationGuard>,
     ring: Res<LogRingBuffer>,
     #[cfg(feature = "kratu-jit")] registry: Option<Res<KratuAssetRegistry>>,
+    added_texts: Query<(), Added<StatusTextRole>>,
     mut q_texts: Query<(&mut Text, &StatusTextRole)>,
+    mut scratch: Local<HudStatusScratch>,
 ) {
+    use std::fmt::Write as _;
+
+    #[cfg(feature = "kratu-jit")]
+    let registry_changed = registry.as_ref().is_some_and(DetectChanges::is_changed);
+    #[cfg(not(feature = "kratu-jit"))]
+    let registry_changed = false;
+
+    let any_changed = !scratch.initialized
+        || !added_texts.is_empty()
+        || active.is_changed()
+        || transport.is_changed()
+        || guard.is_changed()
+        || ring.is_changed()
+        || registry_changed;
+    if !any_changed {
+        return;
+    }
+    scratch.initialized = true;
+
     let spec = &CARTRIDGES[active.index.min(CARTRIDGES.len() - 1)];
 
     let sim_label = if transport.paused {
@@ -1060,8 +1098,11 @@ fn refresh_hud_status_text(
         "OK"
     };
     let preset_name = DISK_PRESETS[guard.disk_preset_idx % DISK_PRESETS.len()].name;
-    let lab_text =
-        format!("Sim: {sim_label} | Patch: {patch_label}\nSkin: {preset_name} | LKG: {lkg_label}");
+    scratch.lab.clear();
+    let _ = write!(
+        &mut scratch.lab,
+        "Sim: {sim_label} | Patch: {patch_label}\nSkin: {preset_name} | LKG: {lkg_label}"
+    );
 
     #[cfg(feature = "kratu-jit")]
     let mod_count = registry.as_ref().map_or(0, |r| r.len());
@@ -1073,17 +1114,20 @@ fn refresh_hud_status_text(
     #[cfg(not(feature = "kratu-jit"))]
     let jit_tag = "NO-JIT";
 
-    let header_text = format!(
+    scratch.header.clear();
+    let _ = write!(
+        &mut scratch.header,
         "{}: {} ({}) | Mods: {} [{}] | {}",
         spec.hotkey_label, spec.title, spec.module_name, mod_count, jit_tag, spec.controls_hint
     );
-    let log_text = format_recent_logs(&ring);
+
+    format_recent_logs(&ring, &mut scratch.log);
 
     for (mut text, role) in &mut q_texts {
         let next = match role {
-            StatusTextRole::Lab => &lab_text,
-            StatusTextRole::Header => &header_text,
-            StatusTextRole::Log => &log_text,
+            StatusTextRole::Lab => &scratch.lab,
+            StatusTextRole::Header => &scratch.header,
+            StatusTextRole::Log => &scratch.log,
         };
         if text.0 != *next {
             text.0.clone_from(next);
@@ -1091,36 +1135,47 @@ fn refresh_hud_status_text(
     }
 }
 
-/// Formats the last 3 [`LogRingBuffer`] entries cleanly for the compact bottom bar.
-fn format_recent_logs(ring: &LogRingBuffer) -> String {
+/// Formats the last 3 [`LogRingBuffer`] entries cleanly for the compact bottom bar into `out`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn format_recent_logs(ring: &LogRingBuffer, out: &mut String) {
+    use std::fmt::Write as _;
+
+    out.clear();
     let total = ring.len();
     if total == 0 {
-        return "Logs: (waiting for Kratu/runtime events...)".to_owned();
+        out.push_str("Logs: (waiting for Kratu/runtime events...)");
+        return;
     }
     let skip = total.saturating_sub(STATUS_LOG_TAIL_LINES);
-    let mut lines = Vec::with_capacity(STATUS_LOG_TAIL_LINES);
-    for entry in ring.entries().iter().skip(skip) {
+    for (idx, entry) in ring.entries().iter().skip(skip).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
         let lvl = match entry.level {
             LOG_LEVEL_ERROR => "ERR",
             LOG_LEVEL_WARN => "WARN",
             _ => "INFO",
         };
-        let sanitized = entry.message.replace('\n', " | ");
-        let truncated = truncate_chars(&sanitized, MAX_LOG_LINE_CHARS);
-        lines.push(format!("[{lvl}] {truncated}"));
+        let _ = write!(out, "[{lvl}] ");
+        let mut count = 0usize;
+        for ch in entry.message.chars() {
+            if count >= MAX_LOG_LINE_CHARS {
+                // Trim last 3 chars and replace with "..."
+                for _ in 0..3 {
+                    out.pop();
+                }
+                out.push_str("...");
+                break;
+            }
+            if ch == '\n' {
+                out.push_str(" | ");
+                count += 3;
+            } else {
+                out.push(ch);
+                count += 1;
+            }
+        }
     }
-    lines.join("\n")
-}
-
-/// Truncates `s` to at most `max_chars` UTF-8 scalar values with an ASCII ellipsis if clipped.
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
-    }
-    let keep = max_chars.saturating_sub(3);
-    let mut out: String = s.chars().take(keep).collect();
-    out.push_str("...");
-    out
 }
 
 // ============================================================================
@@ -1636,4 +1691,56 @@ fn restore_all_disk_files(world: &mut World) {
         restored,
         "Restored all snapshotted disk files to originals"
     );
+}
+
+#[cfg(all(test, feature = "profiling-alloc"))]
+#[global_allocator]
+static HOTPATH_ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
+
+#[cfg(all(test, feature = "profiling"))]
+mod profiling_tests {
+    use super::*;
+
+    #[test]
+    fn hotpath_profile_arcade_hud_frame() {
+        let _guard = hotpath::HotpathGuardBuilder::new("arcade_hud_profile")
+            .functions_limit(20)
+            .build();
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, KalpaPlugin::default()));
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<VedInputFocus>();
+        app.init_resource::<VedState>();
+        app.insert_resource(ActiveCartridge {
+            index: DEFAULT_CARTRIDGE_INDEX,
+            #[cfg(feature = "kratu-jit")]
+            handle: None,
+        });
+        app.init_resource::<HudVisibility>();
+        app.init_resource::<DiskMutationGuard>();
+        app.add_systems(
+            Update,
+            (
+                drain_kalpa_logs,
+                handle_arcade_hotkeys,
+                sync_hud_visibility.after(handle_arcade_hotkeys),
+                sync_cartridge_button_variants,
+                refresh_hud_status_text,
+            ),
+        );
+        app.world_mut().spawn((Text::new(""), StatusTextRole::Lab));
+        app.world_mut()
+            .spawn((Text::new(""), StatusTextRole::Header));
+        app.world_mut().spawn((Text::new(""), StatusTextRole::Log));
+        app.world_mut()
+            .resource_mut::<LogRingBuffer>()
+            .push(kalpa_runtime::LogEntry {
+                level: kalpa_abi::LOG_LEVEL_INFO,
+                target: "kalpa::arcade".to_owned(),
+                message: "Loaded default arcade cartridge\nReady".to_owned(),
+            });
+        for _ in 0..120 {
+            app.update();
+        }
+    }
 }

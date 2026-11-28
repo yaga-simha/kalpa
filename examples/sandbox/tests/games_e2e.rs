@@ -81,6 +81,7 @@ fn new_headless_app() -> App {
     let _ = GLOBAL_LOG_LAYER.get_or_init(KalpaLogLayer::default);
     LOG_PLUGIN_INIT.call_once(|| {
         app.add_plugins(LogPlugin {
+            filter: format!("{}cranelift_jit=warn", bevy::log::DEFAULT_FILTER),
             custom_layer: attach_global_log_layer,
             ..default()
         });
@@ -99,6 +100,7 @@ fn new_asset_app(asset_dir: &Path) -> App {
     let _ = GLOBAL_LOG_LAYER.get_or_init(KalpaLogLayer::default);
     LOG_PLUGIN_INIT.call_once(|| {
         app.add_plugins(LogPlugin {
+            filter: format!("{}cranelift_jit=warn", bevy::log::DEFAULT_FILTER),
             custom_layer: attach_global_log_layer,
             ..default()
         });

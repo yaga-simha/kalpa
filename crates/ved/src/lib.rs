@@ -373,6 +373,10 @@ fn new_headless_ved_app_inner(ved: VedPlugin, asset_dir: Option<&Path>) -> App {
     app
 }
 
+#[cfg(all(test, feature = "profiling-alloc"))]
+#[global_allocator]
+static HOTPATH_ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +546,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn hotpath_profile_ved_frames_and_filter() {
+        use bevy::time::TimeUpdateStrategy;
+        use kalpa_abi::InlineStr;
+        use kalpa_runtime::{EntityName, SurfaceParams};
+        use std::time::Duration;
+
+        let _guard = hotpath::HotpathGuardBuilder::new("ved_profile")
+            .functions_limit(30)
+            .build();
+
+        // 1. Collapsed idle (1000 entities, 60 frames)
+        let mut collapsed = new_headless_ved_app(VedPlugin::default());
+        for i in 0..1000 {
+            let mut e = collapsed.world_mut().spawn((
+                Transform::from_xyz(i as f32 * 0.1, 1.0, 0.0),
+                GlobalTransform::default(),
+                SurfaceParams::default(),
+            ));
+            if i == 0 {
+                e.insert(EntityName(InlineStr::<64>::from_str_trunc("BenchFocus")));
+            }
+        }
+        for _ in 0..60 {
+            collapsed.update();
+        }
+
+        // 2. Expanded 10 Hz refresh + 10 filter keystrokes
+        let mut expanded = new_headless_ved_app(VedPlugin {
+            start_open: true,
+            ..Default::default()
+        });
+        expanded.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            110,
+        )));
+        let mut selected = None;
+        for i in 0..1000 {
+            let mut e = expanded.world_mut().spawn((
+                Transform::from_xyz(i as f32 * 0.1, 1.0, 0.0),
+                GlobalTransform::default(),
+                SurfaceParams::default(),
+            ));
+            if i == 0 {
+                e.insert(EntityName(InlineStr::<64>::from_str_trunc("BenchFocus")));
+                selected = Some(e.id());
+            }
+        }
+        expanded.world_mut().resource_mut::<VedState>().selected = selected;
+        for _ in 0..20 {
+            expanded.update();
+        }
+        for step in 0..10 {
+            expanded
+                .world_mut()
+                .resource_mut::<VedState>()
+                .entity_filter = if step % 2 == 0 {
+                "Bench".to_owned()
+            } else {
+                String::new()
+            };
+            expanded.update();
+        }
     }
 }

@@ -5321,6 +5321,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "criterion",
+ "hotpath",
  "kalpa_abi",
  "kalpa_runtime",
  "kalpa_sync",
@@ -6039,6 +6040,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "criterion",
+ "hotpath",
  "kalpa_abi",
  "kalpa_runtime",
  "kalpa_sync",

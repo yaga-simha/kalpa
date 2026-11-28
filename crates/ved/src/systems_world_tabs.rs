@@ -161,6 +161,7 @@ struct TabMountCache {
 
 /// Mounts or rebuilds the retained UI tree inside [`VedDrawerBody`] for `Systems` or `World`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_mount_systems_world_tabs(
     state: Res<VedState>,
     mut tracker: ResMut<VedActiveTabTracker>,
@@ -171,7 +172,7 @@ fn ved_mount_systems_world_tabs(
     mut commands: Commands,
 ) {
     let tab = state.active_tab;
-    if tab != VedTab::Systems && tab != VedTab::World {
+    if !state.open || (tab != VedTab::Systems && tab != VedTab::World) {
         cache.was_open = state.open;
         return;
     }
@@ -220,6 +221,7 @@ struct LoadedModuleRow {
     err_msg: String,
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn mount_systems_tab(world: &mut World, body: Entity) {
     let mut modules: Vec<LoadedModuleRow> = Vec::new();
     let mut mod_stems: HashMap<ModId, String> = HashMap::new();
@@ -535,6 +537,7 @@ fn spawn_dynamic_system_row(
 // World Tab
 // ============================================================================
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn mount_world_tab(world: &mut World, body: Entity) {
     let types: Vec<KalpaTypeMeta> = world
         .kalpa_types()
@@ -1460,6 +1463,7 @@ fn ved_sync_pod_text_inputs(
 }
 
 /// Refreshes `Systems` and `World` tab widgets at `10 Hz` without rebuilding the retained UI tree.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_refresh_systems_world_10hz(
     time: Res<Time>,
     mut timer: Local<Option<Timer>>,
@@ -1483,12 +1487,16 @@ fn ved_refresh_systems_world_10hz(
     }
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn refresh_systems_tab_10hz(world: &mut World) {
+    use std::fmt::Write as _;
+    let mut buf = String::with_capacity(32);
     let mut timing_q = world.query::<(&mut SystemTimingText, &mut Text)>();
     for (mut timing, mut text) in timing_q.iter_mut(world) {
         if timing.schedule_name == "Startup" {
             if text.0 != "Ran on Load" {
-                text.0 = "Ran on Load".to_owned();
+                text.0.clear();
+                text.0.push_str("Ran on Load");
             }
             continue;
         }
@@ -1500,10 +1508,15 @@ fn refresh_systems_tab_10hz(world: &mut World) {
         } else {
             timing.ema_us = timing.ema_us * 0.8 + last * 0.2;
         }
-        text.0 = format!("{:.1} µs (pk {peak})", timing.ema_us);
+        buf.clear();
+        let _ = write!(&mut buf, "{:.1} µs (pk {peak})", timing.ema_us);
+        if text.0 != buf {
+            text.0.clone_from(&buf);
+        }
     }
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn refresh_world_tab_10hz(world: &mut World) {
     // 1. Host telemetry (`FrameTime` & `InputSnapshot`)
     if let Some(ft) = world.get_resource::<FrameTime>().copied() {

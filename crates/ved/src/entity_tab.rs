@@ -3,6 +3,7 @@
 
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use bevy::camera::primitives::Aabb;
@@ -42,7 +43,8 @@ use kalpa_runtime::{
 };
 
 use crate::overlay::{
-    VedActiveTabTracker, VedDrawerBody, VedUiNode, clear_drawer_body, show_toast, ved_font,
+    VedActiveTabTracker, VedDrawerBody, VedEntityFilterClearBtn, VedEntityFilterInput, VedUiNode,
+    show_toast, ved_font,
 };
 use crate::{VedState, VedTab, VedTelemetry, copy_to_clipboard, open_in_external_editor_in, theme};
 
@@ -215,11 +217,64 @@ struct EntityChipTarget(Option<Entity>);
 struct GlobalTfSummaryText(Entity);
 
 #[derive(Component)]
-struct VedEntityFilterInput;
+struct VedPickerContainer;
+
+#[derive(Component)]
+struct VedInspectorContainer;
+
+#[derive(Component)]
+struct VedPickerRowEntity(Entity);
+
+#[derive(Resource)]
+struct EntityTabQueries {
+    drawer_body: QueryState<Entity, With<VedDrawerBody>>,
+    children_q: QueryState<Option<&'static Children>>,
+    picker_q: QueryState<Entity, With<VedPickerContainer>>,
+    inspector_q: QueryState<Entity, With<VedInspectorContainer>>,
+    picker_rows_q: QueryState<(&'static VedPickerRowEntity, &'static mut BackgroundColor)>,
+    cards_q: QueryState<(Entity, &'static CompLiveCard)>,
+    dots_q: QueryState<(Entity, &'static CompLiveDot)>,
+    bindings_q: QueryState<(Entity, &'static InspectorBinding)>,
+    gt_q: QueryState<(Entity, &'static GlobalTfSummaryText)>,
+    chip_q: QueryState<(Entity, &'static EntityChipLabel)>,
+}
+
+impl FromWorld for EntityTabQueries {
+    fn from_world(world: &mut World) -> Self {
+        Self {
+            drawer_body: world.query_filtered(),
+            children_q: world.query(),
+            picker_q: world.query_filtered(),
+            inspector_q: world.query_filtered(),
+            picker_rows_q: world.query(),
+            cards_q: world.query(),
+            dots_q: world.query(),
+            bindings_q: world.query(),
+            gt_q: world.query(),
+            chip_q: world.query(),
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct EntityTabScratch {
+    sync_widgets: Vec<(Entity, InspectorBinding)>,
+    pod_cache: HashMap<u32, (bool, Vec<u8>)>,
+    gt_updates: Vec<(Entity, String)>,
+    chip_updates: Vec<(Entity, Entity, Option<Entity>, String, Color)>,
+    chip_labels: HashMap<Entity, String>,
+    scratch_str: String,
+    pulse_cards: Vec<(Entity, Entity, HandleId, u32, f32)>,
+    pulse_buf: Vec<u8>,
+    active_pulses: HashMap<Entity, f32>,
+    pulse_dots: Vec<(Entity, Entity)>,
+}
 
 pub(crate) fn register(app: &mut App) {
     app.init_resource::<InspectorEulerCache>()
         .init_resource::<EntityTabBuildCache>()
+        .init_resource::<EntityTabQueries>()
+        .init_resource::<EntityTabScratch>()
         .add_observer(on_pointer_click_select)
         .add_systems(
             Update,
@@ -295,6 +350,7 @@ fn on_pointer_click_select(
     });
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_draw_selection_triad(
     state: Res<VedState>,
     mut gizmos: Gizmos,
@@ -342,37 +398,44 @@ fn ved_draw_selection_triad(
 // 2. Filter Sync & Retained Tree Rebuild (`O(archetypes)` Picker + Inspector)
 // ============================================================================
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_sync_filter_input(
     mut state: ResMut<VedState>,
-    q_filter: Query<&EditableText, (With<VedEntityFilterInput>, Changed<EditableText>)>,
+    mut q_filter: Query<&mut EditableText, With<VedEntityFilterInput>>,
+    mut q_clear_btn: Query<&mut Node, With<VedEntityFilterClearBtn>>,
 ) {
-    for editable in &q_filter {
-        let text = editable.value().to_string();
-        if text != state.entity_filter {
-            state.entity_filter = text;
+    for mut editable in &mut q_filter {
+        if editable.is_changed() && editable.value() != state.entity_filter.as_str() {
+            state.entity_filter.clear();
+            let _ = write!(&mut state.entity_filter, "{}", editable.value());
+        } else if state.is_changed() && editable.value() != state.entity_filter.as_str() {
+            set_editable_text_if_changed(&mut editable, &state.entity_filter);
+        }
+    }
+    let clear_display = if state.entity_filter.is_empty() {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    for mut node in &mut q_clear_btn {
+        if node.display != clear_display {
+            node.display = clear_display;
         }
     }
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
-    let Some(active_tab) = world.get_resource::<VedState>().map(|s| s.active_tab) else {
+    let Some((open, active_tab, selected, picker_rev)) = world
+        .get_resource::<VedState>()
+        .map(|s| (s.open, s.active_tab, s.selected, s.picker_revision))
+    else {
         return;
     };
-    if active_tab != VedTab::Entity {
+    if !open || active_tab != VedTab::Entity {
         return;
     }
 
-    let (selected, picker_rev, filter, expanded) = {
-        let Some(state) = world.get_resource::<VedState>() else {
-            return;
-        };
-        (
-            state.selected,
-            state.picker_revision,
-            state.entity_filter.clone(),
-            state.expanded_groups.clone(),
-        )
-    };
     let reg_rev = world
         .get_resource::<KalpaRegistryRevision>()
         .map_or(0, |r| r.0);
@@ -388,42 +451,60 @@ fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
     });
     let mesh_kind = selected.and_then(|e| world.get::<MeshSource>(e).map(|m| m.kind));
 
-    let needs_rebuild = {
+    let (needs_tab_mount, needs_picker_rebuild, needs_inspector_rebuild, selected_changed) = {
+        let Some(state) = world.get_resource::<VedState>() else {
+            return;
+        };
         let Some(cache) = world.get_resource::<EntityTabBuildCache>() else {
             return;
         };
-        mounted_tab != Some(VedTab::Entity)
-            || cache.force_rebuild
-            || cache.selected != selected
-            || cache.picker_revision != picker_rev
-            || cache.entity_filter != filter
-            || cache.expanded_groups != expanded
+        let tab_mount = mounted_tab != Some(VedTab::Entity);
+        let sel_diff = cache.selected != selected;
+        let picker_diff = cache.picker_revision != picker_rev
+            || cache.entity_filter != state.entity_filter
+            || cache.expanded_groups != state.expanded_groups
+            || cache.registry_rev != reg_rev;
+        let inspector_diff = cache.force_rebuild
+            || sel_diff
             || cache.registry_rev != reg_rev
             || cache.selected_archetype != sel_arch
-            || cache.mesh_kind != mesh_kind
+            || cache.mesh_kind != mesh_kind;
+        (tab_mount, picker_diff, inspector_diff, sel_diff)
     };
-    if !needs_rebuild {
+
+    if !needs_tab_mount && !needs_picker_rebuild && !needs_inspector_rebuild {
         return;
     }
-
-    let filter_was_focused = {
-        let focused = world.get_resource::<InputFocus>().and_then(|f| f.get());
-        focused.is_some_and(|e| world.get::<VedEntityFilterInput>(e).is_some())
-    };
 
     let Some(body) = find_drawer_body(world) else {
         return;
     };
 
-    // Update cache before spawning so newly initialized shader row expansion is preserved.
-    let expanded_shader_rows = init_or_get_shader_rows(world, selected);
+    // Clone only when a rebuild is actually triggered!
+    let (filter, expanded) = {
+        let Some(state) = world.get_resource::<VedState>() else {
+            return;
+        };
+        (state.entity_filter.clone(), state.expanded_groups.clone())
+    };
+
+    let expanded_shader_rows = if needs_tab_mount || needs_inspector_rebuild {
+        init_or_get_shader_rows(world, selected)
+    } else {
+        world
+            .get_resource::<EntityTabBuildCache>()
+            .map_or([false; 8], |c| c.expanded_shader_rows)
+    };
+
     let open_picker = {
         let Some(mut cache) = world.get_resource_mut::<EntityTabBuildCache>() else {
             return;
         };
         cache.selected = selected;
         cache.picker_revision = picker_rev;
-        cache.entity_filter = filter.clone();
+        if cache.entity_filter != filter {
+            cache.entity_filter.clone_from(&filter);
+        }
         cache.expanded_groups = expanded.clone();
         cache.registry_rev = reg_rev;
         cache.selected_archetype = sel_arch;
@@ -437,42 +518,70 @@ fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
         }
         cache.open_asset_picker
     };
-    let cached_files = world
-        .get_resource::<EntityTabBuildCache>()
-        .map(|c| c.cached_asset_files.clone())
-        .unwrap_or_default();
+    let cached_files = if needs_tab_mount || needs_inspector_rebuild {
+        world
+            .get_resource::<EntityTabBuildCache>()
+            .map(|c| c.cached_asset_files.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let global_tf_expanded = world
         .get_resource::<EntityTabBuildCache>()
         .is_some_and(|c| c.global_tf_expanded);
 
-    // Clear VedDrawerBody via crate::overlay::clear_drawer_body and mount tracker.
-    {
-        let mut clear_state =
-            bevy::ecs::system::SystemState::<(Commands, Query<Option<&Children>>)>::new(world);
-        if let Ok((mut commands, children_q)) = clear_state.get_mut(world) {
-            let children = children_q.get(body).ok().flatten();
-            clear_drawer_body(&mut commands, body, children);
+    if needs_tab_mount {
+        world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
+            let children: Vec<Entity> = qs
+                .children_q
+                .get(world, body)
+                .ok()
+                .flatten()
+                .map(|c| c.iter().collect())
+                .unwrap_or_default();
+            let mut commands = world.commands();
+            for child in children {
+                commands.entity(child).despawn();
+            }
+        });
+        world.flush();
+
+        if let Some(mut tracker) = world.get_resource_mut::<VedActiveTabTracker>() {
+            tracker.mounted_tab = Some(VedTab::Entity);
         }
-        clear_state.apply(world);
-    }
 
-    if let Some(mut tracker) = world.get_resource_mut::<VedActiveTabTracker>() {
-        tracker.mounted_tab = Some(VedTab::Entity);
-    }
+        let picker_data = collect_picker_data(world, &filter, &expanded);
+        let selected_info = collect_selected_components(world, selected);
 
-    // Collect picker data (`O(archetypes)`) and selected component metadata from `&World`.
-    let picker_data = collect_picker_data(world, &filter, &expanded);
-    let selected_info = collect_selected_components(world, selected);
-
-    // Spawn retained UI tree under `body`.
-    let mut new_filter_ent: Option<Entity> = None;
-    {
         let mut commands = world.commands();
-        build_filter_bar(&mut commands, body, &filter, &mut new_filter_ent);
-        build_picker_list(&mut commands, body, selected, &picker_data);
+        let picker_cont = commands
+            .spawn((
+                ChildOf(body),
+                VedPickerContainer,
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        build_picker_list(&mut commands, picker_cont, selected, &picker_data);
+
+        let insp_cont = commands
+            .spawn((
+                ChildOf(body),
+                VedInspectorContainer,
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(6),
+                    ..Default::default()
+                },
+            ))
+            .id();
         build_inspector_section(
             &mut commands,
-            body,
+            insp_cont,
             selected,
             &selected_info,
             &expanded_shader_rows,
@@ -480,20 +589,89 @@ fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
             &cached_files,
             global_tf_expanded,
         );
+        world.flush();
+        return;
     }
-    world.flush();
 
-    if filter_was_focused
-        && let Some(fe) = new_filter_ent
-        && let Some(mut focus) = world.get_resource_mut::<InputFocus>()
-    {
-        focus.set(fe, bevy::input_focus::FocusCause::Navigated);
+    if needs_picker_rebuild {
+        let picker_cont = world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
+            let cont = qs.picker_q.iter(world).next();
+            if let Some(cont_ent) = cont {
+                let children: Vec<Entity> = qs
+                    .children_q
+                    .get(world, cont_ent)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.iter().collect())
+                    .unwrap_or_default();
+                let mut commands = world.commands();
+                for child in children {
+                    commands.entity(child).despawn();
+                }
+            }
+            cont
+        });
+        if let Some(cont_ent) = picker_cont {
+            world.flush();
+            let picker_data = collect_picker_data(world, &filter, &expanded);
+            let mut commands = world.commands();
+            build_picker_list(&mut commands, cont_ent, selected, &picker_data);
+            world.flush();
+        }
+    } else if selected_changed {
+        world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
+            for (row_ent, mut bg) in qs.picker_rows_q.iter_mut(world) {
+                let target = if selected == Some(row_ent.0) {
+                    theme::ACCENT_BLUE
+                } else {
+                    Color::NONE
+                };
+                if bg.0 != target {
+                    bg.0 = target;
+                }
+            }
+        });
+    }
+
+    if needs_inspector_rebuild {
+        let insp_cont = world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
+            let cont = qs.inspector_q.iter(world).next();
+            if let Some(cont_ent) = cont {
+                let children: Vec<Entity> = qs
+                    .children_q
+                    .get(world, cont_ent)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.iter().collect())
+                    .unwrap_or_default();
+                let mut commands = world.commands();
+                for child in children {
+                    commands.entity(child).despawn();
+                }
+            }
+            cont
+        });
+        if let Some(cont_ent) = insp_cont {
+            world.flush();
+            let selected_info = collect_selected_components(world, selected);
+            let mut commands = world.commands();
+            build_inspector_section(
+                &mut commands,
+                cont_ent,
+                selected,
+                &selected_info,
+                &expanded_shader_rows,
+                open_picker,
+                &cached_files,
+                global_tf_expanded,
+            );
+            world.flush();
+        }
     }
 }
 
 fn find_drawer_body(world: &mut World) -> Option<Entity> {
-    let mut q = world.query_filtered::<Entity, With<VedDrawerBody>>();
-    q.iter(world).next()
+    world.resource_scope::<EntityTabQueries, _>(|world, mut qs| qs.drawer_body.iter(world).next())
 }
 
 fn init_or_get_shader_rows(world: &mut World, selected: Option<Entity>) -> [bool; 8] {
@@ -582,12 +760,25 @@ fn primary_comp_label(
         .map_or_else(|| "Entity".to_owned(), |m| m.name.clone())
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let nb = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(nb.len())
+        .any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn collect_picker_data(
     world: &World,
     filter: &str,
     expanded_groups: &HashSet<usize>,
 ) -> PickerData {
-    let filter_lower = filter.trim().to_ascii_lowercase();
+    let filter_trimmed = filter.trim();
     let types = world.kalpa_types();
     let lookup = build_meta_lookup(types);
     let entity_name_cid = world.components().get_id(TypeId::of::<EntityName>());
@@ -606,12 +797,12 @@ fn collect_picker_data(
             continue;
         }
 
-        let arch_matches_filter = filter_lower.is_empty()
+        let arch_matches_filter = filter_trimmed.is_empty()
             || arch_handles.iter().any(|h| {
                 lookup
                     .get(&h.0)
                     .and_then(|&idx| types.get(idx))
-                    .is_some_and(|m| m.name.to_ascii_lowercase().contains(&filter_lower))
+                    .is_some_and(|m| contains_ascii_ci(&m.name, filter_trimmed))
             });
         let has_name = entity_name_cid.is_some_and(|cid| arch.contains(cid));
 
@@ -624,16 +815,13 @@ fn collect_picker_data(
         if has_name {
             for ae in arch.entities() {
                 let ent = ae.id();
-                let name_str = world
-                    .get::<EntityName>(ent)
-                    .map_or("", |n| n.0.as_str())
-                    .to_owned();
-                if arch_matches_filter || name_str.to_ascii_lowercase().contains(&filter_lower) {
+                let name_str = world.get::<EntityName>(ent).map_or("", |n| n.0.as_str());
+                if arch_matches_filter || contains_ascii_ci(name_str, filter_trimmed) {
                     if named_entries.len() < NAMED_COLLECT_CAP {
                         let parent = world.get::<ChildOf>(ent).map(ChildOf::parent);
                         named_entries.push(NamedPickerEntry {
                             entity: ent,
-                            name: name_str,
+                            name: name_str.to_owned(),
                             parent,
                             primary: primary.clone(),
                         });
@@ -737,6 +925,7 @@ struct SelectedInspectorSnap {
     entity_labels: HashMap<Entity, String>,
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn collect_selected_components(
     world: &mut World,
     selected: Option<Entity>,
@@ -830,71 +1019,7 @@ fn collect_selected_components(
 // 5. Retained UI Tree Builders
 // ============================================================================
 
-fn build_filter_bar(
-    commands: &mut Commands,
-    body: Entity,
-    filter: &str,
-    out_filter_ent: &mut Option<Entity>,
-) {
-    let row = commands
-        .spawn((
-            ChildOf(body),
-            Node {
-                width: percent(100),
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(4),
-                padding: UiRect::axes(px(6), px(4)),
-                border_radius: BorderRadius::all(px(4)),
-                border: UiRect::all(px(1)),
-                ..Default::default()
-            },
-            BackgroundColor(theme::BG_FIELD),
-            BorderColor::all(theme::BORDER),
-        ))
-        .id();
-
-    commands.spawn((
-        ChildOf(row),
-        Text::new("Filter:"),
-        ved_font(11.0),
-        TextColor(theme::TEXT_MUTED),
-    ));
-
-    let filter_ent = commands
-        .queue_spawn_scene(bsn! { @FeathersTextInput })
-        .insert((
-            ChildOf(row),
-            VedEntityFilterInput,
-            EditableText::new(filter),
-        ))
-        .id();
-    *out_filter_ent = Some(filter_ent);
-
-    if !filter.is_empty() {
-        commands
-            .spawn((
-                ChildOf(row),
-                UiWidgetButton,
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border_radius: BorderRadius::all(px(3)),
-                    ..Default::default()
-                },
-                BackgroundColor(theme::BG_SURFACE),
-                Hovered::default(),
-                children![(
-                    Text::new("×"),
-                    ved_font(11.0),
-                    TextColor(theme::TEXT_PRIMARY)
-                )],
-            ))
-            .observe(|_ev: On<Activate>, mut state: ResMut<VedState>| {
-                state.entity_filter.clear();
-            });
-    }
-}
-
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn build_picker_list(
     commands: &mut Commands,
     body: Entity,
@@ -1045,6 +1170,7 @@ fn spawn_picker_entity_row(
         .spawn((
             ChildOf(parent),
             UiWidgetButton,
+            VedPickerRowEntity(entity),
             Node {
                 width: percent(100),
                 padding: UiRect {
@@ -1074,6 +1200,7 @@ fn spawn_picker_entity_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn build_inspector_section(
     commands: &mut Commands,
     body: Entity,
@@ -1400,6 +1527,7 @@ fn build_global_transform_ui(
         .spawn((
             ChildOf(parent),
             UiWidgetButton,
+            VedPickerRowEntity(entity),
             Node {
                 width: percent(100),
                 padding: UiRect::axes(px(4), px(2)),
@@ -3446,13 +3574,29 @@ fn sync_single_text_widget(world: &mut World, widget: Entity, binding: Inspector
 // 10. 10 Hz Live Value Sync & Component `Live` Pulse Dots
 // ============================================================================
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn ved_sync_inspector_values(world: &mut World) {
     // Safety net: clear `active_drag_widget` if primary mouse button is no longer held.
     let left_down = world
         .get_resource::<ButtonInput<MouseButton>>()
         .is_some_and(|m| m.pressed(MouseButton::Left));
-    if !left_down && let Some(mut state) = world.get_resource_mut::<VedState>() {
+    if !left_down
+        && world
+            .get_resource::<VedState>()
+            .is_some_and(|s| s.active_drag_widget.is_some())
+        && let Some(mut state) = world.get_resource_mut::<VedState>()
+    {
         state.active_drag_widget = None;
+    }
+
+    let Some((open, active_tab, selected, active_drag)) = world
+        .get_resource::<VedState>()
+        .map(|s| (s.open, s.active_tab, s.selected, s.active_drag_widget))
+    else {
+        return;
+    };
+    if !open || active_tab != VedTab::Entity {
+        return;
     }
 
     let dt = world.get_resource::<Time>().map_or(0.0, Time::delta_secs);
@@ -3469,177 +3613,198 @@ fn ved_sync_inspector_values(world: &mut World) {
     if !tick_10hz {
         return;
     }
-
-    let Some((open, active_tab, selected, active_drag)) = world
-        .get_resource::<VedState>()
-        .map(|s| (s.open, s.active_tab, s.selected, s.active_drag_widget))
-    else {
-        return;
-    };
-    if !open || active_tab != VedTab::Entity {
-        return;
-    }
     let Some(entity) = selected else {
         return;
     };
 
     let focused_ent = world.get_resource::<InputFocus>().and_then(|f| f.get());
 
-    // Refresh Euler cache if Transform::rotation changed externally while not actively dragged/focused.
-    if let Some(tf_rot) = world.get::<Transform>(entity).map(|tf| tf.rotation) {
-        let mut rot_editing = false;
-        let mut q_rot_widgets = world.query::<(Entity, &InspectorBinding)>();
-        for (w, b) in q_rot_widgets.iter(world) {
-            if matches!(b.target, PodTarget::TransformRotDeg(_))
-                && (active_drag == Some(w) || is_entity_or_descendant(world, focused_ent, w))
-            {
-                rot_editing = true;
-                break;
+    world.resource_scope::<EntityTabScratch, _>(|world, mut scratch| {
+        world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
+            // Refresh Euler cache if Transform::rotation changed externally while not actively dragged/focused.
+            if let Some(tf_rot) = world.get::<Transform>(entity).map(|tf| tf.rotation) {
+                let mut rot_editing = false;
+                for (w, b) in qs.bindings_q.iter(world) {
+                    if matches!(b.target, PodTarget::TransformRotDeg(_))
+                        && (active_drag == Some(w)
+                            || is_entity_or_descendant(world, focused_ent, w))
+                    {
+                        rot_editing = true;
+                        break;
+                    }
+                }
+                if !rot_editing
+                    && let Some(mut cache) = world.get_resource_mut::<InspectorEulerCache>()
+                {
+                    let _ = cache.ensure_for(entity, tf_rot);
+                }
             }
-        }
-        if !rot_editing && let Some(mut cache) = world.get_resource_mut::<InspectorEulerCache>() {
-            let _ = cache.ensure_for(entity, tf_rot);
-        }
-    }
 
-    let mut widgets: Vec<(Entity, InspectorBinding)> = Vec::new();
-    {
-        let mut q = world.query::<(Entity, &InspectorBinding)>();
-        for (w, &b) in q.iter(world) {
-            if b.entity == entity {
-                widgets.push((w, b));
+            scratch.sync_widgets.clear();
+            for (w, &b) in qs.bindings_q.iter(world) {
+                if b.entity == entity {
+                    scratch.sync_widgets.push((w, b));
+                }
             }
-        }
-    }
 
-    let mut pod_cache: HashMap<u32, Vec<u8>> = HashMap::new();
-    for (widget, binding) in widgets {
-        if active_drag == Some(widget) || is_entity_or_descendant(world, focused_ent, widget) {
-            continue;
-        }
-        sync_widget_from_world(world, widget, binding, &mut pod_cache);
-    }
-
-    // Update GlobalTransform summary text if present.
-    let mut gt_updates: Vec<(Entity, String)> = Vec::new();
-    {
-        let mut q = world.query::<(Entity, &GlobalTfSummaryText)>();
-        for (txt_ent, gt_ref) in q.iter(world) {
-            if let Some(gt) = world.get::<GlobalTransform>(gt_ref.0) {
-                let (_, _, pos) = gt.to_scale_rotation_translation();
-                let expanded = world
-                    .get_resource::<EntityTabBuildCache>()
-                    .is_some_and(|c| c.global_tf_expanded);
-                let glyph = if expanded { "▾" } else { "▸" };
-                gt_updates.push((
-                    txt_ent,
-                    format!("{glyph} world: ({:.2}, {:.2}, {:.2})", pos.x, pos.y, pos.z),
-                ));
+            for (loaded, _) in scratch.pod_cache.values_mut() {
+                *loaded = false;
             }
-        }
-    }
-    for (txt_ent, s) in gt_updates {
-        if let Some(mut t) = world.get_mut::<Text>(txt_ent)
-            && t.0 != s
-        {
-            t.0 = s;
-        }
-    }
-
-    // Update clickable Entity chip labels.
-    let mut chip_updates: Vec<(Entity, Entity, Option<Entity>, String, Color)> = Vec::new();
-    {
-        let mut q = world.query::<(Entity, &EntityChipLabel)>();
-        for (txt_ent, chip) in q.iter(world) {
-            let buf = pod_cache.entry(chip.handle.0).or_insert_with(|| {
-                let mut v = Vec::new();
-                let _ = world.read_pod_component_into(chip.entity, chip.handle, &mut v);
-                v
-            });
-            let bits = read_u64(buf, chip.offset as usize).unwrap_or(0);
-            let target = (bits != 0).then(|| Entity::try_from_bits(bits)).flatten();
-            let mut labels = HashMap::new();
-            if let Some(t) = target
-                && let Some(en) = world.get::<EntityName>(t)
-            {
-                labels.insert(t, en.0.as_str().to_owned());
+            for i in 0..scratch.sync_widgets.len() {
+                let (widget, binding) = scratch.sync_widgets[i];
+                if active_drag == Some(widget)
+                    || is_entity_or_descendant(world, focused_ent, widget)
+                {
+                    continue;
+                }
+                sync_widget_from_world(world, widget, binding, &mut scratch.pod_cache);
             }
-            let text = format_entity_chip(target, &labels);
-            let color = if target.is_some() {
-                theme::ACCENT_BLUE
-            } else {
-                theme::TEXT_MUTED
-            };
-            chip_updates.push((txt_ent, chip.btn_entity, target, text, color));
-        }
-    }
-    for (txt_ent, btn_ent, target, s, color) in chip_updates {
-        if let Some(mut t) = world.get_mut::<Text>(txt_ent)
-            && t.0 != s
-        {
-            t.0 = s;
-        }
-        if let Some(mut tc) = world.get_mut::<TextColor>(txt_ent) {
-            tc.0 = color;
-        }
-        if let Some(mut ct) = world.get_mut::<EntityChipTarget>(btn_ent) {
-            ct.0 = target;
-        }
-    }
+
+            // Update GlobalTransform summary text if present.
+            let expanded = world
+                .get_resource::<EntityTabBuildCache>()
+                .is_some_and(|c| c.global_tf_expanded);
+            let glyph = if expanded { "▾" } else { "▸" };
+            scratch.gt_updates.clear();
+            for (txt_ent, gt_ref) in qs.gt_q.iter(world) {
+                if let Some(gt) = world.get::<GlobalTransform>(gt_ref.0) {
+                    let (_, _, pos) = gt.to_scale_rotation_translation();
+                    scratch.scratch_str.clear();
+                    let _ = write!(
+                        &mut scratch.scratch_str,
+                        "{glyph} world: ({:.2}, {:.2}, {:.2})",
+                        pos.x, pos.y, pos.z
+                    );
+                    if world
+                        .get::<Text>(txt_ent)
+                        .is_some_and(|t| t.0 != scratch.scratch_str)
+                    {
+                        let s = scratch.scratch_str.clone();
+                        scratch.gt_updates.push((txt_ent, s));
+                    }
+                }
+            }
+            for (txt_ent, s) in scratch.gt_updates.drain(..) {
+                if let Some(mut t) = world.get_mut::<Text>(txt_ent) {
+                    t.0 = s;
+                }
+            }
+
+            // Update clickable Entity chip labels.
+            scratch.chip_updates.clear();
+            for (txt_ent, chip) in qs.chip_q.iter(world) {
+                let entry = scratch
+                    .pod_cache
+                    .entry(chip.handle.0)
+                    .or_insert_with(|| (false, Vec::new()));
+                if !entry.0 {
+                    entry.1.clear();
+                    let _ = world.read_pod_component_into(chip.entity, chip.handle, &mut entry.1);
+                    entry.0 = true;
+                }
+                let bits = read_u64(&entry.1, chip.offset as usize).unwrap_or(0);
+                let target = (bits != 0).then(|| Entity::try_from_bits(bits)).flatten();
+                scratch.chip_labels.clear();
+                if let Some(t) = target
+                    && let Some(en) = world.get::<EntityName>(t)
+                {
+                    scratch.chip_labels.insert(t, en.0.as_str().to_owned());
+                }
+                let text = format_entity_chip(target, &scratch.chip_labels);
+                let color = if target.is_some() {
+                    theme::ACCENT_BLUE
+                } else {
+                    theme::TEXT_MUTED
+                };
+                scratch
+                    .chip_updates
+                    .push((txt_ent, chip.btn_entity, target, text, color));
+            }
+            for (txt_ent, btn_ent, target, s, color) in scratch.chip_updates.drain(..) {
+                if let Some(mut t) = world.get_mut::<Text>(txt_ent)
+                    && t.0 != s
+                {
+                    t.0 = s;
+                }
+                if let Some(mut tc) = world.get_mut::<TextColor>(txt_ent)
+                    && tc.0 != color
+                {
+                    tc.0 = color;
+                }
+                if let Some(mut ct) = world.get_mut::<EntityChipTarget>(btn_ent)
+                    && ct.0 != target
+                {
+                    ct.0 = target;
+                }
+            }
+        });
+    });
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn update_live_pulse_dots(world: &mut World, dt: f32, paused: bool, tick_10hz: bool) {
-    let mut cards: Vec<(Entity, Entity, HandleId, u32, f32)> = Vec::new();
-    {
-        let mut q = world.query::<(Entity, &CompLiveCard)>();
-        for (card_ent, card) in q.iter(world) {
-            cards.push((
-                card_ent,
-                card.entity,
-                card.handle,
-                card.last_tick,
-                card.pulse_rem,
-            ));
-        }
-    }
+    world.resource_scope::<EntityTabScratch, _>(|world, mut scratch| {
+        world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
+            scratch.pulse_cards.clear();
+            for (card_ent, card) in qs.cards_q.iter(world) {
+                scratch.pulse_cards.push((
+                    card_ent,
+                    card.entity,
+                    card.handle,
+                    card.last_tick,
+                    card.pulse_rem,
+                ));
+            }
+            if scratch.pulse_cards.is_empty() {
+                return;
+            }
 
-    let mut buf = Vec::new();
-    let mut active_pulses: HashMap<Entity, f32> = HashMap::new();
-    for (card_ent, target_ent, handle, last_tick, mut pulse_rem) in cards {
-        pulse_rem = (pulse_rem - dt).max(0.0);
-        let mut next_tick = last_tick;
-        if tick_10hz
-            && !paused
-            && let Some(t) = world.read_pod_component_into(target_ent, handle, &mut buf)
-            && t != last_tick
-        {
-            next_tick = t;
-            pulse_rem = 0.45;
-        }
-        active_pulses.insert(card_ent, pulse_rem);
-        if let Some(mut card) = world.get_mut::<CompLiveCard>(card_ent) {
-            card.last_tick = next_tick;
-            card.pulse_rem = pulse_rem;
-        }
-    }
+            scratch.active_pulses.clear();
+            for idx in 0..scratch.pulse_cards.len() {
+                let (card_ent, target_ent, handle, last_tick, mut pulse_rem) =
+                    scratch.pulse_cards[idx];
+                pulse_rem = (pulse_rem - dt).max(0.0);
+                let mut next_tick = last_tick;
+                if tick_10hz
+                    && !paused
+                    && let Some(t) =
+                        world.read_pod_component_into(target_ent, handle, &mut scratch.pulse_buf)
+                    && t != last_tick
+                {
+                    next_tick = t;
+                    pulse_rem = 0.45;
+                }
+                scratch.active_pulses.insert(card_ent, pulse_rem);
+                if let Some(mut card) = world.get_mut::<CompLiveCard>(card_ent) {
+                    if card.last_tick != next_tick {
+                        card.last_tick = next_tick;
+                    }
+                    if (card.pulse_rem - pulse_rem).abs() > f32::EPSILON {
+                        card.pulse_rem = pulse_rem;
+                    }
+                }
+            }
 
-    let mut dots: Vec<(Entity, Entity)> = Vec::new();
-    {
-        let mut q = world.query::<(Entity, &CompLiveDot)>();
-        for (dot_ent, d) in q.iter(world) {
-            dots.push((dot_ent, d.0));
-        }
-    }
-    for (dot_ent, card_ent) in dots {
-        let pulse = active_pulses.get(&card_ent).copied().unwrap_or(0.0);
-        if let Some(mut tc) = world.get_mut::<TextColor>(dot_ent) {
-            tc.0 = if pulse > 0.0 {
-                theme::ACCENT_GREEN
-            } else {
-                theme::TEXT_MUTED
-            };
-        }
-    }
+            scratch.pulse_dots.clear();
+            for (dot_ent, d) in qs.dots_q.iter(world) {
+                scratch.pulse_dots.push((dot_ent, d.0));
+            }
+            for idx in 0..scratch.pulse_dots.len() {
+                let (dot_ent, card_ent) = scratch.pulse_dots[idx];
+                let pulse = scratch.active_pulses.get(&card_ent).copied().unwrap_or(0.0);
+                let target = if pulse > 0.0 {
+                    theme::ACCENT_GREEN
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if let Some(mut tc) = world.get_mut::<TextColor>(dot_ent)
+                    && tc.0 != target
+                {
+                    tc.0 = target;
+                }
+            }
+        });
+    });
 }
 
 fn is_entity_or_descendant(world: &World, focused: Option<Entity>, ancestor: Entity) -> bool {
@@ -3659,7 +3824,7 @@ fn sync_widget_from_world(
     world: &mut World,
     widget: Entity,
     binding: InspectorBinding,
-    pod_cache: &mut HashMap<u32, Vec<u8>>,
+    pod_cache: &mut HashMap<u32, (bool, Vec<u8>)>,
 ) {
     let e = binding.entity;
     match binding.target {
@@ -3801,11 +3966,15 @@ fn sync_widget_from_world(
             type_tag,
             sub_idx,
         } => {
-            let buf = pod_cache.entry(handle.0).or_insert_with(|| {
-                let mut v = Vec::new();
-                let _ = world.read_pod_component_into(e, handle, &mut v);
-                v
-            });
+            let entry = pod_cache
+                .entry(handle.0)
+                .or_insert_with(|| (false, Vec::new()));
+            if !entry.0 {
+                entry.1.clear();
+                let _ = world.read_pod_component_into(e, handle, &mut entry.1);
+                entry.0 = true;
+            }
+            let buf = &entry.1;
             let off = offset as usize;
             match type_tag {
                 FIELD_TYPE_BOOL => {
@@ -3878,12 +4047,15 @@ fn sync_widget_from_world(
             }
         }
         PodTarget::GenericOptionEntityToggle { handle, offset, .. } => {
-            let buf = pod_cache.entry(handle.0).or_insert_with(|| {
-                let mut v = Vec::new();
-                let _ = world.read_pod_component_into(e, handle, &mut v);
-                v
-            });
-            let bits = read_u64(buf, offset as usize).unwrap_or(0);
+            let entry = pod_cache
+                .entry(handle.0)
+                .or_insert_with(|| (false, Vec::new()));
+            if !entry.0 {
+                entry.1.clear();
+                let _ = world.read_pod_component_into(e, handle, &mut entry.1);
+                entry.0 = true;
+            }
+            let bits = read_u64(&entry.1, offset as usize).unwrap_or(0);
             sync_bool_widget(world, widget, bits != 0);
         }
     }
