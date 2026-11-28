@@ -1,32 +1,106 @@
-//! Static ABI descriptor emission, handle table planning, and `__kalpa_rt` layout.
+//! Static C-ABI descriptor emission, string/default pooling, and `__kalpa_rt` layout.
+//!
+//! # Why This Module Exists
+//!
+//! When `kalpa_runtime` loads a compiled Kratu module, it calls one exported entry point:
+//! `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`. That function
+//! never allocates on the heap; instead it passes pointers to **pre-serialized C-ABI
+//! descriptor tables** embedded in Cranelift data sections (`DataId`s), linked together
+//! with Cranelift data/function relocations (`write_data_addr` / `write_function_addr`),
+//! and patches 4-byte `HandleId` slots after calling Slot 1 (`resolve_handle`).
+//!
+//! # Runtime State Block (`__kalpa_rt`)
+//!
+//! Every JIT module owns one writable global section, `__kalpa_rt`:
+//!
+//! ```text
+//! Offset   Size    Field              Written by          Read by
+//! ───────  ──────  ─────────────────  ──────────────────  ────────────────────────────
+//!   0..104 104 B   slots[0..=12]      kalpa_module_init   Every ABI call (Slots 0..12)
+//! 104..112   8 B   host_ctx           kalpa_module_init   Slot 1 & Slot 12 calls
+//! 112..120   8 B   mod_ctx            kalpa_module_init   Reserved (zero-heap in Kratu)
+//! 120..      4*N   handles[0..N]      kalpa_module_init   CmdBuf builders & StateHandle
+//! ```
+//!
+//! # Two-Phase Module Registration
+//!
+//! Systems and observers can query components declared in the **same** `.kratu` module,
+//! which receive host `HandleId`s only when Phase 1 runs:
+//!
+//! 1. **Pre-Phase-1 (`pre_p1_patches`):** Resolve external `required_comps` handles into
+//!    `__kalpa_req_comps` (intra-module siblings use `LOCAL_COMP_HANDLE_BIT | local_idx`).
+//! 2. **Phase 1 (`__kalpa_md_p1`, if local types/states exist):** Register local components,
+//!    resources, events, messages, relations, and states via Slot 0 (`register_module`).
+//! 3. **Resolve + Patch (`post_p1_patches`):** Call Slot 1 for every entry in `handles`,
+//!    then patch 32-bit `HandleId`s into `__kalpa_qterms`, `__kalpa_res`, `__kalpa_sys`,
+//!    and `__kalpa_obs`.
+//! 4. **Phase 2 (`__kalpa_md_p2`, if runnables exist or Phase 1 was skipped):** Register
+//!    systems and observers via Slot 0.
+//!
+//! # Deferred `__kalpa_strs` Definition
+//!
+//! `__kalpa_strs` is **declared** in [`ModuleData::build`] so descriptors can relocate
+//! `StrView.ptr` against it, and **defined** after function codegen via
+//! [`ModuleData::define_strs`] so log/guard literals share the exact same pool.
 
 use std::collections::{BTreeMap, HashMap};
+use std::mem::{offset_of, size_of};
 
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use kalpa_abi::{
     ABI_VERSION, COL_FLAG_OPTIONAL, COL_FLAG_READ, COL_FLAG_SPARSE, COL_FLAG_UNTRACKED,
     COL_FLAG_WRITE, COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE,
-    COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, LOCAL_COMP_HANDLE_BIT, OBS_FLAG_ON_ADD,
-    OBS_FLAG_ON_REMOVE, QUERY_KIND_ECS, QUERY_KIND_MESSAGE, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT,
-    RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES, RESOLVE_KIND_STATE, SYS_FLAG_ONCE_POST,
-    SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH,
+    COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, ComponentDesc, FieldDesc, KALPA_HOST_API_SLOT_COUNT,
+    LOCAL_COMP_HANDLE_BIT, ModuleDesc, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE, ObserverDesc,
+    QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QueryDesc, QueryTermDesc, RESOLVE_KIND_COMP,
+    RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES, RESOLVE_KIND_STATE,
+    ResourceAccessDesc, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL, StateDesc,
+    StrView, SystemDesc, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH,
     TERM_FILTER_WITHOUT,
 };
 
 use super::types::KratuError;
 use crate::mir::{
-    MirExpr, MirField, MirLValue, MirModule, MirObserverKind, MirOncePhase, MirQueryAccess,
-    MirQueryChain, MirSink, MirSpawn, MirStmt, align_up,
+    MirExpr, MirField, MirLValue, MirModule, MirObserver, MirObserverKind, MirOncePhase,
+    MirQueryAccess, MirQueryChain, MirResParam, MirScheduleEntry, MirSink, MirSpawn, MirState,
+    MirStmt, MirSystem, align_up,
 };
 
-/// Byte offset of `host_ctx` in `__kalpa_rt` (after 13 × 8 B ABI slot function pointers).
-pub(crate) const RT_HOST_CTX_OFFSET: i32 = 104;
+/// Byte offset of `host_ctx` in `__kalpa_rt` (immediately after 13 × 8 B ABI slot pointers).
+pub(crate) const RT_HOST_CTX_OFFSET: i32 = (KALPA_HOST_API_SLOT_COUNT * 8) as i32;
 /// Byte offset of `mod_ctx` in `__kalpa_rt`.
-pub(crate) const RT_MOD_CTX_OFFSET: i32 = 112;
+pub(crate) const RT_MOD_CTX_OFFSET: i32 = RT_HOST_CTX_OFFSET + 8;
 /// Byte offset of `handles: [u32; N]` in `__kalpa_rt`.
-pub(crate) const RT_HANDLES_OFFSET: i32 = 120;
+pub(crate) const RT_HANDLES_OFFSET: i32 = RT_MOD_CTX_OFFSET + 8;
 
-/// Unique key identifying a resolved host handle in `__kalpa_rt.handles`.
+// Compile-time guard verifying serialized descriptor sizes match `kalpa_abi` exactly.
+const _: () = {
+    assert!(RT_HOST_CTX_OFFSET == 104 && RT_MOD_CTX_OFFSET == 112 && RT_HANDLES_OFFSET == 120);
+    assert!(size_of::<StrView>() == 16 && offset_of!(StrView, len) == 8);
+    assert!(size_of::<FieldDesc>() == 40 && size_of::<ComponentDesc>() == 64);
+    assert!(size_of::<StateDesc>() == 48 && size_of::<QueryTermDesc>() == 8);
+    assert!(size_of::<QueryDesc>() == 16 && size_of::<ResourceAccessDesc>() == 8);
+    assert!(size_of::<SystemDesc>() == 128 && size_of::<ObserverDesc>() == 64);
+    assert!(size_of::<ModuleDesc>() == 88);
+};
+
+/// Diagnostic and formatting literals pre-interned into `__kalpa_strs` for zero-fault guards
+/// and the 512 B stack log formatter.
+const PREINTERNED_STRINGS: &[&str] = &[
+    "kratu_jit",
+    "integer division by zero",
+    "integer remainder by zero",
+    "array index out of bounds",
+    "loop fuel exhausted",
+    "true",
+    "false",
+    "NaN",
+    "inf",
+    "<large>",
+    "Entity(",
+];
+
+/// Unique key identifying a host-resolved `HandleId` cached in `__kalpa_rt.handles`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct HandleKey {
     pub(crate) kind: u32,
@@ -34,7 +108,7 @@ pub(crate) struct HandleKey {
     pub(crate) expected_hash: u64,
 }
 
-/// Runtime patch applied by `kalpa_module_init` after Slot 1 `resolve_handle`.
+/// 4-byte `HandleId` patch applied by `kalpa_module_init` after calling Slot 1.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HandlePatch {
     pub(crate) target: PatchTarget,
@@ -42,6 +116,7 @@ pub(crate) struct HandlePatch {
     pub(crate) handle_idx: u32,
 }
 
+/// Writable descriptor tables whose 4-byte `HandleId` fields are patched at init time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PatchTarget {
     ReqComps,
@@ -51,7 +126,10 @@ pub(crate) enum PatchTarget {
     Observers,
 }
 
-/// Per-system / per-observer `InState` synthetic resource indices & query metadata.
+/// Per-system / per-observer descriptor offsets and synthetic `InState` resource indices.
+///
+/// Each distinct `in_state(S::V)` in a system/observer appends a synthetic read-only
+/// [`ResourceAccessDesc`] for `S` so Bevy's `FilteredAccessSet` tracks the state read.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnitPlan {
     pub(crate) in_state_res_idx: HashMap<String, u32>,
@@ -60,7 +138,7 @@ pub(crate) struct UnitPlan {
     pub(crate) res_count: u32,
 }
 
-/// Complete planned data layout and declared Cranelift `DataId`s for a [`MirModule`].
+/// Complete planned static data layout and declared Cranelift `DataId`s for a [`MirModule`].
 pub(crate) struct ModuleData {
     pub(crate) rt_data: DataId,
     pub(crate) strs_data: DataId,
@@ -84,7 +162,7 @@ pub(crate) struct ModuleData {
     pub(crate) default_slices: BTreeMap<Vec<u8>, u32>,
 }
 
-/// Concatenated UTF-8 string pool stored in a single read-only `DataId`.
+/// Deduplicated UTF-8 string pool emitted into a single read-only `__kalpa_strs` section.
 #[derive(Default)]
 pub(crate) struct StrPool {
     pub(crate) bytes: Vec<u8>,
@@ -92,18 +170,143 @@ pub(crate) struct StrPool {
 }
 
 impl StrPool {
+    /// Interns `s` and returns its `(byte_offset, byte_len)` slice within `__kalpa_strs`.
     pub(crate) fn intern(&mut self, s: &str) -> (u32, u32) {
         if let Some(&loc) = self.cache.get(s) {
             return loc;
         }
-        let off = self.bytes.len() as u32;
-        let len = s.len() as u32;
+        let loc = (self.bytes.len() as u32, s.len() as u32);
         self.bytes.extend_from_slice(s.as_bytes());
-        self.cache.insert(s.to_owned(), (off, len));
-        (off, len)
+        self.cache.insert(s.to_owned(), loc);
+        loc
     }
 }
 
+/// Logical data section symbols indexed into a dense `[Option<DataId>; RelocSym::COUNT]` table.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug)]
+enum RelocSym {
+    Strs = 0,
+    Defaults = 1,
+    Fields = 2,
+    ReqComps = 3,
+    Comps = 4,
+    States = 5,
+    QTerms = 6,
+    Queries = 7,
+    Res = 8,
+    Systems = 9,
+    Observers = 10,
+}
+
+impl RelocSym {
+    const COUNT: usize = 11;
+}
+
+type SymTable = [Option<DataId>; RelocSym::COUNT];
+
+/// Sequential little-endian byte writer + Cranelift relocation accumulator.
+///
+/// Pushing fields in exact `#[repr(C)]` declaration order keeps every 8-byte pointer
+/// relocation paired with its zeroed placeholder slot and eliminates manual offset math.
+#[derive(Default)]
+struct DataBuf {
+    bytes: Vec<u8>,
+    data_relocs: Vec<(u32, RelocSym, i64)>,
+    func_relocs: Vec<(u32, FuncId)>,
+}
+
+impl DataBuf {
+    fn len(&self) -> u32 {
+        self.bytes.len() as u32
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn ptr(&mut self, sym: RelocSym, addend: u32) {
+        self.data_relocs.push((self.len(), sym, i64::from(addend)));
+        self.u64(0);
+    }
+
+    fn opt_ptr(&mut self, target: Option<(RelocSym, u32)>) {
+        match target {
+            Some((sym, addend)) => self.ptr(sym, addend),
+            None => self.u64(0),
+        }
+    }
+
+    fn func_ptr(&mut self, func: FuncId) {
+        self.func_relocs.push((self.len(), func));
+        self.u64(0);
+    }
+
+    fn str_view(&mut self, (off, len): (u32, u32)) {
+        self.ptr(RelocSym::Strs, off);
+        self.u64(u64::from(len));
+    }
+
+    fn opt_str_view(&mut self, loc: Option<(u32, u32)>) {
+        match loc {
+            Some(loc) => self.str_view(loc),
+            None => {
+                self.u64(0);
+                self.u64(0);
+            }
+        }
+    }
+
+    fn patched_handle(
+        &mut self,
+        target: PatchTarget,
+        handle_idx: u32,
+        patches: &mut Vec<HandlePatch>,
+    ) {
+        patches.push(HandlePatch {
+            target,
+            byte_offset: self.len(),
+            handle_idx,
+        });
+        self.u32(0);
+    }
+
+    fn define<M: Module>(
+        self,
+        module: &mut M,
+        name: &str,
+        writable: bool,
+        align: u64,
+        syms: &SymTable,
+    ) -> Result<DataId, KratuError> {
+        let id = module.declare_data(name, Linkage::Local, writable, false)?;
+        let mut desc = DataDescription::new();
+        desc.set_align(align);
+        desc.define(self.bytes.into_boxed_slice());
+        for (offset, sym, addend) in self.data_relocs {
+            if let Some(target_id) = syms[sym as usize] {
+                let gv = module.declare_data_in_data(target_id, &mut desc);
+                desc.write_data_addr(offset, gv, addend);
+            }
+        }
+        for (offset, func) in self.func_relocs {
+            let fref = module.declare_func_in_data(func, &mut desc);
+            desc.write_function_addr(offset, fref);
+        }
+        module.define_data(id, &desc)?;
+        Ok(id)
+    }
+}
+
+/// Uniform view over any module-defined type registered as a 64 B [`ComponentDesc`].
 struct LocalComp<'a> {
     name: &'a str,
     schema_hash: u64,
@@ -115,36 +318,69 @@ struct LocalComp<'a> {
     flags: u32,
 }
 
-struct RelocEntry {
-    offset: u32,
-    data: DataId,
-    addend: i64,
-}
-
-struct FuncRelocEntry {
-    offset: u32,
-    func: FuncId,
-}
-
+/// Stateful serializer holding all descriptor buffers, interned assets, and handle patches.
 #[derive(Default)]
-struct AssetInterner {
+struct ModulePlanner {
     str_pool: StrPool,
     handles: Vec<(HandleKey, (u32, u32))>,
     handle_map: HashMap<(u32, String), u32>,
     default_slices: BTreeMap<Vec<u8>, u32>,
     defaults_bytes: Vec<u8>,
+    schemas: HashMap<(u32, String), u64>,
+    pre_p1_patches: Vec<HandlePatch>,
+    post_p1_patches: Vec<HandlePatch>,
+    fields: DataBuf,
+    req_comps: DataBuf,
+    comps: DataBuf,
+    states: DataBuf,
+    qterms: DataBuf,
+    queries: DataBuf,
+    res: DataBuf,
+    systems: DataBuf,
+    observers: DataBuf,
 }
 
-impl AssetInterner {
+impl ModulePlanner {
+    fn from_mir(mir: &MirModule) -> Self {
+        let mut planner = Self::default();
+        for &s in PREINTERNED_STRINGS {
+            planner.str_pool.intern(s);
+        }
+        for (kind, name, hash) in mir
+            .components
+            .iter()
+            .map(|c| (RESOLVE_KIND_COMP, &c.name, c.schema_hash))
+            .chain(
+                mir.messages
+                    .iter()
+                    .map(|m| (RESOLVE_KIND_MSG, &m.name, m.schema_hash)),
+            )
+            .chain(
+                mir.resources
+                    .iter()
+                    .map(|r| (RESOLVE_KIND_RES, &r.name, r.schema_hash)),
+            )
+            .chain(
+                mir.events
+                    .iter()
+                    .map(|e| (RESOLVE_KIND_EVENT, &e.name, e.schema_hash)),
+            )
+        {
+            planner.schemas.insert((kind, name.clone()), hash);
+        }
+        planner
+    }
+
     fn intern_str(&mut self, s: &str) -> (u32, u32) {
         self.str_pool.intern(s)
     }
 
-    fn intern_handle(&mut self, kind: u32, name: &str, expected_hash: u64) -> u32 {
+    fn intern_handle(&mut self, kind: u32, name: &str) -> u32 {
         let map_key = (kind, name.to_owned());
         if let Some(&idx) = self.handle_map.get(&map_key) {
             return idx;
         }
+        let expected_hash = self.schemas.get(&map_key).copied().unwrap_or(0);
         let idx = self.handles.len() as u32;
         let str_loc = self.str_pool.intern(name);
         self.handles.push((
@@ -166,6 +402,7 @@ impl AssetInterner {
         if let Some(&off) = self.default_slices.get(bytes) {
             return Some(off);
         }
+        // Align every default image to 16 B so SIMD / 16 B-aligned structs copy cleanly.
         let aligned = align_up(self.defaults_bytes.len() as u32, 16) as usize;
         self.defaults_bytes.resize(aligned, 0);
         let off = self.defaults_bytes.len() as u32;
@@ -173,375 +410,344 @@ impl AssetInterner {
         self.default_slices.insert(bytes.to_vec(), off);
         Some(off)
     }
+
+    /// Serializes one 64 B [`ComponentDesc`] plus its child 40 B [`FieldDesc`] and 4 B
+    /// `required_comps` entries.
+    fn emit_component(&mut self, lc: &LocalComp<'_>, local_comp_idx: &HashMap<&str, u32>) {
+        let first_field_off = self.fields.len();
+        let mut semantic_fields = 0u16;
+        for f in lc.fields.iter().filter(|f| !f.is_padding) {
+            semantic_fields = semantic_fields.saturating_add(1);
+            let fname = self.intern_str(&f.name);
+            // FieldDesc (40 B): name (16), type_hash (8), type_tag (4), offset (4), size (4), align (4)
+            self.fields.str_view(fname);
+            self.fields.u64(f.type_hash);
+            self.fields.u32(f.type_tag);
+            self.fields.u32(f.offset);
+            self.fields.u32(f.size);
+            self.fields.u32(f.align);
+        }
+
+        let def_off = self.intern_defaults(lc.default_bytes);
+        let first_req_off = self.req_comps.len();
+        for req_name in lc.required_comps {
+            if let Some(&loc_idx) = local_comp_idx.get(req_name.as_str()) {
+                self.req_comps.u32(LOCAL_COMP_HANDLE_BIT | loc_idx);
+            } else {
+                let h_idx = self.intern_handle(RESOLVE_KIND_COMP, req_name);
+                self.req_comps.patched_handle(
+                    PatchTarget::ReqComps,
+                    h_idx,
+                    &mut self.pre_p1_patches,
+                );
+            }
+        }
+
+        // ComponentDesc (64 B)
+        let name_loc = self.intern_str(lc.name);
+        self.comps.str_view(name_loc);
+        self.comps.u64(lc.schema_hash);
+        self.comps
+            .opt_ptr((semantic_fields > 0).then_some((RelocSym::Fields, first_field_off)));
+        self.comps.opt_ptr(def_off.map(|o| (RelocSym::Defaults, o)));
+        self.comps.opt_ptr(
+            (!lc.required_comps.is_empty()).then_some((RelocSym::ReqComps, first_req_off)),
+        );
+        self.comps.u32(lc.size);
+        self.comps.u32(lc.align.max(1));
+        self.comps.u32(lc.flags);
+        self.comps.u16(semantic_fields);
+        self.comps.u16(lc.required_comps.len() as u16);
+    }
+
+    /// Serializes one 48 B [`StateDesc`].
+    fn emit_state(&mut self, st: &MirState) {
+        let name = self.intern_str(&st.name);
+        let (parent_loc, parent_var) = match &st.parent {
+            Some((p, v)) => (Some(self.intern_str(p)), *v),
+            None => (None, 0),
+        };
+        self.states.str_view(name);
+        self.states.opt_str_view(parent_loc);
+        self.states.u32(parent_var);
+        self.states.u32(st.variants.len() as u32);
+        self.states.u32(st.default_variant);
+        self.states.u32(0); // _pad
+    }
+
+    /// Serializes one system or observer's queries, resources, and synthetic `InState` entries.
+    fn emit_unit_access(
+        &mut self,
+        queries: &[MirQueryChain],
+        params: &[MirResParam],
+        body: &[MirStmt],
+    ) -> UnitPlan {
+        let mut plan = UnitPlan {
+            queries_offset: self.queries.len(),
+            res_offset: self.res.len(),
+            ..UnitPlan::default()
+        };
+
+        for q in queries {
+            let first_qt = self.qterms.len();
+            let mut count = 0u32;
+            for t in q
+                .terms
+                .iter()
+                .filter(|t| t.access != MirQueryAccess::Entity)
+            {
+                count += 1;
+                let rkind = if q.is_message {
+                    RESOLVE_KIND_MSG
+                } else if t.is_relation {
+                    RESOLVE_KIND_REL
+                } else {
+                    RESOLVE_KIND_COMP
+                };
+                let h_idx = self.intern_handle(rkind, &t.comp_name);
+                // QueryTermDesc (8 B)
+                self.qterms.patched_handle(
+                    PatchTarget::QueryTerms,
+                    h_idx,
+                    &mut self.post_p1_patches,
+                );
+                self.qterms.u32(query_term_flags(t.access, t.sparse));
+            }
+            // QueryDesc (16 B)
+            self.queries
+                .opt_ptr((count > 0).then_some((RelocSym::QTerms, first_qt)));
+            self.queries.u32(count);
+            self.queries.u32(if q.is_message {
+                QUERY_KIND_MESSAGE
+            } else {
+                QUERY_KIND_ECS
+            });
+        }
+
+        for p in params {
+            let h_idx = self.intern_handle(RESOLVE_KIND_RES, &p.res_name);
+            let flags = if p.mutable {
+                COL_FLAG_WRITE | COL_FLAG_READ
+            } else {
+                COL_FLAG_READ
+            };
+            self.res
+                .patched_handle(PatchTarget::ResAccess, h_idx, &mut self.post_p1_patches);
+            self.res.u32(flags);
+            plan.res_count += 1;
+        }
+
+        let mut in_states = Vec::new();
+        collect_in_states_stmts(body, &mut in_states);
+        for st_name in in_states {
+            plan.in_state_res_idx
+                .insert(st_name.clone(), plan.res_count);
+            let h_idx = self.intern_handle(RESOLVE_KIND_STATE, &st_name);
+            self.res
+                .patched_handle(PatchTarget::ResAccess, h_idx, &mut self.post_p1_patches);
+            self.res.u32(COL_FLAG_READ);
+            plan.res_count += 1;
+        }
+
+        plan
+    }
+
+    /// Serializes one 128 B [`SystemDesc`].
+    fn emit_system(
+        &mut self,
+        sched: &MirScheduleEntry,
+        mir_sys: &MirSystem,
+        plan: &UnitPlan,
+        entry_fn: FuncId,
+    ) {
+        let name = self.intern_str(&sched.system);
+        let sched_name = self.intern_str(&sched.schedule);
+        let set = sched.set_name.as_deref().map(|s| self.intern_str(s));
+        let before = sched.before_set.as_deref().map(|s| self.intern_str(s));
+        let after = sched.after_set.as_deref().map(|s| self.intern_str(s));
+
+        self.systems.str_view(name);
+        self.systems.str_view(sched_name);
+        self.systems.opt_str_view(set);
+        self.systems.opt_str_view(before);
+        self.systems.opt_str_view(after);
+        self.systems.func_ptr(entry_fn);
+        self.systems.opt_ptr(
+            (!mir_sys.queries.is_empty()).then_some((RelocSym::Queries, plan.queries_offset)),
+        );
+        self.systems
+            .opt_ptr((plan.res_count > 0).then_some((RelocSym::Res, plan.res_offset)));
+
+        for state_pair in [&sched.schedule_state, &sched.when_state] {
+            if let Some((st, var)) = state_pair {
+                let h_idx = self.intern_handle(RESOLVE_KIND_STATE, st);
+                self.systems
+                    .patched_handle(PatchTarget::Systems, h_idx, &mut self.post_p1_patches);
+                self.systems.u32(*var);
+            } else {
+                self.systems.u64(0);
+            }
+        }
+
+        self.systems.u16(mir_sys.queries.len() as u16);
+        self.systems.u16(plan.res_count as u16);
+        let par = if mir_sys.is_par { SYS_FLAG_PARALLEL } else { 0 };
+        let once = match sched.once_phase {
+            Some(MirOncePhase::Pre) => SYS_FLAG_ONCE_PRE,
+            Some(MirOncePhase::Post) => SYS_FLAG_ONCE_POST,
+            None => 0,
+        };
+        self.systems.u32(par | once);
+    }
+
+    /// Serializes one 64 B [`ObserverDesc`].
+    fn emit_observer(&mut self, obs: &MirObserver, plan: &UnitPlan, entry_fn: FuncId) {
+        let name = self.intern_str(&obs.name);
+        let (rkind, obs_flags) = match obs.kind {
+            MirObserverKind::Global | MirObserverKind::Entity => (RESOLVE_KIND_EVENT, 0u32),
+            MirObserverKind::OnAdd => (RESOLVE_KIND_COMP, OBS_FLAG_ON_ADD),
+            MirObserverKind::OnRemove => (RESOLVE_KIND_COMP, OBS_FLAG_ON_REMOVE),
+        };
+        let h_idx = self.intern_handle(rkind, &obs.target_name);
+
+        self.observers.str_view(name);
+        self.observers
+            .patched_handle(PatchTarget::Observers, h_idx, &mut self.post_p1_patches);
+        self.observers.u32(obs.queries.len() as u32);
+        self.observers.u64(0); // target_entity
+        self.observers.func_ptr(entry_fn);
+        self.observers
+            .opt_ptr((!obs.queries.is_empty()).then_some((RelocSym::Queries, plan.queries_offset)));
+        self.observers
+            .opt_ptr((plan.res_count > 0).then_some((RelocSym::Res, plan.res_offset)));
+        self.observers.u32(plan.res_count);
+        self.observers.u32(obs_flags);
+    }
+
+    fn collect_spawn_assets(&mut self, sp: &MirSpawn) {
+        for c in &sp.comps {
+            self.intern_handle(RESOLVE_KIND_COMP, &c.comp_name);
+            self.intern_defaults(&c.default_bytes);
+        }
+        for ch in &sp.children {
+            self.collect_spawn_assets(ch);
+        }
+    }
+
+    fn collect_query_sink_assets(&mut self, q: &MirQueryChain) {
+        match &q.sink {
+            MirSink::SpawnBatch { item, .. } => self.collect_spawn_assets(item),
+            MirSink::Trigger { event, .. } => {
+                self.intern_handle(RESOLVE_KIND_EVENT, event);
+            }
+            MirSink::SendMsg { message, .. } => {
+                self.intern_handle(RESOLVE_KIND_MSG, message);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_cmd_assets(&mut self, stmts: &[MirStmt]) {
+        walk_stmts(stmts, &mut |item| match item {
+            WalkItem::Stmt(s) => match s {
+                MirStmt::Spawn(sp) | MirStmt::SpawnBatch { item: sp, .. } => {
+                    self.collect_spawn_assets(sp);
+                }
+                MirStmt::Insert { comps, .. } => {
+                    for c in comps {
+                        self.intern_handle(RESOLVE_KIND_COMP, &c.comp_name);
+                        self.intern_defaults(&c.default_bytes);
+                    }
+                }
+                MirStmt::Remove { comps, .. } => {
+                    for c in comps {
+                        self.intern_handle(RESOLVE_KIND_COMP, c);
+                    }
+                }
+                MirStmt::SetState { state, .. } => {
+                    self.intern_handle(RESOLVE_KIND_STATE, state);
+                }
+                MirStmt::AddRelation { rel, .. } | MirStmt::RemoveRelation { rel, .. } => {
+                    self.intern_handle(RESOLVE_KIND_REL, rel);
+                }
+                MirStmt::Trigger { event, .. } => {
+                    self.intern_handle(RESOLVE_KIND_EVENT, event);
+                }
+                MirStmt::SendMsg { message, .. } => {
+                    self.intern_handle(RESOLVE_KIND_MSG, message);
+                }
+                MirStmt::QueryChain(q) => self.collect_query_sink_assets(q),
+                _ => {}
+            },
+            WalkItem::Expr(e) => match e {
+                MirExpr::StateHandle(st) => {
+                    self.intern_handle(RESOLVE_KIND_STATE, st);
+                }
+                MirExpr::ConstructStruct { default_bytes, .. } => {
+                    self.intern_defaults(default_bytes);
+                }
+                MirExpr::QueryExpr(q) => self.collect_query_sink_assets(q),
+                _ => {}
+            },
+        });
+    }
 }
 
 impl ModuleData {
+    /// Plans and emits all static ABI descriptor sections (except `__kalpa_strs`, which is
+    /// declared here and defined after codegen via [`Self::define_strs`]).
     pub(crate) fn build<M: Module>(
         module: &mut M,
         mir: &MirModule,
         sys_funcs: &[FuncId],
         obs_funcs: &[FuncId],
     ) -> Result<Self, KratuError> {
-        let mut intern = AssetInterner::default();
-        let mod_name_str = intern.intern_str(&mir.name);
-        // Reserve common diagnostic strings used by zero-trap guards & stack logs.
-        for s in [
-            "kratu_jit",
-            "integer division by zero",
-            "integer remainder by zero",
-            "array index out of bounds",
-            "loop fuel exhausted",
-            "true",
-            "false",
-            "NaN",
-            "inf",
-            "<large>",
-            "Entity(",
-        ] {
-            intern.intern_str(s);
-        }
-
-        // Collect schema hashes for ResolveHandle verification.
-        let mut comp_schema_hashes = HashMap::new();
-        let mut msg_schema_hashes = HashMap::new();
-        let mut res_schema_hashes = HashMap::new();
-        let mut evt_schema_hashes = HashMap::new();
-        for c in &mir.components {
-            comp_schema_hashes.insert(c.name.clone(), c.schema_hash);
-        }
-        for m in &mir.messages {
-            msg_schema_hashes.insert(m.name.clone(), m.schema_hash);
-        }
-        for r in &mir.resources {
-            res_schema_hashes.insert(r.name.clone(), r.schema_hash);
-        }
-        for e in &mir.events {
-            evt_schema_hashes.insert(e.name.clone(), e.schema_hash);
-        }
-
-        // Collect local ComponentDesc items (components, resources, events, messages, relations).
-        let mut local_comps: Vec<LocalComp<'_>> = Vec::new();
-        let mut local_comp_idx: HashMap<&str, u32> = HashMap::new();
-        for c in &mir.components {
-            if !c.is_extern {
-                let idx = local_comps.len() as u32;
-                local_comp_idx.insert(&c.name, idx);
-                local_comps.push(LocalComp {
-                    name: &c.name,
-                    schema_hash: c.schema_hash,
-                    fields: &c.fields,
-                    default_bytes: &c.default_bytes,
-                    required_comps: &c.required_comps,
-                    size: c.size,
-                    align: c.align,
-                    flags: c.flags,
-                });
-            }
-        }
-        for r in &mir.resources {
-            if !r.is_extern {
-                local_comps.push(LocalComp {
-                    name: &r.name,
-                    schema_hash: r.schema_hash,
-                    fields: &r.fields,
-                    default_bytes: &r.default_bytes,
-                    required_comps: &[],
-                    size: r.size,
-                    align: r.align,
-                    flags: COMP_FLAG_RESOURCE,
-                });
-            }
-        }
-        for e in &mir.events {
-            if !e.is_extern {
-                let flags = if e.is_entity_event {
-                    COMP_FLAG_ENTITY_EVENT
-                } else {
-                    COMP_FLAG_GLOBAL_EVENT
-                };
-                local_comps.push(LocalComp {
-                    name: &e.name,
-                    schema_hash: e.schema_hash,
-                    fields: &e.fields,
-                    default_bytes: &e.default_bytes,
-                    required_comps: &[],
-                    size: e.size,
-                    align: e.align,
-                    flags,
-                });
-            }
-        }
-        for m in &mir.messages {
-            if !m.is_extern {
-                local_comps.push(LocalComp {
-                    name: &m.name,
-                    schema_hash: m.schema_hash,
-                    fields: &m.fields,
-                    default_bytes: &m.default_bytes,
-                    required_comps: &[],
-                    size: m.size,
-                    align: m.align,
-                    flags: m.flags | COMP_FLAG_MESSAGE,
-                });
-            }
-        }
-        for rel in &mir.relations {
-            local_comps.push(LocalComp {
-                name: rel,
-                schema_hash: 0,
-                fields: &[],
-                default_bytes: &[],
-                required_comps: &[],
-                size: 8,
-                align: 8,
-                flags: COMP_FLAG_RELATION,
-            });
-        }
+        let mut p = ModulePlanner::from_mir(mir);
+        let mod_name_str = p.intern_str(&mir.name);
+        let (local_comps, local_comp_idx) = collect_local_comps(mir);
 
         let has_locals = !local_comps.is_empty() || !mir.states.is_empty();
         let sched_entries: Vec<_> = mir.schedules.iter().filter(|s| !s.is_extern_sys).collect();
         let has_runnables = !sched_entries.is_empty() || !mir.observers.is_empty();
 
-        // Intern all FieldDesc & default_bytes for local components.
-        let mut field_bytes = Vec::new();
-        let mut field_relocs = Vec::new();
-        let mut req_comps_bytes = Vec::new();
-        let mut pre_p1_patches = Vec::new();
-        let mut comp_bytes = Vec::new();
-        let mut comp_relocs = Vec::new();
-
+        // 1. Phase-1 descriptors: ComponentDesc[] (+ FieldDesc[], req_comps[]) and StateDesc[].
         for lc in &local_comps {
-            let name_loc = intern.intern_str(lc.name);
-            let first_field_off = field_bytes.len() as u32;
-            let mut semantic_fields = 0u16;
-            for f in lc.fields {
-                if f.is_padding {
-                    continue;
-                }
-                semantic_fields = semantic_fields.saturating_add(1);
-                let f_off = field_bytes.len() as u32;
-                let fname_loc = intern.intern_str(&f.name);
-                field_bytes.resize(f_off as usize + 40, 0);
-                write_str_len(&mut field_bytes, f_off as usize, fname_loc.1);
-                field_relocs.push((f_off, fname_loc.0));
-                write_u64(&mut field_bytes, f_off as usize + 16, f.type_hash);
-                write_u32(&mut field_bytes, f_off as usize + 24, f.type_tag);
-                write_u32(&mut field_bytes, f_off as usize + 28, f.offset);
-                write_u32(&mut field_bytes, f_off as usize + 32, f.size);
-                write_u32(&mut field_bytes, f_off as usize + 36, f.align);
-            }
-
-            let def_off = intern.intern_defaults(lc.default_bytes);
-
-            let first_req_off = req_comps_bytes.len() as u32;
-            for req_name in lc.required_comps {
-                let r_off = req_comps_bytes.len() as u32;
-                req_comps_bytes.resize(r_off as usize + 4, 0);
-                if let Some(&loc_idx) = local_comp_idx.get(req_name.as_str()) {
-                    write_u32(
-                        &mut req_comps_bytes,
-                        r_off as usize,
-                        LOCAL_COMP_HANDLE_BIT | loc_idx,
-                    );
-                } else {
-                    let h = comp_schema_hashes.get(req_name).copied().unwrap_or(0);
-                    let h_idx = intern.intern_handle(RESOLVE_KIND_COMP, req_name, h);
-                    pre_p1_patches.push(HandlePatch {
-                        target: PatchTarget::ReqComps,
-                        byte_offset: r_off,
-                        handle_idx: h_idx,
-                    });
-                }
-            }
-
-            let c_off = comp_bytes.len() as u32;
-            comp_bytes.resize(c_off as usize + 64, 0);
-            write_str_len(&mut comp_bytes, c_off as usize, name_loc.1);
-            comp_relocs.push((c_off, CompReloc::Str(name_loc.0)));
-            write_u64(&mut comp_bytes, c_off as usize + 16, lc.schema_hash);
-            if semantic_fields > 0 {
-                comp_relocs.push((c_off + 24, CompReloc::Field(first_field_off)));
-            }
-            if let Some(doff) = def_off {
-                comp_relocs.push((c_off + 32, CompReloc::Default(doff)));
-            }
-            if !lc.required_comps.is_empty() {
-                comp_relocs.push((c_off + 40, CompReloc::ReqComp(first_req_off)));
-            }
-            write_u32(&mut comp_bytes, c_off as usize + 48, lc.size);
-            write_u32(&mut comp_bytes, c_off as usize + 52, lc.align.max(1));
-            write_u32(&mut comp_bytes, c_off as usize + 56, lc.flags);
-            write_u16(&mut comp_bytes, c_off as usize + 60, semantic_fields);
-            write_u16(
-                &mut comp_bytes,
-                c_off as usize + 62,
-                lc.required_comps.len() as u16,
-            );
+            p.emit_component(lc, &local_comp_idx);
         }
-
-        // StateDesc[].
-        let mut state_bytes = Vec::new();
-        let mut state_relocs = Vec::new();
         for st in &mir.states {
-            let s_off = state_bytes.len() as u32;
-            state_bytes.resize(s_off as usize + 48, 0);
-            let sname = intern.intern_str(&st.name);
-            write_str_len(&mut state_bytes, s_off as usize, sname.1);
-            state_relocs.push((s_off, sname.0));
-            if let Some((parent_name, p_var)) = &st.parent {
-                let pname = intern.intern_str(parent_name);
-                write_str_len(&mut state_bytes, s_off as usize + 16, pname.1);
-                state_relocs.push((s_off + 16, pname.0));
-                write_u32(&mut state_bytes, s_off as usize + 32, *p_var);
-            }
-            write_u32(
-                &mut state_bytes,
-                s_off as usize + 36,
-                st.variants.len() as u32,
-            );
-            write_u32(&mut state_bytes, s_off as usize + 40, st.default_variant);
+            p.emit_state(st);
         }
 
-        // Collect all QueryDesc / QueryTermDesc / ResourceAccessDesc and runtime handles.
-        let mut qterms_bytes = Vec::new();
-        let mut queries_bytes = Vec::new();
-        let mut query_relocs = Vec::new();
-        let mut res_bytes = Vec::new();
-        let mut post_p1_patches = Vec::new();
+        // 2. Per-system & per-observer QueryDesc[], QueryTermDesc[], ResourceAccessDesc[].
+        let sys_plans: Vec<UnitPlan> = mir
+            .systems
+            .iter()
+            .map(|s| p.emit_unit_access(&s.queries, &s.params, &s.body))
+            .collect();
+        let obs_plans: Vec<UnitPlan> = mir
+            .observers
+            .iter()
+            .map(|o| p.emit_unit_access(&o.queries, &o.params, &o.body))
+            .collect();
 
-        let mut build_queries_and_res = |queries: &[MirQueryChain],
-                                         params: &[crate::mir::MirResParam],
-                                         body: &[MirStmt],
-                                         intern: &mut AssetInterner|
-         -> UnitPlan {
-            let mut plan = UnitPlan {
-                queries_offset: queries_bytes.len() as u32,
-                res_offset: res_bytes.len() as u32,
-                ..UnitPlan::default()
-            };
-            for q in queries {
-                let q_off = queries_bytes.len() as u32;
-                queries_bytes.resize(q_off as usize + 16, 0);
-                let first_qt_off = qterms_bytes.len() as u32;
-                let mut term_count = 0u32;
-                for t in &q.terms {
-                    if t.access == MirQueryAccess::Entity {
-                        continue;
-                    }
-                    term_count += 1;
-                    let qt_off = qterms_bytes.len() as u32;
-                    qterms_bytes.resize(qt_off as usize + 8, 0);
-                    let (rkind, rhash) = if q.is_message {
-                        (
-                            RESOLVE_KIND_MSG,
-                            msg_schema_hashes.get(&t.comp_name).copied().unwrap_or(0),
-                        )
-                    } else if t.is_relation {
-                        (RESOLVE_KIND_REL, 0)
-                    } else {
-                        (
-                            RESOLVE_KIND_COMP,
-                            comp_schema_hashes.get(&t.comp_name).copied().unwrap_or(0),
-                        )
-                    };
-                    let h_idx = intern.intern_handle(rkind, &t.comp_name, rhash);
-                    post_p1_patches.push(HandlePatch {
-                        target: PatchTarget::QueryTerms,
-                        byte_offset: qt_off,
-                        handle_idx: h_idx,
-                    });
-                    let flags = query_term_flags(t.access, t.sparse);
-                    write_u32(&mut qterms_bytes, qt_off as usize + 4, flags);
-                }
-                if term_count > 0 {
-                    query_relocs.push((q_off, first_qt_off));
-                }
-                write_u32(&mut queries_bytes, q_off as usize + 8, term_count);
-                let q_flags = if q.is_message {
-                    QUERY_KIND_MESSAGE
-                } else {
-                    QUERY_KIND_ECS
-                };
-                write_u32(&mut queries_bytes, q_off as usize + 12, q_flags);
-            }
-
-            for p in params {
-                let r_off = res_bytes.len() as u32;
-                res_bytes.resize(r_off as usize + 8, 0);
-                let rhash = res_schema_hashes.get(&p.res_name).copied().unwrap_or(0);
-                let h_idx = intern.intern_handle(RESOLVE_KIND_RES, &p.res_name, rhash);
-                post_p1_patches.push(HandlePatch {
-                    target: PatchTarget::ResAccess,
-                    byte_offset: r_off,
-                    handle_idx: h_idx,
-                });
-                let flags = if p.mutable {
-                    COL_FLAG_WRITE | COL_FLAG_READ
-                } else {
-                    COL_FLAG_READ
-                };
-                write_u32(&mut res_bytes, r_off as usize + 4, flags);
-                plan.res_count += 1;
-            }
-
-            // Append synthetic ResourceAccessDesc for any `InState` expressions in body/queries.
-            let mut in_states = Vec::new();
-            collect_in_states_stmts(body, &mut in_states);
-            for st_name in in_states {
-                let idx = plan.res_count;
-                plan.in_state_res_idx.insert(st_name.clone(), idx);
-                let r_off = res_bytes.len() as u32;
-                res_bytes.resize(r_off as usize + 8, 0);
-                let h_idx = intern.intern_handle(RESOLVE_KIND_STATE, &st_name, 0);
-                post_p1_patches.push(HandlePatch {
-                    target: PatchTarget::ResAccess,
-                    byte_offset: r_off,
-                    handle_idx: h_idx,
-                });
-                write_u32(&mut res_bytes, r_off as usize + 4, COL_FLAG_READ);
-                plan.res_count += 1;
-            }
-            plan
-        };
-
-        let mut sys_plans = Vec::with_capacity(mir.systems.len());
-        for sys in &mir.systems {
-            let p = build_queries_and_res(&sys.queries, &sys.params, &sys.body, &mut intern);
-            sys_plans.push(p);
-        }
-        let mut obs_plans = Vec::with_capacity(mir.observers.len());
-        for obs in &mir.observers {
-            let p = build_queries_and_res(&obs.queries, &obs.params, &obs.body, &mut intern);
-            obs_plans.push(p);
+        // 3. Intern all command handles & struct default byte images across all bodies.
+        for body in mir
+            .helper_fns
+            .iter()
+            .map(|h| h.body.as_slice())
+            .chain(mir.systems.iter().map(|s| s.body.as_slice()))
+            .chain(mir.observers.iter().map(|o| o.body.as_slice()))
+        {
+            p.collect_cmd_assets(body);
         }
 
-        // Collect all runtime command handles & default_bytes referenced by Spawn/Insert/Trigger/SendMsg/etc.
-        let hashes = SchemaMaps {
-            comp: &comp_schema_hashes,
-            evt: &evt_schema_hashes,
-            msg: &msg_schema_hashes,
-        };
-        for hfn in &mir.helper_fns {
-            collect_cmd_assets_stmts(&hfn.body, &hashes, &mut intern);
-        }
-        for sys in &mir.systems {
-            collect_cmd_assets_stmts(&sys.body, &hashes, &mut intern);
-        }
-        for obs in &mir.observers {
-            collect_cmd_assets_stmts(&obs.body, &hashes, &mut intern);
-        }
-
-        // Build SystemDesc[] (skipping `is_extern_sys == true`).
-        let mut sys_idx_by_name = HashMap::new();
-        for (i, s) in mir.systems.iter().enumerate() {
-            sys_idx_by_name.insert(s.name.as_str(), i);
-        }
-
-        let mut sys_bytes = Vec::new();
-        let mut sys_str_relocs = Vec::new();
-        let mut sys_fn_relocs = Vec::new();
-        let mut sys_data_relocs = Vec::new();
-
+        // 4. Phase-2 descriptors: SystemDesc[] and ObserverDesc[].
+        let sys_idx_by_name: HashMap<&str, usize> = mir
+            .systems
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.name.as_str(), i))
+            .collect();
         for sched in &sched_entries {
             let Some(&s_idx) = sys_idx_by_name.get(sched.system.as_str()) else {
                 return Err(KratuError::Codegen(format!(
@@ -549,385 +755,66 @@ impl ModuleData {
                     sched.system
                 )));
             };
-            let mir_sys = &mir.systems[s_idx];
-            let plan = &sys_plans[s_idx];
-            let off = sys_bytes.len() as u32;
-            sys_bytes.resize(off as usize + 128, 0);
-
-            let name_loc = intern.intern_str(&sched.system);
-            write_str_len(&mut sys_bytes, off as usize, name_loc.1);
-            sys_str_relocs.push((off, name_loc.0));
-
-            let sched_loc = intern.intern_str(&sched.schedule);
-            write_str_len(&mut sys_bytes, off as usize + 16, sched_loc.1);
-            sys_str_relocs.push((off + 16, sched_loc.0));
-
-            if let Some(set_name) = &sched.set_name {
-                let loc = intern.intern_str(set_name);
-                write_str_len(&mut sys_bytes, off as usize + 32, loc.1);
-                sys_str_relocs.push((off + 32, loc.0));
-            }
-            if let Some(before) = &sched.before_set {
-                let loc = intern.intern_str(before);
-                write_str_len(&mut sys_bytes, off as usize + 48, loc.1);
-                sys_str_relocs.push((off + 48, loc.0));
-            }
-            if let Some(after) = &sched.after_set {
-                let loc = intern.intern_str(after);
-                write_str_len(&mut sys_bytes, off as usize + 64, loc.1);
-                sys_str_relocs.push((off + 64, loc.0));
-            }
-
-            sys_fn_relocs.push(FuncRelocEntry {
-                offset: off + 80,
-                func: sys_funcs[s_idx],
-            });
-            if !mir_sys.queries.is_empty() {
-                sys_data_relocs.push((off + 88, true, plan.queries_offset));
-            }
-            if plan.res_count > 0 {
-                sys_data_relocs.push((off + 96, false, plan.res_offset));
-            }
-            if let Some((st, var)) = &sched.schedule_state {
-                let h_idx = intern.intern_handle(RESOLVE_KIND_STATE, st, 0);
-                post_p1_patches.push(HandlePatch {
-                    target: PatchTarget::Systems,
-                    byte_offset: off + 104,
-                    handle_idx: h_idx,
-                });
-                write_u32(&mut sys_bytes, off as usize + 108, *var);
-            }
-            if let Some((st, var)) = &sched.when_state {
-                let h_idx = intern.intern_handle(RESOLVE_KIND_STATE, st, 0);
-                post_p1_patches.push(HandlePatch {
-                    target: PatchTarget::Systems,
-                    byte_offset: off + 112,
-                    handle_idx: h_idx,
-                });
-                write_u32(&mut sys_bytes, off as usize + 116, *var);
-            }
-            write_u16(
-                &mut sys_bytes,
-                off as usize + 120,
-                mir_sys.queries.len() as u16,
+            p.emit_system(
+                sched,
+                &mir.systems[s_idx],
+                &sys_plans[s_idx],
+                sys_funcs[s_idx],
             );
-            write_u16(&mut sys_bytes, off as usize + 122, plan.res_count as u16);
-            let mut flags = if mir_sys.is_par { SYS_FLAG_PARALLEL } else { 0 };
-            flags |= match sched.once_phase {
-                Some(MirOncePhase::Pre) => SYS_FLAG_ONCE_PRE,
-                Some(MirOncePhase::Post) => SYS_FLAG_ONCE_POST,
-                None => 0,
-            };
-            write_u32(&mut sys_bytes, off as usize + 124, flags);
         }
-
-        // Build ObserverDesc[].
-        let mut obs_bytes = Vec::new();
-        let mut obs_str_relocs = Vec::new();
-        let mut obs_fn_relocs = Vec::new();
-        let mut obs_data_relocs = Vec::new();
         for (o_idx, obs) in mir.observers.iter().enumerate() {
-            let plan = &obs_plans[o_idx];
-            let off = obs_bytes.len() as u32;
-            obs_bytes.resize(off as usize + 64, 0);
-
-            let name_loc = intern.intern_str(&obs.name);
-            write_str_len(&mut obs_bytes, off as usize, name_loc.1);
-            obs_str_relocs.push((off, name_loc.0));
-
-            let (rkind, rhash, obs_flags) = match obs.kind {
-                MirObserverKind::Global | MirObserverKind::Entity => (
-                    RESOLVE_KIND_EVENT,
-                    evt_schema_hashes
-                        .get(&obs.target_name)
-                        .copied()
-                        .unwrap_or(0),
-                    0u32,
-                ),
-                MirObserverKind::OnAdd => (
-                    RESOLVE_KIND_COMP,
-                    comp_schema_hashes
-                        .get(&obs.target_name)
-                        .copied()
-                        .unwrap_or(0),
-                    OBS_FLAG_ON_ADD,
-                ),
-                MirObserverKind::OnRemove => (
-                    RESOLVE_KIND_COMP,
-                    comp_schema_hashes
-                        .get(&obs.target_name)
-                        .copied()
-                        .unwrap_or(0),
-                    OBS_FLAG_ON_REMOVE,
-                ),
-            };
-            let h_idx = intern.intern_handle(rkind, &obs.target_name, rhash);
-            post_p1_patches.push(HandlePatch {
-                target: PatchTarget::Observers,
-                byte_offset: off + 16,
-                handle_idx: h_idx,
-            });
-            write_u32(&mut obs_bytes, off as usize + 20, obs.queries.len() as u32);
-            obs_fn_relocs.push(FuncRelocEntry {
-                offset: off + 32,
-                func: obs_funcs[o_idx],
-            });
-            if !obs.queries.is_empty() {
-                obs_data_relocs.push((off + 40, true, plan.queries_offset));
-            }
-            if plan.res_count > 0 {
-                obs_data_relocs.push((off + 48, false, plan.res_offset));
-            }
-            write_u32(&mut obs_bytes, off as usize + 56, plan.res_count);
-            write_u32(&mut obs_bytes, off as usize + 60, obs_flags);
+            p.emit_observer(obs, &obs_plans[o_idx], obs_funcs[o_idx]);
         }
 
-        // Declare `__kalpa_strs` upfront so relocations can reference it; define bytes after codegen.
-        let rt_size = RT_HANDLES_OFFSET as usize + intern.handles.len() * 4;
+        // 5. Define Cranelift data sections in strict leaf-before-referrer dependency order.
+        let rt_size = RT_HANDLES_OFFSET as usize + p.handles.len() * 4;
         let rt_data = define_zero_data(module, "__kalpa_rt", true, 8, rt_size)?;
-
         let strs_data = module.declare_data("__kalpa_strs", Linkage::Local, false, false)?;
-        let defaults_data = if intern.defaults_bytes.is_empty() {
-            None
-        } else {
-            Some(define_ro_bytes(
-                module,
+
+        let mut syms: SymTable = [None; RelocSym::COUNT];
+        syms[RelocSym::Strs as usize] = Some(strs_data);
+
+        let defaults_buf = DataBuf {
+            bytes: p.defaults_bytes,
+            ..DataBuf::default()
+        };
+        let sections = [
+            (
+                RelocSym::Defaults,
                 "__kalpa_defaults",
-                16,
-                intern.defaults_bytes,
-            )?)
-        };
-        let fields_data = if field_bytes.is_empty() {
-            None
-        } else {
-            let relocs: Vec<RelocEntry> = field_relocs
-                .into_iter()
-                .map(|(offset, s_off)| RelocEntry {
-                    offset,
-                    data: strs_data,
-                    addend: i64::from(s_off),
-                })
-                .collect();
-            Some(define_reloc_data(
-                module,
-                "__kalpa_fields",
                 false,
-                8,
-                field_bytes,
-                &relocs,
-                &[],
-            )?)
-        };
-        let req_comps_data = if req_comps_bytes.is_empty() {
-            None
-        } else {
-            Some(define_reloc_data(
-                module,
+                16,
+                defaults_buf,
+            ),
+            (RelocSym::Fields, "__kalpa_fields", false, 8, p.fields),
+            (
+                RelocSym::ReqComps,
                 "__kalpa_req_comps",
                 true,
                 4,
-                req_comps_bytes,
-                &[],
-                &[],
-            )?)
-        };
-        let comps_data = if comp_bytes.is_empty() {
-            None
-        } else {
-            let mut relocs = Vec::with_capacity(comp_relocs.len());
-            for (offset, kind) in comp_relocs {
-                match kind {
-                    CompReloc::Str(so) => relocs.push(RelocEntry {
-                        offset,
-                        data: strs_data,
-                        addend: i64::from(so),
-                    }),
-                    CompReloc::Field(fo) => {
-                        if let Some(fd) = fields_data {
-                            relocs.push(RelocEntry {
-                                offset,
-                                data: fd,
-                                addend: i64::from(fo),
-                            });
-                        }
-                    }
-                    CompReloc::Default(doff) => {
-                        if let Some(dd) = defaults_data {
-                            relocs.push(RelocEntry {
-                                offset,
-                                data: dd,
-                                addend: i64::from(doff),
-                            });
-                        }
-                    }
-                    CompReloc::ReqComp(ro) => {
-                        if let Some(rd) = req_comps_data {
-                            relocs.push(RelocEntry {
-                                offset,
-                                data: rd,
-                                addend: i64::from(ro),
-                            });
-                        }
-                    }
-                }
+                p.req_comps,
+            ),
+            (RelocSym::Comps, "__kalpa_comps", false, 8, p.comps),
+            (RelocSym::States, "__kalpa_states", false, 8, p.states),
+            (RelocSym::QTerms, "__kalpa_qterms", true, 4, p.qterms),
+            (RelocSym::Queries, "__kalpa_queries", false, 8, p.queries),
+            (RelocSym::Res, "__kalpa_res", true, 4, p.res),
+            (RelocSym::Systems, "__kalpa_sys", true, 8, p.systems),
+            (RelocSym::Observers, "__kalpa_obs", true, 8, p.observers),
+        ];
+        for (sym, name, writable, align, buf) in sections {
+            if !buf.bytes.is_empty() {
+                syms[sym as usize] = Some(buf.define(module, name, writable, align, &syms)?);
             }
-            Some(define_reloc_data(
-                module,
-                "__kalpa_comps",
-                false,
-                8,
-                comp_bytes,
-                &relocs,
-                &[],
-            )?)
-        };
-        let states_data = if state_bytes.is_empty() {
-            None
-        } else {
-            let relocs: Vec<RelocEntry> = state_relocs
-                .into_iter()
-                .map(|(offset, so)| RelocEntry {
-                    offset,
-                    data: strs_data,
-                    addend: i64::from(so),
-                })
-                .collect();
-            Some(define_reloc_data(
-                module,
-                "__kalpa_states",
-                false,
-                8,
-                state_bytes,
-                &relocs,
-                &[],
-            )?)
-        };
-        let qterms_data = if qterms_bytes.is_empty() {
-            None
-        } else {
-            Some(define_reloc_data(
-                module,
-                "__kalpa_qterms",
-                true,
-                4,
-                qterms_bytes,
-                &[],
-                &[],
-            )?)
-        };
-        let queries_data = if queries_bytes.is_empty() {
-            None
-        } else {
-            let relocs: Vec<RelocEntry> = query_relocs
-                .into_iter()
-                .filter_map(|(offset, qt_off)| {
-                    qterms_data.map(|qd| RelocEntry {
-                        offset,
-                        data: qd,
-                        addend: i64::from(qt_off),
-                    })
-                })
-                .collect();
-            Some(define_reloc_data(
-                module,
-                "__kalpa_queries",
-                false,
-                8,
-                queries_bytes,
-                &relocs,
-                &[],
-            )?)
-        };
-        let res_data = if res_bytes.is_empty() {
-            None
-        } else {
-            Some(define_reloc_data(
-                module,
-                "__kalpa_res",
-                true,
-                4,
-                res_bytes,
-                &[],
-                &[],
-            )?)
-        };
-        let sys_data = if sys_bytes.is_empty() {
-            None
-        } else {
-            let mut relocs = Vec::new();
-            for (offset, so) in sys_str_relocs {
-                relocs.push(RelocEntry {
-                    offset,
-                    data: strs_data,
-                    addend: i64::from(so),
-                });
-            }
-            for (offset, is_q, add) in sys_data_relocs {
-                let target = if is_q { queries_data } else { res_data };
-                if let Some(d) = target {
-                    relocs.push(RelocEntry {
-                        offset,
-                        data: d,
-                        addend: i64::from(add),
-                    });
-                }
-            }
-            Some(define_reloc_data(
-                module,
-                "__kalpa_sys",
-                true,
-                8,
-                sys_bytes,
-                &relocs,
-                &sys_fn_relocs,
-            )?)
-        };
-        let obs_data = if obs_bytes.is_empty() {
-            None
-        } else {
-            let mut relocs = Vec::new();
-            for (offset, so) in obs_str_relocs {
-                relocs.push(RelocEntry {
-                    offset,
-                    data: strs_data,
-                    addend: i64::from(so),
-                });
-            }
-            for (offset, is_q, add) in obs_data_relocs {
-                let target = if is_q { queries_data } else { res_data };
-                if let Some(d) = target {
-                    relocs.push(RelocEntry {
-                        offset,
-                        data: d,
-                        addend: i64::from(add),
-                    });
-                }
-            }
-            Some(define_reloc_data(
-                module,
-                "__kalpa_obs",
-                true,
-                8,
-                obs_bytes,
-                &relocs,
-                &obs_fn_relocs,
-            )?)
-        };
+        }
 
         let md_p1_data = if has_locals {
             Some(define_module_desc(
                 module,
                 "__kalpa_md_p1",
-                strs_data,
                 mod_name_str,
-                comps_data,
-                local_comps.len() as u32,
-                states_data,
-                mir.states.len() as u32,
-                None,
-                0,
-                None,
-                0,
+                (local_comps.len() as u32, mir.states.len() as u32, 0, 0),
+                &syms,
             )?)
         } else {
             None
@@ -935,42 +822,36 @@ impl ModuleData {
         let md_p2_data = define_module_desc(
             module,
             "__kalpa_md_p2",
-            strs_data,
             mod_name_str,
-            None,
-            0,
-            None,
-            0,
-            sys_data,
-            sched_entries.len() as u32,
-            obs_data,
-            mir.observers.len() as u32,
+            (0, 0, sched_entries.len() as u32, mir.observers.len() as u32),
+            &syms,
         )?;
 
         Ok(Self {
             rt_data,
             strs_data,
-            req_comps_data,
-            qterms_data,
-            res_data,
-            sys_data,
-            obs_data,
+            req_comps_data: syms[RelocSym::ReqComps as usize],
+            qterms_data: syms[RelocSym::QTerms as usize],
+            res_data: syms[RelocSym::Res as usize],
+            sys_data: syms[RelocSym::Systems as usize],
+            obs_data: syms[RelocSym::Observers as usize],
             md_p1_data,
             md_p2_data,
-            handles: intern.handles,
-            handle_map: intern.handle_map,
-            pre_p1_patches,
-            post_p1_patches,
+            handles: p.handles,
+            handle_map: p.handle_map,
+            pre_p1_patches: p.pre_p1_patches,
+            post_p1_patches: p.post_p1_patches,
             has_locals,
             has_runnables,
             sys_plans,
             obs_plans,
-            str_pool: intern.str_pool,
-            defaults_data,
-            default_slices: intern.default_slices,
+            str_pool: p.str_pool,
+            defaults_data: syms[RelocSym::Defaults as usize],
+            default_slices: p.default_slices,
         })
     }
 
+    /// Returns the index in `__kalpa_rt.handles` for a previously interned `(kind, name)`.
     pub(crate) fn handle_index(&self, kind: u32, name: &str) -> Result<u32, KratuError> {
         self.handle_map
             .get(&(kind, name.to_owned()))
@@ -980,6 +861,7 @@ impl ModuleData {
             })
     }
 
+    /// Resolves a [`PatchTarget`] to its writable Cranelift `DataId`.
     pub(crate) fn patch_target_data(&self, target: PatchTarget) -> Option<DataId> {
         match target {
             PatchTarget::ReqComps => self.req_comps_data,
@@ -990,6 +872,7 @@ impl ModuleData {
         }
     }
 
+    /// Finalizes the shared read-only `__kalpa_strs` section after codegen finishes.
     pub(crate) fn define_strs<M: Module>(&self, module: &mut M) -> Result<(), KratuError> {
         let mut desc = DataDescription::new();
         desc.set_align(1);
@@ -1004,17 +887,125 @@ impl ModuleData {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CompReloc {
-    Str(u32),
-    Field(u32),
-    Default(u32),
-    ReqComp(u32),
+fn collect_local_comps<'a>(mir: &'a MirModule) -> (Vec<LocalComp<'a>>, HashMap<&'a str, u32>) {
+    let mut local_comps = Vec::new();
+    let mut local_comp_idx = HashMap::new();
+
+    for c in mir.components.iter().filter(|c| !c.is_extern) {
+        local_comp_idx.insert(c.name.as_str(), local_comps.len() as u32);
+        local_comps.push(LocalComp {
+            name: &c.name,
+            schema_hash: c.schema_hash,
+            fields: &c.fields,
+            default_bytes: &c.default_bytes,
+            required_comps: &c.required_comps,
+            size: c.size,
+            align: c.align,
+            flags: c.flags,
+        });
+    }
+    for r in mir.resources.iter().filter(|r| !r.is_extern) {
+        local_comps.push(LocalComp {
+            name: &r.name,
+            schema_hash: r.schema_hash,
+            fields: &r.fields,
+            default_bytes: &r.default_bytes,
+            required_comps: &[],
+            size: r.size,
+            align: r.align,
+            flags: COMP_FLAG_RESOURCE,
+        });
+    }
+    for e in mir.events.iter().filter(|e| !e.is_extern) {
+        local_comps.push(LocalComp {
+            name: &e.name,
+            schema_hash: e.schema_hash,
+            fields: &e.fields,
+            default_bytes: &e.default_bytes,
+            required_comps: &[],
+            size: e.size,
+            align: e.align,
+            flags: if e.is_entity_event {
+                COMP_FLAG_ENTITY_EVENT
+            } else {
+                COMP_FLAG_GLOBAL_EVENT
+            },
+        });
+    }
+    for m in mir.messages.iter().filter(|m| !m.is_extern) {
+        local_comps.push(LocalComp {
+            name: &m.name,
+            schema_hash: m.schema_hash,
+            fields: &m.fields,
+            default_bytes: &m.default_bytes,
+            required_comps: &[],
+            size: m.size,
+            align: m.align,
+            flags: m.flags | COMP_FLAG_MESSAGE,
+        });
+    }
+    for rel in &mir.relations {
+        local_comps.push(LocalComp {
+            name: rel,
+            schema_hash: 0,
+            fields: &[],
+            default_bytes: &[],
+            required_comps: &[],
+            size: 8,
+            align: 8,
+            flags: COMP_FLAG_RELATION,
+        });
+    }
+    (local_comps, local_comp_idx)
 }
 
-/// Maps a [`MirQueryAccess`] + `sparse` flag to `kalpa_abi` `QueryTermDesc.flags`.
+/// Serializes an 88 B top-level [`ModuleDesc`] for Phase 1 or Phase 2 registration.
+fn define_module_desc<M: Module>(
+    module: &mut M,
+    name: &str,
+    mod_name: (u32, u32),
+    (comp_count, state_count, sys_count, obs_count): (u32, u32, u32, u32),
+    syms: &SymTable,
+) -> Result<DataId, KratuError> {
+    let mut buf = DataBuf::default();
+    buf.u32(size_of::<ModuleDesc>() as u32);
+    buf.u32(ABI_VERSION);
+    buf.str_view(mod_name);
+    buf.opt_ptr((comp_count > 0).then_some((RelocSym::Comps, 0)));
+    buf.u32(comp_count);
+    buf.u32(state_count);
+    buf.opt_ptr((state_count > 0).then_some((RelocSym::States, 0)));
+    buf.opt_ptr((sys_count > 0).then_some((RelocSym::Systems, 0)));
+    buf.u32(sys_count);
+    buf.u32(obs_count);
+    buf.opt_ptr((obs_count > 0).then_some((RelocSym::Observers, 0)));
+    buf.u64(0); // exports
+    buf.u32(0); // export_count
+    buf.u32(0); // _pad
+    buf.define(module, name, false, 8, syms)
+}
+
+fn define_zero_data<M: Module>(
+    module: &mut M,
+    name: &str,
+    writable: bool,
+    align: u64,
+    size: usize,
+) -> Result<DataId, KratuError> {
+    let id = module.declare_data(name, Linkage::Local, writable, false)?;
+    let mut desc = DataDescription::new();
+    desc.set_align(align);
+    desc.define_zeroinit(size.max(1));
+    module.define_data(id, &desc)?;
+    Ok(id)
+}
+
+/// Maps a [`MirQueryAccess`] + `sparse` flag to `kalpa_abi`'s `QueryTermDesc.flags`.
+///
+/// Read-only terms set `COL_FLAG_UNTRACKED`; write terms omit it so `ColView.changed_ticks`
+/// is populated for selective per-row change stamping.
 pub(crate) fn query_term_flags(access: MirQueryAccess, sparse: bool) -> u32 {
-    let mut f = match access {
+    let mut flags = match access {
         MirQueryAccess::Entity => 0,
         MirQueryAccess::Read => COL_FLAG_READ | COL_FLAG_UNTRACKED,
         MirQueryAccess::Write => COL_FLAG_READ | COL_FLAG_WRITE,
@@ -1031,100 +1022,15 @@ pub(crate) fn query_term_flags(access: MirQueryAccess, sparse: bool) -> u32 {
             MirQueryAccess::With | MirQueryAccess::Without | MirQueryAccess::Entity
         )
     {
-        f |= COL_FLAG_SPARSE;
+        flags |= COL_FLAG_SPARSE;
     }
-    f
+    flags
 }
 
-struct SchemaMaps<'a> {
-    comp: &'a HashMap<String, u64>,
-    evt: &'a HashMap<String, u64>,
-    msg: &'a HashMap<String, u64>,
-}
+// --- MIR Tree Walkers (`InState` & Command Asset Discovery) ---
 
-fn collect_spawn_assets(sp: &MirSpawn, hashes: &SchemaMaps<'_>, intern: &mut AssetInterner) {
-    for c in &sp.comps {
-        let h = hashes.comp.get(&c.comp_name).copied().unwrap_or(0);
-        intern.intern_handle(RESOLVE_KIND_COMP, &c.comp_name, h);
-        intern.intern_defaults(&c.default_bytes);
-    }
-    for ch in &sp.children {
-        collect_spawn_assets(ch, hashes, intern);
-    }
-}
-
-fn collect_cmd_assets_stmts(
-    stmts: &[MirStmt],
-    hashes: &SchemaMaps<'_>,
-    intern: &mut AssetInterner,
-) {
-    walk_stmts(stmts, &mut |stmt_or_expr| match stmt_or_expr {
-        WalkItem::Stmt(s) => match s {
-            MirStmt::Spawn(sp) | MirStmt::SpawnBatch { item: sp, .. } => {
-                collect_spawn_assets(sp, hashes, intern);
-            }
-            MirStmt::Insert { comps, .. } => {
-                for c in comps {
-                    let h = hashes.comp.get(&c.comp_name).copied().unwrap_or(0);
-                    intern.intern_handle(RESOLVE_KIND_COMP, &c.comp_name, h);
-                    intern.intern_defaults(&c.default_bytes);
-                }
-            }
-            MirStmt::Remove { comps, .. } => {
-                for c in comps {
-                    let h = hashes.comp.get(c).copied().unwrap_or(0);
-                    intern.intern_handle(RESOLVE_KIND_COMP, c, h);
-                }
-            }
-            MirStmt::SetState { state, .. } => {
-                intern.intern_handle(RESOLVE_KIND_STATE, state, 0);
-            }
-            MirStmt::AddRelation { rel, .. } | MirStmt::RemoveRelation { rel, .. } => {
-                intern.intern_handle(RESOLVE_KIND_REL, rel, 0);
-            }
-            MirStmt::Trigger { event, .. } => {
-                let h = hashes.evt.get(event).copied().unwrap_or(0);
-                intern.intern_handle(RESOLVE_KIND_EVENT, event, h);
-            }
-            MirStmt::SendMsg { message, .. } => {
-                let h = hashes.msg.get(message).copied().unwrap_or(0);
-                intern.intern_handle(RESOLVE_KIND_MSG, message, h);
-            }
-            MirStmt::QueryChain(q) => collect_query_sink_assets(q, hashes, intern),
-            _ => {}
-        },
-        WalkItem::Expr(e) => match e {
-            MirExpr::StateHandle(st) => {
-                intern.intern_handle(RESOLVE_KIND_STATE, st, 0);
-            }
-            MirExpr::ConstructStruct { default_bytes, .. } => {
-                intern.intern_defaults(default_bytes);
-            }
-            MirExpr::QueryExpr(q) => collect_query_sink_assets(q, hashes, intern),
-            _ => {}
-        },
-    });
-}
-
-fn collect_query_sink_assets(
-    q: &MirQueryChain,
-    hashes: &SchemaMaps<'_>,
-    intern: &mut AssetInterner,
-) {
-    match &q.sink {
-        MirSink::SpawnBatch { item, .. } => collect_spawn_assets(item, hashes, intern),
-        MirSink::Trigger { event, .. } => {
-            let h = hashes.evt.get(event).copied().unwrap_or(0);
-            intern.intern_handle(RESOLVE_KIND_EVENT, event, h);
-        }
-        MirSink::SendMsg { message, .. } => {
-            let h = hashes.msg.get(message).copied().unwrap_or(0);
-            intern.intern_handle(RESOLVE_KIND_MSG, message, h);
-        }
-        _ => {}
-    }
-}
-
+/// Collects every distinct state name queried via `MirExpr::InState` anywhere in `stmts`
+/// (including nested queries, expressions, and l-value index expressions).
 pub(crate) fn collect_in_states_stmts(stmts: &[MirStmt], out: &mut Vec<String>) {
     walk_stmts(stmts, &mut |item| {
         if let WalkItem::Expr(MirExpr::InState { state, .. }) = item
@@ -1144,7 +1050,12 @@ fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
     for s in stmts {
         cb(WalkItem::Stmt(s));
         match s {
-            MirStmt::Let { expr, .. } | MirStmt::Return(Some(expr)) => walk_expr(expr, cb),
+            MirStmt::Let { expr, .. }
+            | MirStmt::Return(Some(expr))
+            | MirStmt::Assert { cond: expr, .. }
+            | MirStmt::Remove { entity: expr, .. }
+            | MirStmt::Despawn { entity: expr }
+            | MirStmt::SendMsg { payload: expr, .. } => walk_expr(expr, cb),
             MirStmt::Assign { target, expr, .. } => {
                 walk_lvalue(target, cb);
                 walk_expr(expr, cb);
@@ -1159,14 +1070,9 @@ fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
             }
             MirStmt::Insert { entity, comps } => {
                 walk_expr(entity, cb);
-                for c in comps {
-                    for (_, ex) in &c.field_writes {
-                        walk_expr(ex, cb);
-                    }
+                for (_, ex) in comps.iter().flat_map(|c| &c.field_writes) {
+                    walk_expr(ex, cb);
                 }
-            }
-            MirStmt::Remove { entity, .. } | MirStmt::Despawn { entity } => {
-                walk_expr(entity, cb);
             }
             MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
                 walk_expr(src, cb);
@@ -1180,14 +1086,12 @@ fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
                 }
                 walk_expr(payload, cb);
             }
-            MirStmt::SendMsg { payload, .. } => walk_expr(payload, cb),
             MirStmt::QueryChain(q) => walk_query(q, cb),
             MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
                 for a in args {
                     walk_expr(a, cb);
                 }
             }
-            MirStmt::Assert { cond, .. } => walk_expr(cond, cb),
             MirStmt::If {
                 cond,
                 then_body,
@@ -1222,20 +1126,18 @@ fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
 
 fn walk_lvalue(lv: &MirLValue, cb: &mut dyn FnMut(WalkItem<'_>)) {
     match lv {
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
         MirLValue::Field { base, .. } => walk_lvalue(base, cb),
         MirLValue::Index { base, index, .. } => {
             walk_lvalue(base, cb);
             walk_expr(index, cb);
         }
+        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
     }
 }
 
 fn walk_spawn_exprs(sp: &MirSpawn, cb: &mut dyn FnMut(WalkItem<'_>)) {
-    for c in &sp.comps {
-        for (_, ex) in &c.field_writes {
-            walk_expr(ex, cb);
-        }
+    for (_, ex) in sp.comps.iter().flat_map(|c| &c.field_writes) {
+        walk_expr(ex, cb);
     }
     for ch in &sp.children {
         walk_spawn_exprs(ch, cb);
@@ -1243,14 +1145,11 @@ fn walk_spawn_exprs(sp: &MirSpawn, cb: &mut dyn FnMut(WalkItem<'_>)) {
 }
 
 fn walk_query(q: &MirQueryChain, cb: &mut dyn FnMut(WalkItem<'_>)) {
-    if let Some(e) = &q.named_target {
-        walk_expr(e, cb);
-    }
-    if let Some(e) = &q.entity_target {
-        walk_expr(e, cb);
-    }
-    if let Some(e) = &q.filter {
-        walk_expr(e, cb);
+    for opt in [&q.named_target, &q.entity_target, &q.filter]
+        .into_iter()
+        .flatten()
+    {
+        walk_expr(opt, cb);
     }
     match &q.sink {
         MirSink::Update { body, .. } | MirSink::ForEach { body } => walk_stmts(body, cb),
@@ -1263,12 +1162,11 @@ fn walk_query(q: &MirQueryChain, cb: &mut dyn FnMut(WalkItem<'_>)) {
                 walk_expr(t, cb);
             }
         }
-        MirSink::SendMsg { payload, .. } => walk_expr(payload, cb),
+        MirSink::SendMsg { payload, .. } | MirSink::Any { expr: payload } => walk_expr(payload, cb),
         MirSink::Reduce { init, expr, .. } => {
             walk_expr(init, cb);
             walk_expr(expr, cb);
         }
-        MirSink::Any { expr } => walk_expr(expr, cb),
         MirSink::Despawn | MirSink::Count => {}
     }
 }
@@ -1357,126 +1255,60 @@ fn walk_expr(e: &MirExpr, cb: &mut dyn FnMut(WalkItem<'_>)) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn define_module_desc<M: Module>(
-    module: &mut M,
-    name: &str,
-    strs_data: DataId,
-    mod_name: (u32, u32),
-    comps: Option<DataId>,
-    comp_count: u32,
-    states: Option<DataId>,
-    state_count: u32,
-    systems: Option<DataId>,
-    sys_count: u32,
-    observers: Option<DataId>,
-    obs_count: u32,
-) -> Result<DataId, KratuError> {
-    let mut bytes = vec![0u8; 88];
-    write_u32(&mut bytes, 0, 88);
-    write_u32(&mut bytes, 4, ABI_VERSION);
-    write_str_len(&mut bytes, 8, mod_name.1);
-    write_u32(&mut bytes, 32, comp_count);
-    write_u32(&mut bytes, 36, state_count);
-    write_u32(&mut bytes, 56, sys_count);
-    write_u32(&mut bytes, 60, obs_count);
-    let mut relocs = vec![RelocEntry {
-        offset: 8,
-        data: strs_data,
-        addend: i64::from(mod_name.0),
-    }];
-    if let Some(d) = comps {
-        relocs.push(RelocEntry {
-            offset: 24,
-            data: d,
-            addend: 0,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::{MirComponent, MirType};
+
+    #[test]
+    fn data_buf_serializes_exact_abi_record_sizes() {
+        let fields = vec![MirField {
+            name: "x".into(),
+            type_hash: 0x1234,
+            type_tag: 9,
+            ty: MirType::F32,
+            offset: 0,
+            size: 4,
+            align: 4,
+            is_padding: false,
+        }];
+        let mut planner = ModulePlanner::from_mir(&MirModule {
+            name: "test".into(),
+            components: vec![MirComponent {
+                name: "Vel".into(),
+                is_extern: false,
+                size: 4,
+                align: 4,
+                flags: 0,
+                schema_hash: 1,
+                fields: fields.clone(),
+                default_bytes: vec![0; 4],
+                required_comps: vec![],
+            }],
+            ..MirModule::default()
         });
-    }
-    if let Some(d) = states {
-        relocs.push(RelocEntry {
-            offset: 40,
-            data: d,
-            addend: 0,
+        let lc = LocalComp {
+            name: "Vel",
+            schema_hash: 0xABCD,
+            fields: &fields,
+            default_bytes: &[0; 4],
+            required_comps: &["Transform".into()],
+            size: 4,
+            align: 4,
+            flags: 0,
+        };
+        planner.emit_component(&lc, &HashMap::new());
+        assert_eq!(planner.fields.len() as usize, size_of::<FieldDesc>());
+        assert_eq!(planner.comps.len() as usize, size_of::<ComponentDesc>());
+        assert_eq!(planner.req_comps.len(), 4);
+        assert_eq!(planner.pre_p1_patches.len(), 1);
+
+        planner.emit_state(&MirState {
+            name: "Phase".into(),
+            parent: Some(("Root".into(), 1)),
+            variants: vec!["A".into(), "B".into()],
+            default_variant: 0,
         });
+        assert_eq!(planner.states.len() as usize, size_of::<StateDesc>());
     }
-    if let Some(d) = systems {
-        relocs.push(RelocEntry {
-            offset: 48,
-            data: d,
-            addend: 0,
-        });
-    }
-    if let Some(d) = observers {
-        relocs.push(RelocEntry {
-            offset: 64,
-            data: d,
-            addend: 0,
-        });
-    }
-    define_reloc_data(module, name, false, 8, bytes, &relocs, &[])
-}
-
-fn define_zero_data<M: Module>(
-    module: &mut M,
-    name: &str,
-    writable: bool,
-    align: u64,
-    size: usize,
-) -> Result<DataId, KratuError> {
-    let id = module.declare_data(name, Linkage::Local, writable, false)?;
-    let mut desc = DataDescription::new();
-    desc.set_align(align);
-    desc.define_zeroinit(size.max(1));
-    module.define_data(id, &desc)?;
-    Ok(id)
-}
-
-fn define_ro_bytes<M: Module>(
-    module: &mut M,
-    name: &str,
-    align: u64,
-    bytes: Vec<u8>,
-) -> Result<DataId, KratuError> {
-    define_reloc_data(module, name, false, align, bytes, &[], &[])
-}
-
-fn define_reloc_data<M: Module>(
-    module: &mut M,
-    name: &str,
-    writable: bool,
-    align: u64,
-    bytes: Vec<u8>,
-    data_relocs: &[RelocEntry],
-    func_relocs: &[FuncRelocEntry],
-) -> Result<DataId, KratuError> {
-    let id = module.declare_data(name, Linkage::Local, writable, false)?;
-    let mut desc = DataDescription::new();
-    desc.set_align(align);
-    desc.define(bytes.into_boxed_slice());
-    for r in data_relocs {
-        let gv = module.declare_data_in_data(r.data, &mut desc);
-        desc.write_data_addr(r.offset, gv, r.addend);
-    }
-    for fr in func_relocs {
-        let fref = module.declare_func_in_data(fr.func, &mut desc);
-        desc.write_function_addr(fr.offset, fref);
-    }
-    module.define_data(id, &desc)?;
-    Ok(id)
-}
-
-fn write_u16(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-fn write_u32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-fn write_u64(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-
-fn write_str_len(buf: &mut [u8], str_view_off: usize, len: u32) {
-    write_u64(buf, str_view_off + 8, u64::from(len));
 }

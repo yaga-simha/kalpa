@@ -1,4 +1,77 @@
-//! In-memory scalar Cranelift JIT compiler (`cranelift-jit`).
+//! In-memory scalar Cranelift JIT compiler (`cranelift-jit`) for Kratu MIR.
+//!
+//! # Architecture Overview (Start Here!)
+//!
+//! This module turns a type-checked, MIR-optimized [`MirModule`] into native machine code
+//! in memory (targeting `< 15 ms` compile latency on typical gameplay scripts). It is
+//! strictly `#![forbid(unsafe_code)]`: it builds and finalizes a [`JITModule`], then hands
+//! ownership of the executable pages to `kalpa_runtime` inside [`CompiledKratuModule`].
+//! Extracting raw function pointers and eventually freeing the pages happen strictly inside
+//! `kalpa_runtime::ffi::jit_loader`.
+//!
+//! ```text
+//!   MirModule (from crate::sema + 4 ECS MIR passes)
+//!       │
+//!       ├──► 1. Declare top-level Cranelift functions (mod.rs)
+//!       │         • kalpa_module_init  (Export)  — 2-phase registration & handle patching
+//!       │         • __kalpa_fn_*       (Local)   — internal Kratu helper functions
+//!       │         • __kalpa_sys_*      (Export)  — Bevy dynamic systems (`SystemEntryFn`)
+//!       │         • __kalpa_obs_*      (Export)  — Bevy dynamic observers (`ObserverEntryFn`)
+//!       │
+//!       ├──► 2. Plan & serialize C-ABI descriptor tables (data.rs)
+//!       │         • __kalpa_rt         (RW)      — 13 ABI fn ptrs + host/mod ctx + handles[]
+//!       │         • __kalpa_comps / __kalpa_fields / __kalpa_states / __kalpa_defaults
+//!       │         • __kalpa_qterms / __kalpa_queries / __kalpa_res / __kalpa_sys / __kalpa_obs
+//!       │         • __kalpa_md_p1 & __kalpa_md_p2 (Phase-1 & Phase-2 `ModuleDesc` roots)
+//!       │         • __kalpa_strs       (RO, declared now; finalized after step 3)
+//!       │
+//!       ├──► 3. Emit, verify, and compile function bodies one by one (emit.rs, expr.rs, cmd.rs)
+//!       │         • emit.rs — init_func, systems, observers, helpers, query chains,
+//!       │                     ChunkCallbackFn worklist, 512 B zero-heap stack logger
+//!       │         • expr.rs — scalar/vec/quat/mat4/POD lowering, direct-linked pure leaf
+//!       │                     calls (`host_sinf`, `host_cosf`, `host_quat_from_euler`, ...),
+//!       │                     zero-fault guards (div/rem, bounds, saturating casts)
+//!       │         • cmd.rs  — 16 B-aligned `CmdBuf` framing, `TempSlot` spawn trees,
+//!       │                     `SpawnBatch` loops, Seam 3 standalone command flush
+//!       │         Each Cranelift `Context` is verified with `verify_function` and immediately
+//!       │         cleared after `define_function` so peak compile memory stays tiny.
+//!       │
+//!       └──► 4. Finalize __kalpa_strs & relocate executable pages (mod.rs)
+//!                 module.finalize_definitions() ──► CompiledKratuModule
+//! ```
+//!
+//! # Calling Conventions at a Glance
+//!
+//! All JIT functions use the host platform's default native C calling convention
+//! (`module.target_config().default_call_conv`):
+//!
+//! | Function kind | C ABI Signature | Notes |
+//! |---|---|---|
+//! | `kalpa_module_init` | `(api, load_ctx, host_ctx, mod_ctx) -> i32` | Returns [`kalpa_abi::KalpaResult`] |
+//! | `SystemEntryFn` | `(sys_ctx) -> ()` | Registered in `SystemDesc.entry_fn` |
+//! | `ObserverEntryFn` | `(sys_ctx, target: i64, event_ptr, event_len) -> ()` | Registered in `ObserverDesc.entry_fn` |
+//! | `ChunkCallbackFn` | `(chunk_ptr, user_data) -> i64` | Bits `0..=62` dirty mask; bit `63` = `CHUNK_STOP` |
+//! | Kratu helper `fn` | `(sys_ctx, args..., [out_ptr]) -> [scalar]` | Aggregates passed by ptr & returned via trailing `out_ptr` |
+//! | Direct-linked leaf | Planned by [`LeafCallConv::plan`] | `vec*`/`quat` args flatten to `f32`s; aggregate returns use trailing `out_ptr` |
+//!
+//! # Zero-Heap & Zero-Fault Safety Invariants
+//!
+//! Kratu JIT code executes directly on the host thread pool without an interpreter or VM, so
+//! runtime safety is enforced directly in emitted Cranelift IR:
+//!
+//! - **Zero heap allocation:** Slots 7–10 (`ModHeap` / `spawn_task`) are never called.
+//!   Formatted log strings build inside a 512-byte stack buffer (`JIT_STACK_LOG_CAP`) with
+//!   UTF-8 codepoint-boundary truncation.
+//! - **Zero hardware faults:** The backend never emits Cranelift abort instructions or
+//!   unguarded integer division/remainder instructions, and never links `libc` libcalls.
+//!   - Integer `/` and `%` guard both `divisor == 0` (logs Slot 12 error, returns `0`) and
+//!     signed `MIN / -1` (wraps to `MIN` for `/`, `0` for `%` to prevent x86_64 `SIGFPE`).
+//!   - Array indexing guards `idx >= len` (logs Slot 12 error, clamps to `0` or `len - 1`).
+//!   - Float-to-int casts use saturating instructions (`fcvt_to_sint_sat` / `fcvt_to_uint_sat`).
+//!   - Every `for` loop and `spawn_batch` decrements a single per-invocation `loop_fuel: u32`
+//!     counter initialized to [`JIT_LOOP_FUEL`] (`65_536`).
+//! - **Scalar vector IR (Slice 2):** `vec2`/`vec3`/`vec4`/`quat`/`mat4` lower to clean
+//!   scalar `f32` loads/stores (explicit `f32x4` SIMD is deferred to Slice 4).
 
 mod cmd;
 mod data;
@@ -16,7 +89,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
-use crate::mir::{MirModule, MirType};
+use crate::mir::{MirHelperFn, MirModule, MirType};
 use data::ModuleData;
 use emit::{
     SharedEmitEnv, emit_chunk_cb, emit_helper_fn, emit_init_fn, emit_observer_fn, emit_system_fn,
@@ -41,21 +114,90 @@ pub fn compile_jit_with_clif(
     compile_jit_inner(mir, host_api_syms, true)
 }
 
+/// Builds a Cranelift [`ir::Signature`] using `module`'s default native calling convention.
+pub(crate) fn make_sig(
+    module: &JITModule,
+    params: &[ir::Type],
+    returns: &[ir::Type],
+) -> ir::Signature {
+    let mut sig = module.make_signature();
+    sig.call_conv = module.target_config().default_call_conv;
+    for &ty in params {
+        sig.params.push(ir::AbiParam::new(ty));
+    }
+    for &ty in returns {
+        sig.returns.push(ir::AbiParam::new(ty));
+    }
+    sig
+}
+
+/// C ABI signature for `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`.
+pub(crate) fn init_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr, ptr, ptr], &[clif_types::I32])
+}
+
+/// C ABI signature for a Kratu internal helper function, returning `(signature, uses_agg_out_ptr)`.
+///
+/// Helpers always take `sys_ctx` first so they can log, read resources, or emit commands.
+/// Aggregate parameters pass by pointer; aggregate returns use a trailing out-pointer parameter
+/// so callers and callees agree identically on both x86_64 SysV and AArch64.
+pub(crate) fn helper_signature(module: &JITModule, hfn: &MirHelperFn) -> (ir::Signature, bool) {
+    let ptr = module.target_config().pointer_type();
+    let mut params = Vec::with_capacity(hfn.params.len() + 2);
+    params.push(ptr); // sys_ctx
+    for (_, pty) in &hfn.params {
+        let ct = if *pty == MirType::Unit {
+            clif_types::I8
+        } else {
+            clif_scalar_type(pty).unwrap_or(ptr)
+        };
+        params.push(ct);
+    }
+    let uses_agg_out = hfn.ret != MirType::Unit && clif_scalar_type(&hfn.ret).is_none();
+    let mut returns = Vec::with_capacity(1);
+    if uses_agg_out {
+        params.push(ptr);
+    } else if let Some(rt) = clif_scalar_type(&hfn.ret) {
+        returns.push(rt);
+    }
+    (make_sig(module, &params, &returns), uses_agg_out)
+}
+
+/// C ABI signature for [`kalpa_abi::SystemEntryFn`]: `fn(sys_ctx) -> ()`.
+pub(crate) fn system_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr], &[])
+}
+
+/// C ABI signature for [`kalpa_abi::ObserverEntryFn`]:
+/// `fn(sys_ctx, target: EntityBits, event_ptr, event_len) -> ()`.
+pub(crate) fn observer_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, clif_types::I64, ptr, ptr], &[])
+}
+
+/// C ABI signature for [`kalpa_abi::ChunkCallbackFn`]: `fn(chunk_ptr, user_data) -> u64`.
+pub(crate) fn chunk_cb_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr], &[clif_types::I64])
+}
+
 fn compile_jit_inner(
     mir: &MirModule,
     host_api_syms: &[(&str, *const u8)],
     capture_clif: bool,
 ) -> Result<(CompiledKratuModule, String), KratuError> {
     let mut flag_builder = settings::builder();
-    flag_builder
-        .set("use_colocated_libcalls", "false")
-        .map_err(|e| KratuError::JitInit(e.to_string()))?;
-    flag_builder
-        .set("is_pic", "false")
-        .map_err(|e| KratuError::JitInit(e.to_string()))?;
-    flag_builder
-        .set("opt_level", "speed")
-        .map_err(|e| KratuError::JitInit(e.to_string()))?;
+    for (key, val) in [
+        ("use_colocated_libcalls", "false"),
+        ("is_pic", "false"),
+        ("opt_level", "speed"),
+    ] {
+        flag_builder
+            .set(key, val)
+            .map_err(|e| KratuError::JitInit(e.to_string()))?;
+    }
 
     let isa_builder =
         cranelift_native::builder().map_err(|msg| KratuError::JitInit(msg.to_owned()))?;
@@ -73,76 +215,36 @@ fn compile_jit_inner(
     }
 
     let mut module = JITModule::new(builder);
-    let ptr_ty = module.target_config().pointer_type();
-    let call_conv = module.target_config().default_call_conv;
+    let mod_prefix = sanitize(&mir.name);
 
-    // 1. Declare `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`.
-    let mut init_sig = module.make_signature();
-    init_sig.call_conv = call_conv;
-    for _ in 0..4 {
-        init_sig.params.push(ir::AbiParam::new(ptr_ty));
-    }
-    init_sig.returns.push(ir::AbiParam::new(clif_types::I32));
+    // 1. Declare `kalpa_module_init`, helpers, systems, and observers upfront so descriptor
+    //    relocations and cross-calls can reference their `FuncId`s before bodies are emitted.
+    let init_sig = init_signature(&module);
     let init_func = module.declare_function("kalpa_module_init", Linkage::Export, &init_sig)?;
 
-    // 2. Declare helper functions, systems, and observers upfront.
     let mut helper_funcs: HashMap<String, FuncId> = HashMap::with_capacity(mir.helper_fns.len());
     for hfn in &mir.helper_fns {
-        let mut sig = module.make_signature();
-        sig.call_conv = call_conv;
-        sig.params.push(ir::AbiParam::new(ptr_ty)); // sys_ctx
-        for (_, pty) in &hfn.params {
-            let ct = if *pty == MirType::Unit {
-                clif_types::I8
-            } else {
-                clif_scalar_type(pty).unwrap_or(ptr_ty)
-            };
-            sig.params.push(ir::AbiParam::new(ct));
-        }
-        if hfn.ret != MirType::Unit {
-            if let Some(rt) = clif_scalar_type(&hfn.ret) {
-                sig.returns.push(ir::AbiParam::new(rt));
-            } else {
-                sig.params.push(ir::AbiParam::new(ptr_ty));
-            }
-        }
-        let sym = format!("__kalpa_fn_{}_{}", sanitize(&mir.name), sanitize(&hfn.name));
+        let (sig, _) = helper_signature(&module, hfn);
+        let sym = format!("__kalpa_fn_{mod_prefix}_{}", sanitize(&hfn.name));
         let fid = module.declare_function(&sym, Linkage::Local, &sig)?;
         helper_funcs.insert(hfn.name.clone(), fid);
     }
 
+    let sys_sig = system_signature(&module);
     let mut sys_funcs = Vec::with_capacity(mir.systems.len());
     for sys in &mir.systems {
-        let mut sig = module.make_signature();
-        sig.call_conv = call_conv;
-        sig.params.push(ir::AbiParam::new(ptr_ty));
-        let sym = format!(
-            "__kalpa_sys_{}_{}",
-            sanitize(&mir.name),
-            sanitize(&sys.name)
-        );
-        let fid = module.declare_function(&sym, Linkage::Export, &sig)?;
-        sys_funcs.push(fid);
+        let sym = format!("__kalpa_sys_{mod_prefix}_{}", sanitize(&sys.name));
+        sys_funcs.push(module.declare_function(&sym, Linkage::Export, &sys_sig)?);
     }
 
+    let obs_sig = observer_signature(&module);
     let mut obs_funcs = Vec::with_capacity(mir.observers.len());
     for obs in &mir.observers {
-        let mut sig = module.make_signature();
-        sig.call_conv = call_conv;
-        sig.params.push(ir::AbiParam::new(ptr_ty));
-        sig.params.push(ir::AbiParam::new(clif_types::I64));
-        sig.params.push(ir::AbiParam::new(ptr_ty));
-        sig.params.push(ir::AbiParam::new(ptr_ty));
-        let sym = format!(
-            "__kalpa_obs_{}_{}",
-            sanitize(&mir.name),
-            sanitize(&obs.name)
-        );
-        let fid = module.declare_function(&sym, Linkage::Export, &sig)?;
-        obs_funcs.push(fid);
+        let sym = format!("__kalpa_obs_{mod_prefix}_{}", sanitize(&obs.name));
+        obs_funcs.push(module.declare_function(&sym, Linkage::Export, &obs_sig)?);
     }
 
-    // 3. Plan ABI descriptors & runtime data.
+    // 2. Plan static C-ABI descriptors, `__kalpa_rt` handle table, and default byte images.
     let mut data = ModuleData::build(&mut module, mir, &sys_funcs, &obs_funcs)?;
     let mut env = SharedEmitEnv {
         mir,
@@ -154,7 +256,7 @@ fn compile_jit_inner(
     };
     let mut clif_ir = String::new();
 
-    // 4. Emit bodies, verify every function, and drop/clear Contexts immediately.
+    // 3. Emit, verify, and define every function body (clearing each Context immediately).
     emit_init_fn(
         &mut module,
         &mut data,
@@ -163,13 +265,12 @@ fn compile_jit_inner(
     )?;
 
     for hfn in &mir.helper_fns {
-        let fid = helper_funcs[&hfn.name];
         emit_helper_fn(
             &mut module,
             &mut data,
             mir,
             hfn,
-            fid,
+            helper_funcs[&hfn.name],
             &mut env,
             capture_clif.then_some(&mut clif_ir),
         )?;
@@ -201,6 +302,7 @@ fn compile_jit_inner(
         )?;
     }
 
+    // Drain chunk callbacks queued by systems, observers, and nested queries inside callbacks.
     while let Some(pcb) = env.chunk_cb_queue.pop() {
         emit_chunk_cb(
             &mut module,
@@ -218,17 +320,18 @@ fn compile_jit_inner(
         clif_ir.push_str(&format!("; linked_leaves: {}\n", syms.join(", ")));
     }
 
-    // 5. Finalize string pool data & relocate JIT executable pages.
+    // 4. Finalize the shared string pool (including strings interned during step 3) and
+    //    relocate executable JIT memory pages.
     data.define_strs(&mut module)?;
     module.finalize_definitions()?;
 
-    let mut system_funcs = Vec::with_capacity(mir.systems.len() + mir.observers.len());
-    for (sys, &fid) in mir.systems.iter().zip(sys_funcs.iter()) {
-        system_funcs.push((sys.name.clone(), fid));
-    }
-    for (obs, &fid) in mir.observers.iter().zip(obs_funcs.iter()) {
-        system_funcs.push((obs.name.clone(), fid));
-    }
+    let system_funcs: Vec<(String, FuncId)> = mir
+        .systems
+        .iter()
+        .map(|s| s.name.clone())
+        .zip(sys_funcs)
+        .chain(mir.observers.iter().map(|o| o.name.clone()).zip(obs_funcs))
+        .collect();
 
     let metadata = KratuModuleMeta {
         name: mir.name.clone(),

@@ -1,4 +1,39 @@
-//! Scalar, vector, aggregate, and zero-trap expression & l-value lowering.
+//! Expression, l-value, vector/matrix/quaternion, POD memory, and zero-fault guard lowering.
+//!
+//! # Value Representation in Scalar Cranelift IR (Slice 2)
+//!
+//! | Kratu Type | Cranelift Representation | Notes |
+//! |---|---|---|
+//! | `bool`, `u8`, `i8`, `enum` | `I8` | `bool` is normalized `0` or `1` |
+//! | `u16`, `i16` | `I16` | |
+//! | `u32`, `i32` | `I32` | |
+//! | `u64`, `i64`, `usize`, `Entity` | `I64` | `Entity` stores raw Bevy `EntityBits` |
+//! | `f32`, `f64` | `F32`, `F64` | IEEE 754 scalar |
+//! | `Option<Entity>` | `I64` | Niche sentinel `0 = None` (`EntityBits::INVALID`) |
+//! | `Option<bool>` | `I8` | Niche sentinel `2 = None` (`0 = Some(false)`, `1 = Some(true)`) |
+//! | `Option<Enum>` | `I8` | Niche sentinel `255 = None` |
+//! | `Option<T>` (other POD) | `ptr_ty` (`PodTag`) | `[tag: u8 (0/1), pad..., value: T]` on stack |
+//! | `vec2`/`vec3`/`vec4`/`quat`/`mat4` | `ptr_ty` | Contiguous scalar `f32` lanes on stack or in ECS |
+//! | `InlineStr<N>` | `ptr_ty` | `[len: u32, bytes: [u8; N]]` (`4 + N` bytes, align 4) |
+//! | `struct`, `[T; N]` | `ptr_ty` | Exact `#[repr(C)]` POD layout matching `kalpa_abi` |
+//!
+//! # Zero-Fault Safety Guards Implemented Here
+//!
+//! - **Guarded integer `/` and `%` ([`FnEmitCtx::emit_guarded_div_rem`]):**
+//!   On x86_64, `IDIV`/`DIV` raises hardware `SIGFPE` on **two** inputs: (1) `divisor == 0`,
+//!   and (2) signed `T::MIN / -1` (whose quotient `+2^(N-1)` overflows signed `N`-bit two's
+//!   complement). Both are guarded *before* executing any divide instruction: division or
+//!   remainder by zero logs a Slot 12 error and returns `0`; signed `MIN / -1` wraps cleanly
+//!   to `MIN` (quotient) or `0` (remainder).
+//! - **Guarded array indexing ([`FnEmitCtx::emit_bounds_guard`]):**
+//!   A single unsigned compare `idx64 >= len` catches both high indices and negative signed
+//!   indices (which sign-extend to `>= 2^63`). Out-of-bounds accesses log a Slot 12 error
+//!   and clamp to `0` (negative) or `len - 1` (high).
+//! - **Saturating float-to-int casts ([`FnEmitCtx::eval_cast`]):**
+//!   Always uses `fcvt_to_sint_sat` / `fcvt_to_uint_sat`, clamping `I32` intermediates before
+//!   `ireduce` for `i8`/`u8`/`i16`/`u16`.
+//! - **Zero-libcall POD memory ops ([`emit_mem_zero`], [`emit_mem_copy`]):**
+//!   Emits inline 8/4/2/1-byte operations (counted loop for `> 64 B`) instead of `libc`.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value};
@@ -6,7 +41,8 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module};
 use kalpa_abi::{LOG_LEVEL_ERROR, RESOLVE_KIND_STATE};
 
-use super::emit::FnEmitCtx;
+use super::emit::{FnEmitCtx, emit_counted_loop};
+use super::make_sig;
 use super::types::{
     HOST_COSF_SYM, HOST_SINF_SYM, KratuError, LeafAbiScalar, LeafCallConv, LeafRetKind,
 };
@@ -15,10 +51,11 @@ use crate::mir::{
     MirConst, MirExpr, MirLValue, MirType, OptionLayout, OptionMethodKind, UnaryOp, align_up,
 };
 
-/// `(query_idx, term_idx, col_idx)` returned from l-value address resolution.
+/// `(query_idx, term_idx, col_idx)` returned from l-value address resolution so assignments
+/// mark the mutated ECS column dirty after writing.
 pub(crate) type QueryColRef = (u32, u32, u32);
 
-/// Maps a scalar [`MirType`] to its Cranelift IR type, or `None` for `Unit` / aggregates.
+/// Maps a scalar [`MirType`] to its Cranelift register type, or `None` for `Unit` / aggregates.
 pub(crate) fn clif_scalar_type(ty: &MirType) -> Option<ir::Type> {
     Some(match ty {
         MirType::Bool | MirType::U8 | MirType::I8 | MirType::Enum { .. } => ir::types::I8,
@@ -44,6 +81,7 @@ pub(crate) fn clif_scalar_type(ty: &MirType) -> Option<ir::Type> {
     })
 }
 
+/// Allocates a Cranelift explicit stack slot of `size.max(1)` bytes aligned to `align` (capped at 16 B).
 pub(crate) fn alloc_stack_slot(
     builder: &mut FunctionBuilder<'_>,
     size: u32,
@@ -57,90 +95,75 @@ pub(crate) fn alloc_stack_slot(
     ))
 }
 
+/// Drives inline 8-byte blocks (unrolled for `<= 64 B`, counted loop for `> 64 B`) plus
+/// 4/2/1-byte tail widths without referencing `libc` `memset`/`memcpy`.
+fn emit_byte_blocks<FQ, FT>(
+    builder: &mut FunctionBuilder<'_>,
+    ptr_ty: ir::Type,
+    size: u32,
+    mut on_qword: FQ,
+    mut on_tail: FT,
+) where
+    FQ: FnMut(&mut FunctionBuilder<'_>, Value),
+    FT: FnMut(&mut FunctionBuilder<'_>, ir::Type, i32),
+{
+    if size == 0 {
+        return;
+    }
+    let qwords = size / 8;
+    if size <= 64 {
+        for q in 0..qwords {
+            let off = builder.ins().iconst(ptr_ty, i64::from(q * 8));
+            on_qword(builder, off);
+        }
+    } else {
+        let start = builder.ins().iconst(ptr_ty, 0);
+        let limit = builder.ins().iconst(ptr_ty, i64::from(qwords));
+        emit_counted_loop(builder, ptr_ty, start, limit, |b, cur| {
+            let off = b.ins().imul_imm_s(cur, 8);
+            on_qword(b, off);
+        });
+    }
+    let mut off = (qwords * 8) as i32;
+    let mut rem = size % 8;
+    for (width, cty) in [
+        (4u32, ir::types::I32),
+        (2, ir::types::I16),
+        (1, ir::types::I8),
+    ] {
+        if rem >= width {
+            on_tail(builder, cty, off);
+            off += width as i32;
+            rem -= width;
+        }
+    }
+}
+
+/// Zero-fills `size` bytes at `dst` without invoking `memset`.
 pub(crate) fn emit_mem_zero(
     builder: &mut FunctionBuilder<'_>,
     ptr_ty: ir::Type,
     dst: Value,
     size: u32,
 ) {
-    if size == 0 {
-        return;
-    }
     let flags = MemFlagsData::new();
     let zero64 = builder.ins().iconst(ir::types::I64, 0);
-    if size <= 64 {
-        let mut off = 0i32;
-        let mut rem = size;
-        while rem >= 8 {
-            builder.ins().store(flags, zero64, dst, off);
-            off += 8;
-            rem -= 8;
-        }
-        if rem >= 4 {
-            let z32 = builder.ins().iconst(ir::types::I32, 0);
-            builder.ins().store(flags, z32, dst, off);
-            off += 4;
-            rem -= 4;
-        }
-        if rem >= 2 {
-            let z16 = builder.ins().iconst(ir::types::I16, 0);
-            builder.ins().store(flags, z16, dst, off);
-            off += 2;
-            rem -= 2;
-        }
-        if rem >= 1 {
-            let z8 = builder.ins().iconst(ir::types::I8, 0);
-            builder.ins().store(flags, z8, dst, off);
-        }
-        return;
-    }
-
-    let chunks = i64::from(size / 8);
-    let idx_var = builder.declare_var(ptr_ty);
-    let z = builder.ins().iconst(ptr_ty, 0);
-    builder.def_var(idx_var, z);
-    let hdr = builder.create_block();
-    let body = builder.create_block();
-    let done = builder.create_block();
-    builder.ins().jump(hdr, &[]);
-    builder.switch_to_block(hdr);
-    let cur = builder.use_var(idx_var);
-    let cond = builder
-        .ins()
-        .icmp_imm_s(IntCC::UnsignedLessThan, cur, chunks);
-    builder.ins().brif(cond, body, &[], done, &[]);
-    builder.switch_to_block(body);
-    let byte_off = builder.ins().imul_imm_s(cur, 8);
-    let p = builder.ins().iadd(dst, byte_off);
-    builder.ins().store(flags, zero64, p, 0);
-    let next = builder.ins().iadd_imm_s(cur, 1);
-    builder.def_var(idx_var, next);
-    builder.ins().jump(hdr, &[]);
-    builder.seal_block(body);
-    builder.seal_block(hdr);
-    builder.switch_to_block(done);
-    builder.seal_block(done);
-
-    let mut off = (size / 8 * 8) as i32;
-    let mut rem = size % 8;
-    if rem >= 4 {
-        let z32 = builder.ins().iconst(ir::types::I32, 0);
-        builder.ins().store(flags, z32, dst, off);
-        off += 4;
-        rem -= 4;
-    }
-    if rem >= 2 {
-        let z16 = builder.ins().iconst(ir::types::I16, 0);
-        builder.ins().store(flags, z16, dst, off);
-        off += 2;
-        rem -= 2;
-    }
-    if rem >= 1 {
-        let z8 = builder.ins().iconst(ir::types::I8, 0);
-        builder.ins().store(flags, z8, dst, off);
-    }
+    emit_byte_blocks(
+        builder,
+        ptr_ty,
+        size,
+        |b, off| {
+            let p = b.ins().iadd(dst, off);
+            b.ins().store(flags, zero64, p, 0);
+        },
+        |b, cty, off| {
+            let z = b.ins().iconst(cty, 0);
+            b.ins().store(flags, z, dst, off);
+        },
+    );
 }
 
+/// Copies `size` bytes from `src` to `dst` without invoking `memcpy`.
 pub(crate) fn emit_mem_copy(
     builder: &mut FunctionBuilder<'_>,
     ptr_ty: ir::Type,
@@ -148,84 +171,22 @@ pub(crate) fn emit_mem_copy(
     src: Value,
     size: u32,
 ) {
-    if size == 0 {
-        return;
-    }
     let flags = MemFlagsData::new();
-    if size <= 64 {
-        let mut off = 0i32;
-        let mut rem = size;
-        while rem >= 8 {
-            let v = builder.ins().load(ir::types::I64, flags, src, off);
-            builder.ins().store(flags, v, dst, off);
-            off += 8;
-            rem -= 8;
-        }
-        if rem >= 4 {
-            let v = builder.ins().load(ir::types::I32, flags, src, off);
-            builder.ins().store(flags, v, dst, off);
-            off += 4;
-            rem -= 4;
-        }
-        if rem >= 2 {
-            let v = builder.ins().load(ir::types::I16, flags, src, off);
-            builder.ins().store(flags, v, dst, off);
-            off += 2;
-            rem -= 2;
-        }
-        if rem >= 1 {
-            let v = builder.ins().load(ir::types::I8, flags, src, off);
-            builder.ins().store(flags, v, dst, off);
-        }
-        return;
-    }
-
-    let chunks = i64::from(size / 8);
-    let idx_var = builder.declare_var(ptr_ty);
-    let z = builder.ins().iconst(ptr_ty, 0);
-    builder.def_var(idx_var, z);
-    let hdr = builder.create_block();
-    let body = builder.create_block();
-    let done = builder.create_block();
-    builder.ins().jump(hdr, &[]);
-    builder.switch_to_block(hdr);
-    let cur = builder.use_var(idx_var);
-    let cond = builder
-        .ins()
-        .icmp_imm_s(IntCC::UnsignedLessThan, cur, chunks);
-    builder.ins().brif(cond, body, &[], done, &[]);
-    builder.switch_to_block(body);
-    let byte_off = builder.ins().imul_imm_s(cur, 8);
-    let sp = builder.ins().iadd(src, byte_off);
-    let dp = builder.ins().iadd(dst, byte_off);
-    let v = builder.ins().load(ir::types::I64, flags, sp, 0);
-    builder.ins().store(flags, v, dp, 0);
-    let next = builder.ins().iadd_imm_s(cur, 1);
-    builder.def_var(idx_var, next);
-    builder.ins().jump(hdr, &[]);
-    builder.seal_block(body);
-    builder.seal_block(hdr);
-    builder.switch_to_block(done);
-    builder.seal_block(done);
-
-    let mut off = (size / 8 * 8) as i32;
-    let mut rem = size % 8;
-    if rem >= 4 {
-        let v = builder.ins().load(ir::types::I32, flags, src, off);
-        builder.ins().store(flags, v, dst, off);
-        off += 4;
-        rem -= 4;
-    }
-    if rem >= 2 {
-        let v = builder.ins().load(ir::types::I16, flags, src, off);
-        builder.ins().store(flags, v, dst, off);
-        off += 2;
-        rem -= 2;
-    }
-    if rem >= 1 {
-        let v = builder.ins().load(ir::types::I8, flags, src, off);
-        builder.ins().store(flags, v, dst, off);
-    }
+    emit_byte_blocks(
+        builder,
+        ptr_ty,
+        size,
+        |b, off| {
+            let sp = b.ins().iadd(src, off);
+            let dp = b.ins().iadd(dst, off);
+            let v = b.ins().load(ir::types::I64, flags, sp, 0);
+            b.ins().store(flags, v, dp, 0);
+        },
+        |b, cty, off| {
+            let v = b.ins().load(cty, flags, src, off);
+            b.ins().store(flags, v, dst, off);
+        },
+    );
 }
 
 pub(crate) fn store_val_to_mem(
@@ -235,14 +196,10 @@ pub(crate) fn store_val_to_mem(
     ty: &MirType,
     val: Value,
 ) {
-    if let Some(cty) = clif_scalar_type(ty) {
-        let _ = cty;
+    if clif_scalar_type(ty).is_some() {
         builder.ins().store(MemFlagsData::new(), val, dst, 0);
-    } else {
-        let sz = ty.size();
-        if sz > 0 {
-            emit_mem_copy(builder, ptr_ty, dst, val, sz);
-        }
+    } else if ty.size() > 0 {
+        emit_mem_copy(builder, ptr_ty, dst, val, ty.size());
     }
 }
 
@@ -251,14 +208,84 @@ pub(crate) fn load_val_from_mem(
     src: Value,
     ty: &MirType,
 ) -> Value {
-    if let Some(cty) = clif_scalar_type(ty) {
-        builder.ins().load(cty, MemFlagsData::new(), src, 0)
-    } else {
-        src
+    match clif_scalar_type(ty) {
+        Some(cty) => builder.ins().load(cty, MemFlagsData::new(), src, 0),
+        None => src,
+    }
+}
+
+fn leaf_scalar_to_clif(s: LeafAbiScalar, ptr_ty: ir::Type) -> ir::Type {
+    match s {
+        LeafAbiScalar::I8 => ir::types::I8,
+        LeafAbiScalar::I16 => ir::types::I16,
+        LeafAbiScalar::I32 => ir::types::I32,
+        LeafAbiScalar::I64 => ir::types::I64,
+        LeafAbiScalar::F32 => ir::types::F32,
+        LeafAbiScalar::F64 => ir::types::F64,
+        LeafAbiScalar::Ptr => ptr_ty,
     }
 }
 
 impl FnEmitCtx<'_, '_> {
+    // --- Shared Integer & Scalar-Vector Lane Primitives ---
+
+    pub(crate) fn extend_to_i64(&mut self, val: Value, signed: bool) -> Value {
+        if self.builder.func.dfg.value_type(val) == ir::types::I64 {
+            val
+        } else if signed {
+            self.builder.ins().sextend(ir::types::I64, val)
+        } else {
+            self.builder.ins().uextend(ir::types::I64, val)
+        }
+    }
+
+    pub(crate) fn load_f32_lane(&mut self, ptr: Value, lane: i32) -> Value {
+        self.load(ir::types::F32, ptr, lane * 4)
+    }
+
+    pub(crate) fn store_f32_lane(&mut self, val: Value, ptr: Value, lane: i32) {
+        self.store(val, ptr, lane * 4);
+    }
+
+    pub(crate) fn load_f32_lanes<const N: usize>(&mut self, ptr: Value) -> [Value; N] {
+        std::array::from_fn(|i| self.load_f32_lane(ptr, i as i32))
+    }
+
+    pub(crate) fn store_f32_lanes<const N: usize>(
+        &mut self,
+        align: u32,
+        vals: [Value; N],
+    ) -> Value {
+        let dst = self.alloc_stack_buf((N * 4) as u32, align);
+        for (i, v) in vals.into_iter().enumerate() {
+            self.store_f32_lane(v, dst, i as i32);
+        }
+        dst
+    }
+
+    fn build_vec_lanes<F>(&mut self, ty: &MirType, lanes: i32, mut lane_fn: F) -> Value
+    where
+        F: FnMut(&mut Self, i32) -> Value,
+    {
+        let (sz, al) = ty.layout();
+        let dst = self.alloc_stack_buf(sz, al);
+        for i in 0..lanes {
+            let v = lane_fn(self, i);
+            self.store_f32_lane(v, dst, i);
+        }
+        dst
+    }
+
+    fn maybe_negate_eq(&mut self, op: BinOp, eq: Value) -> Value {
+        if op == BinOp::Eq {
+            eq
+        } else {
+            self.bool_not(eq)
+        }
+    }
+
+    // --- Core Expression Evaluation ---
+
     pub(crate) fn eval_expr(&mut self, expr: &MirExpr) -> Result<Value, KratuError> {
         match expr {
             MirExpr::Literal(c) => self.eval_const(c, None),
@@ -266,7 +293,7 @@ impl FnEmitCtx<'_, '_> {
                 if let Some(b) = self.locals.get(name).cloned() {
                     Ok(b.read(self))
                 } else if *ty == MirType::Unit {
-                    Ok(self.builder.ins().iconst(ir::types::I8, 0))
+                    Ok(self.i8(0))
                 } else {
                     Err(KratuError::Codegen(format!("unbound local `{name}`")))
                 }
@@ -294,59 +321,32 @@ impl FnEmitCtx<'_, '_> {
                 let ptr = self.call_res_ptr(*res_idx, false)?;
                 self.safe_load_or_zero(ptr, ty)
             }
-            MirExpr::EventPayload(ty) => {
-                if let Some((ptr, _)) = &self.event_payload {
-                    let p = *ptr;
-                    self.safe_load_or_zero(p, ty)
-                } else {
-                    Ok(self.zero_val(ty))
-                }
-            }
-            MirExpr::EventTarget => Ok(self
-                .event_target
-                .unwrap_or_else(|| self.builder.ins().iconst(ir::types::I64, 0))),
+            MirExpr::EventPayload(ty) => match self.event_payload.as_ref().map(|(p, _)| *p) {
+                Some(p) => self.safe_load_or_zero(p, ty),
+                None => Ok(self.zero_val(ty)),
+            },
+            MirExpr::EventTarget => Ok(self.event_target.unwrap_or_else(|| self.i64(0))),
             MirExpr::InState { state, variant } => {
                 let res_idx = self.in_state_map.get(state).copied().ok_or_else(|| {
                     KratuError::Codegen(format!("missing InState resource for `{state}`"))
                 })?;
                 let ptr = self.call_res_ptr(res_idx, false)?;
-                let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
-                let nonnull_b = self.builder.create_block();
-                let null_b = self.builder.create_block();
-                let merge_b = self.builder.create_block();
-                self.builder.append_block_param(merge_b, ir::types::I8);
-                self.builder
-                    .ins()
-                    .brif(is_null, null_b, &[], nonnull_b, &[]);
-
-                self.builder.switch_to_block(null_b);
-                self.builder.seal_block(null_b);
-                let f = self.builder.ins().iconst(ir::types::I8, 0);
-                self.builder.ins().jump(merge_b, &[f.into()]);
-
-                self.builder.switch_to_block(nonnull_b);
-                self.builder.seal_block(nonnull_b);
-                let cur = self
-                    .builder
-                    .ins()
-                    .load(ir::types::I32, MemFlagsData::new(), ptr, 0);
-                let eq = self
-                    .builder
-                    .ins()
-                    .icmp_imm_u(IntCC::Equal, cur, i64::from(*variant));
-                self.builder.ins().jump(merge_b, &[eq.into()]);
-
-                self.builder.switch_to_block(merge_b);
-                self.builder.seal_block(merge_b);
-                Ok(self.builder.block_params(merge_b)[0])
+                let is_null = self.is_null(ptr);
+                Ok(self.emit_branch(
+                    is_null,
+                    ir::types::I8,
+                    |ctx| ctx.i8(0),
+                    |ctx| {
+                        let cur = ctx.load(ir::types::I32, ptr, 0);
+                        ctx.builder
+                            .ins()
+                            .icmp_imm_u(IntCC::Equal, cur, i64::from(*variant))
+                    },
+                ))
             }
             MirExpr::Field { base, offset, ty } => {
-                let base_ptr = self.eval_expr(base)?;
-                let p = if *offset == 0 {
-                    base_ptr
-                } else {
-                    self.builder.ins().iadd_imm_s(base_ptr, i64::from(*offset))
-                };
+                let bp = self.eval_expr(base)?;
+                let p = self.ptr_add(bp, i64::from(*offset));
                 Ok(load_val_from_mem(&mut self.builder, p, ty))
             }
             MirExpr::Index {
@@ -356,10 +356,9 @@ impl FnEmitCtx<'_, '_> {
                 len,
                 elem_ty,
             } => {
-                let base_ptr = self.eval_expr(base)?;
+                let bp = self.eval_expr(base)?;
                 let idx_val = self.eval_expr(index)?;
-                let idx_ty = index.ty();
-                let clamped = self.emit_bounds_guard(idx_val, &idx_ty, *len)?;
+                let clamped = self.emit_bounds_guard(idx_val, &index.ty(), *len)?;
                 if *len == 0 {
                     return Ok(self.zero_val(elem_ty));
                 }
@@ -367,38 +366,21 @@ impl FnEmitCtx<'_, '_> {
                     .builder
                     .ins()
                     .imul_imm_s(clamped, i64::from(*elem_size));
-                let p = self.builder.ins().iadd(base_ptr, off);
+                let p = self.builder.ins().iadd(bp, off);
                 Ok(load_val_from_mem(&mut self.builder, p, elem_ty))
             }
             MirExpr::Swizzle {
-                base,
-                src_lanes: _,
-                indices,
-                ty,
+                base, indices, ty, ..
             } => {
                 let bp = self.eval_expr(base)?;
                 if indices.len() == 1 {
-                    let off = i32::from(indices[0]) * 4;
-                    Ok(self
-                        .builder
-                        .ins()
-                        .load(ir::types::F32, MemFlagsData::new(), bp, off))
+                    Ok(self.load_f32_lane(bp, i32::from(indices[0])))
                 } else {
-                    let (sz, al) = ty.layout();
-                    let ss = alloc_stack_slot(&mut self.builder, sz, al);
-                    let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                    for (dst_i, &src_i) in indices.iter().enumerate() {
-                        let v = self.builder.ins().load(
-                            ir::types::F32,
-                            MemFlagsData::new(),
-                            bp,
-                            i32::from(src_i) * 4,
-                        );
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), v, dst, (dst_i as i32) * 4);
-                    }
-                    Ok(dst)
+                    Ok(
+                        self.build_vec_lanes(ty, indices.len() as i32, |ctx, dst_i| {
+                            ctx.load_f32_lane(bp, i32::from(indices[dst_i as usize]))
+                        }),
+                    )
                 }
             }
             MirExpr::Unary { op, expr, ty } => self.eval_unary(*op, expr, ty),
@@ -406,108 +388,25 @@ impl FnEmitCtx<'_, '_> {
             MirExpr::Cast { expr, from, to } => self.eval_cast(expr, from, to),
             MirExpr::ConstructVec { ty, elems } => {
                 let (sz, al) = ty.layout();
-                let ss = alloc_stack_slot(&mut self.builder, sz, al);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                for (i, e) in elems.iter().enumerate() {
-                    let v = self.eval_expr(e)?;
-                    self.builder
-                        .ins()
-                        .store(MemFlagsData::new(), v, dst, (i as i32) * 4);
-                }
-                Ok(dst)
+                self.eval_f32_construct(sz, al, elems)
             }
-            MirExpr::ConstructMat { elems } => {
-                let ss = alloc_stack_slot(&mut self.builder, 64, 16);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                for (i, e) in elems.iter().enumerate() {
-                    let v = self.eval_expr(e)?;
-                    self.builder
-                        .ins()
-                        .store(MemFlagsData::new(), v, dst, (i as i32) * 4);
-                }
-                Ok(dst)
-            }
+            MirExpr::ConstructMat { elems } => self.eval_f32_construct(64, 16, elems),
             MirExpr::ConstructArray {
                 elem_ty,
                 elems,
                 repeat,
-            } => {
-                let count = repeat.unwrap_or(elems.len() as u32);
-                let (esz, eal) = elem_ty.layout();
-                let total = esz.saturating_mul(count);
-                let ss = alloc_stack_slot(&mut self.builder, total, eal);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                if let Some(rep) = repeat {
-                    if let Some(first) = elems.first() {
-                        let v = self.eval_expr_for_type(first, elem_ty)?;
-                        if esz > 0 && *rep > 0 {
-                            if *rep <= 8 {
-                                for i in 0..*rep {
-                                    let p = self
-                                        .builder
-                                        .ins()
-                                        .iadd_imm_s(dst, i64::from(i.saturating_mul(esz)));
-                                    store_val_to_mem(&mut self.builder, self.ptr_ty, p, elem_ty, v);
-                                }
-                            } else {
-                                let idx_var = self.builder.declare_var(self.ptr_ty);
-                                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
-                                self.builder.def_var(idx_var, zero);
-                                let hdr = self.builder.create_block();
-                                let body = self.builder.create_block();
-                                let done = self.builder.create_block();
-                                self.builder.ins().jump(hdr, &[]);
-                                self.builder.switch_to_block(hdr);
-                                let cur = self.builder.use_var(idx_var);
-                                let cond = self.builder.ins().icmp_imm_u(
-                                    IntCC::UnsignedLessThan,
-                                    cur,
-                                    i64::from(*rep),
-                                );
-                                self.builder.ins().brif(cond, body, &[], done, &[]);
-                                self.builder.switch_to_block(body);
-                                self.builder.seal_block(body);
-                                let byte_off = self.builder.ins().imul_imm_s(cur, i64::from(esz));
-                                let p = self.builder.ins().iadd(dst, byte_off);
-                                store_val_to_mem(&mut self.builder, self.ptr_ty, p, elem_ty, v);
-                                let next = self.builder.ins().iadd_imm_s(cur, 1);
-                                self.builder.def_var(idx_var, next);
-                                self.builder.ins().jump(hdr, &[]);
-                                self.builder.seal_block(hdr);
-                                self.builder.switch_to_block(done);
-                                self.builder.seal_block(done);
-                            }
-                        }
-                    } else if total > 0 {
-                        emit_mem_zero(&mut self.builder, self.ptr_ty, dst, total);
-                    }
-                } else {
-                    for (i, e) in elems.iter().enumerate() {
-                        if esz == 0 {
-                            let _ = self.eval_expr_for_type(e, elem_ty)?;
-                        } else {
-                            let p = self
-                                .builder
-                                .ins()
-                                .iadd_imm_s(dst, i64::from((i as u32).saturating_mul(esz)));
-                            self.eval_into_mem(e, p, Some(elem_ty))?;
-                        }
-                    }
-                }
-                Ok(dst)
-            }
+            } => self.eval_construct_array(elem_ty, elems, *repeat),
             MirExpr::ConstructStruct {
                 ty,
                 default_bytes,
                 field_writes,
             } => {
                 let (sz, al) = ty.layout();
-                let ss = alloc_stack_slot(&mut self.builder, sz, al);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let dst = self.alloc_stack_buf(sz, al);
                 self.init_bytes_into(dst, sz, default_bytes);
                 for (off, ex) in field_writes {
                     let target_ty = field_type_at_offset(ty, *off);
-                    let fptr = self.builder.ins().iadd_imm_s(dst, i64::from(*off));
+                    let fptr = self.ptr_add(dst, i64::from(*off));
                     self.eval_into_mem(ex, fptr, target_ty.as_ref())?;
                 }
                 Ok(dst)
@@ -517,7 +416,7 @@ impl FnEmitCtx<'_, '_> {
                     OptionLayout::EntityNiche | OptionLayout::EnumNiche => self.eval_expr(expr),
                     OptionLayout::BoolNiche => {
                         let val = self.eval_expr(expr)?;
-                        let one = self.builder.ins().iconst(ir::types::I8, 1);
+                        let one = self.i8(1);
                         Ok(self.builder.ins().band(val, one))
                     }
                     OptionLayout::PodTag {
@@ -525,12 +424,11 @@ impl FnEmitCtx<'_, '_> {
                         align,
                         value_offset,
                     } => {
-                        let ss = alloc_stack_slot(&mut self.builder, size, align);
-                        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                        let dst = self.alloc_stack_buf(size, align);
                         emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
-                        let one = self.builder.ins().iconst(ir::types::I8, 1);
-                        self.builder.ins().store(MemFlagsData::new(), one, dst, 0);
-                        let vp = self.builder.ins().iadd_imm_s(dst, i64::from(value_offset));
+                        let one = self.i8(1);
+                        self.store(one, dst, 0);
+                        let vp = self.ptr_add(dst, i64::from(value_offset));
                         self.eval_into_mem(expr, vp, Some(inner_ty))?;
                         Ok(dst)
                     }
@@ -545,18 +443,15 @@ impl FnEmitCtx<'_, '_> {
             } => self.eval_option_method(*kind, expr, default.as_deref(), inner_ty),
             MirExpr::InlineStrMethod { kind, expr, cap } => {
                 let ptr = self.eval_expr(expr)?;
-                let raw_len = self
-                    .builder
-                    .ins()
-                    .load(ir::types::I32, MemFlagsData::new(), ptr, 0);
-                let cap_c = self.builder.ins().iconst(ir::types::I32, i64::from(*cap));
+                let raw_len = self.load(ir::types::I32, ptr, 0);
+                let cap_c = self.i32(i64::from(*cap));
                 let len = self.builder.ins().umin(raw_len, cap_c);
-                match kind {
-                    InlineStrMethodKind::Len => Ok(len),
+                Ok(match kind {
+                    InlineStrMethodKind::Len => len,
                     InlineStrMethodKind::IsEmpty => {
-                        Ok(self.builder.ins().icmp_imm_u(IntCC::Equal, len, 0))
+                        self.builder.ins().icmp_imm_u(IntCC::Equal, len, 0)
                     }
-                }
+                })
             }
             MirExpr::MathIntrinsic { kind, args, ty } => self.eval_intrinsic(*kind, args, ty),
             MirExpr::ExternFnCall {
@@ -573,9 +468,8 @@ impl FnEmitCtx<'_, '_> {
                 code,
             } => self.eval_input_method(*res_idx, *kind, *code),
             MirExpr::GlobalTransformMethod { expr, kind } => {
+                // `glam::Affine3A` (64 B): Right (+0), Up (+16), Back (+32; Forward = -Back), Translation (+48).
                 let gt_ptr = self.eval_expr(expr)?;
-                let ss = alloc_stack_slot(&mut self.builder, 12, 4);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
                 let off = match kind {
                     GlobalTransformMethodKind::Right => 0,
                     GlobalTransformMethodKind::Up => 16,
@@ -583,23 +477,17 @@ impl FnEmitCtx<'_, '_> {
                     GlobalTransformMethodKind::Translation => 48,
                 };
                 if *kind == GlobalTransformMethodKind::Forward {
-                    for i in 0..3 {
-                        let f = self.builder.ins().load(
-                            ir::types::F32,
-                            MemFlagsData::new(),
-                            gt_ptr,
-                            off + i * 4,
-                        );
-                        let neg = self.builder.ins().fneg(f);
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), neg, dst, i * 4);
-                    }
+                    let base_lane = off / 4;
+                    Ok(self.build_vec_lanes(&MirType::Vec3, 3, |ctx, i| {
+                        let f = ctx.load_f32_lane(gt_ptr, base_lane + i);
+                        ctx.builder.ins().fneg(f)
+                    }))
                 } else {
-                    let src = self.builder.ins().iadd_imm_s(gt_ptr, i64::from(off));
+                    let dst = self.alloc_stack_buf(12, 4);
+                    let src = self.ptr_add(gt_ptr, i64::from(off));
                     emit_mem_copy(&mut self.builder, self.ptr_ty, dst, src, 12);
+                    Ok(dst)
                 }
-                Ok(dst)
             }
             MirExpr::IfExpr {
                 cond,
@@ -626,6 +514,69 @@ impl FnEmitCtx<'_, '_> {
         }
     }
 
+    fn eval_f32_construct(
+        &mut self,
+        size: u32,
+        align: u32,
+        elems: &[MirExpr],
+    ) -> Result<Value, KratuError> {
+        let dst = self.alloc_stack_buf(size, align);
+        for (i, e) in elems.iter().enumerate() {
+            let v = self.eval_expr(e)?;
+            self.store_f32_lane(v, dst, i as i32);
+        }
+        Ok(dst)
+    }
+
+    /// Lowers `[e0, e1, ...]` or `[val; N]` (counted loop for `N > 8` so `[0_u8; 65536]` stays tiny).
+    fn eval_construct_array(
+        &mut self,
+        elem_ty: &MirType,
+        elems: &[MirExpr],
+        repeat: Option<u32>,
+    ) -> Result<Value, KratuError> {
+        let count = repeat.unwrap_or(elems.len() as u32);
+        let (esz, eal) = elem_ty.layout();
+        let total = esz.saturating_mul(count);
+        let dst = self.alloc_stack_buf(total, eal);
+        if let Some(rep) = repeat {
+            if let Some(first) = elems.first() {
+                let v = self.eval_expr_for_type(first, elem_ty)?;
+                if esz > 0 && rep > 0 {
+                    if rep <= 8 {
+                        for i in 0..rep {
+                            let p = self.ptr_add(dst, i64::from(i.saturating_mul(esz)));
+                            store_val_to_mem(&mut self.builder, self.ptr_ty, p, elem_ty, v);
+                        }
+                    } else {
+                        let (start, limit, ptr_ty) = (
+                            self.ptr_const(0),
+                            self.ptr_const(i64::from(rep)),
+                            self.ptr_ty,
+                        );
+                        emit_counted_loop(&mut self.builder, ptr_ty, start, limit, |b, cur| {
+                            let byte_off = b.ins().imul_imm_s(cur, i64::from(esz));
+                            let p = b.ins().iadd(dst, byte_off);
+                            store_val_to_mem(b, ptr_ty, p, elem_ty, v);
+                        });
+                    }
+                }
+            } else if total > 0 {
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, total);
+            }
+        } else {
+            for (i, e) in elems.iter().enumerate() {
+                if esz == 0 {
+                    let _ = self.eval_expr_for_type(e, elem_ty)?;
+                } else {
+                    let p = self.ptr_add(dst, i64::from((i as u32).saturating_mul(esz)));
+                    self.eval_into_mem(e, p, Some(elem_ty))?;
+                }
+            }
+        }
+        Ok(dst)
+    }
+
     pub(crate) fn eval_expr_for_type(
         &mut self,
         expr: &MirExpr,
@@ -633,8 +584,7 @@ impl FnEmitCtx<'_, '_> {
     ) -> Result<Value, KratuError> {
         if let MirType::InlineStr(dst_cap) = expected_ty {
             if let MirExpr::Literal(MirConst::Str(s)) = expr {
-                let ss = alloc_stack_slot(&mut self.builder, 4 + *dst_cap, 4);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let dst = self.alloc_stack_buf(4 + *dst_cap, 4);
                 self.write_str_literal_to_inline(dst, s, *dst_cap);
                 return Ok(dst);
             }
@@ -642,8 +592,7 @@ impl FnEmitCtx<'_, '_> {
             if let MirType::InlineStr(src_cap) = expr.ty()
                 && src_cap != *dst_cap
             {
-                let ss = alloc_stack_slot(&mut self.builder, 4 + *dst_cap, 4);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let dst = self.alloc_stack_buf(4 + *dst_cap, 4);
                 self.copy_inline_str(dst, *dst_cap, val, src_cap);
                 return Ok(dst);
             }
@@ -678,46 +627,19 @@ impl FnEmitCtx<'_, '_> {
 
     pub(crate) fn copy_inline_str(&mut self, dst: Value, dst_cap: u32, src: Value, src_cap: u32) {
         emit_mem_zero(&mut self.builder, self.ptr_ty, dst, 4 + dst_cap);
-        let raw_len = self
-            .builder
-            .ins()
-            .load(ir::types::I32, MemFlagsData::new(), src, 0);
-        let max_c = self
-            .builder
-            .ins()
-            .iconst(ir::types::I32, i64::from(dst_cap.min(src_cap)));
+        let raw_len = self.load(ir::types::I32, src, 0);
+        let max_c = self.i32(i64::from(dst_cap.min(src_cap)));
         let clen = self.builder.ins().umin(raw_len, max_c);
-        self.builder.ins().store(MemFlagsData::new(), clen, dst, 0);
+        self.store(clen, dst, 0);
         let clen_ptr = self.builder.ins().uextend(self.ptr_ty, clen);
-        let idx_v = self.builder.declare_var(self.ptr_ty);
-        let z = self.builder.ins().iconst(self.ptr_ty, 0);
-        self.builder.def_var(idx_v, z);
-        let hdr = self.builder.create_block();
-        let body = self.builder.create_block();
-        let done = self.builder.create_block();
-        self.builder.ins().jump(hdr, &[]);
-        self.builder.switch_to_block(hdr);
-        let cur = self.builder.use_var(idx_v);
-        let cond = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, cur, clen_ptr);
-        self.builder.ins().brif(cond, body, &[], done, &[]);
-        self.builder.switch_to_block(body);
-        let sp = self.builder.ins().iadd(src, cur);
-        let dp = self.builder.ins().iadd(dst, cur);
-        let b = self
-            .builder
-            .ins()
-            .load(ir::types::I8, MemFlagsData::new(), sp, 4);
-        self.builder.ins().store(MemFlagsData::new(), b, dp, 4);
-        let next = self.builder.ins().iadd_imm_s(cur, 1);
-        self.builder.def_var(idx_v, next);
-        self.builder.ins().jump(hdr, &[]);
-        self.builder.seal_block(body);
-        self.builder.seal_block(hdr);
-        self.builder.switch_to_block(done);
-        self.builder.seal_block(done);
+        let zero = self.ptr_const(0);
+        let flags = MemFlagsData::new();
+        emit_counted_loop(&mut self.builder, self.ptr_ty, zero, clen_ptr, |b, cur| {
+            let sp = b.ins().iadd(src, cur);
+            let dp = b.ins().iadd(dst, cur);
+            let byte = b.ins().load(ir::types::I8, flags, sp, 4);
+            b.ins().store(flags, byte, dp, 4);
+        });
     }
 
     pub(crate) fn write_str_literal_to_inline(&mut self, dst: Value, s: &str, cap: u32) {
@@ -726,13 +648,11 @@ impl FnEmitCtx<'_, '_> {
         while end > 0 && !s.is_char_boundary(end) {
             end -= 1;
         }
-        let len_c = self.builder.ins().iconst(ir::types::I32, end as i64);
-        self.builder.ins().store(MemFlagsData::new(), len_c, dst, 0);
+        let len_c = self.i32(end as i64);
+        self.store(len_c, dst, 0);
         if end > 0 {
-            let (soff, _) = self.data.str_pool.intern(&s[..end]);
-            let sbase = self.builder.ins().symbol_value(self.ptr_ty, self.strs_gv);
-            let src = self.builder.ins().iadd_imm_s(sbase, i64::from(soff));
-            let dp = self.builder.ins().iadd_imm_s(dst, 4);
+            let (src, _) = self.intern_str_ptr_len(&s[..end]);
+            let dp = self.ptr_add(dst, 4);
             emit_mem_copy(&mut self.builder, self.ptr_ty, dp, src, end as u32);
         }
     }
@@ -751,18 +671,16 @@ impl FnEmitCtx<'_, '_> {
             self.data.default_slices.get(default_bytes),
         ) {
             let dbase = self.builder.ins().symbol_value(self.ptr_ty, dgv);
-            let src = self.builder.ins().iadd_imm_s(dbase, i64::from(doff));
+            let src = self.ptr_add(dbase, i64::from(doff));
             emit_mem_copy(&mut self.builder, self.ptr_ty, dst, src, copy_len);
         } else {
             for (i, &b) in default_bytes[..copy_len as usize].iter().enumerate() {
-                let bv = self.builder.ins().iconst(ir::types::I8, i64::from(b));
-                self.builder
-                    .ins()
-                    .store(MemFlagsData::new(), bv, dst, i as i32);
+                let bv = self.i8(i64::from(b));
+                self.store(bv, dst, i as i32);
             }
         }
         if copy_len < size {
-            let tail = self.builder.ins().iadd_imm_s(dst, i64::from(copy_len));
+            let tail = self.ptr_add(dst, i64::from(copy_len));
             emit_mem_zero(&mut self.builder, self.ptr_ty, tail, size - copy_len);
         }
     }
@@ -773,31 +691,27 @@ impl FnEmitCtx<'_, '_> {
         target_str_cap: Option<u32>,
     ) -> Result<Value, KratuError> {
         Ok(match c {
-            MirConst::Unit => self.builder.ins().iconst(ir::types::I8, 0),
-            MirConst::Bool(b) => self.builder.ins().iconst(ir::types::I8, i64::from(*b)),
-            MirConst::U8(v) => self.builder.ins().iconst(ir::types::I8, i64::from(*v)),
-            MirConst::I8(v) => self.builder.ins().iconst(ir::types::I8, i64::from(*v)),
+            MirConst::Unit => self.i8(0),
+            MirConst::Bool(b) => self.i8(i64::from(*b)),
+            MirConst::U8(v) => self.i8(i64::from(*v)),
+            MirConst::I8(v) => self.i8(i64::from(*v)),
             MirConst::U16(v) => self.builder.ins().iconst(ir::types::I16, i64::from(*v)),
             MirConst::I16(v) => self.builder.ins().iconst(ir::types::I16, i64::from(*v)),
-            MirConst::U32(v) => self.builder.ins().iconst(ir::types::I32, i64::from(*v)),
-            MirConst::I32(v) => self.builder.ins().iconst(ir::types::I32, i64::from(*v)),
-            MirConst::U64(v) => self.builder.ins().iconst(ir::types::I64, *v as i64),
-            MirConst::I64(v) => self.builder.ins().iconst(ir::types::I64, *v),
-            MirConst::Usize(v) => self.builder.ins().iconst(ir::types::I64, *v as i64),
+            MirConst::U32(v) => self.i32(i64::from(*v)),
+            MirConst::I32(v) => self.i32(i64::from(*v)),
+            MirConst::U64(v) => self.i64(*v as i64),
+            MirConst::I64(v) => self.i64(*v),
+            MirConst::Usize(v) => self.i64(*v as i64),
             MirConst::F32(v) => self.builder.ins().f32const(*v),
             MirConst::F64(v) => self.builder.ins().f64const(*v),
-            MirConst::EnumVariant { discriminant, .. } => self
-                .builder
-                .ins()
-                .iconst(ir::types::I8, i64::from(*discriminant)),
+            MirConst::EnumVariant { discriminant, .. } => self.i8(i64::from(*discriminant)),
             MirConst::Vec2(arr) => self.alloc_f32_array(arr, 4),
             MirConst::Vec3(arr) => self.alloc_f32_array(arr, 4),
             MirConst::Vec4(arr) | MirConst::Quat(arr) => self.alloc_f32_array(arr, 16),
             MirConst::Mat4(arr) => self.alloc_f32_array(arr, 16),
             MirConst::Str(s) => {
                 let cap = target_str_cap.unwrap_or_else(|| align_up(s.len().max(4) as u32, 4));
-                let ss = alloc_stack_slot(&mut self.builder, 4 + cap, 4);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let dst = self.alloc_stack_buf(4 + cap, 4);
                 self.write_str_literal_to_inline(dst, s, cap);
                 dst
             }
@@ -805,103 +719,62 @@ impl FnEmitCtx<'_, '_> {
     }
 
     fn alloc_f32_array(&mut self, arr: &[f32], align: u32) -> Value {
-        let ss = alloc_stack_slot(&mut self.builder, (arr.len() * 4) as u32, align);
-        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+        let dst = self.alloc_stack_buf((arr.len() * 4) as u32, align);
         for (i, &f) in arr.iter().enumerate() {
             let fv = self.builder.ins().f32const(f);
-            self.builder
-                .ins()
-                .store(MemFlagsData::new(), fv, dst, (i as i32) * 4);
+            self.store_f32_lane(fv, dst, i as i32);
         }
         dst
     }
 
     pub(crate) fn zero_val(&mut self, ty: &MirType) -> Value {
         if let Some(cty) = clif_scalar_type(ty) {
-            if cty == ir::types::F32 {
-                self.builder.ins().f32const(0.0)
-            } else if cty == ir::types::F64 {
-                self.builder.ins().f64const(0.0)
-            } else {
-                self.builder.ins().iconst(cty, 0)
+            match cty {
+                ir::types::F32 => self.builder.ins().f32const(0.0),
+                ir::types::F64 => self.builder.ins().f64const(0.0),
+                _ => self.builder.ins().iconst(cty, 0),
             }
         } else if *ty == MirType::Unit {
-            self.builder.ins().iconst(ir::types::I8, 0)
+            self.i8(0)
         } else {
             let (sz, al) = ty.layout();
             if sz == 0 {
-                return self.builder.ins().iconst(self.ptr_ty, 0);
+                return self.ptr_const(0);
             }
-            let ss = alloc_stack_slot(&mut self.builder, sz, al);
-            let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+            let dst = self.alloc_stack_buf(sz, al);
             emit_mem_zero(&mut self.builder, self.ptr_ty, dst, sz);
             dst
         }
     }
 
+    /// Null-guarded read: returns [`Self::zero_val`] if `ptr == 0`, else loads scalar or forwards `ptr`.
     pub(crate) fn safe_load_or_zero(
         &mut self,
         ptr: Value,
         ty: &MirType,
     ) -> Result<Value, KratuError> {
         if *ty == MirType::Unit {
-            return Ok(self.builder.ins().iconst(ir::types::I8, 0));
+            return Ok(self.i8(0));
         }
-        if let Some(cty) = clif_scalar_type(ty) {
-            let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
-            let ok_b = self.builder.create_block();
-            let null_b = self.builder.create_block();
-            let merge_b = self.builder.create_block();
-            self.builder.append_block_param(merge_b, cty);
-            self.builder.ins().brif(is_null, null_b, &[], ok_b, &[]);
-
-            self.builder.switch_to_block(null_b);
-            self.builder.seal_block(null_b);
-            let z = self.zero_val(ty);
-            self.builder.ins().jump(merge_b, &[z.into()]);
-
-            self.builder.switch_to_block(ok_b);
-            self.builder.seal_block(ok_b);
-            let v = self.builder.ins().load(cty, MemFlagsData::new(), ptr, 0);
-            self.builder.ins().jump(merge_b, &[v.into()]);
-
-            self.builder.switch_to_block(merge_b);
-            self.builder.seal_block(merge_b);
-            Ok(self.builder.block_params(merge_b)[0])
-        } else {
-            let (sz, al) = ty.layout();
-            let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
-            let ok_b = self.builder.create_block();
-            let null_b = self.builder.create_block();
-            let merge_b = self.builder.create_block();
-            self.builder.append_block_param(merge_b, self.ptr_ty);
-            self.builder.ins().brif(is_null, null_b, &[], ok_b, &[]);
-
-            self.builder.switch_to_block(null_b);
-            self.builder.seal_block(null_b);
-            let ss = alloc_stack_slot(&mut self.builder, sz, al);
-            let zptr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-            emit_mem_zero(&mut self.builder, self.ptr_ty, zptr, sz);
-            self.builder.ins().jump(merge_b, &[zptr.into()]);
-
-            self.builder.switch_to_block(ok_b);
-            self.builder.seal_block(ok_b);
-            self.builder.ins().jump(merge_b, &[ptr.into()]);
-
-            self.builder.switch_to_block(merge_b);
-            self.builder.seal_block(merge_b);
-            Ok(self.builder.block_params(merge_b)[0])
-        }
+        let merge_ty = clif_scalar_type(ty).unwrap_or(self.ptr_ty);
+        let is_null = self.is_null(ptr);
+        Ok(self.emit_branch(
+            is_null,
+            merge_ty,
+            |ctx| ctx.zero_val(ty),
+            |ctx| load_val_from_mem(&mut ctx.builder, ptr, ty),
+        ))
     }
+
+    // --- POD `Option<T>` Niche & Tag Helpers ---
 
     fn eval_option_none(&mut self, inner_ty: &MirType) -> Result<Value, KratuError> {
         Ok(match MirType::option_niche_layout(inner_ty) {
-            OptionLayout::EntityNiche => self.builder.ins().iconst(ir::types::I64, 0),
-            OptionLayout::BoolNiche => self.builder.ins().iconst(ir::types::I8, 2),
-            OptionLayout::EnumNiche => self.builder.ins().iconst(ir::types::I8, 255),
+            OptionLayout::EntityNiche => self.i64(0),
+            OptionLayout::BoolNiche => self.i8(2),
+            OptionLayout::EnumNiche => self.i8(255),
             OptionLayout::PodTag { size, align, .. } => {
-                let ss = alloc_stack_slot(&mut self.builder, size, align);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let dst = self.alloc_stack_buf(size, align);
                 emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
                 dst
             }
@@ -914,10 +787,7 @@ impl FnEmitCtx<'_, '_> {
             OptionLayout::BoolNiche => self.builder.ins().icmp_imm_u(IntCC::NotEqual, opt_val, 2),
             OptionLayout::EnumNiche => self.builder.ins().icmp_imm_u(IntCC::NotEqual, opt_val, 255),
             OptionLayout::PodTag { .. } => {
-                let flag = self
-                    .builder
-                    .ins()
-                    .load(ir::types::I8, MemFlagsData::new(), opt_val, 0);
+                let flag = self.load(ir::types::I8, opt_val, 0);
                 self.builder.ins().icmp_imm_u(IntCC::NotEqual, flag, 0)
             }
         }
@@ -929,10 +799,7 @@ impl FnEmitCtx<'_, '_> {
                 opt_val
             }
             OptionLayout::PodTag { value_offset, .. } => {
-                let vp = self
-                    .builder
-                    .ins()
-                    .iadd_imm_s(opt_val, i64::from(value_offset));
+                let vp = self.ptr_add(opt_val, i64::from(value_offset));
                 load_val_from_mem(&mut self.builder, vp, inner_ty)
             }
         }
@@ -949,37 +816,23 @@ impl FnEmitCtx<'_, '_> {
         let is_some = self.option_is_some_val(inner_ty, opt_val);
         match kind {
             OptionMethodKind::IsSome => Ok(is_some),
-            OptionMethodKind::IsNone => {
-                let one = self.builder.ins().iconst(ir::types::I8, 1);
-                Ok(self.builder.ins().bxor(is_some, one))
-            }
+            OptionMethodKind::IsNone => Ok(self.bool_not(is_some)),
             OptionMethodKind::UnwrapOr => {
                 let def_expr = default.ok_or_else(|| {
                     KratuError::Codegen("OptionMethod::UnwrapOr missing default".into())
                 })?;
                 let res_ty = clif_scalar_type(inner_ty).unwrap_or(self.ptr_ty);
-                let some_b = self.builder.create_block();
-                let none_b = self.builder.create_block();
-                let merge_b = self.builder.create_block();
-                self.builder.append_block_param(merge_b, res_ty);
-                self.builder.ins().brif(is_some, some_b, &[], none_b, &[]);
-
-                self.builder.switch_to_block(some_b);
-                self.builder.seal_block(some_b);
-                let some_v = self.option_unwrap_val(inner_ty, opt_val);
-                self.builder.ins().jump(merge_b, &[some_v.into()]);
-
-                self.builder.switch_to_block(none_b);
-                self.builder.seal_block(none_b);
-                let def_v = self.eval_expr_for_type(def_expr, inner_ty)?;
-                self.builder.ins().jump(merge_b, &[def_v.into()]);
-
-                self.builder.switch_to_block(merge_b);
-                self.builder.seal_block(merge_b);
-                Ok(self.builder.block_params(merge_b)[0])
+                self.emit_branch_res(
+                    is_some,
+                    res_ty,
+                    |ctx| Ok(ctx.option_unwrap_val(inner_ty, opt_val)),
+                    |ctx| ctx.eval_expr_for_type(def_expr, inner_ty),
+                )
             }
         }
     }
+
+    // --- Unary, Binary, Vector, Quaternion & Matrix Arithmetic ---
 
     fn eval_unary(
         &mut self,
@@ -995,28 +848,15 @@ impl FnEmitCtx<'_, '_> {
                 } else if ty.is_int() {
                     Ok(self.builder.ins().ineg(v))
                 } else if let Some(lanes) = vec_lanes(ty) {
-                    let (sz, al) = ty.layout();
-                    let ss = alloc_stack_slot(&mut self.builder, sz, al);
-                    let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                    for i in 0..lanes {
-                        let f =
-                            self.builder
-                                .ins()
-                                .load(ir::types::F32, MemFlagsData::new(), v, i * 4);
-                        let nf = self.builder.ins().fneg(f);
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), nf, dst, i * 4);
-                    }
-                    Ok(dst)
+                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
+                        let f = ctx.load_f32_lane(v, i);
+                        ctx.builder.ins().fneg(f)
+                    }))
                 } else {
                     Err(KratuError::Codegen(format!("unsupported Neg on {ty:?}")))
                 }
             }
-            UnaryOp::Not => {
-                let one = self.builder.ins().iconst(ir::types::I8, 1);
-                Ok(self.builder.ins().bxor(v, one))
-            }
+            UnaryOp::Not => Ok(self.bool_not(v)),
             UnaryOp::BitNot => Ok(self.builder.ins().bnot(v)),
         }
     }
@@ -1028,50 +868,17 @@ impl FnEmitCtx<'_, '_> {
         rhs: &MirExpr,
         ty: &MirType,
     ) -> Result<Value, KratuError> {
-        if op == BinOp::And {
-            return self.eval_short_circuit(lhs, rhs, true);
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let lv = self.eval_expr(lhs)?;
+            return if op == BinOp::And {
+                self.emit_branch_res(lv, ir::types::I8, |c| c.eval_expr(rhs), |c| Ok(c.i8(0)))
+            } else {
+                self.emit_branch_res(lv, ir::types::I8, |c| Ok(c.i8(1)), |c| c.eval_expr(rhs))
+            };
         }
-        if op == BinOp::Or {
-            return self.eval_short_circuit(lhs, rhs, false);
-        }
-
-        let lty = lhs.ty();
-        let rty = rhs.ty();
-        let lv = self.eval_expr(lhs)?;
-        let rv = self.eval_expr(rhs)?;
+        let (lty, rty) = (lhs.ty(), rhs.ty());
+        let (lv, rv) = (self.eval_expr(lhs)?, self.eval_expr(rhs)?);
         self.apply_binary_vals(op, &lty, lv, &rty, rv, ty)
-    }
-
-    fn eval_short_circuit(
-        &mut self,
-        lhs: &MirExpr,
-        rhs: &MirExpr,
-        is_and: bool,
-    ) -> Result<Value, KratuError> {
-        let lv = self.eval_expr(lhs)?;
-        let rhs_b = self.builder.create_block();
-        let short_b = self.builder.create_block();
-        let merge_b = self.builder.create_block();
-        self.builder.append_block_param(merge_b, ir::types::I8);
-        if is_and {
-            self.builder.ins().brif(lv, rhs_b, &[], short_b, &[]);
-        } else {
-            self.builder.ins().brif(lv, short_b, &[], rhs_b, &[]);
-        }
-
-        self.builder.switch_to_block(short_b);
-        self.builder.seal_block(short_b);
-        let sv = self.builder.ins().iconst(ir::types::I8, i64::from(!is_and));
-        self.builder.ins().jump(merge_b, &[sv.into()]);
-
-        self.builder.switch_to_block(rhs_b);
-        self.builder.seal_block(rhs_b);
-        let rv = self.eval_expr(rhs)?;
-        self.builder.ins().jump(merge_b, &[rv.into()]);
-
-        self.builder.switch_to_block(merge_b);
-        self.builder.seal_block(merge_b);
-        Ok(self.builder.block_params(merge_b)[0])
     }
 
     pub(crate) fn apply_binary_vals(
@@ -1083,72 +890,40 @@ impl FnEmitCtx<'_, '_> {
         rv: Value,
         out_ty: &MirType,
     ) -> Result<Value, KratuError> {
-        // Matrix & Quaternion operations
-        if *lty == MirType::Quat && *rty == MirType::Quat && op == BinOp::Mul {
-            return Ok(self.emit_quat_mul(lv, rv));
+        if op == BinOp::Mul {
+            match (lty, rty) {
+                (MirType::Quat, MirType::Quat) => return Ok(self.emit_quat_mul(lv, rv)),
+                (MirType::Quat, MirType::Vec3) => return Ok(self.emit_quat_mul_vec3(lv, rv)),
+                (MirType::Mat4, MirType::Vec4) => return Ok(self.emit_mat4_mul_vec4(lv, rv)),
+                (MirType::Mat4, MirType::Mat4) => return Ok(self.emit_mat4_mul_mat4(lv, rv)),
+                _ => {}
+            }
         }
-        if *lty == MirType::Quat && *rty == MirType::Vec3 && op == BinOp::Mul {
-            return Ok(self.emit_quat_mul_vec3(lv, rv));
-        }
-        if *lty == MirType::Mat4 && *rty == MirType::Vec4 && op == BinOp::Mul {
-            return Ok(self.emit_mat4_mul_vec4(lv, rv));
-        }
-        if *lty == MirType::Mat4 && *rty == MirType::Mat4 && op == BinOp::Mul {
-            return Ok(self.emit_mat4_mul_mat4(lv, rv));
-        }
-
-        // Vector / Quat lane-wise arithmetic & equality
         if vec_lanes(lty).is_some() || vec_lanes(rty).is_some() {
             return self.eval_vec_binary(op, lty, lv, rty, rv, out_ty);
         }
-
-        // InlineStr equality
-        if let MirType::InlineStr(cap) = lty
-            && matches!(op, BinOp::Eq | BinOp::Ne)
-        {
-            let rcap = match rty {
-                MirType::InlineStr(c) => *c,
-                _ => *cap,
-            };
-            let eq = self.emit_inline_str_eq(lv, *cap, rv, rcap);
-            return if op == BinOp::Eq {
-                Ok(eq)
-            } else {
-                let one = self.builder.ins().iconst(ir::types::I8, 1);
-                Ok(self.builder.ins().bxor(eq, one))
-            };
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            if let MirType::InlineStr(cap) = lty {
+                let rcap = match rty {
+                    MirType::InlineStr(c) => *c,
+                    _ => *cap,
+                };
+                let eq = self.emit_inline_str_eq(lv, *cap, rv, rcap);
+                return Ok(self.maybe_negate_eq(op, eq));
+            }
+            if let MirType::Option(inner) = lty
+                && let OptionLayout::PodTag {
+                    size, value_offset, ..
+                } = MirType::option_niche_layout(inner)
+            {
+                let eq = self.emit_pod_bytes_eq(lv, rv, size, Some(value_offset));
+                return Ok(self.maybe_negate_eq(op, eq));
+            }
+            if matches!(lty, MirType::Struct { .. } | MirType::Array(_, _)) {
+                let eq = self.emit_pod_bytes_eq(lv, rv, lty.size(), None);
+                return Ok(self.maybe_negate_eq(op, eq));
+            }
         }
-
-        // PodTag Option equality
-        if let MirType::Option(inner) = lty
-            && let OptionLayout::PodTag {
-                size, value_offset, ..
-            } = MirType::option_niche_layout(inner)
-            && matches!(op, BinOp::Eq | BinOp::Ne)
-        {
-            let eq = self.emit_pod_bytes_eq(lv, rv, size, Some(value_offset));
-            return if op == BinOp::Eq {
-                Ok(eq)
-            } else {
-                let one = self.builder.ins().iconst(ir::types::I8, 1);
-                Ok(self.builder.ins().bxor(eq, one))
-            };
-        }
-
-        // Struct / Array equality
-        if matches!(lty, MirType::Struct { .. } | MirType::Array(_, _))
-            && matches!(op, BinOp::Eq | BinOp::Ne)
-        {
-            let eq = self.emit_pod_bytes_eq(lv, rv, lty.size(), None);
-            return if op == BinOp::Eq {
-                Ok(eq)
-            } else {
-                let one = self.builder.ins().iconst(ir::types::I8, 1);
-                Ok(self.builder.ins().bxor(eq, one))
-            };
-        }
-
-        // Scalar float
         if lty.is_float() {
             return Ok(match op {
                 BinOp::Add => self.builder.ins().fadd(lv, rv),
@@ -1156,24 +931,20 @@ impl FnEmitCtx<'_, '_> {
                 BinOp::Mul => self.builder.ins().fmul(lv, rv),
                 BinOp::Div => self.builder.ins().fdiv(lv, rv),
                 BinOp::Rem => self.emit_float_rem(lv, rv, lty),
-                BinOp::Eq => self.builder.ins().fcmp(FloatCC::Equal, lv, rv),
-                BinOp::Ne => self.builder.ins().fcmp(FloatCC::NotEqual, lv, rv),
-                BinOp::Lt => self.builder.ins().fcmp(FloatCC::LessThan, lv, rv),
-                BinOp::Le => self.builder.ins().fcmp(FloatCC::LessThanOrEqual, lv, rv),
-                BinOp::Gt => self.builder.ins().fcmp(FloatCC::GreaterThan, lv, rv),
-                BinOp::Ge => self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lv, rv),
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    self.builder.ins().fcmp(float_cmp_cc(op), lv, rv)
+                }
                 _ => return Err(KratuError::Codegen(format!("invalid float binop {op:?}"))),
             });
         }
 
-        // Scalar integer / bool / Entity / Enum / niche Option
         let signed = lty.is_signed_int();
         Ok(match op {
             BinOp::Add => self.builder.ins().iadd(lv, rv),
             BinOp::Sub => self.builder.ins().isub(lv, rv),
             BinOp::Mul => self.builder.ins().imul(lv, rv),
-            BinOp::Div => self.emit_int_div_rem(lv, rv, lty, false)?,
-            BinOp::Rem => self.emit_int_div_rem(lv, rv, lty, true)?,
+            BinOp::Div => self.emit_guarded_div_rem(lv, rv, lty, false)?,
+            BinOp::Rem => self.emit_guarded_div_rem(lv, rv, lty, true)?,
             BinOp::BitAnd => self.builder.ins().band(lv, rv),
             BinOp::BitOr => self.builder.ins().bor(lv, rv),
             BinOp::BitXor => self.builder.ins().bxor(lv, rv),
@@ -1191,77 +962,40 @@ impl FnEmitCtx<'_, '_> {
                     self.builder.ins().ushr(lv, sh)
                 }
             }
-            BinOp::Eq => self.builder.ins().icmp(IntCC::Equal, lv, rv),
-            BinOp::Ne => self.builder.ins().icmp(IntCC::NotEqual, lv, rv),
-            BinOp::Lt => self.builder.ins().icmp(
-                if signed {
-                    IntCC::SignedLessThan
-                } else {
-                    IntCC::UnsignedLessThan
-                },
-                lv,
-                rv,
-            ),
-            BinOp::Le => self.builder.ins().icmp(
-                if signed {
-                    IntCC::SignedLessThanOrEqual
-                } else {
-                    IntCC::UnsignedLessThanOrEqual
-                },
-                lv,
-                rv,
-            ),
-            BinOp::Gt => self.builder.ins().icmp(
-                if signed {
-                    IntCC::SignedGreaterThan
-                } else {
-                    IntCC::UnsignedGreaterThan
-                },
-                lv,
-                rv,
-            ),
-            BinOp::Ge => self.builder.ins().icmp(
-                if signed {
-                    IntCC::SignedGreaterThanOrEqual
-                } else {
-                    IntCC::UnsignedGreaterThanOrEqual
-                },
-                lv,
-                rv,
-            ),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                self.builder.ins().icmp(int_cmp_cc(op, signed), lv, rv)
+            }
             BinOp::And | BinOp::Or => {
-                return Err(KratuError::Codegen("unreachable logical op".into()));
+                return Err(KratuError::Codegen("unexpected logical op".into()));
             }
         })
     }
 
     fn shift_mask(&mut self, ty: &MirType) -> Value {
         let cty = clif_scalar_type(ty).unwrap_or(ir::types::I32);
-        let bits = cty.bits() as i64;
-        self.builder.ins().iconst(cty, bits - 1)
+        self.builder.ins().iconst(cty, (cty.bits() - 1) as i64)
     }
 
     fn emit_float_rem(&mut self, a: Value, b: Value, ty: &MirType) -> Value {
-        let zero = if *ty == MirType::F64 {
-            self.builder.ins().f64const(0.0)
+        let (cty, zero) = if *ty == MirType::F64 {
+            (ir::types::F64, self.builder.ins().f64const(0.0))
         } else {
-            self.builder.ins().f32const(0.0)
+            (ir::types::F32, self.builder.ins().f32const(0.0))
         };
         let is_z = self.builder.ins().fcmp(FloatCC::Equal, b, zero);
         let q = self.builder.ins().fdiv(a, b);
         let qi = self.builder.ins().fcvt_to_sint_sat(ir::types::I64, q);
-        let cty = if *ty == MirType::F64 {
-            ir::types::F64
-        } else {
-            ir::types::F32
-        };
         let qf = self.builder.ins().fcvt_from_sint(cty, qi);
         let prod = self.builder.ins().fmul(qf, b);
         let rem = self.builder.ins().fsub(a, prod);
         self.builder.ins().select(is_z, zero, rem)
     }
 
-    fn emit_int_div_rem(
+    /// Emits zero-fault integer `/` or `%`.
+    ///
+    /// Guards both `rhs == 0` (logs Slot 12 error, returns `0`) and signed `T::MIN / -1`
+    /// (wraps quotient to `T::MIN`, remainder to `0`) so x86_64 `IDIV` never raises `SIGFPE`.
+    fn emit_guarded_div_rem(
         &mut self,
         lhs: Value,
         rhs: Value,
@@ -1276,95 +1010,67 @@ impl FnEmitCtx<'_, '_> {
         } else {
             orig_ty
         };
-        let l = if work_ty == orig_ty {
-            lhs
-        } else if signed {
-            self.builder.ins().sextend(work_ty, lhs)
-        } else {
-            self.builder.ins().uextend(work_ty, lhs)
+        let widen = |b: &mut FunctionBuilder<'_>, v: Value| {
+            if work_ty == orig_ty {
+                v
+            } else if signed {
+                b.ins().sextend(work_ty, v)
+            } else {
+                b.ins().uextend(work_ty, v)
+            }
         };
-        let r = if work_ty == orig_ty {
-            rhs
-        } else if signed {
-            self.builder.ins().sextend(work_ty, rhs)
-        } else {
-            self.builder.ins().uextend(work_ty, rhs)
-        };
-
-        let zero_b = self.builder.create_block();
-        let nz_b = self.builder.create_block();
-        let merge_b = self.builder.create_block();
-        self.builder.append_block_param(merge_b, orig_ty);
-
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, r, 0);
-        self.builder.ins().brif(is_zero, zero_b, &[], nz_b, &[]);
-
-        self.builder.switch_to_block(zero_b);
-        self.builder.seal_block(zero_b);
+        let (l, r) = (widen(&mut self.builder, lhs), widen(&mut self.builder, rhs));
+        let is_zero = self.is_null(r);
         let msg = if is_rem {
             "integer remainder by zero"
         } else {
             "integer division by zero"
         };
-        self.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", msg);
-        let zero_res = self.builder.ins().iconst(orig_ty, 0);
-        self.builder.ins().jump(merge_b, &[zero_res.into()]);
-
-        self.builder.switch_to_block(nz_b);
-        self.builder.seal_block(nz_b);
-        if signed {
-            let min_val = match orig_ty.bits() {
-                8 => i64::from(i8::MIN),
-                16 => i64::from(i16::MIN),
-                32 => i64::from(i32::MIN),
-                _ => i64::MIN,
-            };
-            let is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, l, min_val);
-            let is_neg1 = self.builder.ins().icmp_imm_s(IntCC::Equal, r, -1);
-            let is_ovf = self.builder.ins().band(is_min, is_neg1);
-            let ovf_b = self.builder.create_block();
-            let safe_b = self.builder.create_block();
-            self.builder.ins().brif(is_ovf, ovf_b, &[], safe_b, &[]);
-
-            self.builder.switch_to_block(ovf_b);
-            self.builder.seal_block(ovf_b);
-            let ovf_res = if is_rem {
-                self.builder.ins().iconst(orig_ty, 0)
-            } else {
-                self.builder.ins().iconst(orig_ty, min_val)
-            };
-            self.builder.ins().jump(merge_b, &[ovf_res.into()]);
-
-            self.builder.switch_to_block(safe_b);
-            self.builder.seal_block(safe_b);
-            let raw = if is_rem {
-                self.builder.ins().srem(l, r)
-            } else {
-                self.builder.ins().sdiv(l, r)
-            };
-            let res = if work_ty == orig_ty {
-                raw
-            } else {
-                self.builder.ins().ireduce(orig_ty, raw)
-            };
-            self.builder.ins().jump(merge_b, &[res.into()]);
-        } else {
-            let raw = if is_rem {
-                self.builder.ins().urem(l, r)
-            } else {
-                self.builder.ins().udiv(l, r)
-            };
-            let res = if work_ty == orig_ty {
-                raw
-            } else {
-                self.builder.ins().ireduce(orig_ty, raw)
-            };
-            self.builder.ins().jump(merge_b, &[res.into()]);
-        }
-
-        self.builder.switch_to_block(merge_b);
-        self.builder.seal_block(merge_b);
-        Ok(self.builder.block_params(merge_b)[0])
+        Ok(self.emit_branch(
+            is_zero,
+            orig_ty,
+            |ctx| {
+                ctx.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", msg);
+                ctx.builder.ins().iconst(orig_ty, 0)
+            },
+            |ctx| {
+                let hw_div = |ctx: &mut Self| {
+                    let raw = match (signed, is_rem) {
+                        (true, true) => ctx.builder.ins().srem(l, r),
+                        (true, false) => ctx.builder.ins().sdiv(l, r),
+                        (false, true) => ctx.builder.ins().urem(l, r),
+                        (false, false) => ctx.builder.ins().udiv(l, r),
+                    };
+                    if work_ty == orig_ty {
+                        raw
+                    } else {
+                        ctx.builder.ins().ireduce(orig_ty, raw)
+                    }
+                };
+                if !signed {
+                    return hw_div(ctx);
+                }
+                let min_val = match orig_ty.bits() {
+                    8 => i64::from(i8::MIN),
+                    16 => i64::from(i16::MIN),
+                    32 => i64::from(i32::MIN),
+                    _ => i64::MIN,
+                };
+                let is_min = ctx.builder.ins().icmp_imm_s(IntCC::Equal, l, min_val);
+                let is_neg1 = ctx.builder.ins().icmp_imm_s(IntCC::Equal, r, -1);
+                let is_ovf = ctx.builder.ins().band(is_min, is_neg1);
+                ctx.emit_branch(
+                    is_ovf,
+                    orig_ty,
+                    |ctx| {
+                        ctx.builder
+                            .ins()
+                            .iconst(orig_ty, if is_rem { 0 } else { min_val })
+                    },
+                    hw_div,
+                )
+            },
+        ))
     }
 
     fn eval_vec_binary(
@@ -1377,251 +1083,116 @@ impl FnEmitCtx<'_, '_> {
         out_ty: &MirType,
     ) -> Result<Value, KratuError> {
         let lanes = vec_lanes(lty).or_else(|| vec_lanes(rty)).unwrap_or(4);
-        let l_is_vec = vec_lanes(lty).is_some();
-        let r_is_vec = vec_lanes(rty).is_some();
+        let (l_vec, r_vec) = (vec_lanes(lty).is_some(), vec_lanes(rty).is_some());
         if matches!(op, BinOp::Eq | BinOp::Ne) {
-            let mut acc = self.builder.ins().iconst(ir::types::I8, 1);
+            let mut acc = self.i8(1);
             for i in 0..lanes {
-                let lf = self
-                    .builder
-                    .ins()
-                    .load(ir::types::F32, MemFlagsData::new(), lv, i * 4);
-                let rf = self
-                    .builder
-                    .ins()
-                    .load(ir::types::F32, MemFlagsData::new(), rv, i * 4);
+                let (lf, rf) = (self.load_f32_lane(lv, i), self.load_f32_lane(rv, i));
                 let eq = self.builder.ins().fcmp(FloatCC::Equal, lf, rf);
                 acc = self.builder.ins().band(acc, eq);
             }
-            return if op == BinOp::Eq {
-                Ok(acc)
-            } else {
-                let one = self.builder.ins().iconst(ir::types::I8, 1);
-                Ok(self.builder.ins().bxor(acc, one))
-            };
+            return Ok(self.maybe_negate_eq(op, acc));
         }
-
-        let (sz, al) = out_ty.layout();
-        let ss = alloc_stack_slot(&mut self.builder, sz, al);
-        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-        for i in 0..lanes {
-            let lf = if l_is_vec {
-                self.builder
-                    .ins()
-                    .load(ir::types::F32, MemFlagsData::new(), lv, i * 4)
-            } else {
-                lv
-            };
-            let rf = if r_is_vec {
-                self.builder
-                    .ins()
-                    .load(ir::types::F32, MemFlagsData::new(), rv, i * 4)
-            } else {
-                rv
-            };
-            let res = match op {
-                BinOp::Add => self.builder.ins().fadd(lf, rf),
-                BinOp::Sub => self.builder.ins().fsub(lf, rf),
-                BinOp::Mul => self.builder.ins().fmul(lf, rf),
-                BinOp::Div => self.builder.ins().fdiv(lf, rf),
-                _ => return Err(KratuError::Codegen(format!("invalid vec binop {op:?}"))),
-            };
-            self.builder
-                .ins()
-                .store(MemFlagsData::new(), res, dst, i * 4);
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+            return Err(KratuError::Codegen(format!("invalid vec binop {op:?}")));
         }
-        Ok(dst)
+        Ok(self.build_vec_lanes(out_ty, lanes, |ctx, i| {
+            let lf = if l_vec { ctx.load_f32_lane(lv, i) } else { lv };
+            let rf = if r_vec { ctx.load_f32_lane(rv, i) } else { rv };
+            match op {
+                BinOp::Add => ctx.builder.ins().fadd(lf, rf),
+                BinOp::Sub => ctx.builder.ins().fsub(lf, rf),
+                BinOp::Mul => ctx.builder.ins().fmul(lf, rf),
+                _ => ctx.builder.ins().fdiv(lf, rf),
+            }
+        }))
     }
 
+    /// Hamilton product of two `(x, y, z, w)` quaternions:
+    /// `x = w1*x2 + x1*w2 + y1*z2 - z1*y2`, `y = w1*y2 - x1*z2 + y1*w2 + z1*x2`,
+    /// `z = w1*z2 + x1*y2 - y1*x2 + z1*w2`, `w = w1*w2 - x1*x2 - y1*y2 - z1*z2`.
     fn emit_quat_mul(&mut self, q1: Value, q2: Value) -> Value {
-        let [x1, y1, z1, w1] = self.load_4f32(q1);
-        let [x2, y2, z2, w2] = self.load_4f32(q2);
-        let x = {
-            let a = self.builder.ins().fmul(w1, x2);
-            let b = self.builder.ins().fmul(x1, w2);
-            let c = self.builder.ins().fmul(y1, z2);
-            let d = self.builder.ins().fmul(z1, y2);
-            self.f_add_sub4(a, b, c, d, false)
-        };
-        let y = {
-            let a = self.builder.ins().fmul(w1, y2);
-            let b = self.builder.ins().fmul(x1, z2);
-            let c = self.builder.ins().fmul(y1, w2);
-            let d = self.builder.ins().fmul(z1, x2);
-            let ab = self.builder.ins().fsub(a, b);
-            let abc = self.builder.ins().fadd(ab, c);
-            self.builder.ins().fadd(abc, d)
-        };
-        let z = {
-            let a = self.builder.ins().fmul(w1, z2);
-            let b = self.builder.ins().fmul(x1, y2);
-            let c = self.builder.ins().fmul(y1, x2);
-            let d = self.builder.ins().fmul(z1, w2);
-            let ab = self.builder.ins().fadd(a, b);
-            let abc = self.builder.ins().fsub(ab, c);
-            self.builder.ins().fadd(abc, d)
-        };
-        let w = {
-            let a = self.builder.ins().fmul(w1, w2);
-            let b = self.builder.ins().fmul(x1, x2);
-            let c = self.builder.ins().fmul(y1, y2);
-            let d = self.builder.ins().fmul(z1, z2);
-            let ab = self.builder.ins().fsub(a, b);
-            let abc = self.builder.ins().fsub(ab, c);
-            self.builder.ins().fsub(abc, d)
-        };
-        self.store_4f32(16, [x, y, z, w])
+        type QuatLaneSpec = ([(usize, usize); 4], [bool; 3]);
+        const TERMS: [QuatLaneSpec; 4] = [
+            ([(3, 0), (0, 3), (1, 2), (2, 1)], [true, true, false]), // x
+            ([(3, 1), (0, 2), (1, 3), (2, 0)], [false, true, true]), // y
+            ([(3, 2), (0, 1), (1, 0), (2, 3)], [true, false, true]), // z
+            ([(3, 3), (0, 0), (1, 1), (2, 2)], [false, false, false]), // w
+        ];
+        let (a, b) = (self.load_f32_lanes::<4>(q1), self.load_f32_lanes::<4>(q2));
+        let out: [Value; 4] = std::array::from_fn(|lane| {
+            let (pairs, adds) = TERMS[lane];
+            let p = pairs.map(|(i, j)| self.builder.ins().fmul(a[i], b[j]));
+            let mut acc = p[0];
+            for k in 0..3 {
+                acc = if adds[k] {
+                    self.builder.ins().fadd(acc, p[k + 1])
+                } else {
+                    self.builder.ins().fsub(acc, p[k + 1])
+                };
+            }
+            acc
+        });
+        self.store_f32_lanes(16, out)
     }
 
+    /// Rotates a `vec3` by a unit quaternion: `t = 2 * cross(q.xyz, v); v + q.w * t + cross(q.xyz, t)`.
     fn emit_quat_mul_vec3(&mut self, q: Value, v: Value) -> Value {
-        let [qx, qy, qz, qw] = self.load_4f32(q);
-        let vx = self
-            .builder
-            .ins()
-            .load(ir::types::F32, MemFlagsData::new(), v, 0);
-        let vy = self
-            .builder
-            .ins()
-            .load(ir::types::F32, MemFlagsData::new(), v, 4);
-        let vz = self
-            .builder
-            .ins()
-            .load(ir::types::F32, MemFlagsData::new(), v, 8);
+        let [qx, qy, qz, qw] = self.load_f32_lanes::<4>(q);
+        let vv = self.load_f32_lanes::<3>(v);
         let two = self.builder.ins().f32const(2.0);
-        let [cx, cy, cz] = self.cross3([qx, qy, qz], [vx, vy, vz]);
-        let tx = self.builder.ins().fmul(two, cx);
-        let ty = self.builder.ins().fmul(two, cy);
-        let tz = self.builder.ins().fmul(two, cz);
-        let [c2x, c2y, c2z] = self.cross3([qx, qy, qz], [tx, ty, tz]);
-        let wtx = self.builder.ins().fmul(qw, tx);
-        let wty = self.builder.ins().fmul(qw, ty);
-        let wtz = self.builder.ins().fmul(qw, tz);
-        let ox = {
-            let s = self.builder.ins().fadd(vx, wtx);
-            self.builder.ins().fadd(s, c2x)
-        };
-        let oy = {
-            let s = self.builder.ins().fadd(vy, wty);
-            self.builder.ins().fadd(s, c2y)
-        };
-        let oz = {
-            let s = self.builder.ins().fadd(vz, wtz);
-            self.builder.ins().fadd(s, c2z)
-        };
-        let ss = alloc_stack_slot(&mut self.builder, 12, 4);
-        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-        self.builder.ins().store(MemFlagsData::new(), ox, dst, 0);
-        self.builder.ins().store(MemFlagsData::new(), oy, dst, 4);
-        self.builder.ins().store(MemFlagsData::new(), oz, dst, 8);
-        dst
+        let t = self
+            .cross3([qx, qy, qz], vv)
+            .map(|c| self.builder.ins().fmul(two, c));
+        let c2 = self.cross3([qx, qy, qz], t);
+        let out: [Value; 3] = std::array::from_fn(|i| {
+            let wt = self.builder.ins().fmul(qw, t[i]);
+            let s = self.builder.ins().fadd(vv[i], wt);
+            self.builder.ins().fadd(s, c2[i])
+        });
+        self.store_f32_lanes(4, out)
     }
 
     fn emit_mat4_mul_vec4(&mut self, m: Value, v: Value) -> Value {
-        let [vx, vy, vz, vw] = self.load_4f32(v);
-        let vs = [vx, vy, vz, vw];
-        let mut out = [vx; 4];
-        for (r, slot) in out.iter_mut().enumerate() {
+        let vs = self.load_f32_lanes::<4>(v);
+        let out: [Value; 4] = std::array::from_fn(|r| {
             let mut sum = self.builder.ins().f32const(0.0);
             for (c, &vc) in vs.iter().enumerate() {
-                let mc = self.builder.ins().load(
-                    ir::types::F32,
-                    MemFlagsData::new(),
-                    m,
-                    ((c * 4 + r) * 4) as i32,
-                );
+                let mc = self.load_f32_lane(m, (c * 4 + r) as i32);
                 let prod = self.builder.ins().fmul(mc, vc);
                 sum = self.builder.ins().fadd(sum, prod);
             }
-            *slot = sum;
-        }
-        self.store_4f32(16, out)
+            sum
+        });
+        self.store_f32_lanes(16, out)
     }
 
     fn emit_mat4_mul_mat4(&mut self, a: Value, b: Value) -> Value {
-        let ss = alloc_stack_slot(&mut self.builder, 64, 16);
-        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+        let dst = self.alloc_stack_buf(64, 16);
         for c in 0..4 {
             for r in 0..4 {
                 let mut sum = self.builder.ins().f32const(0.0);
                 for k in 0..4 {
-                    let av = self.builder.ins().load(
-                        ir::types::F32,
-                        MemFlagsData::new(),
-                        a,
-                        (k * 4 + r) * 4,
-                    );
-                    let bv = self.builder.ins().load(
-                        ir::types::F32,
-                        MemFlagsData::new(),
-                        b,
-                        (c * 4 + k) * 4,
-                    );
+                    let av = self.load_f32_lane(a, k * 4 + r);
+                    let bv = self.load_f32_lane(b, c * 4 + k);
                     let prod = self.builder.ins().fmul(av, bv);
                     sum = self.builder.ins().fadd(sum, prod);
                 }
-                self.builder
-                    .ins()
-                    .store(MemFlagsData::new(), sum, dst, (c * 4 + r) * 4);
+                self.store_f32_lane(sum, dst, c * 4 + r);
             }
-        }
-        dst
-    }
-
-    fn f_add_sub4(&mut self, a: Value, b: Value, c: Value, d: Value, all_sub: bool) -> Value {
-        let ab = if all_sub {
-            self.builder.ins().fsub(a, b)
-        } else {
-            self.builder.ins().fadd(a, b)
-        };
-        let abc = if all_sub {
-            self.builder.ins().fsub(ab, c)
-        } else {
-            self.builder.ins().fadd(ab, c)
-        };
-        self.builder.ins().fsub(abc, d)
-    }
-
-    fn load_4f32(&mut self, p: Value) -> [Value; 4] {
-        [
-            self.builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), p, 0),
-            self.builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), p, 4),
-            self.builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), p, 8),
-            self.builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), p, 12),
-        ]
-    }
-
-    fn store_4f32(&mut self, align: u32, vals: [Value; 4]) -> Value {
-        let ss = alloc_stack_slot(&mut self.builder, 16, align);
-        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-        for (i, v) in vals.into_iter().enumerate() {
-            self.builder
-                .ins()
-                .store(MemFlagsData::new(), v, dst, (i as i32) * 4);
         }
         dst
     }
 
     fn cross3(&mut self, a: [Value; 3], b: [Value; 3]) -> [Value; 3] {
-        let x0 = self.builder.ins().fmul(a[1], b[2]);
-        let x1 = self.builder.ins().fmul(a[2], b[1]);
-        let y0 = self.builder.ins().fmul(a[2], b[0]);
-        let y1 = self.builder.ins().fmul(a[0], b[2]);
-        let z0 = self.builder.ins().fmul(a[0], b[1]);
-        let z1 = self.builder.ins().fmul(a[1], b[0]);
-        [
-            self.builder.ins().fsub(x0, x1),
-            self.builder.ins().fsub(y0, y1),
-            self.builder.ins().fsub(z0, z1),
-        ]
+        [(1, 2), (2, 0), (0, 1)].map(|(i, j)| {
+            let p0 = self.builder.ins().fmul(a[i], b[j]);
+            let p1 = self.builder.ins().fmul(a[j], b[i]);
+            self.builder.ins().fsub(p0, p1)
+        })
     }
+
+    // --- Type Casts & Math Intrinsics ---
 
     fn eval_cast(
         &mut self,
@@ -1640,26 +1211,26 @@ impl FnEmitCtx<'_, '_> {
 
         if from.is_float() && to.is_int() {
             let signed = to.is_signed_int();
-            if dst_cty == ir::types::I32 || dst_cty == ir::types::I64 {
-                return Ok(if signed {
-                    self.builder.ins().fcvt_to_sint_sat(dst_cty, v)
-                } else {
-                    self.builder.ins().fcvt_to_uint_sat(dst_cty, v)
-                });
-            }
-            let sat = if signed {
-                self.builder.ins().fcvt_to_sint_sat(ir::types::I32, v)
+            let sat_ty = if dst_cty.bits() < 32 {
+                ir::types::I32
             } else {
-                self.builder.ins().fcvt_to_uint_sat(ir::types::I32, v)
+                dst_cty
             };
+            let sat = if signed {
+                self.builder.ins().fcvt_to_sint_sat(sat_ty, v)
+            } else {
+                self.builder.ins().fcvt_to_uint_sat(sat_ty, v)
+            };
+            if sat_ty == dst_cty {
+                return Ok(sat);
+            }
             let clamped = if signed {
                 let (lo, hi) = if dst_cty == ir::types::I8 {
                     (i64::from(i8::MIN), i64::from(i8::MAX))
                 } else {
                     (i64::from(i16::MIN), i64::from(i16::MAX))
                 };
-                let lo_c = self.builder.ins().iconst(ir::types::I32, lo);
-                let hi_c = self.builder.ins().iconst(ir::types::I32, hi);
+                let (lo_c, hi_c) = (self.i32(lo), self.i32(hi));
                 let m = self.builder.ins().smax(sat, lo_c);
                 self.builder.ins().smin(m, hi_c)
             } else {
@@ -1668,7 +1239,7 @@ impl FnEmitCtx<'_, '_> {
                 } else {
                     i64::from(u16::MAX)
                 };
-                let hi_c = self.builder.ins().iconst(ir::types::I32, hi);
+                let hi_c = self.i32(hi);
                 self.builder.ins().umin(sat, hi_c)
             };
             return Ok(self.builder.ins().ireduce(dst_cty, clamped));
@@ -1689,17 +1260,17 @@ impl FnEmitCtx<'_, '_> {
         if *to == MirType::Bool {
             return Ok(self.builder.ins().icmp_imm_u(IntCC::NotEqual, v, 0));
         }
-        if src_cty == dst_cty {
-            return Ok(v);
-        }
-        if src_cty.bits() < dst_cty.bits() {
-            return Ok(if from.is_signed_int() {
+        Ok(if src_cty == dst_cty {
+            v
+        } else if src_cty.bits() < dst_cty.bits() {
+            if from.is_signed_int() {
                 self.builder.ins().sextend(dst_cty, v)
             } else {
                 self.builder.ins().uextend(dst_cty, v)
-            });
-        }
-        Ok(self.builder.ins().ireduce(dst_cty, v))
+            }
+        } else {
+            self.builder.ins().ireduce(dst_cty, v)
+        })
     }
 
     fn eval_intrinsic(
@@ -1708,7 +1279,7 @@ impl FnEmitCtx<'_, '_> {
         args: &[MirExpr],
         ty: &MirType,
     ) -> Result<Value, KratuError> {
-        let arg_vals: Vec<Value> = args
+        let av: Vec<Value> = args
             .iter()
             .map(|a| self.eval_expr(a))
             .collect::<Result<_, _>>()?;
@@ -1719,89 +1290,78 @@ impl FnEmitCtx<'_, '_> {
                 } else {
                     HOST_COSF_SYM
                 };
-                let func_id = self.require_leaf_func(sym, &[MirType::F32], &MirType::F32)?;
-                let fref = self.module.declare_func_in_func(func_id, self.builder.func);
-                let call = self.builder.ins().call(fref, &[arg_vals[0]]);
+                let fid = self.require_leaf_func(sym, &[MirType::F32], &MirType::F32)?;
+                let fref = self.module.declare_func_in_func(fid, self.builder.func);
+                let call = self.builder.ins().call(fref, &[av[0]]);
                 Ok(self.builder.inst_results(call)[0])
             }
-            IntrinsicKind::Sqrt => Ok(self.builder.ins().sqrt(arg_vals[0])),
+            IntrinsicKind::Sqrt => Ok(self.builder.ins().sqrt(av[0])),
             IntrinsicKind::Abs => {
                 if ty.is_float() {
-                    Ok(self.builder.ins().fabs(arg_vals[0]))
+                    Ok(self.builder.ins().fabs(av[0]))
                 } else if let Some(lanes) = vec_lanes(ty) {
-                    self.map_vec_lanes1(ty, lanes, arg_vals[0], |b, x| b.ins().fabs(x))
+                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
+                        let x = ctx.load_f32_lane(av[0], i);
+                        ctx.builder.ins().fabs(x)
+                    }))
                 } else if ty.is_signed_int() {
                     let zero = self
                         .builder
                         .ins()
                         .iconst(clif_scalar_type(ty).unwrap_or(ir::types::I32), 0);
-                    let neg = self.builder.ins().ineg(arg_vals[0]);
-                    let lt = self
-                        .builder
-                        .ins()
-                        .icmp(IntCC::SignedLessThan, arg_vals[0], zero);
-                    Ok(self.builder.ins().select(lt, neg, arg_vals[0]))
+                    let neg = self.builder.ins().ineg(av[0]);
+                    let lt = self.builder.ins().icmp(IntCC::SignedLessThan, av[0], zero);
+                    Ok(self.builder.ins().select(lt, neg, av[0]))
                 } else {
-                    Ok(arg_vals[0])
+                    Ok(av[0])
                 }
             }
             IntrinsicKind::Min | IntrinsicKind::Max => {
                 let is_min = kind == IntrinsicKind::Min;
                 if ty.is_float() {
                     Ok(if is_min {
-                        self.builder.ins().fmin(arg_vals[0], arg_vals[1])
+                        self.builder.ins().fmin(av[0], av[1])
                     } else {
-                        self.builder.ins().fmax(arg_vals[0], arg_vals[1])
+                        self.builder.ins().fmax(av[0], av[1])
                     })
                 } else if let Some(lanes) = vec_lanes(ty) {
-                    self.map_vec_lanes2(ty, lanes, arg_vals[0], arg_vals[1], |b, x, y| {
+                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
+                        let (a, b) = (ctx.load_f32_lane(av[0], i), ctx.load_f32_lane(av[1], i));
                         if is_min {
-                            b.ins().fmin(x, y)
+                            ctx.builder.ins().fmin(a, b)
                         } else {
-                            b.ins().fmax(x, y)
+                            ctx.builder.ins().fmax(a, b)
                         }
-                    })
+                    }))
                 } else if ty.is_signed_int() {
                     Ok(if is_min {
-                        self.builder.ins().smin(arg_vals[0], arg_vals[1])
+                        self.builder.ins().smin(av[0], av[1])
                     } else {
-                        self.builder.ins().smax(arg_vals[0], arg_vals[1])
+                        self.builder.ins().smax(av[0], av[1])
                     })
                 } else {
                     Ok(if is_min {
-                        self.builder.ins().umin(arg_vals[0], arg_vals[1])
+                        self.builder.ins().umin(av[0], av[1])
                     } else {
-                        self.builder.ins().umax(arg_vals[0], arg_vals[1])
+                        self.builder.ins().umax(av[0], av[1])
                     })
                 }
             }
             IntrinsicKind::Clamp => {
-                let (x, lo, hi) = (arg_vals[0], arg_vals[1], arg_vals[2]);
+                let (x, lo, hi) = (av[0], av[1], av[2]);
                 if ty.is_float() {
                     let m = self.builder.ins().fmax(x, lo);
                     Ok(self.builder.ins().fmin(m, hi))
                 } else if let Some(lanes) = vec_lanes(ty) {
-                    let (sz, al) = ty.layout();
-                    let ss = alloc_stack_slot(&mut self.builder, sz, al);
-                    let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                    for i in 0..lanes {
-                        let xv =
-                            self.builder
-                                .ins()
-                                .load(ir::types::F32, MemFlagsData::new(), x, i * 4);
-                        let lv =
-                            self.builder
-                                .ins()
-                                .load(ir::types::F32, MemFlagsData::new(), lo, i * 4);
-                        let hv =
-                            self.builder
-                                .ins()
-                                .load(ir::types::F32, MemFlagsData::new(), hi, i * 4);
-                        let m = self.builder.ins().fmax(xv, lv);
-                        let c = self.builder.ins().fmin(m, hv);
-                        self.builder.ins().store(MemFlagsData::new(), c, dst, i * 4);
-                    }
-                    Ok(dst)
+                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
+                        let (xv, lv, hv) = (
+                            ctx.load_f32_lane(x, i),
+                            ctx.load_f32_lane(lo, i),
+                            ctx.load_f32_lane(hi, i),
+                        );
+                        let m = ctx.builder.ins().fmax(xv, lv);
+                        ctx.builder.ins().fmin(m, hv)
+                    }))
                 } else if ty.is_signed_int() {
                     let m = self.builder.ins().smax(x, lo);
                     Ok(self.builder.ins().smin(m, hi))
@@ -1811,110 +1371,55 @@ impl FnEmitCtx<'_, '_> {
                 }
             }
             IntrinsicKind::Mix => {
-                let (a, b, t) = (arg_vals[0], arg_vals[1], arg_vals[2]);
+                let (a, b, t) = (av[0], av[1], av[2]);
                 if ty.is_float() {
-                    let diff = self.builder.ins().fsub(b, a);
-                    let scaled = self.builder.ins().fmul(diff, t);
-                    Ok(self.builder.ins().fadd(a, scaled))
+                    let d = self.builder.ins().fsub(b, a);
+                    let s = self.builder.ins().fmul(d, t);
+                    Ok(self.builder.ins().fadd(a, s))
                 } else if let Some(lanes) = vec_lanes(ty) {
-                    let t_is_vec = vec_lanes(&args[2].ty()).is_some();
-                    let (sz, al) = ty.layout();
-                    let ss = alloc_stack_slot(&mut self.builder, sz, al);
-                    let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                    for i in 0..lanes {
-                        let av =
-                            self.builder
-                                .ins()
-                                .load(ir::types::F32, MemFlagsData::new(), a, i * 4);
-                        let bv =
-                            self.builder
-                                .ins()
-                                .load(ir::types::F32, MemFlagsData::new(), b, i * 4);
-                        let tv = if t_is_vec {
-                            self.builder
-                                .ins()
-                                .load(ir::types::F32, MemFlagsData::new(), t, i * 4)
-                        } else {
-                            t
-                        };
-                        let d = self.builder.ins().fsub(bv, av);
-                        let s = self.builder.ins().fmul(d, tv);
-                        let res = self.builder.ins().fadd(av, s);
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), res, dst, i * 4);
-                    }
-                    Ok(dst)
+                    let t_vec = vec_lanes(&args[2].ty()).is_some();
+                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
+                        let (al, bl) = (ctx.load_f32_lane(a, i), ctx.load_f32_lane(b, i));
+                        let tl = if t_vec { ctx.load_f32_lane(t, i) } else { t };
+                        let d = ctx.builder.ins().fsub(bl, al);
+                        let s = ctx.builder.ins().fmul(d, tl);
+                        ctx.builder.ins().fadd(al, s)
+                    }))
                 } else {
                     Err(KratuError::Codegen(format!("invalid Mix type {ty:?}")))
                 }
             }
             IntrinsicKind::Dot => {
                 let lanes = vec_lanes(&args[0].ty()).unwrap_or(3);
-                Ok(self.emit_dot(arg_vals[0], arg_vals[1], lanes))
+                Ok(self.emit_dot(av[0], av[1], lanes))
             }
             IntrinsicKind::Cross => {
-                let a = [
-                    self.builder
-                        .ins()
-                        .load(ir::types::F32, MemFlagsData::new(), arg_vals[0], 0),
-                    self.builder
-                        .ins()
-                        .load(ir::types::F32, MemFlagsData::new(), arg_vals[0], 4),
-                    self.builder
-                        .ins()
-                        .load(ir::types::F32, MemFlagsData::new(), arg_vals[0], 8),
-                ];
-                let b = [
-                    self.builder
-                        .ins()
-                        .load(ir::types::F32, MemFlagsData::new(), arg_vals[1], 0),
-                    self.builder
-                        .ins()
-                        .load(ir::types::F32, MemFlagsData::new(), arg_vals[1], 4),
-                    self.builder
-                        .ins()
-                        .load(ir::types::F32, MemFlagsData::new(), arg_vals[1], 8),
-                ];
+                let (a, b) = (
+                    self.load_f32_lanes::<3>(av[0]),
+                    self.load_f32_lanes::<3>(av[1]),
+                );
                 let c = self.cross3(a, b);
-                let ss = alloc_stack_slot(&mut self.builder, 12, 4);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                for (i, cv) in c.into_iter().enumerate() {
-                    self.builder
-                        .ins()
-                        .store(MemFlagsData::new(), cv, dst, (i as i32) * 4);
-                }
-                Ok(dst)
+                Ok(self.store_f32_lanes(4, c))
             }
             IntrinsicKind::Length => {
                 let lanes = vec_lanes(&args[0].ty()).unwrap_or(3);
-                let d = self.emit_dot(arg_vals[0], arg_vals[0], lanes);
+                let d = self.emit_dot(av[0], av[0], lanes);
                 Ok(self.builder.ins().sqrt(d))
             }
             IntrinsicKind::Normalize => {
                 let lanes = vec_lanes(ty).unwrap_or(3);
-                let d = self.emit_dot(arg_vals[0], arg_vals[0], lanes);
+                let d = self.emit_dot(av[0], av[0], lanes);
                 let len = self.builder.ins().sqrt(d);
-                let eps = self.builder.ins().f32const(1e-12);
-                let zero = self.builder.ins().f32const(0.0);
+                let (eps, zero) = (
+                    self.builder.ins().f32const(1e-12),
+                    self.builder.ins().f32const(0.0),
+                );
                 let ok = self.builder.ins().fcmp(FloatCC::GreaterThan, len, eps);
-                let (sz, al) = ty.layout();
-                let ss = alloc_stack_slot(&mut self.builder, sz, al);
-                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-                for i in 0..lanes {
-                    let c = self.builder.ins().load(
-                        ir::types::F32,
-                        MemFlagsData::new(),
-                        arg_vals[0],
-                        i * 4,
-                    );
-                    let div = self.builder.ins().fdiv(c, len);
-                    let safe = self.builder.ins().select(ok, div, zero);
-                    self.builder
-                        .ins()
-                        .store(MemFlagsData::new(), safe, dst, i * 4);
-                }
-                Ok(dst)
+                Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
+                    let c = ctx.load_f32_lane(av[0], i);
+                    let div = ctx.builder.ins().fdiv(c, len);
+                    ctx.builder.ins().select(ok, div, zero)
+                }))
             }
         }
     }
@@ -1922,71 +1427,32 @@ impl FnEmitCtx<'_, '_> {
     fn emit_dot(&mut self, a: Value, b: Value, lanes: i32) -> Value {
         let mut sum = self.builder.ins().f32const(0.0);
         for i in 0..lanes {
-            let av = self
-                .builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), a, i * 4);
-            let bv = self
-                .builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), b, i * 4);
-            let prod = self.builder.ins().fmul(av, bv);
+            let (al, bl) = (self.load_f32_lane(a, i), self.load_f32_lane(b, i));
+            let prod = self.builder.ins().fmul(al, bl);
             sum = self.builder.ins().fadd(sum, prod);
         }
         sum
     }
 
-    fn map_vec_lanes1<F>(
-        &mut self,
-        ty: &MirType,
-        lanes: i32,
-        v: Value,
-        mut f: F,
-    ) -> Result<Value, KratuError>
-    where
-        F: FnMut(&mut FunctionBuilder<'_>, Value) -> Value,
-    {
-        let (sz, al) = ty.layout();
-        let ss = alloc_stack_slot(&mut self.builder, sz, al);
-        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-        for i in 0..lanes {
-            let x = self
-                .builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), v, i * 4);
-            let r = f(&mut self.builder, x);
-            self.builder.ins().store(MemFlagsData::new(), r, dst, i * 4);
-        }
-        Ok(dst)
-    }
+    // --- Direct-Linked Pure Leaf Calls & Internal Helper Calls ---
 
-    fn map_vec_lanes2<F>(
+    fn emit_direct_call(
         &mut self,
-        ty: &MirType,
-        lanes: i32,
-        a: Value,
-        b: Value,
-        mut f: F,
-    ) -> Result<Value, KratuError>
-    where
-        F: FnMut(&mut FunctionBuilder<'_>, Value, Value) -> Value,
-    {
-        let (sz, al) = ty.layout();
-        let ss = alloc_stack_slot(&mut self.builder, sz, al);
-        let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-        for i in 0..lanes {
-            let av = self
+        func_id: FuncId,
+        call_args: &[Value],
+        out_ptr: Option<Value>,
+    ) -> Value {
+        let fref = self.module.declare_func_in_func(func_id, self.builder.func);
+        let call = self.builder.ins().call(fref, call_args);
+        match out_ptr {
+            Some(p) => p,
+            None => self
                 .builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), a, i * 4);
-            let bv = self
-                .builder
-                .ins()
-                .load(ir::types::F32, MemFlagsData::new(), b, i * 4);
-            let r = f(&mut self.builder, av, bv);
-            self.builder.ins().store(MemFlagsData::new(), r, dst, i * 4);
+                .inst_results(call)
+                .first()
+                .copied()
+                .unwrap_or_else(|| self.i8(0)),
         }
-        Ok(dst)
     }
 
     fn eval_extern_call(
@@ -2001,59 +1467,25 @@ impl FnEmitCtx<'_, '_> {
         let mut call_args = Vec::with_capacity(conv.abi_params.len());
         for (p_ty, arg_expr) in params.iter().zip(args.iter()) {
             let v = self.eval_expr_for_type(arg_expr, p_ty)?;
-            match p_ty {
-                MirType::Unit => {}
-                MirType::Vec2 => {
-                    for i in 0..2 {
-                        call_args.push(self.builder.ins().load(
-                            ir::types::F32,
-                            MemFlagsData::new(),
-                            v,
-                            i * 4,
-                        ));
-                    }
+            if *p_ty == MirType::Unit {
+                continue;
+            } else if let Some(lanes) = vec_lanes(p_ty) {
+                for i in 0..lanes {
+                    call_args.push(self.load_f32_lane(v, i));
                 }
-                MirType::Vec3 => {
-                    for i in 0..3 {
-                        call_args.push(self.builder.ins().load(
-                            ir::types::F32,
-                            MemFlagsData::new(),
-                            v,
-                            i * 4,
-                        ));
-                    }
-                }
-                MirType::Vec4 | MirType::Quat => {
-                    for i in 0..4 {
-                        call_args.push(self.builder.ins().load(
-                            ir::types::F32,
-                            MemFlagsData::new(),
-                            v,
-                            i * 4,
-                        ));
-                    }
-                }
-                _ => call_args.push(v),
+            } else {
+                call_args.push(v);
             }
         }
         let out_ptr = match conv.ret {
             LeafRetKind::OutPtr { size, align } => {
-                let ss = alloc_stack_slot(&mut self.builder, size, align);
-                let p = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let p = self.alloc_stack_buf(size, align);
                 call_args.push(p);
                 Some(p)
             }
             _ => None,
         };
-        let fref = self.module.declare_func_in_func(func_id, self.builder.func);
-        let call = self.builder.ins().call(fref, &call_args);
-        if let Some(p) = out_ptr {
-            Ok(p)
-        } else if let Some(&res) = self.builder.inst_results(call).first() {
-            Ok(res)
-        } else {
-            Ok(self.builder.ins().iconst(ir::types::I8, 0))
-        }
+        Ok(self.emit_direct_call(func_id, &call_args, out_ptr))
     }
 
     fn eval_helper_call(
@@ -2074,38 +1506,25 @@ impl FnEmitCtx<'_, '_> {
             .map(|h| h.params.iter().map(|(_, ty)| ty.clone()).collect())
             .unwrap_or_default();
         let mut call_args = Vec::with_capacity(args.len() + 2);
-        call_args.push(
-            self.sys_ctx
-                .unwrap_or_else(|| self.builder.ins().iconst(self.ptr_ty, 0)),
-        );
+        call_args.push(self.sys_ctx.unwrap_or_else(|| self.ptr_const(0)));
         for (i, a) in args.iter().enumerate() {
-            let val = if let Some(pty) = param_tys.get(i) {
-                self.eval_expr_for_type(a, pty)?
-            } else {
-                self.eval_expr(a)?
+            let val = match param_tys.get(i) {
+                Some(pty) => self.eval_expr_for_type(a, pty)?,
+                None => self.eval_expr(a)?,
             };
             call_args.push(val);
         }
-        let out_ptr = if *ret != MirType::Unit && clif_scalar_type(ret).is_none() {
+        let out_ptr = (*ret != MirType::Unit && clif_scalar_type(ret).is_none()).then(|| {
             let (sz, al) = ret.layout();
-            let ss = alloc_stack_slot(&mut self.builder, sz, al);
-            let p = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+            let p = self.alloc_stack_buf(sz, al);
             call_args.push(p);
-            Some(p)
-        } else {
-            None
-        };
-        let fref = self.module.declare_func_in_func(func_id, self.builder.func);
-        let call = self.builder.ins().call(fref, &call_args);
-        if let Some(p) = out_ptr {
-            Ok(p)
-        } else if let Some(&res) = self.builder.inst_results(call).first() {
-            Ok(res)
-        } else {
-            Ok(self.builder.ins().iconst(ir::types::I8, 0))
-        }
+            p
+        });
+        Ok(self.emit_direct_call(func_id, &call_args, out_ptr))
     }
 
+    /// Reads a key or mouse button bit from the read-only `InputSnapshot` POD resource:
+    /// `+0..32` `keys_down: [u64; 4]`, `+32..64` `keys_just_pressed: [u64; 4]`, `+64..68` `mouse_buttons: u32`.
     fn eval_input_method(
         &mut self,
         res_idx: u32,
@@ -2113,56 +1532,41 @@ impl FnEmitCtx<'_, '_> {
         code: u32,
     ) -> Result<Value, KratuError> {
         let ptr = self.call_res_ptr(res_idx, false)?;
-        let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
-        let ok_b = self.builder.create_block();
-        let null_b = self.builder.create_block();
-        let merge_b = self.builder.create_block();
-        self.builder.append_block_param(merge_b, ir::types::I8);
-        self.builder.ins().brif(is_null, null_b, &[], ok_b, &[]);
-
-        self.builder.switch_to_block(null_b);
-        self.builder.seal_block(null_b);
-        let f = self.builder.ins().iconst(ir::types::I8, 0);
-        self.builder.ins().jump(merge_b, &[f.into()]);
-
-        self.builder.switch_to_block(ok_b);
-        self.builder.seal_block(ok_b);
-        let bit_val = match kind {
-            InputMethodKind::IsPressed | InputMethodKind::JustPressed => {
-                let base_off = if kind == InputMethodKind::IsPressed {
-                    0
-                } else {
-                    32
+        let is_null = self.is_null(ptr);
+        Ok(self.emit_branch(
+            is_null,
+            ir::types::I8,
+            |ctx| ctx.i8(0),
+            |ctx| {
+                let (word, bit) = match kind {
+                    InputMethodKind::IsPressed | InputMethodKind::JustPressed => {
+                        let base_off = if kind == InputMethodKind::IsPressed {
+                            0
+                        } else {
+                            32
+                        };
+                        let w = ctx.load(
+                            ir::types::I64,
+                            ptr,
+                            base_off + (code / 64).min(3) as i32 * 8,
+                        );
+                        (w, (code % 64) as i64)
+                    }
+                    InputMethodKind::MousePressed => {
+                        (ctx.load(ir::types::I32, ptr, 64), i64::from(code & 31))
+                    }
                 };
-                let word_idx = (code / 64).min(3) as i32;
-                let bit = (code % 64) as i64;
-                let word = self.builder.ins().load(
-                    ir::types::I64,
-                    MemFlagsData::new(),
-                    ptr,
-                    base_off + word_idx * 8,
-                );
-                let shifted = self.builder.ins().ushr_imm_u(word, bit);
-                let masked = self.builder.ins().band_imm_s(shifted, 1);
-                self.builder.ins().icmp_imm_u(IntCC::NotEqual, masked, 0)
-            }
-            InputMethodKind::MousePressed => {
-                let bits = self
-                    .builder
-                    .ins()
-                    .load(ir::types::I32, MemFlagsData::new(), ptr, 64);
-                let shifted = self.builder.ins().ushr_imm_u(bits, i64::from(code & 31));
-                let masked = self.builder.ins().band_imm_s(shifted, 1);
-                self.builder.ins().icmp_imm_u(IntCC::NotEqual, masked, 0)
-            }
-        };
-        self.builder.ins().jump(merge_b, &[bit_val.into()]);
-
-        self.builder.switch_to_block(merge_b);
-        self.builder.seal_block(merge_b);
-        Ok(self.builder.block_params(merge_b)[0])
+                let shifted = ctx.builder.ins().ushr_imm_u(word, bit);
+                let masked = ctx.builder.ins().band_imm_s(shifted, 1);
+                ctx.builder.ins().icmp_imm_u(IntCC::NotEqual, masked, 0)
+            },
+        ))
     }
 
+    // --- Bounds Guard, L-Value Resolution & Aggregate Equality ---
+
+    /// Clamps `idx_val` into `[0, len - 1]`, logging a Slot 12 error on out-of-bounds access.
+    /// An unsigned compare `idx64 >= len` checks both negative signed and high indices at once.
     pub(crate) fn emit_bounds_guard(
         &mut self,
         idx_val: Value,
@@ -2171,56 +1575,33 @@ impl FnEmitCtx<'_, '_> {
     ) -> Result<Value, KratuError> {
         if len == 0 {
             self.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", "array index out of bounds");
-            return Ok(self.builder.ins().iconst(self.ptr_ty, 0));
+            return Ok(self.ptr_const(0));
         }
-        let cty = clif_scalar_type(idx_ty).unwrap_or(ir::types::I64);
         let signed = idx_ty.is_signed_int();
-        let idx64 = if cty == ir::types::I64 {
-            idx_val
-        } else if signed {
-            self.builder.ins().sextend(ir::types::I64, idx_val)
-        } else {
-            self.builder.ins().uextend(ir::types::I64, idx_val)
-        };
+        let idx64 = self.extend_to_i64(idx_val, signed);
         let oob =
             self.builder
                 .ins()
                 .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, idx64, i64::from(len));
-
-        let oob_b = self.builder.create_block();
-        let ok_b = self.builder.create_block();
-        let merge_b = self.builder.create_block();
-        self.builder.append_block_param(merge_b, ir::types::I64);
-        self.builder.ins().brif(oob, oob_b, &[], ok_b, &[]);
-
-        self.builder.switch_to_block(oob_b);
-        self.builder.seal_block(oob_b);
-        self.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", "array index out of bounds");
-        let clamped = if signed {
-            let is_neg = self
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedLessThan, idx64, 0);
-            let z = self.builder.ins().iconst(ir::types::I64, 0);
-            let max_i = self
-                .builder
-                .ins()
-                .iconst(ir::types::I64, i64::from(len - 1));
-            self.builder.ins().select(is_neg, z, max_i)
-        } else {
-            self.builder
-                .ins()
-                .iconst(ir::types::I64, i64::from(len - 1))
-        };
-        self.builder.ins().jump(merge_b, &[clamped.into()]);
-
-        self.builder.switch_to_block(ok_b);
-        self.builder.seal_block(ok_b);
-        self.builder.ins().jump(merge_b, &[idx64.into()]);
-
-        self.builder.switch_to_block(merge_b);
-        self.builder.seal_block(merge_b);
-        Ok(self.builder.block_params(merge_b)[0])
+        Ok(self.emit_branch(
+            oob,
+            ir::types::I64,
+            |ctx| {
+                ctx.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", "array index out of bounds");
+                let max_i = ctx.i64(i64::from(len - 1));
+                if signed {
+                    let is_neg = ctx
+                        .builder
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedLessThan, idx64, 0);
+                    let zero = ctx.i64(0);
+                    ctx.builder.ins().select(is_neg, zero, max_i)
+                } else {
+                    max_i
+                }
+            },
+            |_| idx64,
+        ))
     }
 
     pub(crate) fn eval_lvalue_addr(
@@ -2245,21 +1626,11 @@ impl FnEmitCtx<'_, '_> {
                 let ptr = self.resolve_query_col_mut_ptr(*query_idx, *term_idx, *col_idx)?;
                 Ok((ptr, Some((*query_idx, *term_idx, *col_idx))))
             }
-            MirLValue::Res { res_idx, .. } => {
-                let ptr = self.call_res_ptr(*res_idx, true)?;
-                Ok((ptr, None))
-            }
+            MirLValue::Res { res_idx, .. } => Ok((self.call_res_ptr(*res_idx, true)?, None)),
             MirLValue::Field { base, offset, .. } => {
                 let (bp, qinfo) = self.eval_lvalue_addr(base)?;
-                let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, bp, 0);
-                let shifted = if *offset == 0 {
-                    bp
-                } else {
-                    self.builder.ins().iadd_imm_s(bp, i64::from(*offset))
-                };
-                let z = self.builder.ins().iconst(self.ptr_ty, 0);
-                let safe = self.builder.ins().select(is_null, z, shifted);
-                Ok((safe, qinfo))
+                let shifted = self.ptr_add(bp, i64::from(*offset));
+                Ok((self.preserve_null_ptr(bp, shifted), qinfo))
             }
             MirLValue::Index {
                 base,
@@ -2270,24 +1641,27 @@ impl FnEmitCtx<'_, '_> {
             } => {
                 let (bp, qinfo) = self.eval_lvalue_addr(base)?;
                 let idx_val = self.eval_expr(index)?;
-                let idx_ty = index.ty();
-                let clamped = self.emit_bounds_guard(idx_val, &idx_ty, *len)?;
+                let clamped = self.emit_bounds_guard(idx_val, &index.ty(), *len)?;
                 if *len == 0 {
-                    return Ok((self.builder.ins().iconst(self.ptr_ty, 0), qinfo));
+                    return Ok((self.ptr_const(0), qinfo));
                 }
                 let off = self
                     .builder
                     .ins()
                     .imul_imm_s(clamped, i64::from(*elem_size));
                 let p = self.builder.ins().iadd(bp, off);
-                let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, bp, 0);
-                let z = self.builder.ins().iconst(self.ptr_ty, 0);
-                let safe = self.builder.ins().select(is_null, z, p);
-                Ok((safe, qinfo))
+                Ok((self.preserve_null_ptr(bp, p), qinfo))
             }
         }
     }
 
+    fn preserve_null_ptr(&mut self, base: Value, shifted: Value) -> Value {
+        let is_null = self.is_null(base);
+        let zero = self.ptr_const(0);
+        self.builder.ins().select(is_null, zero, shifted)
+    }
+
+    /// Compares two `InlineStr` values by clamped byte length and active UTF-8 prefix bytes.
     pub(crate) fn emit_inline_str_eq(
         &mut self,
         a_ptr: Value,
@@ -2295,65 +1669,52 @@ impl FnEmitCtx<'_, '_> {
         b_ptr: Value,
         b_cap: u32,
     ) -> Value {
-        let a_raw = self
-            .builder
-            .ins()
-            .load(ir::types::I32, MemFlagsData::new(), a_ptr, 0);
-        let a_max = self.builder.ins().iconst(ir::types::I32, i64::from(a_cap));
+        let (a_raw, a_max) = (
+            self.load(ir::types::I32, a_ptr, 0),
+            self.i32(i64::from(a_cap)),
+        );
         let a_len = self.builder.ins().umin(a_raw, a_max);
-
-        let b_raw = self
-            .builder
-            .ins()
-            .load(ir::types::I32, MemFlagsData::new(), b_ptr, 0);
-        let b_max = self.builder.ins().iconst(ir::types::I32, i64::from(b_cap));
+        let (b_raw, b_max) = (
+            self.load(ir::types::I32, b_ptr, 0),
+            self.i32(i64::from(b_cap)),
+        );
         let b_len = self.builder.ins().umin(b_raw, b_max);
-
         let len_eq = self.builder.ins().icmp(IntCC::Equal, a_len, b_len);
-        let loop_b = self.builder.create_block();
-        let neq_b = self.builder.create_block();
-        let eq_b = self.builder.create_block();
-        let merge_b = self.builder.create_block();
+
+        let (loop_b, neq_b, eq_b, merge_b) = (
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+            self.builder.create_block(),
+        );
         self.builder.append_block_param(merge_b, ir::types::I8);
         self.builder.ins().brif(len_eq, loop_b, &[], neq_b, &[]);
 
         self.builder.switch_to_block(neq_b);
-        let zero = self.builder.ins().iconst(ir::types::I8, 0);
+        let zero = self.i8(0);
         self.builder.ins().jump(merge_b, &[zero.into()]);
 
         self.builder.switch_to_block(loop_b);
         let len64 = self.builder.ins().uextend(self.ptr_ty, a_len);
         let idx_v = self.builder.declare_var(self.ptr_ty);
-        let z64 = self.builder.ins().iconst(self.ptr_ty, 0);
+        let z64 = self.ptr_const(0);
         self.builder.def_var(idx_v, z64);
         let hdr = self.builder.create_block();
-        let cmp_b = self.builder.create_block();
-        let step_b = self.builder.create_block();
         self.builder.ins().jump(hdr, &[]);
         self.builder.seal_block(loop_b);
 
         self.builder.switch_to_block(hdr);
         let cur = self.builder.use_var(idx_v);
         let cond = self.builder.ins().icmp(IntCC::UnsignedLessThan, cur, len64);
-        self.builder.ins().brif(cond, cmp_b, &[], eq_b, &[]);
-
-        self.builder.switch_to_block(cmp_b);
-        self.builder.seal_block(cmp_b);
+        self.guard_or_jump(cond, eq_b);
         let ap = self.builder.ins().iadd(a_ptr, cur);
         let bp = self.builder.ins().iadd(b_ptr, cur);
-        let ab = self
-            .builder
-            .ins()
-            .load(ir::types::I8, MemFlagsData::new(), ap, 4);
-        let bb = self
-            .builder
-            .ins()
-            .load(ir::types::I8, MemFlagsData::new(), bp, 4);
+        let (ab, bb) = (
+            self.load(ir::types::I8, ap, 4),
+            self.load(ir::types::I8, bp, 4),
+        );
         let beq = self.builder.ins().icmp(IntCC::Equal, ab, bb);
-        self.builder.ins().brif(beq, step_b, &[], neq_b, &[]);
-
-        self.builder.switch_to_block(step_b);
-        self.builder.seal_block(step_b);
+        self.guard_or_jump(beq, neq_b);
         let next = self.builder.ins().iadd_imm_s(cur, 1);
         self.builder.def_var(idx_v, next);
         self.builder.ins().jump(hdr, &[]);
@@ -2362,7 +1723,7 @@ impl FnEmitCtx<'_, '_> {
 
         self.builder.switch_to_block(eq_b);
         self.builder.seal_block(eq_b);
-        let one = self.builder.ins().iconst(ir::types::I8, 1);
+        let one = self.i8(1);
         self.builder.ins().jump(merge_b, &[one.into()]);
 
         self.builder.switch_to_block(merge_b);
@@ -2378,45 +1739,32 @@ impl FnEmitCtx<'_, '_> {
         pod_opt_val_off: Option<u32>,
     ) -> Value {
         if size == 0 {
-            return self.builder.ins().iconst(ir::types::I8, 1);
+            return self.i8(1);
         }
         let start = pod_opt_val_off.unwrap_or(0);
-        let mut acc = if pod_opt_val_off.is_some() {
-            let fa = self
-                .builder
-                .ins()
-                .load(ir::types::I8, MemFlagsData::new(), a, 0);
-            let fb = self
-                .builder
-                .ins()
-                .load(ir::types::I8, MemFlagsData::new(), b, 0);
+        let (mut acc, opt_tags) = if pod_opt_val_off.is_some() {
+            let (fa, fb) = (
+                self.load(ir::types::I8, a, 0),
+                self.load(ir::types::I8, b, 0),
+            );
             let a_s = self.builder.ins().icmp_imm_u(IntCC::NotEqual, fa, 0);
             let b_s = self.builder.ins().icmp_imm_u(IntCC::NotEqual, fb, 0);
-            self.builder.ins().icmp(IntCC::Equal, a_s, b_s)
+            (
+                self.builder.ins().icmp(IntCC::Equal, a_s, b_s),
+                Some((fa, fb)),
+            )
         } else {
-            self.builder.ins().iconst(ir::types::I8, 1)
+            (self.i8(1), None)
         };
         for i in start..size {
-            let av = self
-                .builder
-                .ins()
-                .load(ir::types::I8, MemFlagsData::new(), a, i as i32);
-            let bv = self
-                .builder
-                .ins()
-                .load(ir::types::I8, MemFlagsData::new(), b, i as i32);
+            let (av, bv) = (
+                self.load(ir::types::I8, a, i as i32),
+                self.load(ir::types::I8, b, i as i32),
+            );
             let eq = self.builder.ins().icmp(IntCC::Equal, av, bv);
             acc = self.builder.ins().band(acc, eq);
         }
-        if pod_opt_val_off.is_some() {
-            let fa = self
-                .builder
-                .ins()
-                .load(ir::types::I8, MemFlagsData::new(), a, 0);
-            let fb = self
-                .builder
-                .ins()
-                .load(ir::types::I8, MemFlagsData::new(), b, 0);
+        if let Some((fa, fb)) = opt_tags {
             let a_z = self.builder.ins().icmp_imm_u(IntCC::Equal, fa, 0);
             let b_z = self.builder.ins().icmp_imm_u(IntCC::Equal, fb, 0);
             let both_none = self.builder.ins().band(a_z, b_z);
@@ -2441,30 +1789,16 @@ impl FnEmitCtx<'_, '_> {
             return Err(KratuError::MissingHostSymbol(symbol.to_owned()));
         }
         let conv = LeafCallConv::plan(params, ret)?;
-        let mut sig = self.module.make_signature();
-        sig.call_conv = self.call_conv;
-        for p in &conv.abi_params {
-            sig.params.push(ir::AbiParam::new(match p {
-                LeafAbiScalar::I8 => ir::types::I8,
-                LeafAbiScalar::I16 => ir::types::I16,
-                LeafAbiScalar::I32 => ir::types::I32,
-                LeafAbiScalar::I64 => ir::types::I64,
-                LeafAbiScalar::F32 => ir::types::F32,
-                LeafAbiScalar::F64 => ir::types::F64,
-                LeafAbiScalar::Ptr => self.ptr_ty,
-            }));
-        }
-        if let LeafRetKind::Scalar(s) = conv.ret {
-            sig.returns.push(ir::AbiParam::new(match s {
-                LeafAbiScalar::I8 => ir::types::I8,
-                LeafAbiScalar::I16 => ir::types::I16,
-                LeafAbiScalar::I32 => ir::types::I32,
-                LeafAbiScalar::I64 => ir::types::I64,
-                LeafAbiScalar::F32 => ir::types::F32,
-                LeafAbiScalar::F64 => ir::types::F64,
-                LeafAbiScalar::Ptr => self.ptr_ty,
-            }));
-        }
+        let abi_params: Vec<ir::Type> = conv
+            .abi_params
+            .iter()
+            .map(|&s| leaf_scalar_to_clif(s, self.ptr_ty))
+            .collect();
+        let abi_rets: Vec<ir::Type> = match conv.ret {
+            LeafRetKind::Scalar(s) => vec![leaf_scalar_to_clif(s, self.ptr_ty)],
+            LeafRetKind::Void | LeafRetKind::OutPtr { .. } => Vec::new(),
+        };
+        let sig = make_sig(self.module, &abi_params, &abi_rets);
         let fid = self
             .module
             .declare_function(symbol, Linkage::Import, &sig)?;
@@ -2473,6 +1807,33 @@ impl FnEmitCtx<'_, '_> {
     }
 }
 
+fn float_cmp_cc(op: BinOp) -> FloatCC {
+    match op {
+        BinOp::Eq => FloatCC::Equal,
+        BinOp::Ne => FloatCC::NotEqual,
+        BinOp::Lt => FloatCC::LessThan,
+        BinOp::Le => FloatCC::LessThanOrEqual,
+        BinOp::Gt => FloatCC::GreaterThan,
+        _ => FloatCC::GreaterThanOrEqual,
+    }
+}
+
+fn int_cmp_cc(op: BinOp, signed: bool) -> IntCC {
+    match (op, signed) {
+        (BinOp::Eq, _) => IntCC::Equal,
+        (BinOp::Ne, _) => IntCC::NotEqual,
+        (BinOp::Lt, true) => IntCC::SignedLessThan,
+        (BinOp::Lt, false) => IntCC::UnsignedLessThan,
+        (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
+        (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
+        (BinOp::Gt, true) => IntCC::SignedGreaterThan,
+        (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
+        (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
+        _ => IntCC::UnsignedGreaterThanOrEqual,
+    }
+}
+
+/// Returns the number of `f32` lanes for scalar-vector/quaternion types (`2`, `3`, or `4`).
 pub(crate) fn vec_lanes(ty: &MirType) -> Option<i32> {
     match ty {
         MirType::Vec2 => Some(2),
@@ -2482,6 +1843,7 @@ pub(crate) fn vec_lanes(ty: &MirType) -> Option<i32> {
     }
 }
 
+/// Looks up the non-padding field type at exact byte `offset` inside a `MirType::Struct`.
 pub(crate) fn field_type_at_offset(ty: &MirType, offset: u32) -> Option<MirType> {
     match ty {
         MirType::Struct { fields, .. } => fields
