@@ -35,7 +35,7 @@ use kalpa_runtime::{
 };
 
 use crate::overlay::{VedActiveTabTracker, VedDrawerBody, clear_drawer_body, show_toast, ved_font};
-use crate::{VedState, VedTab, VedTelemetry, copy_to_clipboard, open_in_external_editor, theme};
+use crate::{VedState, VedTab, VedTelemetry, copy_to_clipboard, open_in_external_editor_in, theme};
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -322,8 +322,9 @@ fn mount_systems_tab(world: &mut World, body: Entity) {
             let open_col = m.loc.map(|(_, c)| c);
             spawn_action_button(world, meta_row, "Open", theme::BG_SURFACE).observe(
                 move |_ev: On<Activate>, state: Res<VedState>| {
-                    open_in_external_editor(
+                    open_in_external_editor_in(
                         state.external_editor.as_deref(),
+                        state.assets_root.as_deref(),
                         &open_path,
                         open_line,
                         open_col,
@@ -2299,4 +2300,333 @@ fn format_resource_as_kratu(meta: &KalpaTypeMeta, buf: &[u8]) -> String {
     }
     out.push('}');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VedPlugin;
+    use bevy::time::TimeUpdateStrategy;
+    use kalpa_runtime::{
+        DEFAULT_MOD_HEAP_LIMIT, DynamicStates, KalpaWorldExt, ModId, ScheduleControl,
+        SystemControlEntry,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[test]
+    fn inline_str_and_kratu_resource_formatting_helpers() {
+        assert_eq!(truncate_utf8("héllo", 2), "h");
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+
+        let encoded = encode_inline_str("kalpa", 8);
+        assert_eq!(encoded.len(), 12);
+        assert_eq!(read_inline_str_at(&encoded, 0, 8), "kalpa");
+
+        let meta = KalpaTypeMeta {
+            handle: HandleId(1),
+            name: "GameCfg".to_owned(),
+            is_resource: true,
+            is_tag: false,
+            schema_hash: 0,
+            size: 12,
+            align: 4,
+            fields: vec![
+                KalpaFieldMeta {
+                    name: "speed".to_owned(),
+                    type_hash: 0,
+                    type_tag: FIELD_TYPE_F32,
+                    offset: 0,
+                    size: 4,
+                    enum_variants: Vec::new(),
+                },
+                KalpaFieldMeta {
+                    name: "lives".to_owned(),
+                    type_hash: 0,
+                    type_tag: FIELD_TYPE_I32,
+                    offset: 4,
+                    size: 4,
+                    enum_variants: Vec::new(),
+                },
+                KalpaFieldMeta {
+                    name: "god_mode".to_owned(),
+                    type_hash: 0,
+                    type_tag: FIELD_TYPE_BOOL,
+                    offset: 8,
+                    size: 1,
+                    enum_variants: Vec::new(),
+                },
+            ],
+            default_bytes: vec![0; 12],
+        };
+        let mut buf = vec![0u8; 12];
+        buf[0..4].copy_from_slice(&2.5_f32.to_le_bytes());
+        buf[4..8].copy_from_slice(&3_i32.to_le_bytes());
+        buf[8] = 1;
+        let formatted = format_resource_as_kratu(&meta, &buf);
+        assert!(formatted.contains("resource GameCfg"));
+        assert!(formatted.contains("speed: f32 = 2.5"));
+        assert!(formatted.contains("lives: i32 = 3"));
+        assert!(formatted.contains("god_mode: bool = true"));
+    }
+
+    #[test]
+    fn systems_tab_mounting_and_10hz_refresh_headless() {
+        let mut app = crate::new_headless_ved_app(VedPlugin {
+            start_open: true,
+            ..Default::default()
+        });
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            110,
+        )));
+
+        let last_us = Arc::new(AtomicU64::new(120));
+        let peak_us = Arc::new(AtomicU64::new(240));
+        {
+            let mut sc = app.world_mut().resource_mut::<ScheduleControl>();
+            sc.entries.push(SystemControlEntry {
+                mod_id: ModId(1),
+                name: "boot_init".to_owned(),
+                schedule_name: "Startup".to_owned(),
+                enabled: Arc::new(AtomicBool::new(true)),
+                last_duration_us: Arc::new(AtomicU64::new(15)),
+                peak_duration_us: Arc::new(AtomicU64::new(15)),
+            });
+            sc.entries.push(SystemControlEntry {
+                mod_id: ModId(1),
+                name: "tick_orbit".to_owned(),
+                schedule_name: "Update".to_owned(),
+                enabled: Arc::new(AtomicBool::new(true)),
+                last_duration_us: Arc::clone(&last_us),
+                peak_duration_us: Arc::clone(&peak_us),
+            });
+        }
+        app.world_mut().resource_mut::<VedState>().active_tab = VedTab::Systems;
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<VedActiveTabTracker>().mounted_tab,
+            Some(VedTab::Systems)
+        );
+        let mut timing_q = app.world_mut().query::<(&SystemTimingText, &Text)>();
+        let items: Vec<(String, String)> = timing_q
+            .iter(app.world())
+            .map(|(st, t)| (st.schedule_name.clone(), t.0.clone()))
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .any(|(s, t)| s == "Startup" && t == "Ran on Load")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(s, t)| s == "Update" && t.contains("pk 240"))
+        );
+
+        // Update timing atomics and step 110ms so 10 Hz refresh updates SystemTimingText.
+        last_us.store(500, Ordering::Relaxed);
+        peak_us.store(500, Ordering::Relaxed);
+        app.update();
+
+        let mut timing_q2 = app.world_mut().query::<(&SystemTimingText, &Text)>();
+        let updated_update = timing_q2
+            .iter(app.world())
+            .find(|(st, _)| st.schedule_name == "Update")
+            .map(|(_, t)| t.0.clone())
+            .expect("Update timing text");
+        assert!(
+            updated_update.contains("pk 500"),
+            "expected peak 500 in {updated_update}"
+        );
+    }
+
+    #[test]
+    fn world_tab_mounting_pod_resources_dynamic_states_and_10hz_refresh_headless() {
+        let mut app = crate::new_headless_ved_app(VedPlugin {
+            start_open: true,
+            ..Default::default()
+        });
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            110,
+        )));
+
+        let kratu_src = r#"
+module ved::world_test;
+enum Phase { Menu, Play }
+resource WorldCfg {
+    gravity: f32 = 9.8,
+    score: i32 = 10,
+    paused_flag: bool = false,
+    title: InlineStr<16> = "arena",
+    phase: Phase = Phase::Menu,
+}
+"#;
+        app.world_mut()
+            .reload_kratu_source(kratu_src, "world_test.kratu", DEFAULT_MOD_HEAP_LIMIT)
+            .expect("load world_test");
+
+        let (parent_h, child_h) = {
+            let mut ds = app.world_mut().resource_mut::<DynamicStates>();
+            let p = HandleId(101);
+            let c = HandleId(102);
+            ds.register_state(p, None, 2, 0);
+            ds.set_state_metadata(p, "GameMode", vec!["Menu".into(), "Play".into()]);
+            ds.register_state(c, Some((p, 1)), 2, 0);
+            ds.set_state_metadata(c, "PlaySub", vec!["Wave".into(), "Boss".into()]);
+            (p, c)
+        };
+
+        app.world_mut().resource_mut::<VedState>().active_tab = VedTab::World;
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<VedActiveTabTracker>().mounted_tab,
+            Some(VedTab::World)
+        );
+        assert_eq!(
+            {
+                let mut q = app
+                    .world_mut()
+                    .query_filtered::<&Text, With<FrameTimeTelemetryText>>();
+                q.iter(app.world()).count()
+            },
+            1
+        );
+        assert_eq!(
+            {
+                let mut q = app
+                    .world_mut()
+                    .query_filtered::<&Text, With<InputSnapshotTelemetryText>>();
+                q.iter(app.world()).count()
+            },
+            1
+        );
+        assert_eq!(
+            {
+                let mut q = app
+                    .world_mut()
+                    .query_filtered::<&Text, With<WorldStatsFooterText>>();
+                q.iter(app.world()).count()
+            },
+            1
+        );
+        assert_eq!(
+            {
+                let mut q = app.world_mut().query::<&StateVariantButton>();
+                q.iter(app.world()).count()
+            },
+            4
+        );
+        assert!(
+            {
+                let mut q = app.world_mut().query::<&PodScalarNumberWidget>();
+                q.iter(app.world()).count()
+            } >= 2
+        );
+        assert_eq!(
+            {
+                let mut q = app.world_mut().query::<&PodBoolCheckboxWidget>();
+                q.iter(app.world()).count()
+            },
+            1
+        );
+        assert_eq!(
+            {
+                let mut q = app.world_mut().query::<&PodEnumSelectWidget>();
+                q.iter(app.world()).count()
+            },
+            1
+        );
+        assert_eq!(
+            {
+                let mut q = app.world_mut().query::<&PodInlineStrWidget>();
+                q.iter(app.world()).count()
+            },
+            1
+        );
+
+        // Mutate WorldCfg POD resource and transition GameMode -> Play (1), then step 110ms.
+        let cfg_meta = app
+            .world()
+            .kalpa_types()
+            .iter()
+            .find(|t| t.name == "WorldCfg")
+            .expect("WorldCfg")
+            .clone();
+        let mut buf = Vec::new();
+        assert!(
+            app.world()
+                .read_pod_resource_into(cfg_meta.handle, &mut buf)
+        );
+        if let Some(f_grav) = cfg_meta.fields.iter().find(|f| f.name == "gravity") {
+            let off = f_grav.offset as usize;
+            buf[off..off + 4].copy_from_slice(&12.5_f32.to_le_bytes());
+        }
+        if let Some(f_flag) = cfg_meta.fields.iter().find(|f| f.name == "paused_flag") {
+            buf[f_flag.offset as usize] = 1;
+        }
+        app.world_mut()
+            .write_pod_resource(cfg_meta.handle, &buf)
+            .expect("write WorldCfg");
+
+        app.world_mut()
+            .resource_mut::<DynamicStates>()
+            .set_next_state(parent_h, 1, false);
+        app.update();
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource::<DynamicStates>()
+                .current_variant(parent_h),
+            Some(1)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<DynamicStates>()
+                .current_variant(child_h),
+            Some(0)
+        );
+
+        let grav_off = cfg_meta
+            .fields
+            .iter()
+            .find(|f| f.name == "gravity")
+            .expect("gravity")
+            .offset;
+        let mut scalar_q = app
+            .world_mut()
+            .query::<(&PodScalarNumberWidget, &NumberInputValue)>();
+        let grav_val = scalar_q
+            .iter(app.world())
+            .find(|(w, _)| w.res_handle == cfg_meta.handle && w.offset == grav_off)
+            .map(|(_, v)| *v);
+        assert_eq!(grav_val, Some(NumberInputValue::F32(12.5)));
+
+        let mut bool_q = app
+            .world_mut()
+            .query::<(&PodBoolCheckboxWidget, Has<Checked>)>();
+        assert!(
+            bool_q
+                .iter(app.world())
+                .any(|(w, checked)| w.res_handle == cfg_meta.handle && checked)
+        );
+
+        let mut btn_q = app
+            .world_mut()
+            .query::<(&StateVariantButton, &BackgroundColor)>();
+        let play_bg = btn_q
+            .iter(app.world())
+            .find(|(b, _)| b.state_handle == parent_h && b.variant_index == 1)
+            .map(|(_, bg)| bg.0);
+        assert_eq!(play_bg, Some(theme::ACCENT_GREEN));
+
+        let mut footer_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<WorldStatsFooterText>>();
+        let footer = &footer_q.single(app.world()).expect("footer").0;
+        assert!(footer.contains("Entities:") && footer.contains("Archetypes:"));
+    }
 }

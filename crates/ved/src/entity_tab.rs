@@ -44,7 +44,7 @@ use kalpa_runtime::{
 use crate::overlay::{
     VedActiveTabTracker, VedDrawerBody, VedUiNode, clear_drawer_body, show_toast, ved_font,
 };
-use crate::{VedState, VedTab, VedTelemetry, copy_to_clipboard, open_in_external_editor, theme};
+use crate::{VedState, VedTab, VedTelemetry, copy_to_clipboard, open_in_external_editor_in, theme};
 
 const PICKER_ROW_CAP: usize = 100;
 const NAMED_COLLECT_CAP: usize = 1000;
@@ -65,28 +65,32 @@ const fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// Caches continuous Euler angles (`YXZ` degrees) for `Transform::rotation` so inspector
 /// scrubbing stays smooth past `±90°` pitch without gimbal-flip jumps.
 #[derive(Resource, Default, Debug)]
-struct InspectorEulerCache {
+pub struct InspectorEulerCache {
     entity: Option<Entity>,
     last_quat: Quat,
     euler_deg: [f32; 3],
 }
 
 impl InspectorEulerCache {
-    fn ensure_for(&mut self, entity: Entity, quat: Quat) -> [f32; 3] {
+    /// Returns cached continuous `YXZ` Euler degrees for `entity`, resyncing from `quat` when the
+    /// target entity changed or the quaternion diverged outside cache tolerance.
+    pub fn ensure_for(&mut self, entity: Entity, quat: Quat) -> [f32; 3] {
         if self.entity != Some(entity) || !self.last_quat.abs_diff_eq(quat, 1e-4) {
             self.sync_from_quat(entity, quat);
         }
         self.euler_deg
     }
 
-    fn sync_from_quat(&mut self, entity: Entity, quat: Quat) {
+    /// Resynchronizes cached Euler degrees from `quat` for `entity`.
+    pub fn sync_from_quat(&mut self, entity: Entity, quat: Quat) {
         let (y, x, z) = quat.to_euler(EulerRot::YXZ);
         self.entity = Some(entity);
         self.last_quat = quat;
         self.euler_deg = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
     }
 
-    fn to_quat(&self) -> Quat {
+    /// Reconstructs a `YXZ` rotation [`Quat`] from the cached Euler degree values.
+    pub fn to_quat(&self) -> Quat {
         Quat::from_euler(
             EulerRot::YXZ,
             self.euler_deg[1].to_radians(),
@@ -2712,11 +2716,14 @@ fn spawn_asset_slot_row(
             )],
         ))
         .observe(
-            move |_ev: On<Activate>, mut cache: ResMut<EntityTabBuildCache>| {
+            move |_ev: On<Activate>,
+                  state: Res<VedState>,
+                  mut cache: ResMut<EntityTabBuildCache>| {
                 if cache.open_asset_picker == Some((entity, slot)) {
                     cache.open_asset_picker = None;
                 } else {
-                    cache.cached_asset_files = scan_assets_for_slot(slot);
+                    cache.cached_asset_files =
+                        scan_assets_for_slot(state.assets_root.as_deref(), slot);
                     cache.open_asset_picker = Some((entity, slot));
                 }
                 cache.force_rebuild = true;
@@ -2749,7 +2756,13 @@ fn spawn_asset_slot_row(
             if path_str.is_empty() {
                 show_toast(&mut state, "Asset path is empty");
             } else {
-                open_in_external_editor(state.external_editor.as_deref(), &path_str, None, None);
+                open_in_external_editor_in(
+                    state.external_editor.as_deref(),
+                    state.assets_root.as_deref(),
+                    &path_str,
+                    None,
+                    None,
+                );
             }
         });
 
@@ -2829,16 +2842,20 @@ fn spawn_asset_dropdown_item(
         });
 }
 
-fn scan_assets_for_slot(slot: AssetSlot) -> Vec<String> {
+fn scan_assets_for_slot(assets_root: Option<&Path>, slot: AssetSlot) -> Vec<String> {
     let exts: &[&str] = match slot {
         AssetSlot::VertShader | AssetSlot::FragShader => &["wesl", "wgsl"],
         AssetSlot::Tex(_) => &["png", "jpg", "jpeg", "ktx2", "dds"],
         AssetSlot::MeshPath => &["glb", "gltf", "obj"],
     };
-    let root = Path::new("assets");
-    if !root.is_dir() {
+    let candidate_roots = [
+        assets_root,
+        Some(Path::new("assets")),
+        Some(Path::new("examples/sandbox/assets")),
+    ];
+    let Some(root) = candidate_roots.into_iter().flatten().find(|p| p.is_dir()) else {
         return Vec::new();
-    }
+    };
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -4371,5 +4388,306 @@ fn write_inline_str(bytes: &mut [u8], off: usize, size: usize, s: &str) {
     if let Some(buf) = bytes.get_mut(off + 4..off + 4 + cap) {
         buf.fill(0);
         buf[..end].copy_from_slice(&s.as_bytes()[..end]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VedPlugin;
+    use bevy::time::TimeUpdateStrategy;
+    use kalpa_runtime::{DEFAULT_MOD_HEAP_LIMIT, KalpaPlugin, KalpaWorldExt};
+    use std::time::Duration;
+
+    #[test]
+    fn fnv1a_64_and_asset_slot_index_are_deterministic() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"Option<Entity>"), OPTION_ENTITY_HASH);
+        assert_ne!(fnv1a_64(b"Option<Entity>"), fnv1a_64(b"Entity"));
+
+        assert_eq!(AssetSlot::VertShader.index(), 0);
+        assert_eq!(AssetSlot::FragShader.index(), 1);
+        assert_eq!(AssetSlot::Tex(0).index(), 2);
+        assert_eq!(AssetSlot::Tex(1).index(), 3);
+        assert_eq!(AssetSlot::Tex(2).index(), 4);
+        assert_eq!(AssetSlot::Tex(3).index(), 5);
+        assert_eq!(AssetSlot::MeshPath.index(), 6);
+    }
+
+    #[test]
+    fn inspector_euler_cache_continuous_roundtrip_and_gimbal_boundaries() {
+        let mut cache = InspectorEulerCache::default();
+        let e1 = Entity::from_raw_u32(10).expect("entity 10");
+        let e2 = Entity::from_raw_u32(11).expect("entity 11");
+
+        // Regular angles round-trip cleanly.
+        let q_std = Quat::from_euler(
+            EulerRot::YXZ,
+            (-35.0_f32).to_radians(),
+            22.5_f32.to_radians(),
+            14.0_f32.to_radians(),
+        );
+        let deg_std = cache.ensure_for(e1, q_std);
+        assert!((deg_std[0] - 22.5).abs() < 1e-2);
+        assert!((deg_std[1] - (-35.0)).abs() < 1e-2);
+        assert!((deg_std[2] - 14.0).abs() < 1e-2);
+        assert!(cache.to_quat().dot(q_std).abs() > 0.9999);
+
+        // Gimbal boundaries: ±89° and ±90° pitch.
+        for pitch_deg in [89.0_f32, -89.0_f32, 90.0_f32, -90.0_f32] {
+            let q = Quat::from_euler(
+                EulerRot::YXZ,
+                30.0_f32.to_radians(),
+                pitch_deg.to_radians(),
+                15.0_f32.to_radians(),
+            );
+            cache.sync_from_quat(e1, q);
+            let rebuilt = cache.to_quat();
+            assert!(
+                rebuilt.dot(q).abs() > 0.999,
+                "gimbal boundary {pitch_deg} failed roundtrip: q={q:?}, rebuilt={rebuilt:?}"
+            );
+        }
+
+        // Cache preserves scrubbed Euler values past ±90° when quaternion matches last_quat.
+        cache.euler_deg = [95.0, 40.0, -10.0];
+        let q_past = cache.to_quat();
+        cache.last_quat = q_past;
+        let preserved = cache.ensure_for(e1, q_past);
+        assert_eq!(preserved, [95.0, 40.0, -10.0]);
+
+        // Switching entity forces resync from the new entity's quaternion.
+        let deg_e2 = cache.ensure_for(e2, Quat::IDENTITY);
+        assert_eq!(deg_e2, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn picker_o_archetypes_grouping_filtering_and_row_cap() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, KalpaPlugin::default()));
+        app.update();
+
+        // Spawn named parent + child hierarchy.
+        let parent = app
+            .world_mut()
+            .spawn((
+                EntityName(InlineStr::<64>::from_str_trunc("AlphaRoot")),
+                Transform::default(),
+            ))
+            .id();
+        let _child = app
+            .world_mut()
+            .spawn((
+                EntityName(InlineStr::<64>::from_str_trunc("BetaChild")),
+                Transform::default(),
+                ChildOf(parent),
+            ))
+            .id();
+
+        // Spawn 120 unnamed entities in archetype A (Transform + SurfaceParams)
+        // and 5 unnamed entities in archetype B (Transform + LightParams)
+        // and 1 singleton unnamed entity in archetype C (Transform + CameraParams).
+        let mut arch_a_ent = Entity::PLACEHOLDER;
+        for _ in 0..120 {
+            arch_a_ent = app
+                .world_mut()
+                .spawn((Transform::default(), SurfaceParams::default()))
+                .id();
+        }
+        for _ in 0..5 {
+            app.world_mut()
+                .spawn((Transform::default(), LightParams::default()));
+        }
+        app.world_mut()
+            .spawn((Transform::default(), CameraParams::default()));
+
+        let arch_a_idx = app
+            .world()
+            .get_entity(arch_a_ent)
+            .expect("arch a entity")
+            .archetype()
+            .id()
+            .index();
+
+        // 1. Default collapsed: multi-entity unnamed groups stay folded (empty sample_entities);
+        // singleton unnamed group populates its 1 entity.
+        let empty = HashSet::new();
+        let data = collect_picker_data(app.world(), "", &empty);
+        assert_eq!(data.named_rows.len(), 2);
+        assert_eq!(data.named_rows[0].0.name, "AlphaRoot");
+        assert_eq!(data.named_rows[0].1, 0);
+        assert_eq!(data.named_rows[1].0.name, "BetaChild");
+        assert_eq!(data.named_rows[1].1, 1);
+
+        let group_a = data
+            .unnamed_groups
+            .iter()
+            .find(|g| g.arch_idx == arch_a_idx)
+            .expect("group A");
+        assert_eq!(group_a.count, 120);
+        assert!(group_a.sample_entities.is_empty());
+
+        let singleton = data
+            .unnamed_groups
+            .iter()
+            .find(|g| g.count == 1)
+            .expect("singleton group");
+        assert_eq!(singleton.sample_entities.len(), 1);
+
+        // 2. Expanded group A caps sample_entities at PICKER_ROW_CAP (100).
+        let mut expanded = HashSet::new();
+        expanded.insert(arch_a_idx);
+        let data_exp = collect_picker_data(app.world(), "", &expanded);
+        let group_a_exp = data_exp
+            .unnamed_groups
+            .iter()
+            .find(|g| g.arch_idx == arch_a_idx)
+            .expect("expanded group A");
+        assert_eq!(group_a_exp.sample_entities.len(), PICKER_ROW_CAP);
+
+        // 3. Filtering by component name or entity name narrows groups & rows.
+        let light_filtered = collect_picker_data(app.world(), "LightParams", &empty);
+        assert!(light_filtered.named_rows.is_empty());
+        assert_eq!(light_filtered.unnamed_groups.len(), 1);
+        assert_eq!(light_filtered.unnamed_groups[0].count, 5);
+
+        let child_filtered = collect_picker_data(app.world(), "betachild", &empty);
+        assert_eq!(child_filtered.named_rows.len(), 1);
+        assert_eq!(child_filtered.named_rows[0].0.name, "BetaChild");
+
+        // 4. Named PICKER_ROW_CAP (100) caps named_rows and tracks omitted_count.
+        for i in 0..115 {
+            app.world_mut().spawn((
+                EntityName(InlineStr::<64>::from_str_trunc(&format!("Extra_{i:03}"))),
+                Transform::default(),
+            ));
+        }
+        let capped = collect_picker_data(app.world(), "", &empty);
+        assert_eq!(capped.named_rows.len(), PICKER_ROW_CAP);
+        assert!(capped.omitted_count >= 17);
+    }
+
+    #[test]
+    fn headless_entity_selection_and_pod_inspector_mounting() {
+        let mut app = crate::new_headless_ved_app(VedPlugin {
+            start_open: true,
+            ..Default::default()
+        });
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            110,
+        )));
+
+        let kratu_src = r#"
+module ved::entity_test;
+extern component EntityName, Transform, SurfaceParams, SurfaceAssets, ShaderUniforms, MeshSource, LightParams, CameraParams;
+enum Mode { Idle, Active }
+component PodTest {
+    hp: i32 = 42,
+    speed: f32 = 3.5,
+    alive: bool = true,
+    label: InlineStr<16> = "hero",
+    mode: Mode = Mode::Active,
+    target: Option<Entity> = None,
+}
+sys spawn_hero {
+    spawn {
+        EntityName("HeroBox"),
+        Transform { translation: vec3(1.0, 2.0, 3.0) },
+        SurfaceParams {},
+        SurfaceAssets {},
+        ShaderUniforms {},
+        MeshSource {},
+        LightParams {},
+        CameraParams {},
+        PodTest {},
+    };
+}
+schedule Startup { spawn_hero }
+"#;
+        app.world_mut()
+            .reload_kratu_source(kratu_src, "entity_test.kratu", DEFAULT_MOD_HEAP_LIMIT)
+            .expect("load kratu test module");
+        app.update();
+
+        let types = app.world().kalpa_types().to_vec();
+        let pod_meta = types
+            .iter()
+            .find(|t| t.name == "PodTest")
+            .expect("PodTest registered")
+            .clone();
+
+        let ent = {
+            let mut q = app.world_mut().query::<(Entity, &EntityName)>();
+            q.iter(app.world())
+                .find(|(_, name)| name.0.as_str() == "HeroBox")
+                .map(|(e, _)| e)
+                .expect("HeroBox spawned by Startup")
+        };
+        app.world_mut()
+            .entity_mut(ent)
+            .insert(GlobalTransform::from(Transform::from_xyz(1.0, 2.0, 3.0)));
+
+        app.world_mut().resource_mut::<VedState>().selected = Some(ent);
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<VedActiveTabTracker>().mounted_tab,
+            Some(VedTab::Entity)
+        );
+        let mut cards_q = app.world_mut().query::<&CompLiveCard>();
+        assert!(
+            cards_q.iter(app.world()).count() >= 9,
+            "expected built-in + custom component cards"
+        );
+        let mut bindings_q = app.world_mut().query::<&InspectorBinding>();
+        assert!(bindings_q.iter(app.world()).count() > 10);
+
+        // Mutate Transform::translation and step 110ms so 10 Hz sync updates NumberInputValue.
+        app.world_mut()
+            .get_mut::<Transform>(ent)
+            .expect("transform")
+            .translation
+            .x = 9.25;
+        app.update();
+
+        let mut synced_x = None;
+        let mut q_num = app
+            .world_mut()
+            .query::<(&InspectorBinding, &NumberInputValue)>();
+        for (b, v) in q_num.iter(app.world()) {
+            if b.entity == ent && b.target == PodTarget::TransformPos(0) {
+                synced_x = Some(*v);
+            }
+        }
+        assert_eq!(synced_x, Some(NumberInputValue::F32(9.25)));
+
+        // Verify Copy as .kratu formatting and direct target writebacks.
+        let kratu_tf = format_component_as_kratu(app.world(), ent, pod_meta.handle, "Transform");
+        assert!(kratu_tf.contains("9.250"));
+        let kratu_pod = format_component_as_kratu(app.world(), ent, pod_meta.handle, "PodTest");
+        assert!(kratu_pod.contains("PodTest") && kratu_pod.contains("hero"));
+
+        apply_f32_target(
+            app.world_mut(),
+            InspectorBinding {
+                entity: ent,
+                target: PodTarget::TransformPos(1),
+            },
+            7.5,
+        );
+        assert_eq!(
+            app.world().get::<Transform>(ent).expect("tf").translation.y,
+            7.5
+        );
+        assert!(apply_text_target(
+            app.world_mut(),
+            ent,
+            PodTarget::EntityNameStr,
+            "RenamedHero"
+        ));
+        assert_eq!(
+            app.world().get::<EntityName>(ent).expect("name").0.as_str(),
+            "RenamedHero"
+        );
     }
 }

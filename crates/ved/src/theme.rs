@@ -32,7 +32,7 @@ pub(crate) const AXIS_Y: Color = Color::srgb(0.400, 0.722, 0.337);
 pub(crate) const AXIS_Z: Color = Color::srgb(0.298, 0.533, 0.878);
 
 /// Builds the Blender Dark-Slate [`ThemeProps`] used by `bevy_feathers` controls in VEd.
-pub(crate) fn ved_blender_theme() -> ThemeProps {
+pub fn ved_blender_theme() -> ThemeProps {
     let mut theme = create_dark_theme();
     theme
         .semantic_base
@@ -82,4 +82,43 @@ pub(crate) fn ved_blender_theme() -> ThemeProps {
     theme.semantic_base.insert(semantic::AXIS_Y, AXIS_Y);
     theme.semantic_base.insert(semantic::AXIS_Z, AXIS_Z);
     theme
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ved_blender_theme_registers_all_semantic_tokens() {
+        let theme = ved_blender_theme();
+        let expected = [
+            (&semantic::SURFACE_WINDOW, BG_PANEL),
+            (&semantic::SURFACE_PANE_BODY, BG_SURFACE),
+            (&semantic::SURFACE_PANE_HEADER, BG_PANEL),
+            (&semantic::SURFACE_SUBPANE_BODY, BG_SURFACE),
+            (&semantic::SURFACE_SUBPANE_HEADER, BG_FIELD),
+            (&semantic::SURFACE_GROUP, BG_FIELD),
+            (&semantic::SURFACE_DIALOG, BG_SURFACE),
+            (&semantic::SURFACE_MENU, BG_SURFACE),
+            (&semantic::BORDER_DEFAULT, BORDER),
+            (&semantic::TEXT_DEFAULT, TEXT_PRIMARY),
+            (&semantic::TEXT_DIM, TEXT_MUTED),
+            (&semantic::FILL_ACCENT_DEFAULT, ACCENT_BLUE),
+            (&semantic::FILL_ACCENT_HOVER, Color::srgb(0.33, 0.50, 0.76)),
+            (
+                &semantic::FILL_ACCENT_PRESSED,
+                Color::srgb(0.38, 0.55, 0.81),
+            ),
+            (&semantic::FILL_SOLID_DEFAULT, BG_FIELD),
+            (&semantic::FILL_FIELD_DEFAULT, BG_FIELD),
+            (&semantic::AXIS_X, AXIS_X),
+            (&semantic::AXIS_Y, AXIS_Y),
+            (&semantic::AXIS_Z, AXIS_Z),
+        ];
+
+        for (token, color) in expected {
+            let actual = theme.semantic_base.get(token);
+            assert_eq!(actual, Some(&color), "token {token:?} mismatch");
+        }
+    }
 }

@@ -13,7 +13,7 @@ use kalpa_runtime::{
     KratuAssetStatus, SimTransport, SurfaceMaterialCache, reload_kratu_assets,
 };
 
-use crate::{VedInputFocus, VedState, VedTab, VedTelemetry, open_in_external_editor, theme};
+use crate::{VedInputFocus, VedState, VedTab, VedTelemetry, open_in_external_editor_in, theme};
 
 /// Helper building a compact `TextFont` at pixel size `px_size`.
 pub(crate) fn ved_font(px_size: f32) -> TextFont {
@@ -451,8 +451,9 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
                 .observe(
                     |_ev: On<Activate>, target: Res<VedLatestLkgTarget>, state: Res<VedState>| {
                         if !target.path.is_empty() {
-                            open_in_external_editor(
+                            open_in_external_editor_in(
                                 state.external_editor.as_deref(),
+                                state.assets_root.as_deref(),
                                 &target.path,
                                 target.line,
                                 target.col,
@@ -810,5 +811,400 @@ fn ved_update_toasts_and_clipboard(
                     }
                 },
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VedPlugin;
+    use bevy::asset::Assets;
+    use bevy::input::ButtonState;
+    use bevy::input::keyboard::{Key, KeyboardInput};
+    use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
+    use bevy::input::touch::TouchPhase;
+    use bevy::input_focus::FocusCause;
+    use bevy::time::TimeUpdateStrategy;
+    use kalpa_runtime::KalpaModuleAsset;
+    use kalpa_runtime::assets::PendingKratuReloads;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn send_key(app: &mut App, key_code: KeyCode, logical_key: Key, state: ButtonState) {
+        app.world_mut()
+            .resource_mut::<Messages<KeyboardInput>>()
+            .write(KeyboardInput {
+                key_code,
+                logical_key,
+                state,
+                text: None,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+    }
+
+    fn send_mouse_btn(app: &mut App, button: MouseButton, state: ButtonState) {
+        app.world_mut()
+            .resource_mut::<Messages<MouseButtonInput>>()
+            .write(MouseButtonInput {
+                button,
+                state,
+                window: Entity::PLACEHOLDER,
+            });
+    }
+
+    #[test]
+    fn f12_and_backquote_toggle_overlay_visibility() {
+        let mut app = crate::new_headless_ved_app(VedPlugin::default());
+        app.update();
+
+        let assert_vis = |app: &mut App, expected_open: bool| {
+            assert_eq!(app.world().resource::<VedState>().open, expected_open);
+            let mut q = app.world_mut().query::<(
+                Option<&VedCornerPill>,
+                Option<&VedTopPill>,
+                Option<&VedDrawerRoot>,
+                &Visibility,
+            )>();
+            let (mut corner_seen, mut top_seen, mut drawer_seen) = (false, false, false);
+            for (c, t, d, vis) in q.iter(app.world()) {
+                if c.is_some() {
+                    corner_seen = true;
+                    assert_eq!(
+                        *vis,
+                        if expected_open {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Visible
+                        }
+                    );
+                }
+                if t.is_some() {
+                    top_seen = true;
+                    assert_eq!(
+                        *vis,
+                        if expected_open {
+                            Visibility::Visible
+                        } else {
+                            Visibility::Hidden
+                        }
+                    );
+                }
+                if d.is_some() {
+                    drawer_seen = true;
+                    assert_eq!(
+                        *vis,
+                        if expected_open {
+                            Visibility::Visible
+                        } else {
+                            Visibility::Hidden
+                        }
+                    );
+                }
+            }
+            assert!(corner_seen && top_seen && drawer_seen);
+        };
+
+        assert_vis(&mut app, false);
+
+        send_key(&mut app, KeyCode::F12, Key::F12, ButtonState::Pressed);
+        app.update();
+        assert_vis(&mut app, true);
+
+        send_key(&mut app, KeyCode::F12, Key::F12, ButtonState::Released);
+        app.update();
+        assert_vis(&mut app, true);
+
+        send_key(
+            &mut app,
+            KeyCode::Backquote,
+            Key::Character("`".into()),
+            ButtonState::Pressed,
+        );
+        app.update();
+        assert_vis(&mut app, false);
+    }
+
+    #[test]
+    fn hotkeys_control_transport_and_respect_open_and_text_focus() {
+        let mut app = crate::new_headless_ved_app(VedPlugin::default());
+        app.update();
+
+        // Collapsed: Space & C should not alter SimTransport or detach_cam.
+        send_key(&mut app, KeyCode::Space, Key::Space, ButtonState::Pressed);
+        send_key(
+            &mut app,
+            KeyCode::KeyC,
+            Key::Character("c".into()),
+            ButtonState::Pressed,
+        );
+        app.update();
+        assert!(!app.world().resource::<SimTransport>().paused);
+        assert!(!app.world().resource::<VedState>().detach_cam);
+
+        // Open VEd.
+        send_key(&mut app, KeyCode::Space, Key::Space, ButtonState::Released);
+        send_key(
+            &mut app,
+            KeyCode::KeyC,
+            Key::Character("c".into()),
+            ButtonState::Released,
+        );
+        send_key(&mut app, KeyCode::F12, Key::F12, ButtonState::Pressed);
+        app.update();
+        assert!(app.world().resource::<VedState>().open);
+
+        // Space pauses, C detaches cam.
+        send_key(&mut app, KeyCode::Space, Key::Space, ButtonState::Pressed);
+        send_key(
+            &mut app,
+            KeyCode::KeyC,
+            Key::Character("c".into()),
+            ButtonState::Pressed,
+        );
+        app.update();
+        assert!(app.world().resource::<SimTransport>().paused);
+        assert!(app.world().resource::<VedState>().detach_cam);
+
+        // Text input focus suppresses overlay hotkeys (Space / C / Period).
+        let text_ent = app.world_mut().spawn(EditableText::new("abc")).id();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(text_ent, FocusCause::Navigated);
+        send_key(&mut app, KeyCode::Space, Key::Space, ButtonState::Released);
+        app.update();
+        send_key(&mut app, KeyCode::Space, Key::Space, ButtonState::Pressed);
+        app.update();
+        assert_eq!(
+            *app.world().resource::<VedInputFocus>(),
+            VedInputFocus::VedTextInput
+        );
+        assert!(app.world().resource::<SimTransport>().paused);
+    }
+
+    #[test]
+    fn input_focus_three_state_arbitration_masks_snapshot() {
+        let mut app = crate::new_headless_ved_app(VedPlugin {
+            start_open: true,
+            ..Default::default()
+        });
+        app.configure_sets(PreUpdate, KalpaInputSet.after(bevy::input::InputSystems));
+        app.update();
+
+        // 1. Game focus: InputSnapshot preserves keys, mouse buttons, scroll.
+        send_key(
+            &mut app,
+            KeyCode::KeyW,
+            Key::Character("w".into()),
+            ButtonState::Pressed,
+        );
+        send_mouse_btn(&mut app, MouseButton::Left, ButtonState::Pressed);
+        app.world_mut()
+            .resource_mut::<Messages<MouseWheel>>()
+            .write(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: 2.0,
+                window: Entity::PLACEHOLDER,
+                phase: TouchPhase::Moved,
+            });
+        app.update();
+        assert_eq!(
+            *app.world().resource::<VedInputFocus>(),
+            VedInputFocus::Game
+        );
+        let snap = *app.world().resource::<InputSnapshot>();
+        assert_ne!(snap.keys_down, [0; 4]);
+        assert_ne!(snap.mouse_buttons, 0);
+        assert_eq!(snap.scroll_delta[1], 2.0);
+
+        // 2. VedHoverOrDrag via hovered visible VedUiNode: masks mouse & scroll, keeps keys.
+        let hovered_node = app
+            .world_mut()
+            .spawn((VedUiNode, Visibility::Visible, Hovered(true)))
+            .id();
+        app.world_mut()
+            .resource_mut::<Messages<MouseWheel>>()
+            .write(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: 3.0,
+                window: Entity::PLACEHOLDER,
+                phase: TouchPhase::Moved,
+            });
+        app.update();
+        assert_eq!(
+            *app.world().resource::<VedInputFocus>(),
+            VedInputFocus::VedHoverOrDrag
+        );
+        let snap_hover = *app.world().resource::<InputSnapshot>();
+        assert_eq!(snap_hover.mouse_buttons, 0);
+        assert_eq!(snap_hover.scroll_delta, [0.0, 0.0]);
+        assert_ne!(snap_hover.keys_down, [0; 4]);
+
+        // 3. VedHoverOrDrag via open && detach_cam: also masks keys_down & keys_just_pressed.
+        app.world_mut().despawn(hovered_node);
+        app.world_mut().resource_mut::<VedState>().detach_cam = true;
+        app.update();
+        assert_eq!(
+            *app.world().resource::<VedInputFocus>(),
+            VedInputFocus::VedHoverOrDrag
+        );
+        let snap_detach = *app.world().resource::<InputSnapshot>();
+        assert_eq!(snap_detach.mouse_buttons, 0);
+        assert_eq!(snap_detach.keys_down, [0; 4]);
+        assert_eq!(snap_detach.keys_just_pressed, [0; 4]);
+
+        // 4. VedTextInput: masks entire InputSnapshot to default.
+        let text_ent = app.world_mut().spawn(EditableText::new("filter")).id();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(text_ent, FocusCause::Navigated);
+        app.update();
+        assert_eq!(
+            *app.world().resource::<VedInputFocus>(),
+            VedInputFocus::VedTextInput
+        );
+        assert_eq!(
+            *app.world().resource::<InputSnapshot>(),
+            InputSnapshot::default()
+        );
+    }
+
+    #[test]
+    fn show_toast_displays_pill_and_expires_after_timer() {
+        let mut app = crate::new_headless_ved_app(VedPlugin::default());
+        app.update();
+
+        show_toast(
+            &mut app.world_mut().resource_mut::<VedState>(),
+            "Copied POD",
+        );
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            200,
+        )));
+        app.update();
+
+        assert!(app.world().resource::<VedState>().last_toast.is_some());
+        let mut pill_q = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<VedToastPill>>();
+        assert_eq!(
+            *pill_q.single(app.world()).expect("toast pill"),
+            Visibility::Visible
+        );
+        let mut txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<VedToastText>>();
+        assert_eq!(
+            txt_q.single(app.world()).expect("toast text").0,
+            "Copied POD"
+        );
+
+        // Advance past remaining 2.3s (Time<Virtual> caps single-frame delta at 250ms).
+        for _ in 0..13 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<VedState>().last_toast, None);
+        let mut pill_q2 = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<VedToastPill>>();
+        assert_eq!(
+            *pill_q2.single(app.world()).expect("toast pill"),
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
+    fn refresh_10hz_updates_telemetry_and_lkg_banner_from_kratu_asset_registry() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!("ved_lkg_test_{nanos}"));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut app = crate::new_headless_ved_app_with_asset_dir(VedPlugin::default(), &temp_dir);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            110,
+        )));
+
+        // Inject a valid `.kratu` module asset and mark it dirty so ModLifecycleFlush compiles & loads it.
+        let valid_src = r#"
+module ved::lkg_test;
+resource Counter { n: i32 = 1 }
+sys bump(c: &mut Counter) { c.n += 1; }
+schedule Update { bump }
+"#;
+        let handle = {
+            let mut assets = app.world_mut().resource_mut::<Assets<KalpaModuleAsset>>();
+            assets.add(KalpaModuleAsset {
+                path: "scripts/lkg_test.kratu".to_owned(),
+                source: valid_src.to_owned(),
+                imports: Vec::new(),
+                dependencies: Vec::new(),
+            })
+        };
+        let asset_id = handle.id();
+        app.world_mut()
+            .resource_mut::<PendingKratuReloads>()
+            .mark_dirty(asset_id);
+        app.update();
+        app.update();
+
+        assert!(
+            !app.world()
+                .resource::<KratuAssetRegistry>()
+                .has_lkg_failure(),
+            "valid script should load cleanly without LKG failure"
+        );
+        let tel = app.world().resource::<VedTelemetry>();
+        assert!(tel.entity_count > 0);
+        assert!(tel.archetype_count > 0);
+        assert!(tel.fps > 0.0);
+
+        let mut banner_vis_q = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<VedLkgBanner>>();
+        assert_eq!(
+            *banner_vis_q.single(app.world()).expect("lkg banner"),
+            Visibility::Hidden
+        );
+
+        // Now break the `.kratu` source and re-dirty to trigger LKG fallback + error banner.
+        {
+            let mut assets = app.world_mut().resource_mut::<Assets<KalpaModuleAsset>>();
+            if let Some(mut asset) = assets.get_mut(asset_id) {
+                asset.source = "module ved::lkg_test;\nsys broken( { ??? }\n".to_owned();
+            }
+        }
+        app.world_mut()
+            .resource_mut::<PendingKratuReloads>()
+            .mark_dirty(asset_id);
+        app.update();
+        app.update();
+
+        assert!(
+            app.world()
+                .resource::<KratuAssetRegistry>()
+                .has_lkg_failure(),
+            "broken edit should mark LKG failure in KratuAssetRegistry"
+        );
+        let mut banner_vis_q2 = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<VedLkgBanner>>();
+        assert_eq!(
+            *banner_vis_q2.single(app.world()).expect("lkg banner"),
+            Visibility::Visible
+        );
+        let mut banner_txt_q = app.world_mut().query_filtered::<&Text, With<VedLkgText>>();
+        let banner_text = &banner_txt_q.single(app.world()).expect("lkg text").0;
+        assert!(
+            banner_text.contains("LKG Active") && banner_text.contains("scripts/lkg_test.kratu"),
+            "unexpected banner text: {banner_text}"
+        );
+        let lkg_target = app.world().resource::<VedLatestLkgTarget>();
+        assert_eq!(lkg_target.path, "scripts/lkg_test.kratu");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

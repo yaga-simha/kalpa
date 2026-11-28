@@ -15,7 +15,12 @@ mod theme;
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub use camera::VedEditorCamera;
+pub use entity_tab::InspectorEulerCache;
+pub use theme::ved_blender_theme;
 
 use bevy::feathers::{FeathersCorePlugin, FeathersPlugins, theme::UiTheme};
 use bevy::picking::mesh_picking::MeshPickingPlugin;
@@ -62,6 +67,8 @@ pub struct VedState {
     pub expanded_groups: HashSet<usize>,
     /// Optional external editor binary override (`zed`, `$EDITOR`, or OS default).
     pub external_editor: Option<String>,
+    /// Optional on-disk assets directory used to resolve `.kratu`/`.wesl`/image paths.
+    pub assets_root: Option<PathBuf>,
     /// Transient toast notification `(message, remaining_seconds)`.
     pub last_toast: Option<(String, f32)>,
     /// Selectable fallback text shown when OS clipboard pipe is unavailable.
@@ -82,6 +89,7 @@ impl Default for VedState {
             entity_filter: String::new(),
             expanded_groups: HashSet::new(),
             external_editor: None,
+            assets_root: None,
             last_toast: None,
             clipboard_fallback: None,
             active_drag_widget: None,
@@ -127,6 +135,8 @@ pub struct VedPlugin {
     pub start_open: bool,
     /// Optional external editor binary (defaults to `zed`, then `$EDITOR`, then OS `open`/`xdg-open`).
     pub external_editor: Option<String>,
+    /// Optional on-disk assets directory used when resolving relative script and asset paths.
+    pub assets_root: Option<PathBuf>,
 }
 
 impl Plugin for VedPlugin {
@@ -143,6 +153,7 @@ impl Plugin for VedPlugin {
             .insert_resource(VedState {
                 open: self.start_open,
                 external_editor: self.external_editor.clone(),
+                assets_root: self.assets_root.clone(),
                 ..Default::default()
             })
             .init_resource::<VedTelemetry>();
@@ -200,7 +211,19 @@ pub fn open_in_external_editor(
     line: Option<u32>,
     col: Option<u32>,
 ) {
-    let resolved_path = resolve_asset_disk_path(path);
+    open_in_external_editor_in(editor_override, None, path, line, col);
+}
+
+/// Launches an external editor asynchronously on `path`, preferring `assets_root` when resolving
+/// relative asset paths.
+pub(crate) fn open_in_external_editor_in(
+    editor_override: Option<&str>,
+    assets_root: Option<&Path>,
+    path: &str,
+    line: Option<u32>,
+    col: Option<u32>,
+) {
+    let resolved_path = resolve_asset_disk_path_in(assets_root, path);
     let env_editor = std::env::var("EDITOR").ok();
     let editor = editor_override
         .filter(|s| !s.is_empty())
@@ -251,15 +274,273 @@ pub fn open_in_external_editor(
     }
 }
 
-/// Resolves an asset-relative path (e.g. `"scripts/cube.kratu"`) against `assets/` if present on disk.
-pub(crate) fn resolve_asset_disk_path(path: &str) -> String {
-    let direct = std::path::Path::new(path);
+/// Resolves an asset-relative path (e.g. `"scripts/cube.kratu"`) against `assets_root` or common
+/// local asset directories if present on disk.
+pub(crate) fn resolve_asset_disk_path_in(assets_root: Option<&Path>, path: &str) -> String {
+    let direct = Path::new(path);
     if direct.exists() {
         return direct.display().to_string();
     }
-    let under_assets = std::path::Path::new("assets").join(path);
+    if let Some(root) = assets_root {
+        let under_root = root.join(path);
+        if under_root.exists() {
+            return under_root.display().to_string();
+        }
+    }
+    let under_assets = Path::new("assets").join(path);
     if under_assets.exists() {
         return under_assets.display().to_string();
     }
-    under_assets.display().to_string()
+    let under_sandbox = Path::new("examples/sandbox/assets").join(path);
+    if under_sandbox.exists() {
+        return under_sandbox.display().to_string();
+    }
+    assets_root
+        .map(|root| root.join(path))
+        .unwrap_or(under_assets)
+        .display()
+        .to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn new_headless_ved_app(ved: VedPlugin) -> App {
+    new_headless_ved_app_inner(ved, None)
+}
+
+#[cfg(test)]
+pub(crate) fn new_headless_ved_app_with_asset_dir(ved: VedPlugin, asset_dir: &Path) -> App {
+    new_headless_ved_app_inner(ved, Some(asset_dir))
+}
+
+#[cfg(test)]
+fn new_headless_ved_app_inner(ved: VedPlugin, asset_dir: Option<&Path>) -> App {
+    use bevy::a11y::AccessibilityPlugin;
+    use bevy::asset::AssetPlugin;
+    use bevy::gizmos::GizmoPlugin;
+    use bevy::input::InputPlugin;
+    use bevy::input_focus::{InputDispatchPlugin, InputFocusPlugin};
+    use bevy::mesh::MeshPlugin;
+    use bevy::picking::DefaultPickingPlugins;
+    use bevy::scene::ScenePlugin;
+    use bevy::state::app::StatesPlugin;
+    use bevy::text::TextPlugin;
+    use bevy::time::TimeUpdateStrategy;
+    use bevy::ui::UiPlugin;
+    use bevy::ui_widgets::UiWidgetsPlugins;
+    use bevy::window::WindowPlugin;
+    use kalpa_runtime::KalpaPlugin;
+    use std::time::Duration;
+
+    let mut app = App::new();
+    let asset_plugin = match asset_dir {
+        Some(dir) => AssetPlugin {
+            file_path: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        None => AssetPlugin::default(),
+    };
+    app.add_plugins((
+        MinimalPlugins,
+        asset_plugin,
+        ScenePlugin,
+        TransformPlugin,
+        InputPlugin,
+        InputFocusPlugin,
+        InputDispatchPlugin,
+        WindowPlugin {
+            primary_window: None,
+            exit_condition: bevy::window::ExitCondition::DontExit,
+            ..Default::default()
+        },
+        AccessibilityPlugin,
+        TextPlugin,
+    ));
+    app.add_plugins((
+        MeshPlugin,
+        UiPlugin,
+        UiWidgetsPlugins,
+        DefaultPickingPlugins,
+        GizmoPlugin,
+        StatesPlugin,
+    ));
+    app.init_asset::<Shader>();
+    app.init_asset::<Image>();
+    app.init_asset::<TextureAtlasLayout>();
+    app.add_plugins((KalpaPlugin::default(), ved));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        16,
+    )));
+    app
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ved_lib_test_{tag}_{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn ved_state_and_telemetry_defaults() {
+        let state = VedState::default();
+        assert!(!state.open);
+        assert_eq!(state.active_tab, VedTab::Entity);
+        assert_eq!(state.selected, None);
+        assert!(!state.detach_cam);
+        assert!(state.entity_filter.is_empty());
+        assert!(state.expanded_groups.is_empty());
+        assert_eq!(state.external_editor, None);
+        assert_eq!(state.assets_root, None);
+        assert_eq!(state.last_toast, None);
+        assert_eq!(state.clipboard_fallback, None);
+        assert_eq!(state.active_drag_widget, None);
+        assert_eq!(state.picker_revision, 0);
+
+        let tel = VedTelemetry::default();
+        assert_eq!(tel.fps, 0.0);
+        assert_eq!(tel.frame_ms, 0.0);
+        assert_eq!(tel.entity_count, 0);
+        assert_eq!(tel.archetype_count, 0);
+        assert_eq!(tel.mat_cache_count, 0);
+        assert_eq!(tel.timer.mode(), TimerMode::Repeating);
+        assert!((tel.timer.duration().as_secs_f32() - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ved_plugin_respects_start_open_and_assets_root() {
+        let root = PathBuf::from("/tmp/ved_custom_assets");
+        let mut app_closed = new_headless_ved_app(VedPlugin::default());
+        app_closed.update();
+        let closed_state = app_closed.world().resource::<VedState>();
+        assert!(!closed_state.open);
+        assert_eq!(closed_state.assets_root, None);
+
+        let mut app_open = new_headless_ved_app(VedPlugin {
+            start_open: true,
+            external_editor: Some("zed".to_owned()),
+            assets_root: Some(root.clone()),
+        });
+        app_open.update();
+        let open_state = app_open.world().resource::<VedState>();
+        assert!(open_state.open);
+        assert_eq!(open_state.external_editor.as_deref(), Some("zed"));
+        assert_eq!(open_state.assets_root.as_ref(), Some(&root));
+        assert!(app_open.world().contains_resource::<UiTheme>());
+        assert!(app_open.world().contains_resource::<VedInputFocus>());
+        assert!(app_open.world().contains_resource::<VedTelemetry>());
+    }
+
+    #[test]
+    fn ved_plugin_is_idempotent_when_feathers_and_mesh_picking_already_added() {
+        use bevy::a11y::AccessibilityPlugin;
+        use bevy::asset::AssetPlugin;
+        use bevy::gizmos::GizmoPlugin;
+        use bevy::input::InputPlugin;
+        use bevy::input_focus::{InputDispatchPlugin, InputFocusPlugin};
+        use bevy::mesh::MeshPlugin;
+        use bevy::picking::DefaultPickingPlugins;
+        use bevy::scene::ScenePlugin;
+        use bevy::state::app::StatesPlugin;
+        use bevy::text::TextPlugin;
+        use bevy::time::TimeUpdateStrategy;
+        use bevy::ui::UiPlugin;
+        use bevy::ui_widgets::UiWidgetsPlugins;
+        use bevy::window::WindowPlugin;
+        use kalpa_runtime::KalpaPlugin;
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            ScenePlugin,
+            TransformPlugin,
+            InputPlugin,
+            InputFocusPlugin,
+            InputDispatchPlugin,
+            WindowPlugin {
+                primary_window: None,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                ..Default::default()
+            },
+            AccessibilityPlugin,
+            TextPlugin,
+        ));
+        app.add_plugins((
+            MeshPlugin,
+            UiPlugin,
+            UiWidgetsPlugins,
+            DefaultPickingPlugins,
+            GizmoPlugin,
+            StatesPlugin,
+        ));
+        app.init_asset::<Shader>();
+        app.init_asset::<Image>();
+        app.init_asset::<TextureAtlasLayout>();
+        app.add_plugins((
+            FeathersPlugins,
+            MeshPickingPlugin,
+            KalpaPlugin::default(),
+            VedPlugin::default(),
+        ));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+        app.update();
+
+        assert!(app.world().contains_resource::<VedState>());
+        assert!(app.world().contains_resource::<VedTelemetry>());
+    }
+
+    #[test]
+    fn resolve_asset_disk_path_in_handles_direct_assets_root_and_fallbacks() {
+        let temp = unique_temp_dir("resolve");
+        let direct_file = temp.join("direct.kratu");
+        std::fs::write(&direct_file, "// direct").expect("write direct");
+
+        let root_dir = temp.join("custom_assets");
+        let nested_rel = "scripts/sample.kratu";
+        let nested_abs = root_dir.join(nested_rel);
+        std::fs::create_dir_all(nested_abs.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&nested_abs, "// nested").expect("write nested");
+
+        // 1. Direct existing path wins regardless of assets_root.
+        assert_eq!(
+            resolve_asset_disk_path_in(Some(&root_dir), &direct_file.display().to_string()),
+            direct_file.display().to_string()
+        );
+
+        // 2. Existing relative path under assets_root resolves to root/path.
+        assert_eq!(
+            resolve_asset_disk_path_in(Some(&root_dir), nested_rel),
+            nested_abs.display().to_string()
+        );
+
+        // 3. Missing relative path with assets_root falls back to root/missing.
+        assert_eq!(
+            resolve_asset_disk_path_in(Some(&root_dir), "scripts/nonexistent_ved_test.kratu"),
+            root_dir
+                .join("scripts/nonexistent_ved_test.kratu")
+                .display()
+                .to_string()
+        );
+
+        // 4. Missing relative path without assets_root falls back to assets/missing.
+        assert_eq!(
+            resolve_asset_disk_path_in(None, "scripts/nonexistent_ved_test.kratu"),
+            Path::new("assets")
+                .join("scripts/nonexistent_ved_test.kratu")
+                .display()
+                .to_string()
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
 }

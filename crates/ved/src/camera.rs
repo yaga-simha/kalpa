@@ -35,7 +35,7 @@ const SPRINT_MULTIPLIER: f32 = 2.5;
 
 /// Marker component attached to VEd's opt-in detached editor camera.
 #[derive(Component, Copy, Clone, Debug, Default)]
-pub(crate) struct VedEditorCamera;
+pub struct VedEditorCamera;
 
 /// Orbit/fly camera state for VEd's opt-in `Detach Cam` (`C`) mode.
 #[derive(Resource, Copy, Clone, Debug, PartialEq)]
@@ -131,6 +131,18 @@ pub(crate) fn register(app: &mut App) {
         .add_systems(Last, ved_apply_detach_camera);
 }
 
+type GameCamerasQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Camera,
+        &'static GlobalTransform,
+        Option<&'static Camera3d>,
+    ),
+    (Without<VedEditorCamera>, Without<IsDefaultUiCamera>),
+>;
+
 /// Initializes `VedEditorCamera` on `false -> true` transitions and applies orbit/pan/zoom/focus/fly controls.
 #[allow(clippy::too_many_arguments)]
 fn ved_handle_detach_cam_input(
@@ -144,7 +156,7 @@ fn ved_handle_detach_cam_input(
     mouse_motion: Option<Res<AccumulatedMouseMotion>>,
     mouse_scroll: Option<Res<AccumulatedMouseScroll>>,
     ui_nodes: Query<(&Hovered, &Visibility), With<VedUiNode>>,
-    game_cameras: Query<(Entity, &Camera, &GlobalTransform), Without<VedEditorCamera>>,
+    game_cameras: GameCamerasQuery,
     selected_gt: Query<&GlobalTransform, Without<VedEditorCamera>>,
     mut editor_cams: Query<(&mut Transform, &mut Camera), With<VedEditorCamera>>,
 ) {
@@ -155,7 +167,11 @@ fn ved_handle_detach_cam_input(
     }
 
     if !detach.active_last_frame {
-        if let Some((_, _, cam_gt)) = game_cameras.iter().find(|(_, cam, _)| cam.is_active) {
+        if let Some((_, _, cam_gt, _)) = game_cameras
+            .iter()
+            .find(|(_, cam, _, c3d)| cam.is_active && c3d.is_some())
+            .or_else(|| game_cameras.iter().find(|(_, cam, _, _)| cam.is_active))
+        {
             detach.init_from_pose(cam_gt);
         }
         detach.active_last_frame = true;
@@ -288,11 +304,18 @@ fn ved_handle_detach_cam_input(
 /// While `state.open && state.detach_cam`, activates [`VedEditorCamera`] and disables non-editor
 /// cameras (recording disabled entities so reattaching restores `CameraParams::active` or prior
 /// active state cleanly).
+type DetachGameCamsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static mut Camera, Option<&'static CameraParams>),
+    (Without<VedEditorCamera>, Without<IsDefaultUiCamera>),
+>;
+
 fn ved_apply_detach_camera(
     state: Res<VedState>,
     mut disabled: ResMut<VedDisabledCameras>,
     mut editor_cams: Query<&mut Camera, With<VedEditorCamera>>,
-    mut game_cams: Query<(Entity, &mut Camera, Option<&CameraParams>), Without<VedEditorCamera>>,
+    mut game_cams: DetachGameCamsQuery,
 ) {
     let active_now = state.open && state.detach_cam;
     if active_now {
@@ -540,5 +563,257 @@ mod tests {
 
         let detach = app.world().resource::<DetachCamState>();
         assert_eq!(detach.pivot, Vec3::new(12.0, 4.0, -7.0));
+    }
+
+    #[test]
+    fn detach_preserves_default_ui_camera() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<VedInputFocus>()
+            .init_resource::<VedState>()
+            .init_resource::<DetachCamState>()
+            .init_resource::<VedDisabledCameras>()
+            .add_systems(PreUpdate, ved_handle_detach_cam_input)
+            .add_systems(Last, ved_apply_detach_camera);
+
+        let game_cam = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Camera {
+                    is_active: true,
+                    ..Default::default()
+                },
+                Transform::from_xyz(0.0, 4.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y),
+                GlobalTransform::from(
+                    Transform::from_xyz(0.0, 4.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y),
+                ),
+            ))
+            .id();
+
+        let ui_cam = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    order: 100,
+                    is_active: true,
+                    ..Default::default()
+                },
+                GlobalTransform::default(),
+                IsDefaultUiCamera,
+            ))
+            .id();
+
+        {
+            let mut ved = app.world_mut().resource_mut::<VedState>();
+            ved.open = true;
+            ved.detach_cam = true;
+        }
+        app.update();
+
+        assert!(
+            !app.world()
+                .get::<Camera>(game_cam)
+                .expect("3d game camera")
+                .is_active,
+            "3D game camera should be suppressed while detached"
+        );
+        assert!(
+            app.world()
+                .get::<Camera>(ui_cam)
+                .expect("default ui camera")
+                .is_active,
+            "IsDefaultUiCamera overlay camera must stay active during Detach Cam"
+        );
+
+        app.world_mut().resource_mut::<VedState>().detach_cam = false;
+        app.update();
+
+        assert!(
+            app.world()
+                .get::<Camera>(game_cam)
+                .expect("3d game camera restored")
+                .is_active,
+            "3D game camera should restore on reattach"
+        );
+        assert!(
+            app.world()
+                .get::<Camera>(ui_cam)
+                .expect("default ui camera")
+                .is_active,
+            "IsDefaultUiCamera overlay camera must remain active on reattach"
+        );
+    }
+
+    fn new_camera_test_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<VedInputFocus>()
+            .init_resource::<VedState>()
+            .init_resource::<DetachCamState>()
+            .init_resource::<VedDisabledCameras>()
+            .add_systems(PreUpdate, ved_handle_detach_cam_input)
+            .add_systems(Last, ved_apply_detach_camera);
+        {
+            let mut ved = app.world_mut().resource_mut::<VedState>();
+            ved.open = true;
+            ved.detach_cam = true;
+        }
+        app.update();
+        app
+    }
+
+    #[test]
+    fn mmb_orbit_updates_yaw_and_clamps_pitch() {
+        let mut app = new_camera_test_app();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(100.0, -5000.0);
+        app.update();
+
+        let detach = app.world().resource::<DetachCamState>();
+        assert!((detach.yaw - (-100.0 * ORBIT_SENSITIVITY)).abs() < 1e-5);
+        assert!((detach.pitch - MAX_PITCH).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shift_mmb_pans_pivot_proportional_to_distance() {
+        let mut app = new_camera_test_app();
+        app.world_mut().resource_mut::<DetachCamState>().distance = 10.0;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ShiftLeft);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(20.0, 10.0);
+        app.update();
+
+        let detach = app.world().resource::<DetachCamState>();
+        let expected_x = -20.0 * 10.0 * PAN_SENSITIVITY;
+        let expected_y = 10.0 * 10.0 * PAN_SENSITIVITY;
+        assert!((detach.pivot.x - expected_x).abs() < 1e-4);
+        assert!((detach.pivot.y - expected_y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scroll_zoom_clamps_distance_for_line_and_pixel_units() {
+        let mut app = new_camera_test_app();
+        {
+            let mut scroll = app.world_mut().resource_mut::<AccumulatedMouseScroll>();
+            scroll.unit = MouseScrollUnit::Line;
+            scroll.delta = Vec2::new(0.0, 50.0);
+        }
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!((app.world().resource::<DetachCamState>().distance - MIN_DISTANCE).abs() < 1e-5);
+
+        {
+            let mut scroll = app.world_mut().resource_mut::<AccumulatedMouseScroll>();
+            scroll.unit = MouseScrollUnit::Pixel;
+            scroll.delta = Vec2::new(0.0, -2000.0);
+        }
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!((app.world().resource::<DetachCamState>().distance - MAX_DISTANCE).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rmb_wasd_qe_sprint_fly_moves_camera_and_pivot() {
+        let mut app = new_camera_test_app();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.5));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyW);
+            keys.press(KeyCode::ShiftLeft);
+        }
+        let start_pivot = app.world().resource::<DetachCamState>().pivot;
+        app.update();
+
+        let detach = app.world().resource::<DetachCamState>();
+        let delta = detach.pivot - start_pivot;
+        let expected_dist = FLY_SPEED * SPRINT_MULTIPLIER * 0.5;
+        assert!(
+            (delta.z - (-expected_dist)).abs() < 1e-3,
+            "expected z delta -{expected_dist}, got {delta:?}"
+        );
+    }
+
+    #[test]
+    fn ui_hover_and_text_focus_gate_detach_cam_controls() {
+        let mut app = new_camera_test_app();
+        let target = app
+            .world_mut()
+            .spawn(GlobalTransform::from_xyz(3.0, 4.0, 5.0))
+            .id();
+        app.world_mut().resource_mut::<VedState>().selected = Some(target);
+        app.world_mut()
+            .spawn((VedUiNode, Visibility::Visible, Hovered(true)));
+
+        // Hovered UI blocks MMB orbit/scroll, but KeyF still frames selected.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(80.0, 40.0);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        app.update();
+
+        let detach = app.world().resource::<DetachCamState>();
+        assert_eq!(detach.yaw, 0.0);
+        assert_eq!(detach.pivot, Vec3::new(3.0, 4.0, 5.0));
+
+        // VedTextInput blocks even KeyF.
+        let other = app
+            .world_mut()
+            .spawn(GlobalTransform::from_xyz(-9.0, 0.0, 0.0))
+            .id();
+        app.world_mut().resource_mut::<VedState>().selected = Some(other);
+        *app.world_mut().resource_mut::<VedInputFocus>() = VedInputFocus::VedTextInput;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset(KeyCode::KeyF);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        app.update();
+        assert_eq!(
+            app.world().resource::<DetachCamState>().pivot,
+            Vec3::new(3.0, 4.0, 5.0)
+        );
+    }
+
+    #[test]
+    fn init_from_pose_handles_non_finite_position() {
+        let mut detach = DetachCamState::default();
+        let nan_gt = GlobalTransform::from(Transform::from_xyz(f32::NAN, 0.0, 0.0));
+        detach.init_from_pose(&nan_gt);
+        assert_eq!(detach.distance, DEFAULT_DISTANCE);
+        assert!(detach.pivot.is_finite());
+        assert!(detach.camera_translation().is_finite());
     }
 }

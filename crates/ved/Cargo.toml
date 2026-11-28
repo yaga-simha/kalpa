@@ -26,5 +26,13 @@ bevy = { workspace = true, features = [
     "custom_cursor",
 ] }
 
+[dev-dependencies]
+criterion.workspace = true
+kalpa_runtime = { workspace = true, features = ["kratu-jit"] }
+
+[[bench]]
+name = "ved_overhead"
+harness = false
+
 [lints]
 workspace = true
