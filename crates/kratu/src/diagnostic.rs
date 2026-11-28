@@ -1,4 +1,38 @@
 //! Structured compiler diagnostics and pure-Rust Rustc-style snippet rendering.
+//!
+//! # Why Pure Rust (Zero Extra Crates)?
+//! `kratu` already holds the raw UTF-8 `source: &str` and lossless `rowan` byte spans.
+//! Rendering directly with [`core::fmt::Write`] avoids pulling heavyweight diagnostic crates
+//! (`ariadne`, `miette`, `annotate-snippets`) into compile times while producing identical
+//! structured [`Diagnostic`] values for both live `kalpa_runtime` terminal logs and Slice 5
+//! `kratu-lsp`.
+//!
+//! # Byte-Span to Line/Column Mapping
+//! Every [`Diagnostic::span`] is a UTF-8 byte range (`Range<usize>`) into `source`:
+//! 1. `LineIndex::new` scans `source` once for `b'\n'` bytes, storing the byte offset where
+//!    each 1-based line begins (`starts[0] == 0`).
+//! 2. `LineIndex::resolve` clamps out-of-bounds offsets to `source.len()` and walks back to
+//!    the nearest UTF-8 character boundary (`is_char_boundary`), guaranteeing panics are
+//!    impossible even on malformed or EOF spans.
+//! 3. `LineIndex::byte_to_line_col` binary-searches `starts` (`partition_point`) to find the
+//!    1-based line number, then counts Unicode scalar values (`chars().count() + 1`) from the
+//!    start of that line to produce a 1-based visual column.
+//!
+//! # Rendered Output Layout
+//! ```text
+//! error[E0201]: conflicting resource borrow on `ArenaScore`
+//!  --> arena.kratu:1:27
+//!   |
+//! 1 | sys tally(a: &ArenaScore, b: &mut ArenaScore) {}
+//!   |              -----------     ^^^^^^^^^^^^^^^ mutable borrow conflicts with earlier borrow
+//!   |              |
+//!   |              first immutable borrow declared here
+//!   |
+//!   = help: merge both parameters into a single `score: &mut ArenaScore` parameter
+//! ```
+//! Primary spans are underlined with `^`, optional secondary spans with `-` (merged onto the
+//! same line when non-overlapping, or separated by `... |` when non-adjacent lines), and
+//! optional fix-it hints appear after `= help:`.
 
 use core::fmt::Write as _;
 use core::ops::Range;
@@ -6,49 +40,51 @@ use core::ops::Range;
 /// Diagnostic severity level.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Severity {
-    /// Fatal compilation error (prevents module swap/execution).
+    /// Fatal compilation error (prevents module swap/execution; live hot-reload rolls back).
     Error,
-    /// Non-fatal lint or budget warning.
+    /// Non-fatal lint or budget warning (e.g. `W0101` >300-line ceiling, `W0104` >64 B component).
     Warning,
 }
 
-/// Structured compiler diagnostic emitted by `kratu::analyze` and consumed by runtime logs and `kratu-lsp`.
+/// Structured compiler diagnostic emitted by `kratu::parse` / `kratu::analyze` and consumed by
+/// runtime logs and `kratu-lsp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// Diagnostic code (e.g. `"E0205"`, `"W0101"`).
+    /// Stable diagnostic code from `KRATU_SPEC.md §7.5` (e.g. `"E0205"`, `"W0101"`).
     pub code: &'static str,
     /// Error or warning severity.
     pub severity: Severity,
     /// Primary UTF-8 byte span into the source text.
     pub span: Range<usize>,
-    /// Short primary headline message.
+    /// Short primary headline message printed on the `error[EXXXX]: ...` header line.
     pub message: String,
-    /// Inline `^^^^` caret annotation label.
+    /// Inline `^^^^` caret annotation label printed beneath the primary span.
     pub label: String,
-    /// Optional secondary span and `----` note label.
+    /// Optional secondary byte span and `----` note label explaining a related location.
     pub secondary: Option<(Range<usize>, String)>,
-    /// Optional actionable `= help: ...` fix-it suggestion.
+    /// Optional actionable `= help: ...` fix-it suggestion printed in the footer.
     pub help: Option<String>,
 }
 
 impl Diagnostic {
     /// Formats a Rustc-style error or warning with `file:line:col`, captured source line(s),
-    /// `^^^^` primary span, optional `----` secondary span, and `= help:` hint.
+    /// `^^^^` primary span, optional `----` secondary span, and optional `= help:` hint.
+    ///
+    /// Out-of-bounds, inverted, empty, or mid-UTF-8-codepoint spans are clamped safely rather
+    /// than panicking.
     pub fn render(&self, file_name: &str, source: &str) -> String {
-        let starts = line_starts(source);
-        let (p_start, p_end) = normalize_span(source, &self.span);
-        let (p_l1, p_c1, _) = byte_to_line_col(source, &starts, p_start);
-        let (p_l2, p_c2, _) = byte_to_line_col(source, &starts, p_end);
+        let index = LineIndex::new(source);
+        let primary = index.resolve(&self.span);
+        let secondary = self
+            .secondary
+            .as_ref()
+            .map(|(sp, msg)| (index.resolve(sp), msg.as_str()));
 
-        let sec_info = self.secondary.as_ref().map(|(sp, msg)| {
-            let (s_start, s_end) = normalize_span(source, sp);
-            let (s_l1, s_c1, _) = byte_to_line_col(source, &starts, s_start);
-            let (s_l2, s_c2, _) = byte_to_line_col(source, &starts, s_end);
-            (s_l1, s_c1, s_l2, s_c2, msg.as_str())
-        });
-
-        let max_line = sec_info
-            .map_or(p_l2, |(_, _, sl2, _, _)| p_l2.max(sl2))
+        // Size the line-number gutter to fit the largest displayed line number.
+        let max_line = secondary
+            .map_or(primary.end_line, |(sec, _)| {
+                primary.end_line.max(sec.end_line)
+            })
             .max(1);
         let gutter_w = max_line.to_string().len();
         let pad = " ".repeat(gutter_w);
@@ -59,92 +95,43 @@ impl Diagnostic {
 
         let mut out = String::new();
         let _ = writeln!(out, "{sev}[{}]: {}", self.code, self.message);
-        let _ = writeln!(out, "{pad}--> {file_name}:{p_l1}:{p_c1}");
+        let _ = writeln!(
+            out,
+            "{pad}--> {file_name}:{}:{}",
+            primary.start_line, primary.start_col
+        );
         let _ = writeln!(out, "{pad} |");
 
-        let same_single_line = matches!(
-            sec_info,
-            Some((sl1, sc1, sl2, sc2, _))
-                if p_l1 == p_l2
-                    && sl1 == sl2
-                    && sl1 == p_l1
-                    && ((sc1 < p_c1 && sc2.max(sc1 + 1) <= p_c1)
-                        || (p_c1 < sc1 && p_c2.max(p_c1 + 1) <= sc1))
-        );
-        if same_single_line && let Some((_, sc1, _, sc2, smsg)) = sec_info {
-            let line_str = line_slice(source, &starts, p_l1);
-            let _ = writeln!(out, "{p_l1:>gutter_w$} | {line_str}");
-            let (sw, pw) = (
-                sc2.saturating_sub(sc1).max(1),
-                p_c2.saturating_sub(p_c1).max(1),
-            );
-            if sc2.max(sc1 + 1) <= p_c1 && sc1 < p_c1 {
-                let gap = p_c1.saturating_sub(sc1 + sw);
-                let _ = writeln!(
-                    out,
-                    "{pad} | {}{}{}{} {}",
-                    " ".repeat(sc1 - 1),
-                    "-".repeat(sw),
-                    " ".repeat(gap),
-                    "^".repeat(pw),
-                    self.label
-                );
-                let _ = writeln!(out, "{pad} | {}|", " ".repeat(sc1 - 1));
-                let _ = writeln!(out, "{pad} | {}{smsg}", " ".repeat(sc1 - 1));
-            } else {
-                let gap = sc1.saturating_sub(p_c1 + pw);
-                let _ = writeln!(
-                    out,
-                    "{pad} | {}{}{}{} {smsg}",
-                    " ".repeat(p_c1 - 1),
-                    "^".repeat(pw),
-                    " ".repeat(gap),
-                    "-".repeat(sw),
-                );
-                let _ = writeln!(out, "{pad} | {}|", " ".repeat(p_c1 - 1));
-                let _ = writeln!(out, "{pad} | {}{}", " ".repeat(p_c1 - 1), self.label);
-            }
-        } else {
-            if let Some((sl1, sc1, sl2, sc2, smsg)) = sec_info
-                && sl1 < p_l1
-            {
-                render_span_lines(
+        match secondary {
+            // Fast, compact layout when primary and secondary sit side-by-side on one line
+            // without overlapping (e.g. two conflicting parameters in a `sys(...)` header).
+            Some((sec, smsg)) if primary.is_disjoint_same_line(sec) => {
+                render_same_line_pair(
                     &mut out,
-                    source,
-                    &starts,
+                    &index,
                     gutter_w,
-                    (sl1, sc1, sl2, sc2),
-                    '-',
-                    smsg,
+                    &pad,
+                    (primary, self.label.as_str()),
+                    (sec, smsg),
                 );
-                if sl2 + 1 < p_l1 {
+            }
+            // Secondary starts on an earlier line: display secondary first, then primary.
+            Some((sec, smsg)) if sec.start_line < primary.start_line => {
+                render_span_lines(&mut out, &index, gutter_w, &pad, sec, '-', smsg);
+                if sec.end_line + 1 < primary.start_line {
                     let _ = writeln!(out, "... |");
                 }
+                render_span_lines(&mut out, &index, gutter_w, &pad, primary, '^', &self.label);
             }
-            render_span_lines(
-                &mut out,
-                source,
-                &starts,
-                gutter_w,
-                (p_l1, p_c1, p_l2, p_c2),
-                '^',
-                &self.label,
-            );
-            if let Some((sl1, sc1, sl2, sc2, smsg)) = sec_info
-                && sl1 >= p_l1
-            {
-                if p_l2 + 1 < sl1 {
-                    let _ = writeln!(out, "... |");
+            // Primary only, or secondary starts on the same/later line: display primary first.
+            other => {
+                render_span_lines(&mut out, &index, gutter_w, &pad, primary, '^', &self.label);
+                if let Some((sec, smsg)) = other {
+                    if primary.end_line + 1 < sec.start_line {
+                        let _ = writeln!(out, "... |");
+                    }
+                    render_span_lines(&mut out, &index, gutter_w, &pad, sec, '-', smsg);
                 }
-                render_span_lines(
-                    &mut out,
-                    source,
-                    &starts,
-                    gutter_w,
-                    (sl1, sc1, sl2, sc2),
-                    '-',
-                    smsg,
-                );
             }
         }
 
@@ -156,26 +143,157 @@ impl Diagnostic {
     }
 }
 
+/// 1-based line and column bounds resolved from a UTF-8 byte range.
+#[derive(Copy, Clone, Debug)]
+struct ResolvedSpan {
+    start_line: usize,
+    start_col: usize,
+    end_line: usize,
+    end_col: usize,
+}
+
+impl ResolvedSpan {
+    /// Width of a single-line highlight in Unicode scalar columns (always at least 1 caret).
+    fn single_line_width(self) -> usize {
+        self.end_col.saturating_sub(self.start_col).max(1)
+    }
+
+    /// True if `self` ends at or before `other` starts on the same single line.
+    fn is_strictly_before_on_line(self, other: Self) -> bool {
+        self.start_line == self.end_line
+            && other.start_line == other.end_line
+            && self.start_line == other.start_line
+            && self.start_col < other.start_col
+            && self.start_col + self.single_line_width() <= other.start_col
+    }
+
+    /// True if both spans live on the same single line and do not overlap visually.
+    fn is_disjoint_same_line(self, other: Self) -> bool {
+        self.is_strictly_before_on_line(other) || other.is_strictly_before_on_line(self)
+    }
+}
+
+/// Precomputed newline byte-offset index for `O(log lines)` byte-to-line/column lookup.
+struct LineIndex<'a> {
+    source: &'a str,
+    /// Byte offsets where each 1-based line starts (`starts[0] == 0`).
+    starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(source: &'a str) -> Self {
+        let starts = core::iter::once(0)
+            .chain(
+                source
+                    .bytes()
+                    .enumerate()
+                    .filter_map(|(idx, b)| (b == b'\n').then_some(idx + 1)),
+            )
+            .collect();
+        Self { source, starts }
+    }
+
+    /// Clamps `span` onto valid UTF-8 boundaries and resolves both endpoints to 1-based line/col.
+    fn resolve(&self, span: &Range<usize>) -> ResolvedSpan {
+        let start = clamp_char_boundary(self.source, span.start);
+        let end = clamp_char_boundary(self.source, span.end).max(start);
+        let (start_line, start_col) = self.byte_to_line_col(start);
+        let (end_line, end_col) = self.byte_to_line_col(end);
+        ResolvedSpan {
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+        }
+    }
+
+    fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
+        // `partition_point` finds the first line starting strictly after `byte`;
+        // stepping back by 1 lands on the line containing `byte`.
+        let line_idx = self
+            .starts
+            .partition_point(|&s| s <= byte)
+            .saturating_sub(1);
+        let line_start = self.starts.get(line_idx).copied().unwrap_or(0);
+        let prefix = self.source.get(line_start..byte).unwrap_or("");
+        (line_idx + 1, prefix.chars().count() + 1)
+    }
+
+    /// Returns the text of 1-based `line` without its trailing `\n` or `\r\n`.
+    fn line_str(&self, line_1based: usize) -> &'a str {
+        let idx = line_1based.saturating_sub(1);
+        let start = self.starts.get(idx).copied().unwrap_or(self.source.len());
+        let end = self
+            .starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(self.source.len());
+        self.source
+            .get(start..end)
+            .unwrap_or("")
+            .trim_end_matches(['\n', '\r'])
+    }
+}
+
+/// Renders two non-overlapping spans on the same source line, placing the rightmost label inline
+/// and connecting the leftmost label below via a vertical `|` drop bar.
+fn render_same_line_pair(
+    out: &mut String,
+    index: &LineIndex<'_>,
+    gutter_w: usize,
+    pad: &str,
+    (primary, pri_label): (ResolvedSpan, &str),
+    (secondary, sec_label): (ResolvedSpan, &str),
+) {
+    let ((left, l_mark, l_msg), (right, r_mark, r_msg)) =
+        if secondary.is_strictly_before_on_line(primary) {
+            ((secondary, '-', sec_label), (primary, '^', pri_label))
+        } else {
+            ((primary, '^', pri_label), (secondary, '-', sec_label))
+        };
+
+    let lw = left.single_line_width();
+    let rw = right.single_line_width();
+    let indent = " ".repeat(left.start_col.saturating_sub(1));
+    let gap = " ".repeat(right.start_col.saturating_sub(left.start_col + lw));
+    let l_marks: String = core::iter::repeat_n(l_mark, lw).collect();
+    let r_marks: String = core::iter::repeat_n(r_mark, rw).collect();
+
+    let line_str = index.line_str(primary.start_line);
+    let _ = writeln!(out, "{:>gutter_w$} | {line_str}", primary.start_line);
+    let _ = writeln!(out, "{pad} | {indent}{l_marks}{gap}{r_marks} {r_msg}");
+    let _ = writeln!(out, "{pad} | {indent}|");
+    let _ = writeln!(out, "{pad} | {indent}{l_msg}");
+}
+
+/// Renders one (possibly multi-line) span, attaching `label` to its final underlined line.
 fn render_span_lines(
     out: &mut String,
-    source: &str,
-    starts: &[usize],
+    index: &LineIndex<'_>,
     gutter_w: usize,
-    (l1, c1, l2, c2): (usize, usize, usize, usize),
+    pad: &str,
+    span: ResolvedSpan,
     mark: char,
     label: &str,
 ) {
-    let pad = " ".repeat(gutter_w);
-    for ln in l1..=l2 {
-        let text = line_slice(source, starts, ln);
-        let char_len = text.chars().count();
-        let start_col = if ln == l1 { c1 } else { 1 };
-        let end_col = if ln == l2 { c2 } else { char_len + 1 };
+    for ln in span.start_line..=span.end_line {
+        let text = index.line_str(ln);
+        let start_col = if ln == span.start_line {
+            span.start_col
+        } else {
+            1
+        };
+        let end_col = if ln == span.end_line {
+            span.end_col
+        } else {
+            text.chars().count() + 1
+        };
         let width = end_col.saturating_sub(start_col).max(1);
-        let _ = writeln!(out, "{ln:>gutter_w$} | {text}");
         let spaces = " ".repeat(start_col.saturating_sub(1));
         let marks: String = core::iter::repeat_n(mark, width).collect();
-        if ln == l2 && !label.is_empty() {
+
+        let _ = writeln!(out, "{ln:>gutter_w$} | {text}");
+        if ln == span.end_line && !label.is_empty() {
             let _ = writeln!(out, "{pad} | {spaces}{marks} {label}");
         } else {
             let _ = writeln!(out, "{pad} | {spaces}{marks}");
@@ -183,22 +301,7 @@ fn render_span_lines(
     }
 }
 
-fn line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (idx, b) in source.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(idx + 1);
-        }
-    }
-    starts
-}
-
-fn normalize_span(source: &str, span: &Range<usize>) -> (usize, usize) {
-    let start = clamp_char_boundary(source, span.start);
-    let end = clamp_char_boundary(source, span.end).max(start);
-    (start, end)
-}
-
+/// Clamps `idx` to `s.len()` and walks left until it lands on a valid UTF-8 char boundary.
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {
@@ -207,37 +310,42 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-fn byte_to_line_col(source: &str, starts: &[usize], byte: usize) -> (usize, usize, usize) {
-    let line_idx = starts.partition_point(|&s| s <= byte).saturating_sub(1);
-    let line_start = starts[line_idx];
-    let col = source[line_start..byte].chars().count() + 1;
-    (line_idx + 1, col, line_start)
-}
-
-fn line_slice<'a>(source: &'a str, starts: &[usize], line_1based: usize) -> &'a str {
-    let idx = line_1based.saturating_sub(1);
-    let start = *starts.get(idx).unwrap_or(&source.len());
-    let end = starts.get(idx + 1).copied().unwrap_or(source.len());
-    source[start..end].trim_end_matches(['\n', '\r'])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Helper to build a single-span diagnostic concisely in unit tests.
+    fn make_diag(
+        code: &'static str,
+        severity: Severity,
+        span: Range<usize>,
+        message: &str,
+        label: &str,
+    ) -> Diagnostic {
+        Diagnostic {
+            code,
+            severity,
+            span,
+            message: message.into(),
+            label: label.into(),
+            secondary: None,
+            help: None,
+        }
+    }
 
     #[test]
     fn renders_primary_caret_and_help() {
         let src = "module test;\nsys f() {\n    while x < 10.0 {\n    }\n}\n";
         let start = src.find("while").unwrap();
-        let diag = Diagnostic {
-            code: "E0205",
-            severity: Severity::Error,
-            span: start..start + 5,
-            message: "unbounded `while` loop is forbidden in Kratu".into(),
-            label: "unbounded loops can freeze a live Bevy frame".into(),
-            secondary: None,
-            help: Some("use a bounded `for i in 0..N` loop".into()),
-        };
+        let mut diag = make_diag(
+            "E0205",
+            Severity::Error,
+            start..start + 5,
+            "unbounded `while` loop is forbidden in Kratu",
+            "unbounded loops can freeze a live Bevy frame",
+        );
+        diag.help = Some("use a bounded `for i in 0..N` loop".into());
+
         let rendered = diag.render("assets/scripts/cube.kratu", src);
         assert!(rendered.contains("error[E0205]: unbounded `while` loop is forbidden in Kratu"));
         assert!(rendered.contains("--> assets/scripts/cube.kratu:3:5"));
@@ -251,31 +359,29 @@ mod tests {
         let src = "sys tally(a: &ArenaScore, b: &mut ArenaScore) {}\n";
         let sec_start = src.find("&ArenaScore").unwrap();
         let pri_start = src.find("&mut ArenaScore").unwrap();
-        let diag = Diagnostic {
-            code: "E0201",
-            severity: Severity::Error,
-            span: pri_start..pri_start + 15,
-            message: "conflicting resource borrow on `ArenaScore`".into(),
-            label: "mutable borrow conflicts with earlier borrow".into(),
-            secondary: Some((
-                sec_start..sec_start + 11,
-                "first immutable borrow declared here".into(),
-            )),
-            help: None,
-        };
+        let mut diag = make_diag(
+            "E0201",
+            Severity::Error,
+            pri_start..pri_start + 15,
+            "conflicting resource borrow on `ArenaScore`",
+            "mutable borrow conflicts with earlier borrow",
+        );
+        diag.secondary = Some((
+            sec_start..sec_start + 11,
+            "first immutable borrow declared here".into(),
+        ));
+
         let rendered = diag.render("arena.kratu", src);
         assert!(rendered.contains("-----------     ^^^^^^^^^^^^^^^ mutable borrow conflicts"));
         assert!(rendered.contains("first immutable borrow declared here"));
 
-        let warn_diag = Diagnostic {
-            code: "W0101",
-            severity: Severity::Warning,
-            span: 0..3,
-            message: "script exceeds 300 lines".into(),
-            label: "consider splitting module".into(),
-            secondary: None,
-            help: None,
-        };
+        let warn_diag = make_diag(
+            "W0101",
+            Severity::Warning,
+            0..3,
+            "script exceeds 300 lines",
+            "consider splitting module",
+        );
         assert!(
             warn_diag
                 .render("arena.kratu", src)
@@ -289,15 +395,15 @@ mod tests {
         let a_pos = src.find("1").unwrap();
         let foo_pos = src.find("foo").unwrap();
         let baz_end = src.find(");").unwrap() + 1;
-        let diag = Diagnostic {
-            code: "E0102",
-            severity: Severity::Error,
-            span: foo_pos..baz_end,
-            message: "mismatched types".into(),
-            label: "expected `f32`".into(),
-            secondary: Some((a_pos..a_pos + 1, "expected due to this".into())),
-            help: None,
-        };
+        let mut diag = make_diag(
+            "E0102",
+            Severity::Error,
+            foo_pos..baz_end,
+            "mismatched types",
+            "expected `f32`",
+        );
+        diag.secondary = Some((a_pos..a_pos + 1, "expected due to this".into()));
+
         let rendered = diag.render("main.kratu", src);
         assert!(rendered.contains("1 | let a = 1;"));
         assert!(rendered.contains("- expected due to this"));
@@ -308,31 +414,30 @@ mod tests {
 
     #[test]
     fn handles_empty_eof_oob_and_non_char_boundary_spans_safely() {
+        // Out-of-bounds and inverted spans against empty source must clamp to 1:1 safely.
+        let mut empty_diag = make_diag(
+            "E0002",
+            Severity::Error,
+            50..100,
+            "unexpected EOF",
+            "missing `module`",
+        );
         let bad_start = 120;
-        let empty_diag = Diagnostic {
-            code: "E0002",
-            severity: Severity::Error,
-            span: 50..100,
-            message: "unexpected EOF".into(),
-            label: "missing `module`".into(),
-            secondary: Some((bad_start..20, "bad secondary".into())),
-            help: None,
-        };
+        empty_diag.secondary = Some((bad_start..20, "bad secondary".into()));
         let empty_rendered = empty_diag.render("empty.kratu", "");
         assert!(empty_rendered.contains("--> empty.kratu:1:1"));
         assert!(empty_rendered.contains("^ missing `module`"));
 
+        // Spans pointing inside a 4-byte UTF-8 emoji must snap back to the emoji's start column.
         let utf8_src = "let s = \"🦀\";\n";
         let crab = utf8_src.find('🦀').unwrap();
-        let utf8_diag = Diagnostic {
-            code: "E0111",
-            severity: Severity::Error,
-            span: (crab + 1)..(crab + 3),
-            message: "utf8 boundary test".into(),
-            label: "here".into(),
-            secondary: None,
-            help: None,
-        };
+        let utf8_diag = make_diag(
+            "E0111",
+            Severity::Error,
+            (crab + 1)..(crab + 3),
+            "utf8 boundary test",
+            "here",
+        );
         let utf8_rendered = utf8_diag.render("u.kratu", utf8_src);
         assert!(utf8_rendered.contains("--> u.kratu:1:10"));
     }

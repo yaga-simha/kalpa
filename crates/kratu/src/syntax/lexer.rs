@@ -1,4 +1,25 @@
-//! `logos`-powered Kratu lexer with nested block comments and literal validation.
+//! `logos`-powered Kratu lexer with nested block comments and strict literal validation.
+//!
+//! # Lexing Strategy
+//! `logos` handles fast DFA matching for whitespace, `//` comments, 38 hard keywords,
+//! identifiers, and longest-match punctuation. Three constructs require stateful or
+//! lookahead-sensitive scanning and delegate to dedicated scanners right after `logos`
+//! matches their opening prefix:
+//!
+//! 1. **Nested block comments (`/* ... */`):** Tracks nesting depth so `/* outer /* inner */ */`
+//!    lexes as a single [`SyntaxKind::BlockComment`] trivia token (emitting `E0001` if unclosed).
+//! 2. **String literals (`"..."`):** Validates escape sequences (`\"`, `\\`, `\n`, `\r`, `\t`,
+//!    `\0`, `\'`) and reports unknown escapes or unterminated strings as `E0001`.
+//! 3. **Numbers (`IntLit` / `FloatLit`):** Disambiguates:
+//!    - `0..16` -> `IntLit("0")`, `DotDot`, `IntLit("16")` (never mis-lexed as `0.`).
+//!    - `1.` (bare trailing dot without fractional digit) -> `E0001` error.
+//!    - Lowercase radix prefixes (`0x`, `0b`, `0o`) vs. invalid uppercase (`0X`, `0B`, `0O`).
+//!    - Underscore-prefixed type suffixes (`_u8`..`_i64`, `_f32`, `_f64`), ensuring `0x10_f32`
+//!      splits cleanly at `_f32` instead of absorbing `f32` as hex digits, while `0xdead_beef`
+//!      stays a valid hex literal.
+//!
+//! Every input byte is accounted for in the output [`Token`] stream (including whitespace,
+//! comments, and [`SyntaxKind::Error`] tokens), preserving the parser's lossless CST invariant.
 
 use core::ops::Range;
 use logos::Logos;
@@ -6,206 +27,144 @@ use logos::Logos;
 use super::SyntaxKind;
 use crate::diagnostic::{Diagnostic, Severity};
 
+/// Single lexed token carrying its [`SyntaxKind`] and UTF-8 byte `span` into the source text.
 #[derive(Debug, Clone)]
 pub(crate) struct Token {
     pub(crate) kind: SyntaxKind,
     pub(crate) span: Range<usize>,
 }
 
-#[derive(Logos, Debug, Clone, Copy, PartialEq, Eq)]
-enum RawTok {
-    #[regex(r"[ \t\r\n]+")]
-    Whitespace,
-    #[regex(r"//[^\n]*")]
-    LineComment,
-    #[token("/*")]
-    BlockCommentStart,
-    #[token("\"")]
-    StringStart,
+/// Generates `enum RawTok` (with `#[derive(Logos)]`) and `map_simple_tok` from one table,
+/// keeping fixed literal tokens (`keywords` + `punct`) on compact single lines.
+macro_rules! define_raw_tokens {
+    (
+        special { $(#[$smeta:meta] $special:ident,)* }
+        regex   { $(#[$rmeta:meta] $rkind:ident,)* }
+        tokens  { $($tkind:ident => $lit:literal,)* }
+    ) => {
+        #[derive(Logos, Debug, Clone, Copy, PartialEq, Eq)]
+        enum RawTok {
+            $(#[$smeta] $special,)*
+            $(#[$rmeta] $rkind,)*
+            $(#[token($lit)] $tkind,)*
+        }
 
-    // 38 Hard Keywords
-    #[token("module")]
-    KwModule,
-    #[token("use")]
-    KwUse,
-    #[token("extern")]
-    KwExtern,
-    #[token("const")]
-    KwConst,
-    #[token("struct")]
-    KwStruct,
-    #[token("enum")]
-    KwEnum,
-    #[token("component")]
-    KwComponent,
-    #[token("tag")]
-    KwTag,
-    #[token("resource")]
-    KwResource,
-    #[token("state")]
-    KwState,
-    #[token("substate")]
-    KwSubstate,
-    #[token("fsm")]
-    KwFsm,
-    #[token("relation")]
-    KwRelation,
-    #[token("event")]
-    KwEvent,
-    #[token("message")]
-    KwMessage,
-    #[token("schedule")]
-    KwSchedule,
-    #[token("sys")]
-    KwSys,
-    #[token("on")]
-    KwOn,
-    #[token("fn")]
-    KwFn,
-    #[token("let")]
-    KwLet,
-    #[token("mut")]
-    KwMut,
-    #[token("if")]
-    KwIf,
-    #[token("else")]
-    KwElse,
-    #[token("for")]
-    KwFor,
-    #[token("in")]
-    KwIn,
-    #[token("match")]
-    KwMatch,
-    #[token("return")]
-    KwReturn,
-    #[token("break")]
-    KwBreak,
-    #[token("continue")]
-    KwContinue,
-    #[token("as")]
-    KwAs,
-    #[token("true")]
-    KwTrue,
-    #[token("false")]
-    KwFalse,
-    #[token("spawn")]
-    KwSpawn,
-    #[token("spawn_batch")]
-    KwSpawnBatch,
-    #[token("set_state")]
-    KwSetState,
-    #[token("once")]
-    KwOnce,
-    #[token("while")]
-    KwWhile,
-    #[token("loop")]
-    KwLoop,
-
-    #[regex(r"[a-zA-Z_][a-zA-Z0-9_]*")]
-    Ident,
-
-    // Numbers: start with ASCII digit; parsed cleanly by custom scanner to separate `0..16`, `1.`, and `_u32`.
-    #[regex(r"[0-9]")]
-    DigitStart,
-
-    // Punctuation (longest match wins in logos)
-    #[token("..=")]
-    DotDotEq,
-    #[token("..")]
-    DotDot,
-    #[token("::")]
-    ColonColon,
-    #[token("=>")]
-    FatArrow,
-    #[token("->")]
-    ThinArrow,
-    #[token("<=")]
-    Le,
-    #[token(">=")]
-    Ge,
-    #[token("==")]
-    EqEq,
-    #[token("!=")]
-    Ne,
-    #[token("&&")]
-    AndAnd,
-    #[token("||")]
-    OrOr,
-    #[token("+=")]
-    PlusEq,
-    #[token("-=")]
-    MinusEq,
-    #[token("*=")]
-    StarEq,
-    #[token("/=")]
-    SlashEq,
-    #[token("%=")]
-    PercentEq,
-    #[token("&=")]
-    AmpEq,
-    #[token("|=")]
-    PipeEq,
-    #[token("^=")]
-    CaretEq,
-    #[token("<<=")]
-    ShlEq,
-    #[token(">>=")]
-    ShrEq,
-    #[token("<<")]
-    Shl,
-    #[token(">>")]
-    Shr,
-    #[token("{")]
-    LBrace,
-    #[token("}")]
-    RBrace,
-    #[token("(")]
-    LParen,
-    #[token(")")]
-    RParen,
-    #[token("[")]
-    LBracket,
-    #[token("]")]
-    RBracket,
-    #[token(";")]
-    Semi,
-    #[token(",")]
-    Comma,
-    #[token(".")]
-    Dot,
-    #[token(":")]
-    Colon,
-    #[token("=")]
-    Eq,
-    #[token("<")]
-    Lt,
-    #[token(">")]
-    Gt,
-    #[token("+")]
-    Plus,
-    #[token("-")]
-    Minus,
-    #[token("*")]
-    Star,
-    #[token("/")]
-    Slash,
-    #[token("%")]
-    Percent,
-    #[token("!")]
-    Bang,
-    #[token("&")]
-    Amp,
-    #[token("|")]
-    Pipe,
-    #[token("^")]
-    Caret,
-    #[token("~")]
-    Tilde,
-    #[token("@")]
-    At,
-    #[token("?")]
-    Question,
+        fn map_simple_tok(tok: RawTok) -> SyntaxKind {
+            match tok {
+                $(RawTok::$rkind => SyntaxKind::$rkind,)*
+                $(RawTok::$tkind => SyntaxKind::$tkind,)*
+                $(RawTok::$special => SyntaxKind::Error,)*
+            }
+        }
+    };
 }
+
+define_raw_tokens! {
+    special {
+        #[token("/*")] BlockCommentStart,
+        #[token("\"")] StringStart,
+        // Delegate numbers to `scan_number` to separate `0..16`, invalid `1.`, radix prefixes, and `_u32`.
+        #[regex(r"[0-9]")] DigitStart,
+    }
+    regex {
+        #[regex(r"[ \t\r\n]+")] Whitespace,
+        #[regex(r"//[^\n]*")] LineComment,
+        #[regex(r"[a-zA-Z_][a-zA-Z0-9_]*")] Ident,
+    }
+    tokens {
+        // 38 Hard Keywords (`KRATU_SPEC.md §2.3`)
+        KwModule => "module",
+        KwUse => "use",
+        KwExtern => "extern",
+        KwConst => "const",
+        KwStruct => "struct",
+        KwEnum => "enum",
+        KwComponent => "component",
+        KwTag => "tag",
+        KwResource => "resource",
+        KwState => "state",
+        KwSubstate => "substate",
+        KwFsm => "fsm",
+        KwRelation => "relation",
+        KwEvent => "event",
+        KwMessage => "message",
+        KwSchedule => "schedule",
+        KwSys => "sys",
+        KwOn => "on",
+        KwFn => "fn",
+        KwLet => "let",
+        KwMut => "mut",
+        KwIf => "if",
+        KwElse => "else",
+        KwFor => "for",
+        KwIn => "in",
+        KwMatch => "match",
+        KwReturn => "return",
+        KwBreak => "break",
+        KwContinue => "continue",
+        KwAs => "as",
+        KwTrue => "true",
+        KwFalse => "false",
+        KwSpawn => "spawn",
+        KwSpawnBatch => "spawn_batch",
+        KwSetState => "set_state",
+        KwOnce => "once",
+        KwWhile => "while",
+        KwLoop => "loop",
+        // Punctuation (longest match wins in `logos`)
+        DotDotEq => "..=",
+        DotDot => "..",
+        ColonColon => "::",
+        FatArrow => "=>",
+        ThinArrow => "->",
+        Le => "<=",
+        Ge => ">=",
+        EqEq => "==",
+        Ne => "!=",
+        AndAnd => "&&",
+        OrOr => "||",
+        PlusEq => "+=",
+        MinusEq => "-=",
+        StarEq => "*=",
+        SlashEq => "/=",
+        PercentEq => "%=",
+        AmpEq => "&=",
+        PipeEq => "|=",
+        CaretEq => "^=",
+        ShlEq => "<<=",
+        ShrEq => ">>=",
+        Shl => "<<",
+        Shr => ">>",
+        LBrace => "{",
+        RBrace => "}",
+        LParen => "(",
+        RParen => ")",
+        LBracket => "[",
+        RBracket => "]",
+        Semi => ";",
+        Comma => ",",
+        Dot => ".",
+        Colon => ":",
+        Eq => "=",
+        Lt => "<",
+        Gt => ">",
+        Plus => "+",
+        Minus => "-",
+        Star => "*",
+        Slash => "/",
+        Percent => "%",
+        Bang => "!",
+        Amp => "&",
+        Pipe => "|",
+        Caret => "^",
+        Tilde => "~",
+        At => "@",
+        Question => "?",
+    }
+}
+
+/// Static diagnostic payload `(message, caret_label, optional_help)` for numeric literal errors.
+type LexErrInfo = (&'static str, &'static str, Option<&'static str>);
 
 fn lex_err(
     span: Range<usize>,
@@ -224,6 +183,7 @@ fn lex_err(
     }
 }
 
+/// Tokenizes `source` into a complete, lossless [`Token`] stream plus any `E0001` diagnostics.
 pub(crate) fn tokenize(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let mut lex = RawTok::lexer(source);
     let mut tokens = Vec::new();
@@ -231,132 +191,119 @@ pub(crate) fn tokenize(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
 
     while let Some(res) = lex.next() {
         let span = lex.span();
-        match res {
+        let (kind, full_span) = match res {
             Ok(RawTok::BlockCommentStart) => {
-                let rem = lex.remainder().as_bytes();
-                let mut depth = 1usize;
-                let mut i = 0usize;
-                while i + 1 < rem.len() {
-                    if rem[i] == b'/' && rem[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if rem[i] == b'*' && rem[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                if depth != 0 {
-                    let consumed = rem.len();
-                    lex.bump(consumed);
+                let (consumed, closed) = scan_block_comment(lex.remainder().as_bytes());
+                lex.bump(consumed);
+                let full = span.start..span.end + consumed;
+                if !closed {
                     diags.push(lex_err(
-                        span.start..span.end + consumed,
+                        full.clone(),
                         "unterminated nested block comment",
                         "expected closing `*/`",
                         Some("balance every `/*` with a matching `*/`"),
                     ));
-                    tokens.push(Token {
-                        kind: SyntaxKind::BlockComment,
-                        span: span.start..span.end + consumed,
-                    });
-                } else {
-                    lex.bump(i);
-                    tokens.push(Token {
-                        kind: SyntaxKind::BlockComment,
-                        span: span.start..span.end + i,
-                    });
                 }
+                (SyntaxKind::BlockComment, full)
             }
             Ok(RawTok::StringStart) => {
-                let rem = lex.remainder().as_bytes();
-                let mut i = 0usize;
-                let mut closed = false;
-                while i < rem.len() {
-                    match rem[i] {
-                        b'"' => {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        b'\\' => {
-                            if i + 1 >= rem.len() {
-                                i += 1;
-                                break;
-                            }
-                            let esc = rem[i + 1];
-                            if !matches!(esc, b'"' | b'\\' | b'n' | b'r' | b't' | b'0' | b'\'') {
-                                let esc_start = span.end + i;
-                                diags.push(lex_err(
-                                    esc_start..esc_start + 2,
-                                    format!("unknown escape sequence `\\{}`", esc as char),
-                                    "unsupported string escape",
-                                    Some(
-                                        "supported escapes are \\\", \\\\, \\n, \\r, \\t, \\0, \\'",
-                                    ),
-                                ));
-                            }
-                            i += 2;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                lex.bump(i);
-                let full_span = span.start..span.end + i;
+                let (consumed, closed) =
+                    scan_string_literal(lex.remainder().as_bytes(), span.end, &mut diags);
+                lex.bump(consumed);
+                let full = span.start..span.end + consumed;
                 if !closed {
                     diags.push(lex_err(
-                        full_span.clone(),
+                        full.clone(),
                         "unterminated string literal",
                         "expected closing `\"`",
                         None,
                     ));
                 }
-                tokens.push(Token {
-                    kind: SyntaxKind::StringLit,
-                    span: full_span,
-                });
+                (SyntaxKind::StringLit, full)
             }
             Ok(RawTok::DigitStart) => {
                 let (kind, bump_len, err) = scan_number(source, span.start);
                 lex.bump(bump_len);
-                let full_span = span.start..span.end + bump_len;
+                let full = span.start..span.end + bump_len;
                 if let Some((msg, label, help)) = err {
-                    diags.push(lex_err(full_span.clone(), msg, label, help));
+                    diags.push(lex_err(full.clone(), msg, label, help));
                 }
-                tokens.push(Token {
-                    kind,
-                    span: full_span,
-                });
+                (kind, full)
             }
-            Ok(tok) => {
-                tokens.push(Token {
-                    kind: map_simple_tok(tok),
-                    span,
-                });
-            }
+            Ok(tok) => (map_simple_tok(tok), span),
             Err(()) => {
-                let ch = &source[span.clone()];
+                let ch = source.get(span.clone()).unwrap_or("");
                 diags.push(lex_err(
                     span.clone(),
                     format!("unexpected character `{ch}`"),
                     "invalid token",
                     None,
                 ));
-                tokens.push(Token {
-                    kind: SyntaxKind::Error,
-                    span,
-                });
+                (SyntaxKind::Error, span)
             }
-        }
+        };
+        tokens.push(Token {
+            kind,
+            span: full_span,
+        });
     }
 
     (tokens, diags)
 }
 
-type LexErrInfo = (&'static str, &'static str, Option<&'static str>);
+/// Scans the remainder after an opening `/*`, tracking nested `/* ... */` depth.
+fn scan_block_comment(rem: &[u8]) -> (usize, bool) {
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while let Some(pair) = rem.get(i..i + 2) {
+        match pair {
+            b"/*" => {
+                depth += 1;
+                i += 2;
+            }
+            b"*/" => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return (i, true);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (rem.len(), false)
+}
+
+/// Scans the remainder after an opening `"`, validating escapes (`\" \\ \n \r \t \0 \'`).
+fn scan_string_literal(
+    rem: &[u8],
+    base_offset: usize,
+    diags: &mut Vec<Diagnostic>,
+) -> (usize, bool) {
+    let mut i = 0usize;
+    while let Some(&b) = rem.get(i) {
+        match b {
+            b'"' => return (i + 1, true),
+            b'\\' => {
+                let Some(&esc) = rem.get(i + 1) else {
+                    return (i + 1, false);
+                };
+                if !matches!(esc, b'"' | b'\\' | b'n' | b'r' | b't' | b'0' | b'\'') {
+                    let esc_start = base_offset + i;
+                    diags.push(lex_err(
+                        esc_start..esc_start + 2,
+                        format!("unknown escape sequence `\\{}`", esc as char),
+                        "unsupported string escape",
+                        Some("supported escapes are \\\", \\\\, \\n, \\r, \\t, \\0, \\'"),
+                    ));
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    (i, false)
+}
 
 fn is_known_num_suffix(s: &str) -> bool {
     matches!(
@@ -374,12 +321,28 @@ fn is_valid_radix_digit(prefix: u8, b: u8) -> bool {
     }
 }
 
+/// True when `bytes[i..]` begins an underscore-prefixed alphabetic suffix (e.g. `_u32`, `_f32`).
+fn at_suffix_start(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i) == Some(&b'_') && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+}
+
+/// Advances `i` past decimal digits and `_` separators, stopping before an `_alpha` suffix.
+fn scan_dec_digits(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if at_suffix_start(bytes, *i) || !(b.is_ascii_digit() || b == b'_') {
+            break;
+        }
+        *i += 1;
+    }
+}
+
+/// Scans an integer or float literal starting at `start` (first digit already matched by `logos`).
 fn scan_number(source: &str, start: usize) -> (SyntaxKind, usize, Option<LexErrInfo>) {
     let bytes = source.as_bytes();
     let mut i = start;
     let mut is_float = false;
     let mut is_radix = false;
-    let mut err: Option<(&'static str, &'static str, Option<&'static str>)> = None;
+    let mut err: Option<LexErrInfo> = None;
 
     if bytes.get(i) == Some(&b'0')
         && matches!(
@@ -388,126 +351,153 @@ fn scan_number(source: &str, start: usize) -> (SyntaxKind, usize, Option<LexErrI
         )
     {
         is_radix = true;
-        let prefix = bytes[i + 1];
-        if matches!(prefix, b'X' | b'B' | b'O') {
-            err = Some((
-                "uppercase integer radix prefix is invalid",
-                "expected lowercase `0x`, `0b`, or `0o`",
-                Some("use lowercase prefix `0x`/`0b`/`0o`"),
-            ));
+        scan_radix_digits(source, bytes, &mut i, &mut err);
+    } else {
+        scan_decimal_or_float(bytes, &mut i, &mut is_float, &mut err);
+    }
+
+    scan_num_suffix(source, bytes, &mut i, &mut is_float, is_radix, &mut err);
+
+    let kind = if is_float {
+        SyntaxKind::FloatLit
+    } else {
+        SyntaxKind::IntLit
+    };
+    (kind, i.saturating_sub(start + 1), err)
+}
+
+/// Scans `0x`/`0b`/`0o` radix digits, leaving any trailing `_u32`/`_f32` suffix for `scan_num_suffix`.
+fn scan_radix_digits(source: &str, bytes: &[u8], i: &mut usize, err: &mut Option<LexErrInfo>) {
+    let prefix = bytes.get(*i + 1).copied().unwrap_or(b'x');
+    if matches!(prefix, b'X' | b'B' | b'O') {
+        let _ = err.get_or_insert((
+            "uppercase integer radix prefix is invalid",
+            "expected lowercase `0x`, `0b`, or `0o`",
+            Some("use lowercase prefix `0x`/`0b`/`0o`"),
+        ));
+    }
+    *i += 2;
+    let digit_start = *i;
+
+    while let Some(&b) = bytes.get(*i) {
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            break;
         }
-        i += 2;
-        let digit_start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            if bytes[i] == b'_' {
-                let mut tail_end = i + 1;
-                while tail_end < bytes.len()
-                    && (bytes[tail_end].is_ascii_alphanumeric() || bytes[tail_end] == b'_')
-                {
-                    tail_end += 1;
-                }
-                let tail = &source[i..tail_end];
-                if is_known_num_suffix(tail) {
-                    // Explicit type suffix starts here (e.g. `_u32` or invalid `_f32`)
+        if b == b'_' {
+            let mut tail_end = *i + 1;
+            while bytes
+                .get(tail_end)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                tail_end += 1;
+            }
+            // Check known numeric suffixes BEFORE testing radix-digit validity: in `0x10_f32`,
+            // `f`, `3`, `2` are valid hex digits, yet `_f32` must split out as an invalid float
+            // suffix while `0xdead_beef` continues scanning as hex digits.
+            let tail = source.get(*i..tail_end).unwrap_or("");
+            if is_known_num_suffix(tail) {
+                break;
+            }
+            if bytes.get(*i + 1).is_some_and(u8::is_ascii_alphabetic) {
+                let seg_end = source
+                    .get(*i + 1..tail_end)
+                    .and_then(|s| s.find('_'))
+                    .map_or(tail_end, |rel| *i + 1 + rel);
+                let seg_valid = bytes
+                    .get(*i + 1..seg_end)
+                    .is_some_and(|seg| seg.iter().all(|&d| is_valid_radix_digit(prefix, d)));
+                if !seg_valid {
                     break;
                 }
-                if bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
-                    let seg_end = source[i + 1..tail_end]
-                        .find('_')
-                        .map_or(tail_end, |rel| i + 1 + rel);
-                    let seg_valid = bytes[i + 1..seg_end]
-                        .iter()
-                        .all(|&b| is_valid_radix_digit(prefix, b));
-                    if !seg_valid {
-                        break;
-                    }
-                }
-                i += 1;
-                continue;
             }
-            if !is_valid_radix_digit(prefix, bytes[i]) && err.is_none() {
-                err = Some((
-                    "invalid digit in integer literal",
-                    "invalid digit for radix",
-                    None,
-                ));
-            }
-            i += 1;
+            *i += 1;
+            continue;
         }
-        if i == digit_start && err.is_none() {
-            err = Some((
-                "missing digits after integer prefix",
-                "expected digits here",
+        if !is_valid_radix_digit(prefix, b) {
+            let _ = err.get_or_insert((
+                "invalid digit in integer literal",
+                "invalid digit for radix",
                 None,
             ));
         }
-    } else {
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-            if bytes[i] == b'_' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
-                break;
-            }
-            i += 1;
-        }
-        // Decimal point: `1.0` is float; `1..` is int + DotDot; `1.` (without digit and not `..`) is invalid float!
-        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1) != Some(&b'.') {
-            is_float = true;
-            i += 1;
-            if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
-                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                    if bytes[i] == b'_' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic())
-                    {
-                        break;
-                    }
-                    i += 1;
-                }
-            } else {
-                err = Some((
-                    "float literal requires at least one digit after `.`",
-                    "missing fractional digits",
-                    Some("write `1.0` instead of `1.`"),
-                ));
-            }
-        }
-        // Exponent part
-        if matches!(bytes.get(i), Some(b'e' | b'E')) {
-            is_float = true;
-            i += 1;
-            if matches!(bytes.get(i), Some(b'+' | b'-')) {
-                i += 1;
-            }
-            let exp_start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                if bytes[i] == b'_' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
-                    break;
-                }
-                i += 1;
-            }
-            if i == exp_start && err.is_none() {
-                err = Some((
-                    "missing exponent digits in float literal",
-                    "expected digits after `e`",
-                    None,
-                ));
-            }
+        *i += 1;
+    }
+
+    if *i == digit_start {
+        let _ = err.get_or_insert((
+            "missing digits after integer prefix",
+            "expected digits here",
+            None,
+        ));
+    }
+}
+
+/// Scans decimal integer digits plus optional `.frac` and `e[+-]exp` float parts.
+fn scan_decimal_or_float(
+    bytes: &[u8],
+    i: &mut usize,
+    is_float: &mut bool,
+    err: &mut Option<LexErrInfo>,
+) {
+    scan_dec_digits(bytes, i);
+
+    // `1.0` -> float; `1..` -> stops before `..` so ranges lex cleanly; bare `1.` -> error.
+    if bytes.get(*i) == Some(&b'.') && bytes.get(*i + 1) != Some(&b'.') {
+        *is_float = true;
+        *i += 1;
+        if bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            scan_dec_digits(bytes, i);
+        } else {
+            let _ = err.get_or_insert((
+                "float literal requires at least one digit after `.`",
+                "missing fractional digits",
+                Some("write `1.0` instead of `1.`"),
+            ));
         }
     }
 
-    // Suffix check: `_u8.._f64`
-    if bytes.get(i) == Some(&b'_') && bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
-        let suf_start = i;
-        i += 1;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+        *is_float = true;
+        *i += 1;
+        if matches!(bytes.get(*i), Some(b'+' | b'-')) {
+            *i += 1;
         }
-        let suf = &source[suf_start..i];
+        let exp_start = *i;
+        scan_dec_digits(bytes, i);
+        if *i == exp_start {
+            let _ = err.get_or_insert((
+                "missing exponent digits in float literal",
+                "expected digits after `e`",
+                None,
+            ));
+        }
+    }
+}
+
+/// Validates an optional `_u8.._f64` type suffix (or diagnoses a missing `_` like `16u32`).
+fn scan_num_suffix(
+    source: &str,
+    bytes: &[u8],
+    i: &mut usize,
+    is_float: &mut bool,
+    is_radix: bool,
+    err: &mut Option<LexErrInfo>,
+) {
+    if at_suffix_start(bytes, *i) {
+        let suf_start = *i;
+        *i += 1;
+        while bytes
+            .get(*i)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            *i += 1;
+        }
+        let suf = source.get(suf_start..*i).unwrap_or("");
         let valid_float = matches!(suf, "_f32" | "_f64");
-        let valid_int = matches!(
-            suf,
-            "_u8" | "_u16" | "_u32" | "_u64" | "_i8" | "_i16" | "_i32" | "_i64"
-        );
-        if is_float {
-            if !valid_float && err.is_none() {
-                err = Some((
+        let valid_int = is_known_num_suffix(suf) && !valid_float;
+        if *is_float {
+            if !valid_float {
+                let _ = err.get_or_insert((
                     "invalid suffix on float literal",
                     "expected `_f32` or `_f64`",
                     None,
@@ -515,18 +505,16 @@ fn scan_number(source: &str, start: usize) -> (SyntaxKind, usize, Option<LexErrI
             }
         } else if valid_float {
             if is_radix {
-                if err.is_none() {
-                    err = Some((
-                        "float suffix is invalid on radix integer literal",
-                        "cannot use `_f32` or `_f64` on `0x`/`0b`/`0o` literal",
-                        Some("use a decimal literal like `16.0_f32` or an integer suffix"),
-                    ));
-                }
+                let _ = err.get_or_insert((
+                    "float suffix is invalid on radix integer literal",
+                    "cannot use `_f32` or `_f64` on `0x`/`0b`/`0o` literal",
+                    Some("use a decimal literal like `16.0_f32` or an integer suffix"),
+                ));
             } else {
-                is_float = true;
+                *is_float = true;
             }
-        } else if !valid_int && err.is_none() {
-            err = Some((
+        } else if !valid_int {
+            let _ = err.get_or_insert((
                 "invalid numeric type suffix",
                 "unknown suffix",
                 Some(
@@ -534,119 +522,17 @@ fn scan_number(source: &str, start: usize) -> (SyntaxKind, usize, Option<LexErrI
                 ),
             ));
         }
-    } else if bytes.get(i).is_some_and(|c| c.is_ascii_alphabetic()) {
-        // Missing `_` before suffix e.g. `16u32`
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
+    } else if bytes.get(*i).is_some_and(u8::is_ascii_alphabetic) {
+        while bytes
+            .get(*i)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            *i += 1;
         }
-        if err.is_none() {
-            err = Some((
-                "numeric type suffix must start with `_`",
-                "missing `_` before suffix",
-                Some("write e.g. `16_u32` or `0.5_f32`"),
-            ));
-        }
-    }
-
-    let kind = if is_float {
-        SyntaxKind::FloatLit
-    } else {
-        SyntaxKind::IntLit
-    };
-    (kind, i - (start + 1), err)
-}
-
-fn map_simple_tok(tok: RawTok) -> SyntaxKind {
-    match tok {
-        RawTok::Whitespace => SyntaxKind::Whitespace,
-        RawTok::LineComment => SyntaxKind::LineComment,
-        RawTok::Ident => SyntaxKind::Ident,
-        RawTok::KwModule => SyntaxKind::KwModule,
-        RawTok::KwUse => SyntaxKind::KwUse,
-        RawTok::KwExtern => SyntaxKind::KwExtern,
-        RawTok::KwConst => SyntaxKind::KwConst,
-        RawTok::KwStruct => SyntaxKind::KwStruct,
-        RawTok::KwEnum => SyntaxKind::KwEnum,
-        RawTok::KwComponent => SyntaxKind::KwComponent,
-        RawTok::KwTag => SyntaxKind::KwTag,
-        RawTok::KwResource => SyntaxKind::KwResource,
-        RawTok::KwState => SyntaxKind::KwState,
-        RawTok::KwSubstate => SyntaxKind::KwSubstate,
-        RawTok::KwFsm => SyntaxKind::KwFsm,
-        RawTok::KwRelation => SyntaxKind::KwRelation,
-        RawTok::KwEvent => SyntaxKind::KwEvent,
-        RawTok::KwMessage => SyntaxKind::KwMessage,
-        RawTok::KwSchedule => SyntaxKind::KwSchedule,
-        RawTok::KwSys => SyntaxKind::KwSys,
-        RawTok::KwOn => SyntaxKind::KwOn,
-        RawTok::KwFn => SyntaxKind::KwFn,
-        RawTok::KwLet => SyntaxKind::KwLet,
-        RawTok::KwMut => SyntaxKind::KwMut,
-        RawTok::KwIf => SyntaxKind::KwIf,
-        RawTok::KwElse => SyntaxKind::KwElse,
-        RawTok::KwFor => SyntaxKind::KwFor,
-        RawTok::KwIn => SyntaxKind::KwIn,
-        RawTok::KwMatch => SyntaxKind::KwMatch,
-        RawTok::KwReturn => SyntaxKind::KwReturn,
-        RawTok::KwBreak => SyntaxKind::KwBreak,
-        RawTok::KwContinue => SyntaxKind::KwContinue,
-        RawTok::KwAs => SyntaxKind::KwAs,
-        RawTok::KwTrue => SyntaxKind::KwTrue,
-        RawTok::KwFalse => SyntaxKind::KwFalse,
-        RawTok::KwSpawn => SyntaxKind::KwSpawn,
-        RawTok::KwSpawnBatch => SyntaxKind::KwSpawnBatch,
-        RawTok::KwSetState => SyntaxKind::KwSetState,
-        RawTok::KwOnce => SyntaxKind::KwOnce,
-        RawTok::KwWhile => SyntaxKind::KwWhile,
-        RawTok::KwLoop => SyntaxKind::KwLoop,
-        RawTok::DotDotEq => SyntaxKind::DotDotEq,
-        RawTok::DotDot => SyntaxKind::DotDot,
-        RawTok::ColonColon => SyntaxKind::ColonColon,
-        RawTok::FatArrow => SyntaxKind::FatArrow,
-        RawTok::ThinArrow => SyntaxKind::ThinArrow,
-        RawTok::Le => SyntaxKind::Le,
-        RawTok::Ge => SyntaxKind::Ge,
-        RawTok::EqEq => SyntaxKind::EqEq,
-        RawTok::Ne => SyntaxKind::Ne,
-        RawTok::AndAnd => SyntaxKind::AndAnd,
-        RawTok::OrOr => SyntaxKind::OrOr,
-        RawTok::PlusEq => SyntaxKind::PlusEq,
-        RawTok::MinusEq => SyntaxKind::MinusEq,
-        RawTok::StarEq => SyntaxKind::StarEq,
-        RawTok::SlashEq => SyntaxKind::SlashEq,
-        RawTok::PercentEq => SyntaxKind::PercentEq,
-        RawTok::AmpEq => SyntaxKind::AmpEq,
-        RawTok::PipeEq => SyntaxKind::PipeEq,
-        RawTok::CaretEq => SyntaxKind::CaretEq,
-        RawTok::ShlEq => SyntaxKind::ShlEq,
-        RawTok::ShrEq => SyntaxKind::ShrEq,
-        RawTok::Shl => SyntaxKind::Shl,
-        RawTok::Shr => SyntaxKind::Shr,
-        RawTok::LBrace => SyntaxKind::LBrace,
-        RawTok::RBrace => SyntaxKind::RBrace,
-        RawTok::LParen => SyntaxKind::LParen,
-        RawTok::RParen => SyntaxKind::RParen,
-        RawTok::LBracket => SyntaxKind::LBracket,
-        RawTok::RBracket => SyntaxKind::RBracket,
-        RawTok::Semi => SyntaxKind::Semi,
-        RawTok::Comma => SyntaxKind::Comma,
-        RawTok::Dot => SyntaxKind::Dot,
-        RawTok::Colon => SyntaxKind::Colon,
-        RawTok::Eq => SyntaxKind::Eq,
-        RawTok::Lt => SyntaxKind::Lt,
-        RawTok::Gt => SyntaxKind::Gt,
-        RawTok::Plus => SyntaxKind::Plus,
-        RawTok::Minus => SyntaxKind::Minus,
-        RawTok::Star => SyntaxKind::Star,
-        RawTok::Slash => SyntaxKind::Slash,
-        RawTok::Percent => SyntaxKind::Percent,
-        RawTok::Bang => SyntaxKind::Bang,
-        RawTok::Amp => SyntaxKind::Amp,
-        RawTok::Pipe => SyntaxKind::Pipe,
-        RawTok::Caret => SyntaxKind::Caret,
-        RawTok::Tilde => SyntaxKind::Tilde,
-        RawTok::At => SyntaxKind::At,
-        RawTok::Question => SyntaxKind::Question,
-        RawTok::BlockCommentStart | RawTok::StringStart | RawTok::DigitStart => SyntaxKind::Error,
+        let _ = err.get_or_insert((
+            "numeric type suffix must start with `_`",
+            "missing `_` before suffix",
+            Some("write e.g. `16_u32` or `0.5_f32`"),
+        ));
     }
 }

@@ -1,4 +1,26 @@
-//! Lossless `logos` + `rowan` CST lexer and 13-tier Pratt EBNF parser (Phase 1 `kratu-frontend`).
+//! Lossless `logos` + `rowan` CST lexer and 13-tier Pratt EBNF parser (`KRATU_SPEC.md §8`).
+//!
+//! # Why a Lossless Concrete Syntax Tree (CST)?
+//! Unlike a traditional lossy AST that discards whitespace and comments during parsing, a
+//! `rowan` **lossless CST** stores every single input byte — spaces, newlines, `//` line
+//! comments, arbitrarily nested `/* ... */` block comments, and `@meta(x: 120.0, y: 80.0)`
+//! attributes — as first-class tokens in the tree. The fundamental invariant is:
+//!
+//! > `parse(src).root().unwrap().text() == src` (even when `src` contains syntax errors!)
+//!
+//! Keeping the CST lossless serves three goals at once:
+//! 1. **Visual Graph Metadata (`@meta`):** Future visual graph editors can read and rewrite
+//!    `@meta(...)` node positions without mangling surrounding formatting or comments.
+//! 2. **Exact Diagnostics:** Every CST node knows its exact UTF-8 byte range (`span_of`) for
+//!    [`Diagnostic::render`](crate::Diagnostic::render) without maintaining side tables.
+//! 3. **IDE & Formatter Ready (Slice 5):** `kratu-lsp` can inspect trivia, comments, and
+//!    error-recovered partial trees directly over [`ParseOutput`].
+//!
+//! # Green Tree vs. Red Tree (`rowan`)
+//! `parser::parse_tokens` builds an immutable, offset-free `rowan::GreenNode` (stored inside
+//! [`ParseOutput`]). Calling `ParseOutput::root` wraps that green root in a lightweight
+//! `SyntaxNode` ("red" façade) that lazily computes parent links and absolute byte offsets
+//! during `sema` and `mir::lower` traversals.
 
 mod lexer;
 mod parser;
@@ -7,7 +29,11 @@ use crate::diagnostic::Diagnostic;
 
 macro_rules! syntax_kinds {
     ($($variant:ident),* $(,)?) => {
-        /// Concrete syntax tree token and node kinds (1-to-1 with `KRATU_SPEC.md §8`).
+        /// Concrete syntax tree token and composite node kinds (1-to-1 with `KRATU_SPEC.md §8`).
+        ///
+        /// Both leaf tokens (trivia, literals, 38 hard keywords, punctuation) and interior
+        /// composite nodes (`SourceFile` through `ArgList`) share one compact `#[repr(u16)]`
+        /// enum as required by [`rowan::Language`].
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(u16)]
         pub(crate) enum SyntaxKind {
@@ -15,6 +41,7 @@ macro_rules! syntax_kinds {
         }
 
         impl SyntaxKind {
+            /// Converts a raw `u16` tag back into a [`SyntaxKind`], returning `None` if out of range.
             pub(crate) fn from_u16(raw: u16) -> Option<Self> {
                 const ALL: &[SyntaxKind] = &[$(SyntaxKind::$variant,)*];
                 ALL.get(raw as usize).copied()
@@ -24,17 +51,17 @@ macro_rules! syntax_kinds {
 }
 
 syntax_kinds!(
-    // Trivia & Special
+    // --- Trivia & Special Tokens ---
     Whitespace,
     LineComment,
     BlockComment,
     Error,
-    // Literals & Ident
+    // --- Literals & Identifiers ---
     Ident,
     IntLit,
     FloatLit,
     StringLit,
-    // 38 Hard Keywords
+    // --- 38 Hard Keywords ---
     KwModule,
     KwUse,
     KwExtern,
@@ -73,7 +100,7 @@ syntax_kinds!(
     KwOnce,
     KwWhile,
     KwLoop,
-    // Punctuation
+    // --- Punctuation & Operators ---
     DotDotEq,
     DotDot,
     ColonColon,
@@ -122,7 +149,7 @@ syntax_kinds!(
     Tilde,
     At,
     Question,
-    // CST Composite Nodes
+    // --- CST Composite Nodes (1-to-1 with EBNF non-terminals) ---
     SourceFile,
     Attr,
     MetaKv,
@@ -213,10 +240,29 @@ syntax_kinds!(
 );
 
 impl SyntaxKind {
+    /// True for whitespace and comments that are preserved in the CST but skipped during parsing.
     pub(crate) fn is_trivia(self) -> bool {
         matches!(
             self,
             Self::Whitespace | Self::LineComment | Self::BlockComment
+        )
+    }
+
+    /// True for statement-level assignment and compound-assignment operators (`Tier 1`).
+    pub(crate) fn is_assign_op(self) -> bool {
+        matches!(
+            self,
+            Self::Eq
+                | Self::PlusEq
+                | Self::MinusEq
+                | Self::StarEq
+                | Self::SlashEq
+                | Self::PercentEq
+                | Self::AmpEq
+                | Self::PipeEq
+                | Self::CaretEq
+                | Self::ShlEq
+                | Self::ShrEq
         )
     }
 }
@@ -227,7 +273,7 @@ impl From<SyntaxKind> for rowan::SyntaxKind {
     }
 }
 
-/// `rowan` language marker for Kratu lossless CSTs.
+/// Zero-sized `rowan` language tag binding [`SyntaxKind`] to Kratu's lossless CSTs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum KratuLang {}
 
@@ -243,27 +289,32 @@ impl rowan::Language for KratuLang {
     }
 }
 
+/// Typed `rowan` interior CST node for Kratu.
 pub(crate) type SyntaxNode = rowan::SyntaxNode<KratuLang>;
+/// Typed `rowan` leaf CST token for Kratu.
 pub(crate) type SyntaxToken = rowan::SyntaxToken<KratuLang>;
 
-/// Lossless syntax parse result preserving `@meta` attributes and parse diagnostics.
+/// Lossless syntax parse result preserving all source trivia, `@meta` attributes, and diagnostics.
 #[derive(Clone, Debug, Default)]
 pub struct ParseOutput {
     /// Original UTF-8 source text.
     pub source: String,
-    /// Lexical or syntactic diagnostics emitted during parsing.
+    /// Lexical (`E0001`) and syntactic (`E0002`, `E0205`, `E0303`) diagnostics emitted during parsing.
     pub diagnostics: Vec<Diagnostic>,
     pub(crate) green: Option<rowan::GreenNode>,
 }
 
 impl ParseOutput {
-    /// Returns the root lossless CST node when parsing produced a tree.
+    /// Returns the root lossless CST node (`SyntaxKind::SourceFile`) when parsing produced a tree.
     pub(crate) fn root(&self) -> Option<SyntaxNode> {
         self.green.clone().map(SyntaxNode::new_root)
     }
 }
 
-/// Parses Kratu source text into a lossless [`ParseOutput`].
+/// Lexes and parses Kratu source text into a lossless [`ParseOutput`].
+///
+/// Lexical errors (`E0001`) and syntactic errors (`E0002`/`E0205`/`E0303`) are accumulated in
+/// [`ParseOutput::diagnostics`] without aborting tree construction.
 pub fn parse(source: &str) -> ParseOutput {
     let (tokens, mut diagnostics) = lexer::tokenize(source);
     let (green, parse_diags) = parser::parse_tokens(source, &tokens);
@@ -277,19 +328,23 @@ pub fn parse(source: &str) -> ParseOutput {
 
 // --- Lightweight CST query helpers shared by `sema` and `mir::lower` ---
 
+/// Returns the UTF-8 byte range of `node` in the original source text.
 pub(crate) fn span_of(node: &SyntaxNode) -> core::ops::Range<usize> {
     let r = node.text_range();
     usize::from(r.start())..usize::from(r.end())
 }
 
+/// Collects all direct child nodes of `node` matching `kind` in source order.
 pub(crate) fn children_of(node: &SyntaxNode, kind: SyntaxKind) -> Vec<SyntaxNode> {
     node.children().filter(|c| c.kind() == kind).collect()
 }
 
+/// Returns the first direct child node of `node` matching `kind`, if any.
 pub(crate) fn first_child(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
     node.children().find(|c| c.kind() == kind)
 }
 
+/// Collects all direct non-trivia tokens belonging to `node` (skipping whitespace and comments).
 pub(crate) fn tokens_non_trivia(node: &SyntaxNode) -> Vec<SyntaxToken> {
     node.children_with_tokens()
         .filter_map(|e| e.into_token())
@@ -297,15 +352,94 @@ pub(crate) fn tokens_non_trivia(node: &SyntaxNode) -> Vec<SyntaxToken> {
         .collect()
 }
 
+/// Returns `true` if `node` contains a direct child token of `kind`.
 pub(crate) fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
     node.children_with_tokens()
         .filter_map(|e| e.into_token())
         .any(|t| t.kind() == kind)
 }
 
+/// Concatenates the non-trivia tokens of a `Path` node into its canonical string (e.g. `"State::Playing"`).
 pub(crate) fn path_text(node: &SyntaxNode) -> String {
     tokens_non_trivia(node)
         .into_iter()
         .map(|t| t.text().to_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossless_cst_roundtrips_comments_meta_and_recovery_errors() {
+        let src = r#"
+/* outer /* nested */ comment */
+@meta(x: 12.5, tags: ["a", "b"])
+module demo::syntax;
+
+// Line comment preserved verbatim
+sys check() {
+    let hex = 0xdead_beef_u32;
+    for i in 0..16 {
+        let a = -v.x;
+        let b = -x as f32;
+    }
+    while true { break; }
+}
+"#;
+        let out = parse(src);
+        let root = out.root().expect("parser must always yield a root node");
+        assert_eq!(root.text().to_string(), src);
+        // Exactly one E0205 diagnostic for the forbidden `while` loop.
+        assert_eq!(out.diagnostics.len(), 1);
+        assert_eq!(out.diagnostics[0].code, "E0205");
+    }
+
+    #[test]
+    fn lexer_distinguishes_ranges_bare_dots_and_radix_suffixes() {
+        let (toks, diags) = lexer::tokenize("0..16 0xdead_beef 0x10_u32");
+        assert!(diags.is_empty());
+        let kinds: Vec<SyntaxKind> = toks
+            .into_iter()
+            .filter(|t| !t.kind.is_trivia())
+            .map(|t| t.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                SyntaxKind::IntLit,
+                SyntaxKind::DotDot,
+                SyntaxKind::IntLit,
+                SyntaxKind::IntLit,
+                SyntaxKind::IntLit,
+            ]
+        );
+
+        let (_, bad_dot) = lexer::tokenize("1.");
+        assert_eq!(bad_dot.len(), 1);
+        assert_eq!(bad_dot[0].code, "E0001");
+
+        let (_, bad_radix_float) = lexer::tokenize("0x10_f32");
+        assert_eq!(bad_radix_float.len(), 1);
+        assert_eq!(bad_radix_float[0].code, "E0001");
+    }
+
+    #[test]
+    fn pratt_precedence_binds_postfix_tighter_than_prefix_tighter_than_cast() {
+        let out = parse("module p; fn f() { let a = -v.x; let b = -x as f32; }");
+        assert!(out.diagnostics.is_empty());
+        let root = out.root().unwrap();
+        let lets: Vec<SyntaxNode> = root
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::LetStmt)
+            .collect();
+        assert_eq!(lets.len(), 2);
+        // `-v.x` parses as UnaryExpr(FieldExpr(v, x))
+        let unary = first_child(&lets[0], SyntaxKind::UnaryExpr).unwrap();
+        assert!(first_child(&unary, SyntaxKind::FieldExpr).is_some());
+        // `-x as f32` parses as CastExpr(UnaryExpr(x), Type(f32))
+        let cast = first_child(&lets[1], SyntaxKind::CastExpr).unwrap();
+        assert!(first_child(&cast, SyntaxKind::UnaryExpr).is_some());
+    }
 }

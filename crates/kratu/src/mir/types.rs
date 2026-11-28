@@ -1,7 +1,84 @@
 //! Frozen Host Schema and Mid-Level Intermediate Representation (MIR) types.
 //!
-//! Shared as the single source of truth across `kratu-frontend`, `kratu-jit`,
-//! `kratu-transpile`, and `kalpa_runtime`.
+//! Shared as the single source of truth across `kratu` (`sema`, `mir::{lower,passes}`, `jit`,
+//! Slice 3 `transpile`) and `kalpa_runtime`. Every type in this module is pure POD-friendly data
+//! with **zero `bevy*` dependencies** and **`#![forbid(unsafe_code)]`**.
+//!
+//! # Reference Manual for Junior Engineers
+//!
+//! ## 1. POD Type Layouts (`MirType::layout`)
+//! Kratu's stored types match `#[repr(C)]` and `glam` 64-bit ABI layouts byte-for-byte so JIT
+//! systems read and mutate live Bevy archetype columns with zero marshaling copies:
+//!
+//! | Kratu Type | Size / Align | Notes |
+//! |---|---|---|
+//! | `bool`, `u8`, `i8`, `enum` | `1 B / 1 B` | `bool` is `0`/`1` across C ABI; `enum` is `#[repr(u8)]` |
+//! | `u16`, `i16` | `2 B / 2 B` | |
+//! | `u32`, `i32`, `f32` | `4 B / 4 B` | Unsuffixed ints default to `i32`, floats to `f32` |
+//! | `u64`, `i64`, `f64`, `Entity` | `8 B / 8 B` | `Entity` == `kalpa_abi::EntityBits(u64)` (`0` = invalid) |
+//! | `usize` | `8 B / 8 B` | Query counts / locals ONLY — banned in stored POD (`E0103`) |
+//! | `vec2` / `vec3` | `8 B / 4 B`, `12 B / 4 B` | **Watch out:** `vec3` is 12 B (NOT 16 B) — load/store as `8 B + 4 B`! |
+//! | `vec4`, `quat` / `mat4` | `16 B / 16 B`, `64 B / 16 B` | 16-byte SIMD aligned; `mat4` is column-major |
+//! | `InlineStr<N>` | `(4 + N) B / 4 B` | `N % 4 == 0` enforced (`E0104`) -> zero padding |
+//! | `[T; N]` | `(size(T) * N) / align(T)` | Fixed-length inline array |
+//!
+//! ## 2. `Option<T>` Physical ABI Layouts (`OptionLayout`)
+//! Rust's `Option<T>` has an unspecified `#[repr(Rust)]` layout, so Kratu defines four exact
+//! C-ABI physical encodings inside JIT code:
+//!
+//! ```text
+//! Option<Entity>  -> OptionLayout::EntityNiche : 8 B / 8 B   (0_u64 == None; non-zero == EntityBits)
+//! Option<bool>    -> OptionLayout::BoolNiche   : 1 B / 1 B   (0 = Some(false), 1 = Some(true), 2 = None)
+//! Option<Enum>    -> OptionLayout::EnumNiche   : 1 B / 1 B   (0..=254 = Some(v), 255 = None; E0105 bans 255)
+//! Option<T> other -> OptionLayout::PodTag      : #[repr(C)] struct PodOption<T> {
+//!                                                    is_some: u8,          // offset 0 (0 = None, 1 = Some)
+//!                                                    _pad: [u8; align-1],  // zeroed padding
+//!                                                    value: T,             // offset = align_up(1, align(T))
+//!                                                }
+//!   Examples: Option<f32>  => (size: 8,  align: 4,  value_offset: 4)
+//!             Option<vec3> => (size: 16, align: 4,  value_offset: 4)
+//!             Option<vec4> => (size: 32, align: 16, value_offset: 16)
+//! ```
+//!
+//! ## 3. `MirQueryChain` Fluent Cascade & `ChunkView` Mapping
+//! A fluent Kratu chain such as:
+//! ```text
+//! query(e: Entity, tf: &mut Transform, vel: &Velocity, sh: ?&mut Shield)
+//!     .with<Alive>()
+//!     .changed<Velocity>()
+//!     .filter(|c| c.vel.x > 0.0)
+//!     .probe("move")
+//!     .update(|c| { c.tf.translation += c.vel.v; })
+//! ```
+//! lowers into a single [`MirQueryChain`] executed via `KalpaHostApi` Slot 2 (`for_each_chunk`):
+//! - **`query_idx`:** Indexes `MirSystem::queries` / `SystemDesc.queries` (kept distinct between
+//!   outer queries and nested `.entity(id)` queries so column indices never collide).
+//! - **`term_idx` vs. `col_idx`:** Every non-`Entity` term has a `term_idx` in `QueryDesc.terms`.
+//!   Only data-carrying terms (`Read`, `Write`, `OptRead`, `OptWrite`, `Changed`, `Added`) get a
+//!   `col_idx` (`0..=62`) in `ChunkView.cols`; filter-only `With`/`Without` terms have
+//!   `col_idx == None`. Bit `63` of `ChunkCallbackFn -> u64` is reserved for `CHUNK_STOP` (`.any`).
+//! - **Selective Dirtying (Pass 2):** Mutable columns written inside `.update(...)` appear in
+//!   [`MirSink::Update::selective_dirty_cols`]; JIT stamps `changed_ticks[row] = this_run_tick`
+//!   only on rows that actually execute a write and returns the OR of dirty column bits `0..=62`
+//!   so `kalpa_runtime` bumps Bevy `0.20.1` `Column::get_summary_tick()` once per dirty chunk.
+//! - **Messages (`is_message == true`):** `messages<M>()` reuses the exact same `MirQueryChain`
+//!   machinery with `QUERY_KIND_MESSAGE` over host-managed `DynamicMessageQueue` slices.
+//!
+//! ## 4. `TempSlot` Tree Indexing for `spawn { ... children [ ... ] }`
+//! `CmdBuf` replays commands in one linear forward pass with zero heap pointers. To wire nested
+//! `children [ spawn { ... } ]` via `ChildOf`, Pass 4 walks each [`MirSpawn`] tree pre-order and
+//! assigns any parent that has `children` a 1-based `temp_slot: Some(k)` (`1, 2, ...`):
+//!
+//! ```text
+//! spawn { Transform {..}, children [          <-- temp_slot = Some(1), parent = ENTITY_REF_ROOT
+//!     spawn { Transform {..}, children [      <-- temp_slot = Some(2), parent = ENTITY_REF_TEMP(1)
+//!         spawn { MeshSource {..} },          <-- temp_slot = None,    parent = ENTITY_REF_TEMP(2)
+//!     ] },
+//! ] }
+//! ```
+//! During `CmdBuf` replay, each `CmdOpcode::Spawn` with `temp_slot = k` records its newly spawned
+//! `Entity` in `temp_table[k - 1]`, allowing subsequent child `Spawn` records to look up their
+//! parent in `O(1)` via `ENTITY_REF_TEMP`.
 
 use kalpa_abi::{
     FIELD_TYPE_ARRAY, FIELD_TYPE_BOOL, FIELD_TYPE_ENTITY, FIELD_TYPE_ENUM, FIELD_TYPE_F32,
@@ -11,19 +88,26 @@ use kalpa_abi::{
     FIELD_TYPE_VEC3, FIELD_TYPE_VEC4,
 };
 
-/// FNV-1a 64-bit hash helper for canonical `type_hash` and `schema_hash` computation.
-pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Mixes `bytes` into a running 64-bit FNV-1a hash accumulator (`const`-compatible).
+const fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
     let mut i = 0;
     while i < bytes.len() {
         hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
         i += 1;
     }
     hash
 }
 
-/// Rounds `offset` up to the next multiple of `align` (power of two).
+/// FNV-1a 64-bit hash helper for canonical `FieldDesc::type_hash` and `ComponentDesc::schema_hash`.
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_extend(FNV1A_OFFSET_BASIS, bytes)
+}
+
+/// Rounds `offset` up to the next multiple of `align` (`align` must be a power of two, or `<= 1`).
 pub const fn align_up(offset: u32, align: u32) -> u32 {
     if align <= 1 {
         return offset;
@@ -32,7 +116,10 @@ pub const fn align_up(offset: u32, align: u32) -> u32 {
     (offset + mask) & !mask
 }
 
-/// Computes canonical 64-bit `ComponentDesc::schema_hash` from layout, flags, and fields.
+/// Computes canonical 64-bit `ComponentDesc::schema_hash` from name, layout, flags, and logical fields.
+///
+/// Compiler-inserted `_kalpa_pad_N` fields (`is_padding == true`) are excluded so schema hashes
+/// depend strictly on logical field names, recursive `type_hash`, byte offsets, and sizes.
 pub fn compute_schema_hash(
     canonical_name: &str,
     size: u32,
@@ -40,25 +127,19 @@ pub fn compute_schema_hash(
     flags: u32,
     fields: &[MirField],
 ) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    let mix_bytes = |h: &mut u64, data: &[u8]| {
-        for &b in data {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3_u64);
-        }
-    };
-    mix_bytes(&mut h, canonical_name.as_bytes());
-    mix_bytes(&mut h, &size.to_le_bytes());
-    mix_bytes(&mut h, &align.to_le_bytes());
-    mix_bytes(&mut h, &flags.to_le_bytes());
+    let mut h = FNV1A_OFFSET_BASIS;
+    h = fnv1a_extend(h, canonical_name.as_bytes());
+    h = fnv1a_extend(h, &size.to_le_bytes());
+    h = fnv1a_extend(h, &align.to_le_bytes());
+    h = fnv1a_extend(h, &flags.to_le_bytes());
     for f in fields {
         if f.is_padding {
             continue;
         }
-        mix_bytes(&mut h, f.name.as_bytes());
-        mix_bytes(&mut h, &f.type_hash.to_le_bytes());
-        mix_bytes(&mut h, &f.offset.to_le_bytes());
-        mix_bytes(&mut h, &f.size.to_le_bytes());
+        h = fnv1a_extend(h, f.name.as_bytes());
+        h = fnv1a_extend(h, &f.type_hash.to_le_bytes());
+        h = fnv1a_extend(h, &f.offset.to_le_bytes());
+        h = fnv1a_extend(h, &f.size.to_le_bytes());
     }
     h
 }
@@ -234,89 +315,100 @@ pub struct HostFnSig {
 }
 
 /// Physical POD ABI layout for `Option<T>` inside Kratu JIT.
+///
+/// Unlike Rust's unspecified `Option<T>` representation, Kratu guarantees one of four
+/// deterministic C-ABI layouts so JIT code and host memory agree on every byte:
+/// - [`OptionLayout::EntityNiche`]: `8 B / 8 B`, `EntityBits(0) == None`.
+/// - [`OptionLayout::BoolNiche`]: `1 B / 1 B`, `0 = Some(false)`, `1 = Some(true)`, `2 = None`.
+/// - [`OptionLayout::EnumNiche`]: `1 B / 1 B`, `0..=254 = Some(variant)`, `255 = None`.
+/// - [`OptionLayout::PodTag`]: `#[repr(C)] struct PodOption<T> { is_some: u8, _pad, value: T }`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OptionLayout {
     /// `Option<Entity>`: `8 B / 8 B`, `0_u64` (`EntityBits::INVALID`) == `None`.
     EntityNiche,
-    /// `Option<bool>`: `1 B / 1 B`, `0 = false`, `1 = true`, `2 = None`.
+    /// `Option<bool>`: `1 B / 1 B`, `0 = Some(false)`, `1 = Some(true)`, `2 = None`.
     BoolNiche,
-    /// `Option<Enum>`: `1 B / 1 B`, `255 = None` (`<= 255` variants).
+    /// `Option<Enum>`: `1 B / 1 B`, `255 = None` (`sema` rejects discriminant `255` with `E0105`).
     EnumNiche,
-    /// `#[repr(C)] PodOption<T> { is_some: u8, _pad, value: T }`.
+    /// `#[repr(C)] PodOption<T> { is_some: u8, _pad, value: T }` for all other POD types.
     PodTag {
-        /// Total `PodOption<T>` size in bytes.
+        /// Total `PodOption<T>` size in bytes (padded up to `align`).
         size: u32,
-        /// Total `PodOption<T>` alignment in bytes.
+        /// Total `PodOption<T>` alignment in bytes (`align(T).max(1)`).
         align: u32,
-        /// Byte offset of `value: T`.
+        /// Byte offset of `value: T` (`align_up(1, align)`).
         value_offset: u32,
     },
 }
 
-/// Kratu POD & local MIR type system.
+/// Kratu POD & local MIR type system (`KRATU_SPEC.md §3.2`).
+///
+/// Every variant except [`MirType::Unit`] and [`MirType::Usize`] is a fixed-size, zero-heap
+/// Plain-Old-Data (`POD`) type that can be stored directly inside Bevy ECS archetype columns
+/// and described via a `40 B` `kalpa_abi::FieldDesc`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirType {
-    /// Unit `()`.
+    /// Unit `()` (`0 B / 1 B`; expressions and void returns only).
     Unit,
-    /// `bool` (`1 B`, `0` or `1` across ABI).
+    /// `bool` (`1 B / 1 B`, strictly `0` or `1` across the C ABI).
     Bool,
-    /// Unsigned 8-bit integer.
+    /// Unsigned 8-bit integer (`1 B / 1 B`).
     U8,
-    /// Signed 8-bit integer.
+    /// Signed 8-bit integer (`1 B / 1 B`).
     I8,
-    /// Unsigned 16-bit integer.
+    /// Unsigned 16-bit integer (`2 B / 2 B`).
     U16,
-    /// Signed 16-bit integer.
+    /// Signed 16-bit integer (`2 B / 2 B`).
     I16,
-    /// Unsigned 32-bit integer.
+    /// Unsigned 32-bit integer (`4 B / 4 B`).
     U32,
-    /// Signed 32-bit integer.
+    /// Signed 32-bit integer (`4 B / 4 B`; default for unsuffixed `IntLit`).
     I32,
-    /// Unsigned 64-bit integer.
+    /// Unsigned 64-bit integer (`8 B / 8 B`).
     U64,
-    /// Signed 64-bit integer.
+    /// Signed 64-bit integer (`8 B / 8 B`).
     I64,
-    /// Pointer-sized unsigned count (query result locals only; banned in stored POD).
+    /// Pointer-sized unsigned count (`8 B / 8 B`; query sink locals only — banned in stored POD via `E0103`).
     Usize,
-    /// 32-bit float.
+    /// 32-bit IEEE-754 float (`4 B / 4 B`; default for unsuffixed `FloatLit`).
     F32,
-    /// 64-bit float.
+    /// 64-bit IEEE-754 float (`8 B / 8 B`).
     F64,
-    /// `glam::Vec2` (`8 B / 4 B`).
+    /// `glam::Vec2` (`8 B / 4 B`, `[f32; 2]`).
     Vec2,
-    /// `glam::Vec3` (`12 B / 4 B`).
+    /// `glam::Vec3` (`12 B / 4 B`, `[f32; 3]` — NEVER load/store as a 16-byte SIMD lane!).
     Vec3,
-    /// `glam::Vec4` (`16 B / 16 B`).
+    /// `glam::Vec4` (`16 B / 16 B`, `[f32; 4]`).
     Vec4,
-    /// `glam::Quat` (`16 B / 16 B`).
+    /// `glam::Quat` (`16 B / 16 B`, `[x, y, z, w]`).
     Quat,
-    /// `glam::Mat4` (`64 B / 16 B`, column-major).
+    /// `glam::Mat4` (`64 B / 16 B`, 4 column vectors of `vec4`).
     Mat4,
-    /// `kalpa_abi::EntityBits` (`8 B / 8 B`, `0` = invalid).
+    /// `kalpa_abi::EntityBits` (`8 B / 8 B`, exact Bevy `Entity::to_bits()`, `0` = invalid sentinel).
     Entity,
-    /// `kalpa_abi::InlineStr<N>` (`4 + N B / 4 B`, `N % 4 == 0`).
+    /// `kalpa_abi::InlineStr<N>` (`(4 + N) B / 4 B`; `N % 4 == 0` enforced by `sema` `E0104`).
     InlineStr(u32),
-    /// Fixed-size inline array `[T; N]`.
+    /// Fixed-size inline array `[T; N]` (`size(T) * N` bytes, `align(T)` alignment).
     Array(Box<MirType>, u32),
-    /// Solved `#[repr(C)]` POD struct.
+    /// Solved `#[repr(C)]` POD struct (with explicit `_kalpa_pad_N` zero-padding fields).
     Struct {
         /// Canonical struct name.
         name: String,
-        /// Solved byte size.
+        /// Solved byte size (multiple of `align`).
         size: u32,
-        /// Solved byte alignment.
+        /// Solved byte alignment (max of field alignments, at least `1`).
         align: u32,
-        /// Solved fields (including `_kalpa_pad_N`).
+        /// Solved fields in ascending offset order (including `_kalpa_pad_N` padding).
         fields: Vec<MirField>,
     },
-    /// `#[repr(u8)]` POD unit enum.
+    /// `#[repr(u8)]` POD unit-only enum (`1 B / 1 B`).
     Enum {
         /// Canonical enum name.
         name: String,
-        /// `(variant_name, discriminant)` pairs.
+        /// `(variant_name, discriminant)` pairs in declaration order.
         variants: Vec<(String, u8)>,
     },
-    /// POD `Option<T>` using Kratu niche or `PodOption<T>` representation.
+    /// POD `Option<T>` using one of the 4 deterministic [`OptionLayout`] representations.
     Option(Box<MirType>),
 }
 
@@ -914,27 +1006,36 @@ pub enum MirStmt {
 }
 
 /// Fused fluent `query(...)` or `messages<M>()` pipeline.
+///
+/// Every chain executes via `KalpaHostApi` Slot 2 (`for_each_chunk`) in JIT mode, or lowers to
+/// a native Bevy `Query` / `MessageReader` loop in Slice 3 Rust transpilation:
+/// - **`terms`** map 1-to-1 to `QueryDesc.terms` (minus `Entity`, which arrives in `ChunkView.entities`).
+/// - **`entity_target`** switches the chain to single-entity O(1) Slot 5 (`entity_get`) dispatch,
+///   reading with `is_mut = 0` for guards and fetching `is_mut = 1` lazily only on actual writes.
+/// - **`filter`** gates both row body execution and selective `Changed<T>` tick stamping (Pass 2).
+/// - **`parallel`** is set ONLY by Pass 1 when the chain is command- and message-free
+///   (`.update` / `.count` / `.any`), selecting `FOR_EACH_PAR` vs. deterministic `FOR_EACH_SEQ`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirQueryChain {
     /// Index into `MirSystem::queries` / `MirObserver::queries` (`SystemDesc.queries[query_idx]`).
     pub query_idx: u32,
-    /// True for `messages<M>()` (`QUERY_KIND_MESSAGE`), false for ECS `query(...)`.
+    /// True for `messages<M>()` (`QUERY_KIND_MESSAGE`), false for ECS `query(...)` (`QUERY_KIND_ECS`).
     pub is_message: bool,
-    /// Ordered query terms (including filter-only `with`/`without` terms).
+    /// Ordered query terms (including filter-only `with`/`without` and separate `changed`/`added` terms).
     pub terms: Vec<MirQueryTerm>,
-    /// Optional `.named(expr)` entity name filter.
+    /// Optional `.named(expr)` entity name equality filter against `EntityName`.
     pub named_target: Option<MirExpr>,
-    /// Optional `.entity(target)` single-entity fast-path (uses Slot 5 `entity_get`).
+    /// Optional `.entity(target)` single-entity fast-path (uses Slot 5 `entity_get` instead of Slot 2).
     pub entity_target: Option<MirExpr>,
     /// Optional `.filter(|c| expr)` predicate gating row execution and selective dirtying.
     pub filter: Option<MirExpr>,
-    /// Optional `.probe("label")` dev telemetry label (stripped in Release/Transpile).
+    /// Optional `.probe("label")` dev telemetry label (stripped under [`BuildProfile::Release`]).
     pub probe_label: Option<String>,
-    /// True when eligible for Slot 2 `FOR_EACH_PAR`.
+    /// True when eligible for Slot 2 `FOR_EACH_PAR` across Bevy's `ComputeTaskPool`.
     pub parallel: bool,
-    /// Whether this query is tagged for Bevy `ParamSet` in Rust transpile (Pass 3).
+    /// True when Pass 3 detected conflicting sequential queries that need Bevy `ParamSet` in Rust transpile.
     pub needs_param_set: bool,
-    /// Terminal sink operation.
+    /// Terminal sink operation (exactly one per chain; `E0207` bans zero or multiple sinks).
     pub sink: MirSink,
     /// Optional local binding receiving the sink result (e.g. `let n = query(...).update(...)`).
     pub bind_result: Option<String>,
@@ -1069,18 +1170,36 @@ impl MirSink {
     }
 }
 
-/// Declarative entity spawn tree node (used by `Spawn` and `SpawnBatch`).
+/// Declarative entity spawn tree node (used by [`MirStmt::Spawn`], [`MirStmt::SpawnBatch`], and
+/// [`MirSink::SpawnBatch`]).
+///
+/// # `TempSlot` Tree Indexing (Pass 4)
+/// Because `CmdBuf` replays commands in one forward linear pass without heap pointers, nested
+/// `children [ spawn { ... } ]` blocks link to their parent via 1-based `temp_slot` IDs:
+/// - If `children` is empty, `temp_slot` is `None` (`0` on the wire).
+/// - If `children` is non-empty, Pass 4 assigns a unique 1-based `temp_slot: Some(k)` (`1..=N`),
+///   storing the newly spawned parent `Entity` at `temp_table[k - 1]` during replay so every
+///   immediate child emits `CmdOpcode::Spawn` with `parent_kind = ENTITY_REF_TEMP` and
+///   `parent_ref = k`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirSpawn {
-    /// Components inserted onto the spawned entity.
+    /// Components inserted onto the spawned entity (copied from `default_bytes` + `field_writes`).
     pub comps: Vec<MirSpawnComp>,
-    /// Nested `children [ spawn ... ]` entities (`ChildOf` attached via parent `TempSlot`).
+    /// Nested `children [ spawn ... ]` entities (`ChildOf` attached via this node's `temp_slot`).
     pub children: Vec<MirSpawn>,
-    /// 1-based `TempSlot` index assigned by Pass 4 when referenced by `children`.
+    /// 1-based `TempSlot` index assigned by Pass 4 when `children` is non-empty (`None` = `0` on wire).
     pub temp_slot: Option<u32>,
 }
 
 /// Single component initializer inside `spawn { ... }` or `insert(e, { ... })`.
+///
+/// # Why `default_bytes` Matters
+/// Host components such as `Transform` (`scale = 1.0`, `rotation = Quat::IDENTITY`) and
+/// `SurfaceParams` (`base_color = white`, `roughness = 0.5`) have **non-zero** defaults.
+/// JIT always seeds the component payload from `default_bytes` (sourced from
+/// [`HostTypeSchema::default_bytes`] or declared Kratu field defaults) before applying
+/// `field_writes`, so partial literals like `Transform { translation: pos }` never produce
+/// zero-scale or NaN-quaternion entities.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirSpawnComp {
     /// Canonical component name (e.g. `"Transform"`, `"Cube"`, `"DespawnOnExit"`).

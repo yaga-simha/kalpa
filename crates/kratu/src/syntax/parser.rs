@@ -1,4 +1,54 @@
 //! Recursive-descent + 13-tier Pratt EBNF parser producing a lossless `rowan` CST.
+//!
+//! # Grammar & Lossless CST Architecture
+//! Implements the exact EBNF grammar in `KRATU_SPEC.md §8` in a single left-to-right pass over
+//! [`Token`]s from [`super::lexer::tokenize`]. Every input byte (whitespace, `//` line comments,
+//! nested `/* ... */` block comments, and `@meta(...)`) is written into a
+//! [`rowan::GreenNodeBuilder`] so the resulting tree reproduces the input source byte-for-byte.
+//!
+//! Lookahead (`peek_tok`, `at`, `nth_is`, `at_ident`) skips trivia transparently, while `bump`
+//! and `checkpoint` flush pending leading trivia into the active CST node.
+//!
+//! # 13-Tier Pratt Operator Precedence Table (`KRATU_SPEC.md §3.1`)
+//! Expressions use Pratt ("top-down operator precedence") parsing with `(left_bp, right_bp)`
+//! binding powers. Odd-left / even-right pairs (`l_bp < r_bp`) encode left-associativity;
+//! range ops (`..`, `..=`) and borrow prefixes (`&`, `&mut`) live only in dedicated syntactic
+//! productions (`for`, `spawn_batch`, `SysParam`, `QueryTerm`), never in the expression table:
+//!
+//! ```text
+//! ┌──────┬───────────────────────────────────────────┬────────────┬──────────┬────────────────────────────────────────┐
+//! │ Tier │ Operators                                 │ Assoc.     │ BP (L,R) │ Notes                                  │
+//! ├──────┼───────────────────────────────────────────┼────────────┼──────────┼────────────────────────────────────────┤
+//! │  1   │ = += -= *= /= %= &= |= ^= <<= >>=         │ Right      │ stmt     │ Statement-only (no value)              │
+//! │  2   │ ||                                        │ Left       │  (3,  4) │ Short-circuit logical OR               │
+//! │  3   │ &&                                        │ Left       │  (5,  6) │ Short-circuit logical AND              │
+//! │  4   │ == != < <= > >=                           │ Left       │  (7,  8) │ Comparisons                            │
+//! │  5   │ |                                         │ Left       │  (9, 10) │ Bitwise OR                             │
+//! │  6   │ ^                                         │ Left       │ (11, 12) │ Bitwise XOR                            │
+//! │  7   │ &                                         │ Left       │ (13, 14) │ Bitwise AND (never unary `&`)          │
+//! │  8   │ << >>                                     │ Left       │ (15, 16) │ Masked bit shifts                      │
+//! │  9   │ + -                                       │ Left       │ (17, 18) │ Add / sub (scalars & vecs)             │
+//! │ 10   │ * / %                                     │ Left       │ (19, 20) │ Mul / guarded div & rem                │
+//! │ 11   │ as Type                                   │ Left       │  21      │ Explicit scalar conversion             │
+//! │ 12   │ - ! ~                                     │ Right(Pre) │  24 (R)  │ Prefix unary (`-x as f32` -> `(-x) as`)│
+//! │ 13   │ .field .m() () [i] S { ... }              │ Left(Post) │  25      │ Highest (`-v.x` -> `-(v.x)`)           │
+//! └──────┴───────────────────────────────────────────┴────────────┴──────────┴────────────────────────────────────────┘
+//! ```
+//!
+//! `allow_struct_lit: bool` distinguishes `Expr` (`true`) from `ExprNoStruct` (`false`): inside
+//! `if`, `match`, `for`, `when`, and `while` headers it is `false` so `if flag { ... }` parses
+//! `flag` followed by a `Block` instead of `StructLitExpr`.
+//!
+//! # Error-Recovery & Synchronization Strategy
+//! The parser never panics and never loops forever on malformed input:
+//! - **Missing token (`expect` / `expect_tok` / `expect_ctx`):** Emits `E0002` at `current_span()`
+//!   *without* consuming the unexpected token so enclosing delimiters (`)`, `}`, `;`) still sync.
+//! - **Unexpected token in loop (`bump_error`):** Wraps one offending token in an `Error` node and
+//!   advances by one token to guarantee forward progress.
+//! - **Dedicated syntax errors:** Emits `E0205` immediately on forbidden `while`/`loop` (wrapping
+//!   the full construct in `Error`) and `E0303` on duplicate `module` headers.
+//! - **Pass-through recovery for `sema`:** Parses `SchedMod*` after `once` so `sema` emits `E0208`,
+//!   and recovers after bare `?T` in `query(...)` with an `E0002` fix-it suggesting `?&T`/`?&mut T`.
 
 use core::ops::Range;
 use rowan::{Checkpoint, GreenNode, GreenNodeBuilder};
@@ -7,6 +57,12 @@ use super::SyntaxKind::{self, *};
 use super::lexer::Token;
 use crate::diagnostic::{Diagnostic, Severity};
 
+/// Left binding power of Tier 11 `as Type` casts (looser than Tier 12 prefix `24`).
+const CAST_L_BP: u8 = 21;
+/// Right binding power of Tier 12 prefix `-` / `!` / `~` (looser than Tier 13 postfix `25`).
+const PREFIX_R_BP: u8 = 24;
+
+/// Parses a lossless [`Token`] slice into a [`GreenNode`] (`SourceFile`) and diagnostics.
 pub(crate) fn parse_tokens(source: &str, tokens: &[Token]) -> (GreenNode, Vec<Diagnostic>) {
     let mut p = Parser {
         source,
@@ -28,50 +84,51 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    // --- Token stream & trivia helpers ---
+    // =========================================================================
+    // Token Stream, Trivia & CST Combinators
+    // =========================================================================
 
     fn eat_trivia(&mut self) {
         while let Some(tok) = self.tokens.get(self.pos) {
-            if tok.kind.is_trivia() {
-                self.builder
-                    .token(tok.kind.into(), &self.source[tok.span.clone()]);
-                self.pos += 1;
-            } else {
+            if !tok.kind.is_trivia() {
                 break;
             }
+            self.builder.token(
+                tok.kind.into(),
+                self.source.get(tok.span.clone()).unwrap_or(""),
+            );
+            self.pos += 1;
         }
     }
 
-    fn peek_idx(&self, mut n: usize) -> Option<usize> {
-        let mut i = self.pos;
-        while let Some(tok) = self.tokens.get(i) {
+    fn peek_tok(&self, mut n: usize) -> Option<&'a Token> {
+        for tok in self.tokens.get(self.pos..)? {
             if !tok.kind.is_trivia() {
                 if n == 0 {
-                    return Some(i);
+                    return Some(tok);
                 }
                 n -= 1;
             }
-            i += 1;
         }
         None
     }
 
     fn current(&self) -> Option<SyntaxKind> {
-        self.peek_idx(0).map(|i| self.tokens[i].kind)
-    }
-
-    fn nth_is(&self, n: usize, kind: SyntaxKind) -> bool {
-        self.peek_idx(n)
-            .is_some_and(|i| self.tokens[i].kind == kind)
+        self.peek_tok(0).map(|t| t.kind)
     }
 
     fn at(&self, kind: SyntaxKind) -> bool {
         self.current() == Some(kind)
     }
 
+    fn nth_is(&self, n: usize, kind: SyntaxKind) -> bool {
+        self.peek_tok(n).is_some_and(|t| t.kind == kind)
+    }
+
     fn text_at(&self, n: usize) -> &'a str {
-        self.peek_idx(n)
-            .map_or("", |i| &self.source[self.tokens[i].span.clone()])
+        self.peek_tok(n)
+            .and_then(|t| self.source.get(t.span.clone()))
+            .unwrap_or("")
     }
 
     fn at_ident(&self, kw: &str) -> bool {
@@ -83,28 +140,40 @@ impl<'a> Parser<'a> {
     }
 
     fn current_span(&self) -> Range<usize> {
-        self.peek_idx(0)
-            .map_or(self.source.len()..self.source.len(), |i| {
-                self.tokens[i].span.clone()
-            })
+        self.peek_tok(0)
+            .map_or(self.source.len()..self.source.len(), |t| t.span.clone())
     }
 
     fn bump(&mut self) {
         self.eat_trivia();
         if let Some(tok) = self.tokens.get(self.pos) {
-            self.builder
-                .token(tok.kind.into(), &self.source[tok.span.clone()]);
+            self.builder.token(
+                tok.kind.into(),
+                self.source.get(tok.span.clone()).unwrap_or(""),
+            );
             self.pos += 1;
         }
     }
 
-    fn eat(&mut self, kind: SyntaxKind) -> bool {
-        if self.at(kind) {
+    fn bump_n(&mut self, n: usize) {
+        for _ in 0..n {
             self.bump();
-            true
-        } else {
-            false
         }
+    }
+
+    fn eat(&mut self, kind: SyntaxKind) -> bool {
+        self.at(kind).then(|| self.bump()).is_some()
+    }
+
+    fn eat_any(&mut self, kinds: &[SyntaxKind]) -> bool {
+        self.current()
+            .is_some_and(|k| kinds.contains(&k))
+            .then(|| self.bump())
+            .is_some()
+    }
+
+    fn eat_ctx(&mut self, kw: &str) -> bool {
+        self.at_ident(kw).then(|| self.bump()).is_some()
     }
 
     fn expect(&mut self, kind: SyntaxKind, what: &str) -> bool {
@@ -116,17 +185,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Expects a standard punctuation token using its canonical backtick label (`token_label`).
+    fn expect_tok(&mut self, kind: SyntaxKind) -> bool {
+        self.expect(kind, token_label(kind))
+    }
+
     fn expect_ident(&mut self, what: &str) -> bool {
         self.expect(Ident, what)
     }
 
     fn expect_ctx(&mut self, kw: &str) -> bool {
-        if self.at_ident(kw) {
-            self.bump();
+        if self.eat_ctx(kw) {
             true
         } else {
             self.err_e0002(format!("expected `{kw}`"), format!("expected `{kw}`"));
             false
+        }
+    }
+
+    fn expect_range_op(&mut self, what: &str) {
+        if !self.eat(DotDotEq) {
+            self.expect(DotDot, what);
         }
     }
 
@@ -135,1110 +214,951 @@ impl<'a> Parser<'a> {
         self.builder.checkpoint()
     }
 
-    fn err_e0002(&mut self, msg: impl Into<String>, label: impl Into<String>) {
-        let span = self.current_span();
-        self.diags.push(Diagnostic {
-            code: "E0002",
-            severity: Severity::Error,
-            span,
-            message: msg.into(),
-            label: label.into(),
-            secondary: None,
-            help: None,
+    fn in_node(&mut self, kind: SyntaxKind, f: impl FnOnce(&mut Self)) {
+        self.builder.start_node(kind.into());
+        f(self);
+        self.builder.finish_node();
+    }
+
+    fn in_node_at(&mut self, cp: Checkpoint, kind: SyntaxKind, f: impl FnOnce(&mut Self)) {
+        self.builder.start_node_at(cp, kind.into());
+        f(self);
+        self.builder.finish_node();
+    }
+
+    /// Wraps `f` in `LParen ... RParen`.
+    fn parens(&mut self, f: impl FnOnce(&mut Self)) {
+        self.expect_tok(LParen);
+        f(self);
+        self.expect_tok(RParen);
+    }
+
+    /// Parses `<Path>`.
+    fn angle_path(&mut self) {
+        self.expect_tok(Lt);
+        self.parse_path();
+        self.expect_tok(Gt);
+    }
+
+    /// Wraps a statement node and consumes its trailing `;`.
+    fn stmt_semi(&mut self, kind: SyntaxKind, semi_what: &str, f: impl FnOnce(&mut Self)) {
+        self.in_node(kind, |p| {
+            f(p);
+            p.expect(Semi, semi_what);
         });
     }
 
-    fn err_e0002_help(&mut self, msg: impl Into<String>, label: impl Into<String>, help: &str) {
-        let span = self.current_span();
+    /// Parses zero or more comma-separated elements until `close` or EOF (trailing comma allowed).
+    fn comma_sep(&mut self, close: SyntaxKind, mut elem: impl FnMut(&mut Self)) {
+        while self.current().is_some() && !self.at(close) {
+            elem(self);
+            if !self.eat(Comma) {
+                break;
+            }
+        }
+    }
+
+    /// Parses one or more comma-separated elements up to `stop` (optional trailing comma).
+    fn comma_sep1(&mut self, stop: SyntaxKind, mut elem: impl FnMut(&mut Self)) {
+        loop {
+            elem(self);
+            if !self.eat(Comma) || self.at(stop) {
+                break;
+            }
+        }
+    }
+
+    /// Parses additional `, elem` entries after an initial element until `close`.
+    fn trailing_comma_sep(&mut self, close: SyntaxKind, mut elem: impl FnMut(&mut Self)) {
+        while self.eat(Comma) && !self.at(close) {
+            elem(self);
+        }
+    }
+
+    /// Parses `open (elem (',' elem)* ','?)? close` using standard punctuation labels.
+    fn delimited(&mut self, open: SyntaxKind, close: SyntaxKind, elem: impl FnMut(&mut Self)) {
+        self.expect_tok(open);
+        self.comma_sep(close, elem);
+        self.expect_tok(close);
+    }
+
+    /// Parses `{ (elem (',' elem)* ','?)? }` with a contextual `{ctx}` error label.
+    fn braced_list(&mut self, ctx: &str, elem: impl FnMut(&mut Self)) {
+        self.expect(LBrace, &format!("`{{` in `{ctx}`"));
+        self.comma_sep(RBrace, elem);
+        self.expect(RBrace, &format!("`}}` closing `{ctx}`"));
+    }
+
+    /// Parses `{ item* }` with explicit open/close diagnostic labels.
+    fn brace_items(&mut self, open_what: &str, close_what: &str, mut item: impl FnMut(&mut Self)) {
+        self.expect(LBrace, open_what);
+        while self.current().is_some() && !self.at(RBrace) {
+            item(self);
+        }
+        self.expect(RBrace, close_what);
+    }
+
+    fn push_diag(
+        &mut self,
+        code: &'static str,
+        msg: impl Into<String>,
+        label: impl Into<String>,
+        help: Option<&str>,
+    ) {
         self.diags.push(Diagnostic {
-            code: "E0002",
+            code,
             severity: Severity::Error,
-            span,
+            span: self.current_span(),
             message: msg.into(),
             label: label.into(),
             secondary: None,
-            help: Some(help.to_owned()),
+            help: help.map(str::to_owned),
         });
+    }
+
+    fn err_e0002(&mut self, msg: impl Into<String>, label: impl Into<String>) {
+        self.push_diag("E0002", msg, label, None);
+    }
+
+    fn err_e0002_help(&mut self, msg: impl Into<String>, label: impl Into<String>, help: &str) {
+        self.push_diag("E0002", msg, label, Some(help));
     }
 
     fn bump_error(&mut self, msg: impl Into<String>) {
         self.err_e0002(msg, "unexpected token");
-        self.builder.start_node(Error.into());
-        self.bump();
-        self.builder.finish_node();
+        self.in_node(Error, Self::bump);
     }
 
-    // --- SourceFile & Top-Level Items ---
+    // =========================================================================
+    // SourceFile, Attributes, Paths & Types
+    // =========================================================================
 
     fn parse_source_file(&mut self) {
-        self.builder.start_node(SourceFile.into());
-        self.parse_attrs();
-        if self.eat(KwModule) {
-            self.parse_path();
-            self.expect(Semi, "`;` after module declaration");
-        } else {
-            self.err_e0002(
-                "expected `module` declaration at top of file",
-                "expected `module`",
-            );
-        }
-
-        while self.current().is_some() {
-            self.parse_item_decl();
-        }
-        self.eat_trivia();
-        self.builder.finish_node();
+        self.in_node(SourceFile, |p| {
+            p.parse_attrs();
+            if p.eat(KwModule) {
+                p.parse_path();
+                p.expect(Semi, "`;` after module declaration");
+            } else {
+                p.err_e0002(
+                    "expected `module` declaration at top of file",
+                    "expected `module`",
+                );
+            }
+            while p.current().is_some() {
+                p.parse_item_decl();
+            }
+            p.eat_trivia();
+        });
     }
 
     fn parse_attrs(&mut self) {
         while self.at(At) {
-            self.builder.start_node(Attr.into());
-            self.bump();
-            self.expect_ident("attribute name");
-            if self.eat(LParen) {
-                while self.current().is_some() && !self.at(RParen) {
-                    self.builder.start_node(MetaKv.into());
-                    self.expect_ident("metadata key");
-                    self.expect(Colon, "`:` in metadata entry");
-                    self.parse_meta_val();
-                    self.builder.finish_node();
-                    if !self.eat(Comma) {
-                        break;
-                    }
+            self.in_node(Attr, |p| {
+                p.bump();
+                p.expect_ident("attribute name");
+                if p.eat(LParen) {
+                    p.comma_sep(RParen, |p| {
+                        p.in_node(MetaKv, |p| {
+                            p.expect_ident("metadata key");
+                            p.expect(Colon, "`:` in metadata entry");
+                            p.parse_meta_val();
+                        });
+                    });
+                    p.expect(RParen, "`)` after attribute arguments");
                 }
-                self.expect(RParen, "`)` after attribute arguments");
-            }
-            self.builder.finish_node();
+            });
         }
     }
 
     fn parse_meta_val(&mut self) {
-        self.builder.start_node(MetaVal.into());
-        if self.at(LBracket) {
-            self.bump();
-            while self.current().is_some() && !self.at(RBracket) {
-                self.parse_meta_val();
-                if !self.eat(Comma) {
-                    break;
+        const META_HELP: &str =
+            "`@meta` supports only literal ints, floats, strings, booleans, and arrays";
+        self.in_node(MetaVal, |p| {
+            if p.eat(LBracket) {
+                p.comma_sep(RBracket, Self::parse_meta_val);
+                p.expect(RBracket, "`]` in metadata array");
+            } else if p.eat(Minus) {
+                if !p.eat_any(&[IntLit, FloatLit]) {
+                    p.err_e0002_help(
+                        "invalid `@meta` value after `-`",
+                        "expected numeric literal",
+                        META_HELP,
+                    );
+                }
+            } else if !p.eat_any(&[IntLit, FloatLit, StringLit, KwTrue, KwFalse]) {
+                p.err_e0002_help(
+                    "invalid `@meta` value (runtime expressions are forbidden)",
+                    "expected literal or array",
+                    META_HELP,
+                );
+                if !matches!(p.current(), Some(Comma | RParen | RBracket)) {
+                    p.bump();
                 }
             }
-            self.expect(RBracket, "`]` in metadata array");
-        } else if self.eat(Minus) {
-            if !self.eat(IntLit) && !self.eat(FloatLit) {
-                self.err_e0002_help(
-                    "invalid `@meta` value after `-`",
-                    "expected numeric literal",
-                    "`@meta` supports only literal ints, floats, strings, booleans, and arrays",
-                );
-            }
-        } else if !self.eat(IntLit)
-            && !self.eat(FloatLit)
-            && !self.eat(StringLit)
-            && !self.eat(KwTrue)
-            && !self.eat(KwFalse)
-        {
-            self.err_e0002_help(
-                "invalid `@meta` value (runtime expressions are forbidden)",
-                "expected literal or array",
-                "`@meta` supports only literal ints, floats, strings, booleans, and arrays",
-            );
-            if !self.at(Comma) && !self.at(RParen) && !self.at(RBracket) {
-                self.bump();
-            }
-        }
-        self.builder.finish_node();
+        });
     }
 
     fn parse_path(&mut self) {
-        self.builder.start_node(Path.into());
-        self.expect_ident("identifier");
-        while self.eat(ColonColon) {
-            self.expect_ident("path segment");
-        }
-        self.builder.finish_node();
+        self.in_node(Path, |p| {
+            p.expect_ident("identifier");
+            while p.eat(ColonColon) {
+                p.expect_ident("path segment");
+            }
+        });
     }
 
     fn parse_type(&mut self) {
-        self.builder.start_node(Type.into());
-        if self.at(LBracket) {
-            self.builder.start_node(ArrayType.into());
-            self.bump();
-            self.parse_type();
-            self.expect(Semi, "`;` in array type");
-            if !self.eat(IntLit) {
-                self.parse_path();
+        self.in_node(Type, |p| {
+            if p.at(LBracket) {
+                p.in_node(ArrayType, |p| {
+                    p.bump();
+                    p.parse_type();
+                    p.expect(Semi, "`;` in array type");
+                    if !p.eat(IntLit) {
+                        p.parse_path();
+                    }
+                    p.expect(RBracket, "`]` in array type");
+                });
+            } else if p.at_ident("Option") && p.nth_is(1, Lt) {
+                p.in_node(OptionType, |p| {
+                    p.bump_n(2);
+                    p.parse_type();
+                    p.expect(Gt, "`>` closing `Option<...>`");
+                });
+            } else if p.at_ident("InlineStr") && p.nth_is(1, Lt) {
+                p.in_node(InlineStrType, |p| {
+                    p.bump_n(2);
+                    p.expect(IntLit, "integer capacity in `InlineStr<N>`");
+                    p.expect(Gt, "`>` closing `InlineStr<N>`");
+                });
+            } else if p.eat(LParen) {
+                p.expect(RParen, "`)` for unit type `()`");
+            } else {
+                p.parse_path();
             }
-            self.expect(RBracket, "`]` in array type");
-            self.builder.finish_node();
-        } else if self.at_ident("Option") && self.nth_is(1, Lt) {
-            self.builder.start_node(OptionType.into());
-            self.bump();
-            self.bump();
-            self.parse_type();
-            self.expect(Gt, "`>` closing `Option<...>`");
-            self.builder.finish_node();
-        } else if self.at_ident("InlineStr") && self.nth_is(1, Lt) {
-            self.builder.start_node(InlineStrType.into());
-            self.bump();
-            self.bump();
-            self.expect(IntLit, "integer capacity in `InlineStr<N>`");
-            self.expect(Gt, "`>` closing `InlineStr<N>`");
-            self.builder.finish_node();
-        } else if self.eat(LParen) {
-            self.expect(RParen, "`)` for unit type `()`");
-        } else {
-            self.parse_path();
-        }
-        self.builder.finish_node();
+        });
     }
+
+    // =========================================================================
+    // Top-Level Item Declarations
+    // =========================================================================
 
     fn parse_item_decl(&mut self) {
         let cp = self.checkpoint();
         self.parse_attrs();
         match self.current() {
-            Some(KwUse) => {
-                self.builder.start_node_at(cp, UseDecl.into());
-                self.bump();
-                self.parse_path();
-                self.expect(Semi, "`;` after `use`");
-                self.builder.finish_node();
-            }
+            Some(KwUse) => self.in_node_at(cp, UseDecl, |p| {
+                p.bump();
+                p.parse_path();
+                p.expect(Semi, "`;` after `use`");
+            }),
             Some(KwExtern) => self.parse_extern_decl(cp),
-            Some(KwConst) => {
-                self.builder.start_node_at(cp, ConstDecl.into());
-                self.bump();
-                self.expect_ident("const name");
-                self.expect(Colon, "`:` in `const`");
-                self.parse_type();
-                self.expect(Eq, "`=` in `const`");
-                self.parse_expr(true);
-                self.expect(Semi, "`;` after `const`");
-                self.builder.finish_node();
-            }
-            Some(KwStruct) => {
-                self.builder.start_node_at(cp, StructDecl.into());
-                self.bump();
-                self.expect_ident("struct name");
-                self.parse_field_block();
-                self.builder.finish_node();
-            }
-            Some(KwEnum) => {
-                self.builder.start_node_at(cp, EnumDecl.into());
-                self.bump();
-                self.expect_ident("enum name");
-                self.expect(LBrace, "`{` in `enum`");
-                while self.current().is_some() && !self.at(RBrace) {
-                    self.builder.start_node(EnumVariant.into());
-                    self.parse_attrs();
-                    self.expect_ident("enum variant");
-                    if self.eat(Eq) {
-                        self.expect(IntLit, "integer discriminant");
-                    }
-                    self.builder.finish_node();
-                    if !self.eat(Comma) {
-                        break;
-                    }
+            Some(KwConst) => self.in_node_at(cp, ConstDecl, |p| {
+                p.bump();
+                p.expect_ident("const name");
+                p.expect(Colon, "`:` in `const`");
+                p.parse_type();
+                p.expect(Eq, "`=` in `const`");
+                p.parse_expr(true);
+                p.expect(Semi, "`;` after `const`");
+            }),
+            Some(KwStruct) => self.parse_named_field_decl(cp, StructDecl, "struct name"),
+            Some(KwResource) => self.parse_named_field_decl(cp, ResDecl, "resource name"),
+            Some(KwComponent) => self.in_node_at(cp, CompDecl, |p| {
+                p.bump();
+                p.expect_ident("component name");
+                if p.at_ident("require") {
+                    p.parse_require_clause();
                 }
-                self.expect(RBrace, "`}` closing `enum`");
-                self.builder.finish_node();
-            }
-            Some(KwTag) => {
-                self.builder.start_node_at(cp, TagDecl.into());
-                self.bump();
-                loop {
-                    self.expect_ident("tag name");
-                    if !self.eat(Comma) || self.at(Semi) {
-                        break;
-                    }
-                }
-                self.expect(Semi, "`;` after `tag`");
-                self.builder.finish_node();
-            }
-            Some(KwRelation) => {
-                self.builder.start_node_at(cp, RelDecl.into());
-                self.bump();
-                self.expect_ident("relation name");
-                self.expect(Semi, "`;` after `relation`");
-                self.builder.finish_node();
-            }
-            Some(KwComponent) => {
-                self.builder.start_node_at(cp, CompDecl.into());
-                self.bump();
-                self.expect_ident("component name");
-                if self.at_ident("require") {
-                    self.parse_require_clause();
-                }
-                self.parse_field_block();
-                self.builder.finish_node();
-            }
-            Some(KwResource) => {
-                self.builder.start_node_at(cp, ResDecl.into());
-                self.bump();
-                self.expect_ident("resource name");
-                self.parse_field_block();
-                self.builder.finish_node();
-            }
-            Some(KwEvent) => self.parse_event_decl(cp, false),
+                p.parse_field_block();
+            }),
+            Some(KwEnum) => self.in_node_at(cp, EnumDecl, |p| {
+                p.bump();
+                p.expect_ident("enum name");
+                p.braced_list("enum", |p| {
+                    p.in_node(EnumVariant, |p| {
+                        p.parse_attrs();
+                        p.expect_ident("enum variant");
+                        if p.eat(Eq) {
+                            p.expect(IntLit, "integer discriminant");
+                        }
+                    });
+                });
+            }),
+            Some(KwTag) => self.in_node_at(cp, TagDecl, |p| {
+                p.bump();
+                p.comma_sep1(Semi, |p| {
+                    p.expect_ident("tag name");
+                });
+                p.expect(Semi, "`;` after `tag`");
+            }),
+            Some(KwRelation) => self.in_node_at(cp, RelDecl, |p| {
+                p.bump();
+                p.expect_ident("relation name");
+                p.expect(Semi, "`;` after `relation`");
+            }),
+            Some(KwEvent) => self.parse_optional_field_decl(cp, EventDecl, 1, "event name"),
             Some(Ident) if self.at_ident("entity") && self.nth_is(1, KwEvent) => {
-                self.parse_event_decl(cp, true);
+                self.parse_optional_field_decl(cp, EventDecl, 2, "event name");
             }
-            Some(KwMessage) => {
-                self.builder.start_node_at(cp, MsgDecl.into());
-                self.bump();
-                self.expect_ident("message name");
-                if !self.eat(Semi) {
-                    self.parse_field_block();
-                }
-                self.builder.finish_node();
-            }
-            Some(KwState) => {
-                self.builder.start_node_at(cp, StateDecl.into());
-                self.bump();
-                self.expect_ident("state name");
-                self.expect(LBrace, "`{` in `state`");
-                while self.current().is_some() && !self.at(RBrace) {
-                    self.parse_state_variant();
-                    if !self.eat(Comma) {
-                        break;
-                    }
-                }
-                self.expect(RBrace, "`}` closing `state`");
-                self.builder.finish_node();
-            }
-            Some(KwSubstate) => {
-                self.builder.start_node_at(cp, SubStateDecl.into());
-                self.bump();
-                self.expect_ident("substate name");
-                self.expect_ctx("of");
-                self.parse_path();
-                self.expect(LBrace, "`{` in `substate`");
-                while self.current().is_some() && !self.at(RBrace) {
-                    self.parse_state_variant();
-                    if !self.eat(Comma) {
-                        break;
-                    }
-                }
-                self.expect(RBrace, "`}` closing `substate`");
-                self.builder.finish_node();
-            }
+            Some(KwMessage) => self.parse_optional_field_decl(cp, MsgDecl, 1, "message name"),
+            Some(KwState) => self.in_node_at(cp, StateDecl, |p| {
+                p.bump();
+                p.expect_ident("state name");
+                p.braced_list("state", Self::parse_state_variant);
+            }),
+            Some(KwSubstate) => self.in_node_at(cp, SubStateDecl, |p| {
+                p.bump();
+                p.expect_ident("substate name");
+                p.expect_ctx("of");
+                p.parse_path();
+                p.braced_list("substate", Self::parse_state_variant);
+            }),
             Some(KwFsm) => self.parse_fsm_decl(cp),
             Some(KwSchedule) => self.parse_sched_decl(cp),
-            Some(KwSys) => {
-                self.builder.start_node_at(cp, SysDecl.into());
-                self.bump();
-                self.expect_ident("system name");
-                if self.at(LParen) {
-                    self.parse_sys_param_list();
+            Some(KwSys) => self.in_node_at(cp, SysDecl, |p| {
+                p.bump();
+                p.expect_ident("system name");
+                if p.at(LParen) {
+                    p.parse_sys_param_list();
                 }
-                self.parse_block();
-                self.builder.finish_node();
-            }
+                p.parse_block();
+            }),
             Some(KwOn) => self.parse_obs_decl(cp),
-            Some(KwFn) => {
-                self.builder.start_node_at(cp, FnDecl.into());
-                self.bump();
-                self.expect_ident("function name");
-                self.parse_param_list();
-                if self.eat(ThinArrow) {
-                    self.parse_type();
+            Some(KwFn) => self.in_node_at(cp, FnDecl, |p| {
+                p.bump();
+                p.expect_ident("function name");
+                p.parse_param_list();
+                if p.eat(ThinArrow) {
+                    p.parse_type();
                 }
-                self.parse_block();
-                self.builder.finish_node();
-            }
+                p.parse_block();
+            }),
             Some(KwModule) => {
-                let span = self.current_span();
-                self.diags.push(Diagnostic {
-                    code: "E0303",
-                    severity: Severity::Error,
-                    span,
-                    message: "duplicate `module` declaration".into(),
-                    label: "only one `module` header is allowed per file".into(),
-                    secondary: None,
-                    help: None,
+                self.push_diag(
+                    "E0303",
+                    "duplicate `module` declaration",
+                    "only one `module` header is allowed per file",
+                    None,
+                );
+                self.in_node_at(cp, Error, |p| {
+                    p.bump();
+                    if p.at(Ident) {
+                        p.parse_path();
+                    }
+                    let _ = p.eat(Semi);
                 });
-                self.builder.start_node_at(cp, Error.into());
-                self.bump();
-                if self.at(Ident) {
-                    self.parse_path();
-                }
-                let _ = self.eat(Semi);
-                self.builder.finish_node();
             }
-            Some(_) => {
-                self.builder.start_node_at(cp, Error.into());
-                self.err_e0002("expected top-level declaration", "unexpected token here");
-                self.bump();
-                self.builder.finish_node();
-            }
+            Some(_) => self.in_node_at(cp, Error, |p| {
+                p.err_e0002("expected top-level declaration", "unexpected token here");
+                p.bump();
+            }),
             None => {}
         }
     }
 
-    fn parse_extern_decl(&mut self, cp: Checkpoint) {
-        self.builder.start_node_at(cp, ExternDecl.into());
-        self.bump(); // extern
-        if self.eat(KwFn) {
-            self.parse_path();
-            self.parse_param_list();
-            if self.eat(ThinArrow) {
-                self.parse_type();
+    fn parse_named_field_decl(&mut self, cp: Checkpoint, kind: SyntaxKind, what: &str) {
+        self.in_node_at(cp, kind, |p| {
+            p.bump();
+            p.expect_ident(what);
+            p.parse_field_block();
+        });
+    }
+
+    fn parse_optional_field_decl(
+        &mut self,
+        cp: Checkpoint,
+        kind: SyntaxKind,
+        lead_tokens: usize,
+        what: &str,
+    ) {
+        self.in_node_at(cp, kind, |p| {
+            p.bump_n(lead_tokens);
+            p.expect_ident(what);
+            if !p.eat(Semi) {
+                p.parse_field_block();
             }
-            self.expect(Semi, "`;` after `extern fn`");
-        } else {
-            if self.at_ident("entity") {
-                self.bump();
-                self.expect(KwEvent, "`event` after `extern entity`");
-            } else if !self.eat(KwComponent)
-                && !self.eat(KwResource)
-                && !self.eat(KwEvent)
-                && !self.eat(KwMessage)
-                && !self.eat(KwSys)
-                && !self.at_ident("set")
+        });
+    }
+
+    fn parse_extern_decl(&mut self, cp: Checkpoint) {
+        self.in_node_at(cp, ExternDecl, |p| {
+            p.bump(); // extern
+            if p.eat(KwFn) {
+                p.parse_path();
+                p.parse_param_list();
+                if p.eat(ThinArrow) {
+                    p.parse_type();
+                }
+                p.expect(Semi, "`;` after `extern fn`");
+                return;
+            }
+            if p.eat_ctx("entity") {
+                p.expect(KwEvent, "`event` after `extern entity`");
+            } else if !p.eat_any(&[KwComponent, KwResource, KwEvent, KwMessage, KwSys])
+                && !p.eat_ctx("set")
             {
-                self.err_e0002(
+                p.err_e0002(
                     "expected `component`, `resource`, `event`, `message`, `sys`, `set`, or `fn` after `extern`",
                     "invalid `extern` item",
                 );
-            } else if self.at_ident("set") {
-                self.bump();
             }
-            loop {
-                self.parse_path();
-                if !self.eat(Comma) || self.at(Semi) {
-                    break;
-                }
-            }
-            self.expect(Semi, "`;` after `extern`");
-        }
-        self.builder.finish_node();
-    }
-
-    fn parse_event_decl(&mut self, cp: Checkpoint, is_entity: bool) {
-        self.builder.start_node_at(cp, EventDecl.into());
-        if is_entity {
-            self.bump();
-        }
-        self.bump(); // event
-        self.expect_ident("event name");
-        if !self.eat(Semi) {
-            self.parse_field_block();
-        }
-        self.builder.finish_node();
+            p.comma_sep1(Semi, Self::parse_path);
+            p.expect(Semi, "`;` after `extern`");
+        });
     }
 
     fn parse_require_clause(&mut self) {
-        self.builder.start_node(RequireClause.into());
-        self.bump(); // require
-        self.expect(LParen, "`(` after `require`");
-        while self.current().is_some() && !self.at(RParen) {
-            self.parse_path();
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.expect(RParen, "`)` closing `require`");
-        self.builder.finish_node();
+        self.in_node(RequireClause, |p| {
+            p.bump(); // require
+            p.expect(LParen, "`(` after `require`");
+            p.comma_sep(RParen, Self::parse_path);
+            p.expect(RParen, "`)` closing `require`");
+        });
     }
 
     fn parse_field_block(&mut self) {
-        self.builder.start_node(FieldBlock.into());
-        self.expect(LBrace, "`{`");
-        while self.current().is_some() && !self.at(RBrace) {
-            self.builder.start_node(FieldDecl.into());
-            self.parse_attrs();
-            self.expect_ident("field name");
-            self.expect(Colon, "`:` after field name");
-            self.parse_type();
-            if self.eat(Eq) {
-                self.parse_expr(true);
-            }
-            self.builder.finish_node();
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.expect(RBrace, "`}`");
-        self.builder.finish_node();
+        self.in_node(FieldBlock, |p| {
+            p.delimited(LBrace, RBrace, |p| {
+                p.in_node(FieldDecl, |p| {
+                    p.parse_attrs();
+                    p.expect_ident("field name");
+                    p.expect(Colon, "`:` after field name");
+                    p.parse_type();
+                    if p.eat(Eq) {
+                        p.parse_expr(true);
+                    }
+                });
+            });
+        });
     }
 
     fn parse_state_variant(&mut self) {
-        self.builder.start_node(StateVariant.into());
-        self.parse_attrs();
-        self.expect_ident("state variant");
-        self.builder.finish_node();
+        self.in_node(StateVariant, |p| {
+            p.parse_attrs();
+            p.expect_ident("state variant");
+        });
+    }
+
+    fn at_fsm_transition(&self) -> bool {
+        self.at_ident("transition") && self.nth_is(1, Ident) && self.nth_is(2, ThinArrow)
     }
 
     fn parse_fsm_decl(&mut self, cp: Checkpoint) {
-        self.builder.start_node_at(cp, FsmDecl.into());
-        self.bump(); // fsm
-        self.expect_ident("fsm name");
-        if self.at(LParen) {
-            self.parse_sys_param_list();
-        }
-        self.expect(KwFor, "`for` in `fsm`");
-        self.expect_ctx("entity");
-        if self.at_ident("require") {
-            self.parse_require_clause();
-        }
-        if self.at_ident("query") && self.nth_is(1, LParen) {
-            self.parse_query_src();
-        }
-        self.expect(LBrace, "`{` in `fsm`");
-        while self.current().is_some() && !self.at(RBrace) {
-            if self.at_ident("transition") && self.nth_is(1, Ident) && self.nth_is(2, ThinArrow) {
-                break;
+        self.in_node_at(cp, FsmDecl, |p| {
+            p.bump(); // fsm
+            p.expect_ident("fsm name");
+            if p.at(LParen) {
+                p.parse_sys_param_list();
             }
-            self.parse_state_variant();
-            if !self.eat(Comma) {
-                break;
+            p.expect(KwFor, "`for` in `fsm`");
+            p.expect_ctx("entity");
+            if p.at_ident("require") {
+                p.parse_require_clause();
             }
-        }
-        while self.at_ident("transition") && self.nth_is(1, Ident) && self.nth_is(2, ThinArrow) {
-            self.builder.start_node(FsmTransition.into());
-            self.bump(); // transition
-            self.expect_ident("source state");
-            self.expect(ThinArrow, "`->` in transition");
-            self.expect_ident("target state");
-            self.expect_ctx("when");
-            if self.eat(Pipe) {
-                self.expect_ident("closure parameter");
-                self.expect(Pipe, "`|`");
+            if p.at_ident("query") && p.nth_is(1, LParen) {
+                p.parse_query_src();
             }
-            self.parse_expr(false);
-            if self.at_ident("do") {
-                self.bump();
-                self.parse_closure();
+            p.expect(LBrace, "`{` in `fsm`");
+            while p.current().is_some() && !p.at(RBrace) && !p.at_fsm_transition() {
+                p.parse_state_variant();
+                if !p.eat(Comma) {
+                    break;
+                }
             }
-            self.expect(Semi, "`;` after `fsm` transition");
-            self.builder.finish_node();
-        }
-        self.expect(RBrace, "`}` closing `fsm`");
-        self.builder.finish_node();
+            while p.at_fsm_transition() {
+                p.stmt_semi(FsmTransition, "`;` after `fsm` transition", |p| {
+                    p.bump(); // transition
+                    p.expect_ident("source state");
+                    p.expect(ThinArrow, "`->` in transition");
+                    p.expect_ident("target state");
+                    p.expect_ctx("when");
+                    if p.eat(Pipe) {
+                        p.expect_ident("closure parameter");
+                        p.expect_tok(Pipe);
+                    }
+                    p.parse_expr(false);
+                    if p.eat_ctx("do") {
+                        p.parse_closure();
+                    }
+                });
+            }
+            p.expect(RBrace, "`}` closing `fsm`");
+        });
     }
 
     fn parse_sched_decl(&mut self, cp: Checkpoint) {
-        self.builder.start_node_at(cp, SchedDecl.into());
-        self.bump(); // schedule
-        self.builder.start_node(SchedRef.into());
-        self.expect_ident("schedule name");
-        if self.eat(LParen) {
-            self.parse_path();
-            self.expect(RParen, "`)` after state");
-        }
-        self.builder.finish_node();
-        self.parse_sched_mods();
-        self.expect(LBrace, "`{` in `schedule`");
-        while self.current().is_some() && !self.at(RBrace) {
-            self.parse_sched_node();
-        }
-        self.expect(RBrace, "`}` closing `schedule`");
-        self.builder.finish_node();
+        self.in_node_at(cp, SchedDecl, |p| {
+            p.bump(); // schedule
+            p.in_node(SchedRef, |p| {
+                p.expect_ident("schedule name");
+                if p.eat(LParen) {
+                    p.parse_path();
+                    p.expect(RParen, "`)` after state");
+                }
+            });
+            p.parse_sched_mods();
+            p.brace_items(
+                "`{` in `schedule`",
+                "`}` closing `schedule`",
+                Self::parse_sched_node,
+            );
+        });
     }
 
     fn parse_sched_mods(&mut self) {
         while self.at_ident("before") || self.at_ident("after") || self.at_ident("when") {
-            self.builder.start_node(SchedMod.into());
-            if self.at_ident("when") {
-                self.bump();
-                self.parse_expr(false);
-            } else {
-                self.bump();
-                self.expect(LParen, "`(`");
-                self.parse_path();
-                self.expect(RParen, "`)`");
-            }
-            self.builder.finish_node();
+            self.in_node(SchedMod, |p| {
+                if p.eat_ctx("when") {
+                    p.parse_expr(false);
+                } else {
+                    p.bump();
+                    p.parens(Self::parse_path);
+                }
+            });
         }
     }
 
     fn parse_sched_node(&mut self) {
-        self.builder.start_node(SchedNode.into());
-        if self.at_ident("set") || self.at_ident("chain") {
-            self.bump();
-            self.expect_ident("set or chain name");
-            self.parse_sched_mods();
-            self.expect(LBrace, "`{`");
-            while self.current().is_some() && !self.at(RBrace) {
-                self.parse_sched_node();
-            }
-            self.expect(RBrace, "`}`");
-        } else if self.eat(KwOnce) {
-            if self.eat(LParen) {
-                if !self.at_ident("pre") && !self.at_ident("post") {
-                    self.err_e0002(
-                        "expected `pre` or `post` inside `once(...)`",
-                        "expected `pre` or `post`",
-                    );
+        self.in_node(SchedNode, |p| {
+            if p.at_ident("set") || p.at_ident("chain") {
+                p.bump();
+                p.expect_ident("set or chain name");
+                p.parse_sched_mods();
+                p.brace_items("`{`", "`}`", Self::parse_sched_node);
+            } else if p.eat(KwOnce) {
+                if p.eat(LParen) {
+                    if !p.at_ident("pre") && !p.at_ident("post") {
+                        p.err_e0002(
+                            "expected `pre` or `post` inside `once(...)`",
+                            "expected `pre` or `post`",
+                        );
+                    }
+                    let _ = p.eat(Ident);
+                    p.expect_tok(RParen);
                 }
-                if self.at(Ident) {
-                    self.bump();
-                }
-                self.expect(RParen, "`)`");
+                p.parse_path();
+                // Recover `SchedMod*` cleanly so `sema` can emit `E0208`.
+                p.parse_sched_mods();
+            } else if p.at(Ident) {
+                p.parse_path();
+                p.parse_sched_mods();
+            } else {
+                p.bump_error("expected schedule entry");
             }
-            self.parse_path();
-            // Recover SchedMod* cleanly so sema can emit E0208.
-            self.parse_sched_mods();
-        } else if self.at(Ident) {
-            self.parse_path();
-            self.parse_sched_mods();
-        } else {
-            self.bump_error("expected schedule entry");
-        }
-        let _ = self.eat(Comma);
-        self.builder.finish_node();
+            let _ = p.eat(Comma);
+        });
     }
 
     fn parse_sys_param_list(&mut self) {
-        self.builder.start_node(SysParamList.into());
-        self.expect(LParen, "`(`");
-        while self.current().is_some() && !self.at(RParen) {
-            self.parse_sys_param();
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.expect(RParen, "`)`");
-        self.builder.finish_node();
+        self.in_node(SysParamList, |p| {
+            p.delimited(LParen, RParen, Self::parse_sys_param);
+        });
     }
 
     fn parse_sys_param(&mut self) {
-        self.builder.start_node(SysParam.into());
-        self.expect_ident("parameter name");
-        self.expect(Colon, "`:`");
-        self.expect(Amp, "`&`");
-        let _ = self.eat(KwMut);
-        self.parse_path();
-        self.builder.finish_node();
+        self.in_node(SysParam, |p| {
+            p.expect_ident("parameter name");
+            p.expect_tok(Colon);
+            p.expect_tok(Amp);
+            let _ = p.eat(KwMut);
+            p.parse_path();
+        });
     }
 
     fn parse_obs_decl(&mut self, cp: Checkpoint) {
-        self.builder.start_node_at(cp, ObsDecl.into());
-        self.bump(); // on
-        if (self.at_ident("add") || self.at_ident("remove")) && self.nth_is(1, Lt) {
-            self.bump();
-            self.bump(); // <
-            self.parse_path();
-            self.expect(Gt, "`>`");
-            self.expect(LParen, "`(`");
-            self.expect_ident("entity parameter");
-            self.expect(Colon, "`:`");
-            self.expect_ctx("Entity");
-            while self.eat(Comma) && !self.at(RParen) {
-                self.parse_sys_param();
-            }
-            self.expect(RParen, "`)`");
-        } else {
-            self.parse_path();
-            self.expect(LParen, "`(`");
-            self.expect_ident("event parameter");
-            if self.eat(Comma) && !self.at(RParen) {
-                if self.nth_is(1, Colon) && self.nth_ident(2, "Entity") {
-                    self.expect_ident("target parameter");
-                    self.bump(); // :
-                    self.bump(); // Entity
-                    while self.eat(Comma) && !self.at(RParen) {
-                        self.parse_sys_param();
-                    }
-                } else {
-                    while !self.at(RParen) && self.current().is_some() {
-                        self.parse_sys_param();
-                        if !self.eat(Comma) {
-                            break;
+        self.in_node_at(cp, ObsDecl, |p| {
+            p.bump(); // on
+            if (p.at_ident("add") || p.at_ident("remove")) && p.nth_is(1, Lt) {
+                p.bump();
+                p.angle_path();
+                p.parens(|p| {
+                    p.expect_ident("entity parameter");
+                    p.expect_tok(Colon);
+                    p.expect_ctx("Entity");
+                    p.trailing_comma_sep(RParen, Self::parse_sys_param);
+                });
+            } else {
+                p.parse_path();
+                p.parens(|p| {
+                    p.expect_ident("event parameter");
+                    if p.eat(Comma) && !p.at(RParen) {
+                        if p.nth_is(1, Colon) && p.nth_ident(2, "Entity") {
+                            p.expect_ident("target parameter");
+                            p.bump_n(2); // : Entity
+                            p.trailing_comma_sep(RParen, Self::parse_sys_param);
+                        } else {
+                            p.comma_sep(RParen, Self::parse_sys_param);
                         }
                     }
-                }
+                });
             }
-            self.expect(RParen, "`)`");
-        }
-        self.parse_block();
-        self.builder.finish_node();
+            p.parse_block();
+        });
     }
 
     fn parse_param_list(&mut self) {
-        self.builder.start_node(ParamList.into());
-        self.expect(LParen, "`(`");
-        while self.current().is_some() && !self.at(RParen) {
-            self.builder.start_node(Param.into());
-            self.expect_ident("parameter name");
-            self.expect(Colon, "`:`");
-            self.parse_type();
-            self.builder.finish_node();
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.expect(RParen, "`)`");
-        self.builder.finish_node();
+        self.in_node(ParamList, |p| {
+            p.delimited(LParen, RParen, |p| {
+                p.in_node(Param, |p| {
+                    p.expect_ident("parameter name");
+                    p.expect_tok(Colon);
+                    p.parse_type();
+                });
+            });
+        });
     }
 
-    // --- Blocks & Statements ---
+    // =========================================================================
+    // Blocks, Statements & Declarative Spawning
+    // =========================================================================
 
     fn parse_block(&mut self) {
-        self.builder.start_node(Block.into());
-        self.expect(LBrace, "`{`");
-        while self.current().is_some() && !self.at(RBrace) {
-            self.parse_stmt_or_tail();
-        }
-        self.expect(RBrace, "`}`");
-        self.builder.finish_node();
+        self.in_node(Block, |p| {
+            p.brace_items("`{`", "`}`", Self::parse_stmt_or_tail)
+        });
     }
 
     fn parse_stmt_or_tail(&mut self) {
         match self.current() {
-            Some(KwLet) => self.parse_let_stmt(),
-            Some(KwSpawn) => {
-                self.builder.start_node(SpawnStmt.into());
-                self.bump();
-                self.parse_spawn_body();
-                self.expect(Semi, "`;` after `spawn`");
-                self.builder.finish_node();
-            }
-            Some(KwSpawnBatch) => self.parse_spawn_batch_stmt(),
-            Some(KwSetState) => {
-                self.builder.start_node(SetStateStmt.into());
-                self.bump();
-                self.expect(LParen, "`(`");
-                self.parse_path();
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(KwFor) => self.parse_for_stmt(),
-            Some(KwWhile) | Some(KwLoop) => {
-                let is_while = self.at(KwWhile);
-                let span = self.current_span();
-                self.diags.push(Diagnostic {
-                    code: "E0205",
-                    severity: Severity::Error,
-                    span,
-                    message: format!(
-                        "unbounded `{}` loop is forbidden in Kratu",
-                        if is_while { "while" } else { "loop" }
-                    ),
-                    label: "unbounded loops can freeze a live Bevy frame".into(),
-                    secondary: None,
-                    help: Some(
-                        "use a fused `query(...)` chain, `spawn_batch(0..N, |i| ...)`, or a bounded `for i in 0..N` loop".into(),
-                    ),
+            Some(KwLet) => self.stmt_semi(LetStmt, "`;` after `let`", |p| {
+                p.bump();
+                let _ = p.eat(KwMut);
+                p.expect_ident("variable name");
+                if p.eat(Colon) {
+                    p.parse_type();
+                }
+                p.expect(Eq, "`=` in `let`");
+                p.parse_expr(true);
+            }),
+            Some(KwSpawn) => self.stmt_semi(SpawnStmt, "`;` after `spawn`", |p| {
+                p.bump();
+                p.parse_spawn_body();
+            }),
+            Some(KwSpawnBatch) => self.stmt_semi(SpawnBatchStmt, "`;`", |p| {
+                p.bump();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                    p.expect_range_op("`..` or `..=` in `spawn_batch`");
+                    p.parse_expr(true);
+                    p.expect_tok(Comma);
+                    p.expect_tok(Pipe);
+                    p.expect_ident("loop index variable");
+                    p.expect_tok(Pipe);
+                    p.parse_spawn_body();
                 });
-                self.builder.start_node(Error.into());
-                self.bump();
-                if is_while && !self.at(LBrace) {
-                    self.parse_expr(false);
+            }),
+            Some(KwSetState) => self.stmt_semi(SetStateStmt, "`;`", |p| {
+                p.bump();
+                p.parens(Self::parse_path);
+            }),
+            Some(KwFor) => self.in_node(ForStmt, |p| {
+                p.bump();
+                p.expect_ident("loop variable");
+                p.expect(KwIn, "`in` in `for` loop");
+                p.parse_expr(false);
+                p.expect_range_op("`..` or `..=` in `for` range");
+                p.parse_expr(false);
+                p.parse_block();
+            }),
+            Some(KwWhile | KwLoop) => self.parse_forbidden_loop(),
+            Some(KwBreak) => self.stmt_semi(BreakStmt, "`;` after `break`", Self::bump),
+            Some(KwContinue) => self.stmt_semi(ContinueStmt, "`;` after `continue`", Self::bump),
+            Some(KwReturn) => self.stmt_semi(ReturnStmt, "`;` after `return`", |p| {
+                p.bump();
+                if !p.at(Semi) && !p.at(RBrace) {
+                    p.parse_expr(true);
                 }
-                if self.at(LBrace) {
-                    self.parse_block();
-                }
-                self.builder.finish_node();
-            }
-            Some(KwBreak) => {
-                self.builder.start_node(BreakStmt.into());
-                self.bump();
-                self.expect(Semi, "`;` after `break`");
-                self.builder.finish_node();
-            }
-            Some(KwContinue) => {
-                self.builder.start_node(ContinueStmt.into());
-                self.bump();
-                self.expect(Semi, "`;` after `continue`");
-                self.builder.finish_node();
-            }
-            Some(KwReturn) => {
-                self.builder.start_node(ReturnStmt.into());
-                self.bump();
-                if !self.at(Semi) && !self.at(RBrace) {
-                    self.parse_expr(true);
-                }
-                self.expect(Semi, "`;` after `return`");
-                self.builder.finish_node();
-            }
-            Some(Ident) if self.at_ident("insert") && self.nth_is(1, LParen) => {
-                self.builder.start_node(InsertStmt.into());
-                self.bump();
-                self.bump();
-                self.parse_expr(true);
-                self.expect(Comma, "`,` after target entity");
-                self.expect(LBrace, "`{`");
-                while self.current().is_some() && !self.at(RBrace) {
-                    self.parse_comp_init_entry();
-                    if !self.eat(Comma) {
-                        break;
-                    }
-                }
-                self.expect(RBrace, "`}`");
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(Ident) if self.at_ident("remove") && self.nth_is(1, Lt) => {
-                self.builder.start_node(RemoveStmt.into());
-                self.bump();
-                self.bump();
-                while self.current().is_some() && !self.at(Gt) {
-                    self.parse_path();
-                    if !self.eat(Comma) {
-                        break;
-                    }
-                }
-                self.expect(Gt, "`>`");
-                self.expect(LParen, "`(`");
-                self.parse_expr(true);
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(Ident) if self.at_ident("despawn") && self.nth_is(1, LParen) => {
-                self.builder.start_node(DespawnStmt.into());
-                self.bump();
-                self.bump();
-                self.parse_expr(true);
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(Ident)
-                if (self.at_ident("add_relation") || self.at_ident("remove_relation"))
-                    && self.nth_is(1, Lt) =>
-            {
-                self.builder.start_node(RelStmt.into());
-                self.bump();
-                self.bump();
-                self.parse_path();
-                self.expect(Gt, "`>`");
-                self.expect(LParen, "`(`");
-                self.parse_expr(true);
-                self.expect(Comma, "`,`");
-                self.parse_expr(true);
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(Ident) if self.at_ident("trigger") && self.nth_is(1, LParen) => {
-                self.builder.start_node(TriggerStmt.into());
-                self.bump();
-                self.bump();
-                self.parse_expr(true);
-                if self.eat(Comma) {
-                    self.parse_expr(true);
-                }
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(Ident) if self.at_ident("send") && self.nth_is(1, LParen) => {
-                self.builder.start_node(SendStmt.into());
-                self.bump();
-                self.bump();
-                self.parse_expr(true);
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(Ident)
-                if matches!(
-                    self.text_at(0),
-                    "trace" | "debug" | "info" | "warn" | "error"
-                ) && self.nth_is(1, Bang)
-                    && self.nth_is(2, LParen) =>
-            {
-                self.builder.start_node(LogStmt.into());
-                self.bump();
-                self.bump();
-                self.bump();
-                self.expect(StringLit, "format string literal");
-                while self.eat(Comma) && !self.at(RParen) {
-                    self.parse_expr(true);
-                }
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            Some(Ident)
-                if self.at_ident("assert") && self.nth_is(1, Bang) && self.nth_is(2, LParen) =>
-            {
-                self.builder.start_node(AssertStmt.into());
-                self.bump();
-                self.bump();
-                self.bump();
-                self.parse_expr(true);
-                self.expect(Comma, "`,` before assertion message");
-                self.expect(StringLit, "assertion message string literal");
-                let _ = self.eat(Comma);
-                self.expect(RParen, "`)`");
-                self.expect(Semi, "`;`");
-                self.builder.finish_node();
-            }
-            _ => {
-                let cp = self.checkpoint();
-                let started_if = self.at(KwIf);
-                let started_match = self.at(KwMatch);
-                let ok = self.parse_expr(true);
-                if !ok {
-                    if !self.at(RBrace) {
-                        self.bump_error("unexpected token in block");
-                    }
-                    return;
-                }
-                if self.is_assign_op() {
-                    self.builder.start_node_at(cp, AssignOrExprStmt.into());
-                    self.bump();
-                    self.parse_expr(true);
-                    self.expect(Semi, "`;` after assignment");
-                    self.builder.finish_node();
-                } else if self.at(Semi) {
-                    self.builder.start_node_at(cp, AssignOrExprStmt.into());
-                    self.bump();
-                    self.builder.finish_node();
-                } else if (started_if || started_match) && !self.at(RBrace) {
-                    let kind = if started_match { MatchStmt } else { IfStmt };
-                    self.builder.start_node_at(cp, kind.into());
-                    self.builder.finish_node();
-                } else if !self.at(RBrace) {
-                    self.builder.start_node_at(cp, AssignOrExprStmt.into());
-                    self.expect(Semi, "`;` after statement");
-                    self.builder.finish_node();
-                }
-            }
+            }),
+            Some(Ident) => self.parse_ident_led_stmt(),
+            _ => self.parse_expr_or_assign_stmt(),
         }
     }
 
-    fn is_assign_op(&self) -> bool {
-        matches!(
-            self.current(),
+    fn parse_forbidden_loop(&mut self) {
+        let is_while = self.at(KwWhile);
+        self.push_diag(
+            "E0205",
+            format!(
+                "unbounded `{}` loop is forbidden in Kratu",
+                if is_while { "while" } else { "loop" }
+            ),
+            "unbounded loops can freeze a live Bevy frame",
             Some(
-                Eq | PlusEq
-                    | MinusEq
-                    | StarEq
-                    | SlashEq
-                    | PercentEq
-                    | AmpEq
-                    | PipeEq
-                    | CaretEq
-                    | ShlEq
-                    | ShrEq
-            )
-        )
+                "use a fused `query(...)` chain, `spawn_batch(0..N, |i| ...)`, or a bounded `for i in 0..N` loop",
+            ),
+        );
+        self.in_node(Error, |p| {
+            p.bump();
+            if is_while && !p.at(LBrace) {
+                p.parse_expr(false);
+            }
+            if p.at(LBrace) {
+                p.parse_block();
+            }
+        });
     }
 
-    fn parse_let_stmt(&mut self) {
-        self.builder.start_node(LetStmt.into());
-        self.bump();
-        let _ = self.eat(KwMut);
-        self.expect_ident("variable name");
-        if self.eat(Colon) {
-            self.parse_type();
+    fn parse_ident_led_stmt(&mut self) {
+        match self.text_at(0) {
+            "insert" if self.nth_is(1, LParen) => self.stmt_semi(InsertStmt, "`;`", |p| {
+                p.bump();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                    p.expect(Comma, "`,` after target entity");
+                    p.delimited(LBrace, RBrace, Self::parse_comp_init_entry);
+                });
+            }),
+            "remove" if self.nth_is(1, Lt) => self.stmt_semi(RemoveStmt, "`;`", |p| {
+                p.bump();
+                p.delimited(Lt, Gt, Self::parse_path);
+                p.parens(|p| {
+                    p.parse_expr(true);
+                });
+            }),
+            "despawn" if self.nth_is(1, LParen) => self.stmt_semi(DespawnStmt, "`;`", |p| {
+                p.bump();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                });
+            }),
+            "send" if self.nth_is(1, LParen) => self.stmt_semi(SendStmt, "`;`", |p| {
+                p.bump();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                });
+            }),
+            "add_relation" | "remove_relation" if self.nth_is(1, Lt) => {
+                self.stmt_semi(RelStmt, "`;`", |p| {
+                    p.bump();
+                    p.angle_path();
+                    p.parens(|p| {
+                        p.parse_expr(true);
+                        p.expect_tok(Comma);
+                        p.parse_expr(true);
+                    });
+                });
+            }
+            "trigger" if self.nth_is(1, LParen) => self.stmt_semi(TriggerStmt, "`;`", |p| {
+                p.bump();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                    if p.eat(Comma) {
+                        p.parse_expr(true);
+                    }
+                });
+            }),
+            "trace" | "debug" | "info" | "warn" | "error"
+                if self.nth_is(1, Bang) && self.nth_is(2, LParen) =>
+            {
+                self.stmt_semi(LogStmt, "`;`", |p| {
+                    p.bump_n(2); // level !
+                    p.parens(|p| {
+                        p.expect(StringLit, "format string literal");
+                        p.trailing_comma_sep(RParen, |p| {
+                            p.parse_expr(true);
+                        });
+                    });
+                });
+            }
+            "assert" if self.nth_is(1, Bang) && self.nth_is(2, LParen) => {
+                self.stmt_semi(AssertStmt, "`;`", |p| {
+                    p.bump_n(2); // assert !
+                    p.parens(|p| {
+                        p.parse_expr(true);
+                        p.expect(Comma, "`,` before assertion message");
+                        p.expect(StringLit, "assertion message string literal");
+                        let _ = p.eat(Comma);
+                    });
+                });
+            }
+            _ => self.parse_expr_or_assign_stmt(),
         }
-        self.expect(Eq, "`=` in `let`");
-        self.parse_expr(true);
-        self.expect(Semi, "`;` after `let`");
-        self.builder.finish_node();
+    }
+
+    /// Parses an expression statement, Tier-1 assignment, `IfStmt`/`MatchStmt`, or block tail expr.
+    fn parse_expr_or_assign_stmt(&mut self) {
+        let cp = self.checkpoint();
+        let started_if = self.at(KwIf);
+        let started_match = self.at(KwMatch);
+        if !self.parse_expr(true) {
+            if !self.at(RBrace) {
+                self.bump_error("unexpected token in block");
+            }
+            return;
+        }
+        if self.current().is_some_and(SyntaxKind::is_assign_op) {
+            self.in_node_at(cp, AssignOrExprStmt, |p| {
+                p.bump();
+                p.parse_expr(true);
+                p.expect(Semi, "`;` after assignment");
+            });
+        } else if self.at(Semi) {
+            self.in_node_at(cp, AssignOrExprStmt, Self::bump);
+        } else if (started_if || started_match) && !self.at(RBrace) {
+            let kind = if started_match { MatchStmt } else { IfStmt };
+            self.in_node_at(cp, kind, |_| {});
+        } else if !self.at(RBrace) {
+            self.in_node_at(cp, AssignOrExprStmt, |p| {
+                p.expect(Semi, "`;` after statement");
+            });
+        }
     }
 
     fn parse_spawn_body(&mut self) {
-        self.builder.start_node(SpawnBody.into());
-        self.expect(LBrace, "`{` in `spawn`");
-        while self.current().is_some() && !self.at(RBrace) {
-            if self.at_ident("children") && self.nth_is(1, LBracket) {
-                self.builder.start_node(ChildrenBlock.into());
-                self.bump();
-                self.bump();
-                while self.current().is_some() && !self.at(RBracket) {
-                    self.expect(KwSpawn, "`spawn` in `children`");
-                    self.parse_spawn_body();
-                    if !self.eat(Comma) {
-                        break;
-                    }
+        self.in_node(SpawnBody, |p| {
+            p.expect(LBrace, "`{` in `spawn`");
+            while p.current().is_some() && !p.at(RBrace) {
+                if p.at_ident("children") && p.nth_is(1, LBracket) {
+                    p.in_node(ChildrenBlock, |p| {
+                        p.bump_n(2); // children [
+                        p.comma_sep(RBracket, |p| {
+                            p.expect(KwSpawn, "`spawn` in `children`");
+                            p.parse_spawn_body();
+                        });
+                        p.expect(RBracket, "`]` closing `children`");
+                        let _ = p.eat(Comma);
+                    });
+                    break;
                 }
-                self.expect(RBracket, "`]` closing `children`");
-                let _ = self.eat(Comma);
-                self.builder.finish_node();
-                break;
+                p.parse_comp_init_entry();
+                if !p.eat(Comma) {
+                    break;
+                }
             }
-            self.parse_comp_init_entry();
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.expect(RBrace, "`}` closing `spawn`");
-        self.builder.finish_node();
+            p.expect(RBrace, "`}` closing `spawn`");
+        });
     }
 
     fn parse_comp_init_entry(&mut self) {
-        self.builder.start_node(CompInitEntry.into());
-        self.parse_path();
-        if self.eat(LBrace) {
-            self.parse_field_init_list();
-            self.expect(RBrace, "`}`");
-        } else if self.eat(LParen) {
-            self.parse_arg_list();
-            self.expect(RParen, "`)`");
-        }
-        self.builder.finish_node();
+        self.in_node(CompInitEntry, |p| {
+            p.parse_path();
+            if p.eat(LBrace) {
+                p.parse_field_init_list();
+                p.expect_tok(RBrace);
+            } else if p.eat(LParen) {
+                p.parse_arg_list();
+                p.expect_tok(RParen);
+            }
+        });
     }
 
-    fn parse_spawn_batch_stmt(&mut self) {
-        self.builder.start_node(SpawnBatchStmt.into());
-        self.bump();
-        self.expect(LParen, "`(`");
-        self.parse_expr(true);
-        if !self.eat(DotDotEq) {
-            self.expect(DotDot, "`..` or `..=` in `spawn_batch`");
-        }
-        self.parse_expr(true);
-        self.expect(Comma, "`,`");
-        self.expect(Pipe, "`|`");
-        self.expect_ident("loop index variable");
-        self.expect(Pipe, "`|`");
-        self.parse_spawn_body();
-        self.expect(RParen, "`)`");
-        self.expect(Semi, "`;`");
-        self.builder.finish_node();
-    }
-
-    fn parse_for_stmt(&mut self) {
-        self.builder.start_node(ForStmt.into());
-        self.bump();
-        self.expect_ident("loop variable");
-        self.expect(KwIn, "`in` in `for` loop");
-        self.parse_expr(false);
-        if !self.eat(DotDotEq) {
-            self.expect(DotDot, "`..` or `..=` in `for` range");
-        }
-        self.parse_expr(false);
-        self.parse_block();
-        self.builder.finish_node();
-    }
-
-    // --- Fluent Chains ---
+    // =========================================================================
+    // Fluent Query & Message Chains
+    // =========================================================================
 
     fn parse_chain_expr(&mut self) {
-        self.builder.start_node(ChainExpr.into());
-        if self.at_ident("query") {
-            self.parse_query_src();
-        } else {
-            self.builder.start_node(MsgSrc.into());
-            self.bump(); // messages
-            self.expect(Lt, "`<`");
-            self.parse_path();
-            self.expect(Gt, "`>`");
-            self.expect(LParen, "`(`");
-            self.expect(RParen, "`)`");
-            self.builder.finish_node();
-        }
-        while self.eat(Dot) {
-            self.parse_chain_op();
-        }
-        self.builder.finish_node();
+        self.in_node(ChainExpr, |p| {
+            if p.at_ident("query") {
+                p.parse_query_src();
+            } else {
+                p.in_node(MsgSrc, |p| {
+                    p.bump(); // messages
+                    p.angle_path();
+                    p.parens(|_| {});
+                });
+            }
+            while p.eat(Dot) {
+                p.parse_chain_op();
+            }
+        });
     }
 
     fn parse_query_src(&mut self) {
-        self.builder.start_node(QuerySrc.into());
-        self.bump(); // query
-        self.expect(LParen, "`(`");
-        while self.current().is_some() && !self.at(RParen) {
-            self.builder.start_node(QueryTerm.into());
-            self.expect_ident("query column binding");
-            self.expect(Colon, "`:`");
-            if self.at_ident("Entity") && !self.nth_is(1, ColonColon) {
-                self.bump();
-            } else {
-                let has_q = self.eat(Question);
-                if has_q && !self.at(Amp) {
-                    self.err_e0002_help(
-                        "bare `?T` is invalid in `query(...)`",
-                        "expected `&` after `?`",
-                        "write `?&T` or `?&mut T` for optional query columns",
-                    );
-                } else {
-                    self.expect(Amp, "`&` in query term");
-                }
-                let _ = self.eat(KwMut);
-                self.parse_path();
-            }
-            self.builder.finish_node();
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.expect(RParen, "`)`");
-        self.builder.finish_node();
+        self.in_node(QuerySrc, |p| {
+            p.bump(); // query
+            p.delimited(LParen, RParen, |p| {
+                p.in_node(QueryTerm, |p| {
+                    p.expect_ident("query column binding");
+                    p.expect_tok(Colon);
+                    if p.at_ident("Entity") && !p.nth_is(1, ColonColon) {
+                        p.bump();
+                    } else {
+                        if p.eat(Question) && !p.at(Amp) {
+                            p.err_e0002_help(
+                                "bare `?T` is invalid in `query(...)`",
+                                "expected `&` after `?`",
+                                "write `?&T` or `?&mut T` for optional query columns",
+                            );
+                        } else {
+                            p.expect(Amp, "`&` in query term");
+                        }
+                        let _ = p.eat(KwMut);
+                        p.parse_path();
+                    }
+                });
+            });
+        });
     }
 
     fn parse_chain_op(&mut self) {
-        self.builder.start_node(ChainOp.into());
-        let name = self.text_at(0);
-        if matches!(name, "with" | "without" | "changed" | "added") {
-            self.bump();
-            self.expect(Lt, "`<`");
-            self.parse_path();
-            self.expect(Gt, "`>`");
-            self.expect(LParen, "`(`");
-            self.expect(RParen, "`)`");
-        } else if matches!(name, "entity" | "named" | "probe") {
-            self.bump();
-            self.expect(LParen, "`(`");
-            self.parse_expr(true);
-            self.expect(RParen, "`)`");
-        } else if matches!(
-            name,
-            "filter" | "update" | "for_each" | "trigger" | "send" | "any"
-        ) {
-            self.bump();
-            self.expect(LParen, "`(`");
-            self.parse_closure();
-            self.expect(RParen, "`)`");
-        } else if name == "spawn" && self.at(KwSpawn) {
-            self.bump();
-            self.expect(LParen, "`(`");
-            self.expect(Pipe, "`|`");
-            self.expect_ident("closure parameter");
-            self.expect(Pipe, "`|`");
-            self.parse_spawn_body();
-            self.expect(RParen, "`)`");
-        } else if name == "reduce" {
-            self.bump();
-            self.expect(LParen, "`(`");
-            self.parse_expr(true);
-            self.expect(Comma, "`,`");
-            self.parse_closure();
-            self.expect(RParen, "`)`");
-        } else if matches!(name, "despawn" | "count") {
-            self.bump();
-            self.expect(LParen, "`(`");
-            self.expect(RParen, "`)`");
-        } else {
-            self.err_e0002("expected query chain stage", "unknown chain stage");
-            if self.at(Ident) {
-                self.bump();
+        self.in_node(ChainOp, |p| match (p.current(), p.text_at(0)) {
+            (_, "with" | "without" | "changed" | "added") => {
+                p.bump();
+                p.angle_path();
+                p.parens(|_| {});
             }
-        }
-        self.builder.finish_node();
+            (_, "entity" | "named" | "probe") => {
+                p.bump();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                });
+            }
+            (_, "filter" | "update" | "for_each" | "trigger" | "send" | "any") => {
+                p.bump();
+                p.parens(Self::parse_closure);
+            }
+            (Some(KwSpawn), "spawn") => {
+                p.bump();
+                p.parens(|p| {
+                    p.expect_tok(Pipe);
+                    p.expect_ident("closure parameter");
+                    p.expect_tok(Pipe);
+                    p.parse_spawn_body();
+                });
+            }
+            (_, "reduce") => {
+                p.bump();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                    p.expect_tok(Comma);
+                    p.parse_closure();
+                });
+            }
+            (_, "despawn" | "count") => {
+                p.bump();
+                p.parens(|_| {});
+            }
+            _ => {
+                p.err_e0002("expected query chain stage", "unknown chain stage");
+                let _ = p.eat(Ident);
+            }
+        });
     }
 
     fn parse_closure(&mut self) {
-        self.builder.start_node(Closure.into());
-        self.expect(Pipe, "`|`");
-        while self.current().is_some() && !self.at(Pipe) {
-            self.expect_ident("closure parameter");
-            if !self.eat(Comma) {
-                break;
+        self.in_node(Closure, |p| {
+            p.delimited(Pipe, Pipe, |p| {
+                p.expect_ident("closure parameter");
+            });
+            if p.at(LBrace) {
+                p.parse_block();
+            } else {
+                p.parse_expr(true);
             }
-        }
-        self.expect(Pipe, "`|`");
-        if self.at(LBrace) {
-            self.parse_block();
-        } else {
-            self.parse_expr(true);
-        }
-        self.builder.finish_node();
+        });
     }
 
-    // --- 13-Tier Pratt Expression & Pattern Parser ---
+    // =========================================================================
+    // 13-Tier Pratt Expression & Pattern Parser
+    // =========================================================================
 
     fn parse_expr(&mut self, allow_struct_lit: bool) -> bool {
         self.parse_expr_bp(1, allow_struct_lit)
     }
 
+    /// Pratt loop implementing Tiers 2–13 (see the binding-power table in the module header).
     fn parse_expr_bp(&mut self, min_bp: u8, allow_struct_lit: bool) -> bool {
         let cp = self.checkpoint();
         let mut is_path_base = false;
@@ -1247,266 +1167,246 @@ impl<'a> Parser<'a> {
         }
 
         loop {
-            // Tier 13: Postfix (bp 25)
-            if self.at(Dot) {
-                self.builder.start_node_at(cp, FieldExpr.into());
-                self.bump();
-                self.expect_ident("field or method name");
-                if self.eat(LParen) {
-                    self.parse_arg_list();
-                    self.expect(RParen, "`)`");
-                }
-                self.builder.finish_node();
+            if self.try_parse_postfix(cp, min_bp, allow_struct_lit, is_path_base) {
                 is_path_base = false;
                 continue;
             }
-            if self.at(LParen) {
-                self.builder.start_node_at(cp, CallExpr.into());
-                self.bump();
-                self.parse_arg_list();
-                self.expect(RParen, "`)`");
-                self.builder.finish_node();
-                is_path_base = false;
-                continue;
-            }
-            if self.at(LBracket) {
-                self.builder.start_node_at(cp, IndexExpr.into());
-                self.bump();
-                self.parse_expr(true);
-                self.expect(RBracket, "`]`");
-                self.builder.finish_node();
-                is_path_base = false;
-                continue;
-            }
-            if allow_struct_lit && is_path_base && self.at(LBrace) {
-                self.builder.start_node_at(cp, StructLitExpr.into());
-                self.bump();
-                self.parse_field_init_list();
-                self.expect(RBrace, "`}`");
-                self.builder.finish_node();
-                is_path_base = false;
-                continue;
-            }
-            // Tier 11: `as Type` (left bp 21)
-            if self.at(KwAs) && 21 >= min_bp {
-                self.builder.start_node_at(cp, CastExpr.into());
-                self.bump();
-                self.parse_type();
-                self.builder.finish_node();
-                is_path_base = false;
-                continue;
-            }
-
-            let Some((l_bp, r_bp)) = self.infix_bp() else {
+            let Some((l_bp, r_bp)) = self.current().and_then(infix_bp) else {
                 break;
             };
             if l_bp < min_bp {
                 break;
             }
-            self.builder.start_node_at(cp, BinaryExpr.into());
-            self.bump();
-            self.parse_expr_bp(r_bp, allow_struct_lit);
-            self.builder.finish_node();
+            self.in_node_at(cp, BinaryExpr, |p| {
+                p.bump();
+                p.parse_expr_bp(r_bp, allow_struct_lit);
+            });
             is_path_base = false;
         }
         true
     }
 
-    fn infix_bp(&self) -> Option<(u8, u8)> {
-        Some(match self.current()? {
-            OrOr => (3, 4),
-            AndAnd => (5, 6),
-            EqEq | Ne | Lt | Le | Gt | Ge => (7, 8),
-            Pipe => (9, 10),
-            Caret => (11, 12),
-            Amp => (13, 14),
-            Shl | Shr => (15, 16),
-            Plus | Minus => (17, 18),
-            Star | Slash | Percent => (19, 20),
-            _ => return None,
-        })
+    /// Parses Tier-13 postfix ops (`.field`/`.m()`, `(args)`, `[idx]`, `S { ... }`) & Tier-11 `as`.
+    fn try_parse_postfix(
+        &mut self,
+        cp: Checkpoint,
+        min_bp: u8,
+        allow_struct_lit: bool,
+        is_path_base: bool,
+    ) -> bool {
+        match self.current() {
+            Some(Dot) => self.in_node_at(cp, FieldExpr, |p| {
+                p.bump();
+                p.expect_ident("field or method name");
+                if p.at(LParen) {
+                    p.parens(Self::parse_arg_list);
+                }
+            }),
+            Some(LParen) => self.in_node_at(cp, CallExpr, |p| p.parens(Self::parse_arg_list)),
+            Some(LBracket) => self.in_node_at(cp, IndexExpr, |p| {
+                p.bump();
+                p.parse_expr(true);
+                p.expect_tok(RBracket);
+            }),
+            Some(LBrace) if allow_struct_lit && is_path_base => {
+                self.in_node_at(cp, StructLitExpr, |p| {
+                    p.bump();
+                    p.parse_field_init_list();
+                    p.expect_tok(RBrace);
+                });
+            }
+            Some(KwAs) if CAST_L_BP >= min_bp => self.in_node_at(cp, CastExpr, |p| {
+                p.bump();
+                p.parse_type();
+            }),
+            _ => return false,
+        }
+        true
     }
 
     fn parse_primary(&mut self, allow_struct_lit: bool, is_path_base: &mut bool) -> bool {
         match self.current() {
-            Some(Minus | Bang | Tilde) => {
-                self.builder.start_node(UnaryExpr.into());
-                self.bump();
-                self.parse_expr_bp(24, allow_struct_lit);
-                self.builder.finish_node();
-                true
-            }
-            Some(IntLit | FloatLit | StringLit | KwTrue | KwFalse) => {
-                self.bump();
-                true
-            }
-            Some(LParen) => {
-                self.builder.start_node(ParenExpr.into());
-                self.bump();
-                if !self.eat(RParen) {
-                    self.parse_expr(true);
-                    self.expect(RParen, "`)`");
-                }
-                self.builder.finish_node();
-                true
-            }
-            Some(LBracket) => {
-                self.builder.start_node(ArrayExpr.into());
-                self.bump();
-                if !self.at(RBracket) {
-                    self.parse_expr(true);
-                    if self.eat(Semi) {
-                        self.parse_expr(true);
+            Some(Minus | Bang | Tilde) => self.in_node(UnaryExpr, |p| {
+                p.bump();
+                p.parse_expr_bp(PREFIX_R_BP, allow_struct_lit);
+            }),
+            Some(IntLit | FloatLit | StringLit | KwTrue | KwFalse) => self.bump(),
+            Some(LParen) => self.in_node(ParenExpr, |p| {
+                p.parens(|p| {
+                    if !p.at(RParen) {
+                        p.parse_expr(true);
+                    }
+                });
+            }),
+            Some(LBracket) => self.in_node(ArrayExpr, |p| {
+                p.bump();
+                if !p.at(RBracket) {
+                    p.parse_expr(true);
+                    if p.eat(Semi) {
+                        p.parse_expr(true);
                     } else {
-                        while self.eat(Comma) && !self.at(RBracket) {
-                            self.parse_expr(true);
-                        }
+                        p.trailing_comma_sep(RBracket, |p| {
+                            p.parse_expr(true);
+                        });
                     }
                 }
-                self.expect(RBracket, "`]`");
-                self.builder.finish_node();
-                true
-            }
-            Some(KwIf) => {
-                self.parse_if_expr();
-                true
-            }
-            Some(KwMatch) => {
-                self.parse_match_expr();
-                true
-            }
-            Some(LBrace) => {
-                self.parse_block();
-                true
-            }
+                p.expect_tok(RBracket);
+            }),
+            Some(KwIf) => self.parse_if_expr(),
+            Some(KwMatch) => self.parse_match_expr(),
+            Some(LBrace) => self.parse_block(),
             Some(Ident)
                 if (self.at_ident("query") && self.nth_is(1, LParen))
                     || (self.at_ident("messages") && self.nth_is(1, Lt)) =>
             {
                 self.parse_chain_expr();
-                true
             }
             Some(Ident) if self.at_ident("in_state") && self.nth_is(1, LParen) => {
-                self.builder.start_node(InStateExpr.into());
-                self.bump();
-                self.bump();
-                self.parse_path();
-                self.expect(RParen, "`)`");
-                self.builder.finish_node();
-                true
+                self.in_node(InStateExpr, |p| {
+                    p.bump();
+                    p.parens(Self::parse_path);
+                });
             }
             Some(Ident) if self.at_ident("Some") && self.nth_is(1, LParen) => {
-                self.builder.start_node(SomeExpr.into());
-                self.bump();
-                self.bump();
-                self.parse_expr(true);
-                self.expect(RParen, "`)`");
-                self.builder.finish_node();
-                true
+                self.in_node(SomeExpr, |p| {
+                    p.bump();
+                    p.parens(|p| {
+                        p.parse_expr(true);
+                    });
+                });
             }
             Some(Ident) => {
                 self.parse_path();
                 *is_path_base = true;
-                true
             }
             Some(Amp) => {
                 self.err_e0002(
                     "unary `&` is not an expression operator in Kratu",
                     "unexpected `&`",
                 );
-                false
+                return false;
             }
             _ => {
                 self.err_e0002("expected expression", "expected expression");
-                false
+                return false;
             }
         }
+        true
     }
 
     fn parse_if_expr(&mut self) {
-        self.builder.start_node(IfExpr.into());
-        self.bump(); // if
-        if self.eat(KwLet) {
-            self.parse_pattern();
-            self.expect(Eq, "`=` in `if let`");
-        }
-        self.parse_expr(false);
-        self.parse_block();
-        if self.eat(KwElse) {
-            if self.at(KwIf) {
-                self.parse_if_expr();
-            } else {
-                self.parse_block();
+        self.in_node(IfExpr, |p| {
+            p.bump(); // if
+            if p.eat(KwLet) {
+                p.parse_pattern();
+                p.expect(Eq, "`=` in `if let`");
             }
-        }
-        self.builder.finish_node();
+            p.parse_expr(false);
+            p.parse_block();
+            if p.eat(KwElse) {
+                if p.at(KwIf) {
+                    p.parse_if_expr();
+                } else {
+                    p.parse_block();
+                }
+            }
+        });
     }
 
     fn parse_match_expr(&mut self) {
-        self.builder.start_node(MatchExpr.into());
-        self.bump(); // match
-        self.parse_expr(false);
-        self.expect(LBrace, "`{` in `match`");
-        while self.current().is_some() && !self.at(RBrace) {
-            self.builder.start_node(MatchArm.into());
-            self.parse_pattern();
-            self.expect(FatArrow, "`=>` in match arm");
-            let had_block = if self.at(LBrace) {
-                self.parse_block();
-                true
-            } else {
-                self.parse_expr(true);
-                false
-            };
-            self.builder.finish_node();
-            if !self.eat(Comma) && !had_block {
-                break;
+        self.in_node(MatchExpr, |p| {
+            p.bump(); // match
+            p.parse_expr(false);
+            p.expect(LBrace, "`{` in `match`");
+            while p.current().is_some() && !p.at(RBrace) {
+                let mut had_block = false;
+                p.in_node(MatchArm, |p| {
+                    p.parse_pattern();
+                    p.expect(FatArrow, "`=>` in match arm");
+                    if p.at(LBrace) {
+                        p.parse_block();
+                        had_block = true;
+                    } else {
+                        p.parse_expr(true);
+                    }
+                });
+                if !p.eat(Comma) && !had_block {
+                    break;
+                }
             }
-        }
-        self.expect(RBrace, "`}` closing `match`");
-        self.builder.finish_node();
+            p.expect(RBrace, "`}` closing `match`");
+        });
     }
 
     fn parse_pattern(&mut self) {
-        self.builder.start_node(Pattern.into());
-        if self.eat(Minus) {
-            self.expect(IntLit, "integer in pattern");
-        } else if self.eat(IntLit) || self.eat(KwTrue) || self.eat(KwFalse) {
-        } else if self.at_ident("Some") && self.nth_is(1, LParen) {
-            self.bump();
-            self.bump();
-            self.parse_pattern();
-            self.expect(RParen, "`)` in `Some(...)` pattern");
-        } else {
-            self.parse_path();
-        }
-        self.builder.finish_node();
+        self.in_node(Pattern, |p| {
+            if p.eat(Minus) {
+                p.expect(IntLit, "integer in pattern");
+            } else if p.eat_any(&[IntLit, KwTrue, KwFalse]) {
+            } else if p.at_ident("Some") && p.nth_is(1, LParen) {
+                p.bump_n(2);
+                p.parse_pattern();
+                p.expect(RParen, "`)` in `Some(...)` pattern");
+            } else {
+                p.parse_path();
+            }
+        });
     }
 
     fn parse_field_init_list(&mut self) {
-        self.builder.start_node(FieldInitList.into());
-        while self.current().is_some() && !self.at(RBrace) {
-            self.builder.start_node(FieldInit.into());
-            self.expect_ident("field name");
-            if self.eat(Colon) {
-                self.parse_expr(true);
-            }
-            self.builder.finish_node();
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.builder.finish_node();
+        self.in_node(FieldInitList, |p| {
+            p.comma_sep(RBrace, |p| {
+                p.in_node(FieldInit, |p| {
+                    p.expect_ident("field name");
+                    if p.eat(Colon) {
+                        p.parse_expr(true);
+                    }
+                });
+            });
+        });
     }
 
     fn parse_arg_list(&mut self) {
-        self.builder.start_node(ArgList.into());
-        while self.current().is_some() && !self.at(RParen) {
-            self.parse_expr(true);
-            if !self.eat(Comma) {
-                break;
-            }
-        }
-        self.builder.finish_node();
+        self.in_node(ArgList, |p| {
+            p.comma_sep(RParen, |p| {
+                p.parse_expr(true);
+            });
+        });
     }
+}
+
+/// Canonical diagnostic label for standard punctuation tokens.
+fn token_label(kind: SyntaxKind) -> &'static str {
+    match kind {
+        LParen => "`(`",
+        RParen => "`)`",
+        LBrace => "`{`",
+        RBrace => "`}`",
+        LBracket => "`[`",
+        RBracket => "`]`",
+        Lt => "`<`",
+        Gt => "`>`",
+        Pipe => "`|`",
+        Comma => "`,`",
+        Colon => "`:`",
+        Semi => "`;`",
+        Amp => "`&`",
+        _ => "token",
+    }
+}
+
+/// Maps Tiers 2–10 binary infix operators to `(left_bp, right_bp)` (left-associative).
+fn infix_bp(kind: SyntaxKind) -> Option<(u8, u8)> {
+    Some(match kind {
+        OrOr => (3, 4),
+        AndAnd => (5, 6),
+        EqEq | Ne | Lt | Le | Gt | Ge => (7, 8),
+        Pipe => (9, 10),
+        Caret => (11, 12),
+        Amp => (13, 14),
+        Shl | Shr => (15, 16),
+        Plus | Minus => (17, 18),
+        Star | Slash | Percent => (19, 20),
+        _ => return None,
+    })
 }

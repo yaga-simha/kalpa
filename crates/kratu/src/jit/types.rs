@@ -1,4 +1,49 @@
-//! Safe JIT module output types, error definitions, and frozen C ABI leaf calling conventions.
+//! Safe JIT module output types, error definitions, and frozen `Seam 4` C ABI leaf conventions.
+//!
+//! # Safe `CompiledKratuModule` Ownership Handoff
+//! Because `crates/kratu` enforces `#![forbid(unsafe_code)]`, it **never** casts JIT code
+//! pointers to function pointers (`transmute`) and **never** calls `JITModule::free_memory()`.
+//! Instead, compilation and execution split cleanly across the crate boundary:
+//!
+//! ```text
+//!   crates/kratu (100% safe)                   crates/kalpa_runtime/src/ffi/jit_loader.rs (quarantined unsafe)
+//!   ────────────────────────                   ──────────────────────────────────────────────────────────────
+//!   1. compile_jit(mir, host_api_syms)
+//!        • builds Cranelift IR + finalized pages
+//!        • drops Cranelift Context immediately
+//!        • returns CompiledKratuModule ──────► 2. load_compiled_kratu(compiled, heap_limit)
+//!                                                   • resolves init_func & system_funcs to fn ptrs
+//!                                                   • invokes kalpa_module_init(api, load_ctx, ...)
+//!                                                   • registers systems/observers in ModLifecycleFlush
+//!                                                   • keeps jit_module alive until unload/hot-reload
+//!                                                   • disarms systems -> calls unsafe { jit.free_memory() }
+//! ```
+//!
+//! # Zero-Heap, Zero-Trap & Fuel-Bounded JIT Invariants
+//! Every Cranelift function emitted by `crates/kratu` obeys three hard runtime safety rules:
+//! - **Zero-heap:** Kratu JIT never calls `KalpaHostApi` Slots 7–10 (`ModHeap` / async tasks);
+//!   log formatting uses a fixed stack buffer capped at [`JIT_STACK_LOG_CAP`] (`512 B`).
+//! - **Zero-trap:** Cranelift `trap`/`trapz`/`trapnz` and unguarded integer `sdiv`/`udiv`/
+//!   `srem`/`urem` are forbidden; division by zero, `MIN / -1`, and out-of-bounds array indexing
+//!   log via Slot 12 and clamp/yield safe fallback values instead of crashing the Bevy host.
+//! - **Fuel-bounded loops:** All bounded `for` loops across every nesting depth decrement a
+//!   single register-held `loop_fuel` counter initialized to [`JIT_LOOP_FUEL`] (`65_536`).
+//!
+//! # Frozen `Seam 4` Direct-Linked Leaf Calling Convention ([`LeafCallConv`])
+//! Pure host/helper math leaves (`host_sinf`, `host_cosf`, `host_quat_from_euler`, `extern fn`)
+//! are linked directly into the JIT symbol table (zero `libc`, zero Slot 11 overhead). To avoid
+//! x86-64 SysV vs. AArch64 AAPCS struct-return ABI divergence, [`LeafCallConv::plan`] enforces:
+//!
+//! | Kratu `MirType` | Parameter ABI | Return ABI |
+//! |---|---|---|
+//! | `()` (`Unit`) | omitted | `LeafRetKind::Void` |
+//! | `bool`, `u8`, `i8`, `enum`, `Option<bool\|enum>` | `LeafAbiScalar::I8` | `LeafRetKind::Scalar(I8)` |
+//! | `u16`, `i16` | `LeafAbiScalar::I16` | `LeafRetKind::Scalar(I16)` |
+//! | `u32`, `i32` | `LeafAbiScalar::I32` | `LeafRetKind::Scalar(I32)` |
+//! | `u64`, `i64`, `Entity`, `usize`, `Option<Entity>` | `LeafAbiScalar::I64` | `LeafRetKind::Scalar(I64)` |
+//! | `f32` / `f64` | `F32` / `F64` | `Scalar(F32)` / `Scalar(F64)` |
+//! | `vec2`, `vec3`, `vec4`, `quat` | 2 / 3 / 4 scalar `F32` args | trailing `OutPtr` (`*mut [f32; N]`) + `void` |
+//! | `mat4`, `InlineStr<N>`, `[T; N]`, `struct`, `PodOption<T>` | `*const u8` (`Ptr`) | trailing `OutPtr` (`*mut u8`) + `void` |
 
 use crate::mir::{MirType, OptionLayout};
 
@@ -13,23 +58,29 @@ pub const HOST_COSF_SYM: &str = "host_cosf";
 pub const HOST_QUAT_FROM_EULER_SYM: &str = "host_quat_from_euler";
 
 /// Default per-invocation loop fuel across all bounded `for` loop nesting depths.
+///
+/// Shared in one register across nested loops so a malformed script with `for i in 0..1000 { for j in 0..1000 { ... } }`
+/// cleanly breaks out and logs an error rather than stalling the frame.
 pub const JIT_LOOP_FUEL: u32 = 65_536;
 
 /// Maximum stack log scratch buffer size in bytes (Darwin stack-probe safe, zero-heap).
+///
+/// Log messages longer than 512 bytes truncate cleanly on UTF-8 boundaries before calling Slot 12.
 pub const JIT_STACK_LOG_CAP: usize = 512;
 
 /// Safe handle to an in-memory Cranelift JIT-compiled Kratu module.
 ///
 /// Ownership of `jit_module` transfers to `kalpa_runtime` (`load_compiled_kratu`),
-/// which extracts function pointers and calls `free_memory()` during `ModLifecycleFlush`.
+/// which extracts raw entry function pointers, runs `init_func`, and eventually disarms
+/// systems and calls `unsafe { jit_module.free_memory() }` at `ModLifecycleFlush`.
 pub struct CompiledKratuModule {
     /// Finalized Cranelift JIT module owning the executable memory pages.
     pub jit_module: cranelift_jit::JITModule,
     /// Cranelift function ID of `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`.
     pub init_func: cranelift_module::FuncId,
-    /// Compiled `(name, FuncId)` entries for systems and observers.
+    /// Compiled `(name, FuncId)` entries for all local systems and observers.
     pub system_funcs: Vec<(String, cranelift_module::FuncId)>,
-    /// Module metadata (name, imports, schema hashes, symbols).
+    /// Module metadata (name, imports, schema hashes, exported system/observer names).
     pub metadata: KratuModuleMeta,
 }
 
@@ -53,7 +104,7 @@ pub struct KratuModuleMeta {
 /// Errors returned by [`crate::compile_jit`] and [`crate::transpile_rust`].
 #[derive(Debug, thiserror::Error)]
 pub enum KratuError {
-    /// Required host ABI or leaf symbol was missing from `host_api_syms`.
+    /// Required host ABI or direct-linked leaf symbol was missing from `host_api_syms`.
     #[error("missing host symbol `{0}`")]
     MissingHostSymbol(String),
     /// Cranelift JIT ISA or builder initialization failed.
@@ -79,31 +130,31 @@ impl From<cranelift_module::ModuleError> for KratuError {
 /// Scalar C ABI machine type used in direct-linked pure leaf calling conventions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LeafAbiScalar {
-    /// 8-bit integer (`bool` / `u8` / `i8` / `enum`).
+    /// 8-bit integer (`bool` / `u8` / `i8` / `enum` / `Option<bool>` / `Option<enum>`).
     I8,
-    /// 16-bit integer.
+    /// 16-bit integer (`u16` / `i16`).
     I16,
-    /// 32-bit integer.
+    /// 32-bit integer (`u32` / `i32`).
     I32,
-    /// 64-bit integer (`u64` / `i64` / `Entity` / `usize`).
+    /// 64-bit integer (`u64` / `i64` / `Entity` / `usize` / `Option<Entity>`).
     I64,
-    /// 32-bit float.
+    /// 32-bit IEEE-754 float (`f32` or flattened `vec*`/`quat` lane).
     F32,
-    /// 64-bit float.
+    /// 64-bit IEEE-754 float (`f64`).
     F64,
-    /// Target pointer (`*const u8` / `*mut u8`).
+    /// Target machine pointer (`*const u8` aggregate input or `*mut u8` trailing out-pointer).
     Ptr,
 }
 
 /// Return passing strategy under [`LeafCallConv`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LeafRetKind {
-    /// `-> ()`
+    /// `-> ()` (C `void` return).
     Void,
     /// Direct register scalar return.
     Scalar(LeafAbiScalar),
     /// Trailing out-pointer `*mut u8` / `*mut [f32; N]` final argument with `void` C return
-    /// (avoids SysV vs. AArch64 struct-return ABI divergence for aggregates `>= 12 B` and `vec*`).
+    /// (avoids SysV x86-64 vs. AArch64 struct-return ABI divergence for aggregates and `vec*`).
     OutPtr {
         /// Aggregate byte size.
         size: u32,
@@ -114,12 +165,7 @@ pub enum LeafRetKind {
 
 /// Frozen C ABI lowering plan for direct-linked pure leaf `extern fn`s (`Seam 4`).
 ///
-/// Rules:
-/// - Primitives pass by value (`bool` -> `I8`, `Entity` -> `I64`).
-/// - `vec2`/`vec3`/`vec4`/`quat` parameters flatten into 2/3/4 scalar `F32` arguments.
-/// - Larger POD aggregates (`mat4`, `struct`, `array`, `InlineStr`) pass as `*const u8` (`Ptr`).
-/// - Aggregate returns (including `vec2`/`vec3`/`vec4`/`quat`/`mat4`/structs) use a trailing
-///   out-pointer parameter (`*mut u8` / `*mut [f32; N]`) and return `void`.
+/// See the module-level table for the exact Kratu [`MirType`] -> C ABI mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeafCallConv {
     /// Flattened C ABI parameter types (including any trailing out-pointer).
@@ -128,14 +174,36 @@ pub struct LeafCallConv {
     pub ret: LeafRetKind,
 }
 
+/// Internal classification unifying parameter and return lowering across one exhaustive match.
+#[derive(Copy, Clone)]
+enum AbiShape {
+    Void,
+    Scalar(LeafAbiScalar),
+    FloatLanes { count: usize, size: u32, align: u32 },
+    Aggregate { size: u32, align: u32 },
+}
+
 impl LeafCallConv {
-    /// Computes the canonical C ABI calling convention for a Kratu `HostFnSig`.
+    /// Computes the canonical `Seam 4` C ABI calling convention for a Kratu `HostFnSig`.
     pub fn plan(params: &[MirType], ret: &MirType) -> Result<Self, KratuError> {
         let mut abi_params = Vec::new();
         for p in params {
-            Self::push_param_scalars(p, &mut abi_params)?;
+            match Self::classify(p) {
+                AbiShape::Void => {}
+                AbiShape::Scalar(s) => abi_params.push(s),
+                AbiShape::FloatLanes { count, .. } => {
+                    abi_params.extend(core::iter::repeat_n(LeafAbiScalar::F32, count));
+                }
+                AbiShape::Aggregate { .. } => abi_params.push(LeafAbiScalar::Ptr),
+            }
         }
-        let ret_kind = Self::classify_return(ret)?;
+        let ret_kind = match Self::classify(ret) {
+            AbiShape::Void => LeafRetKind::Void,
+            AbiShape::Scalar(s) => LeafRetKind::Scalar(s),
+            AbiShape::FloatLanes { size, align, .. } | AbiShape::Aggregate { size, align } => {
+                LeafRetKind::OutPtr { size, align }
+            }
+        };
         if matches!(ret_kind, LeafRetKind::OutPtr { .. }) {
             abi_params.push(LeafAbiScalar::Ptr);
         }
@@ -145,67 +213,49 @@ impl LeafCallConv {
         })
     }
 
-    fn push_param_scalars(ty: &MirType, out: &mut Vec<LeafAbiScalar>) -> Result<(), KratuError> {
+    fn classify(ty: &MirType) -> AbiShape {
         match ty {
-            MirType::Unit => {}
+            MirType::Unit => AbiShape::Void,
             MirType::Bool | MirType::U8 | MirType::I8 | MirType::Enum { .. } => {
-                out.push(LeafAbiScalar::I8);
+                AbiShape::Scalar(LeafAbiScalar::I8)
             }
-            MirType::U16 | MirType::I16 => out.push(LeafAbiScalar::I16),
-            MirType::U32 | MirType::I32 => out.push(LeafAbiScalar::I32),
+            MirType::U16 | MirType::I16 => AbiShape::Scalar(LeafAbiScalar::I16),
+            MirType::U32 | MirType::I32 => AbiShape::Scalar(LeafAbiScalar::I32),
             MirType::U64 | MirType::I64 | MirType::Entity | MirType::Usize => {
-                out.push(LeafAbiScalar::I64);
+                AbiShape::Scalar(LeafAbiScalar::I64)
             }
-            MirType::F32 => out.push(LeafAbiScalar::F32),
-            MirType::F64 => out.push(LeafAbiScalar::F64),
-            MirType::Vec2 => out.extend([LeafAbiScalar::F32; 2]),
-            MirType::Vec3 => out.extend([LeafAbiScalar::F32; 3]),
-            MirType::Vec4 | MirType::Quat => out.extend([LeafAbiScalar::F32; 4]),
+            MirType::F32 => AbiShape::Scalar(LeafAbiScalar::F32),
+            MirType::F64 => AbiShape::Scalar(LeafAbiScalar::F64),
+            MirType::Vec2 => AbiShape::FloatLanes {
+                count: 2,
+                size: 8,
+                align: 4,
+            },
+            MirType::Vec3 => AbiShape::FloatLanes {
+                count: 3,
+                size: 12,
+                align: 4,
+            },
+            MirType::Vec4 | MirType::Quat => AbiShape::FloatLanes {
+                count: 4,
+                size: 16,
+                align: 16,
+            },
+            MirType::Option(inner) => match MirType::option_niche_layout(inner) {
+                OptionLayout::EntityNiche => AbiShape::Scalar(LeafAbiScalar::I64),
+                OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
+                    AbiShape::Scalar(LeafAbiScalar::I8)
+                }
+                OptionLayout::PodTag { size, align, .. } => AbiShape::Aggregate { size, align },
+            },
             MirType::Mat4
             | MirType::InlineStr(_)
             | MirType::Array(_, _)
-            | MirType::Struct { .. } => out.push(LeafAbiScalar::Ptr),
-            MirType::Option(inner) => match MirType::option_niche_layout(inner) {
-                OptionLayout::EntityNiche => out.push(LeafAbiScalar::I64),
-                OptionLayout::BoolNiche | OptionLayout::EnumNiche => out.push(LeafAbiScalar::I8),
-                OptionLayout::PodTag { .. } => out.push(LeafAbiScalar::Ptr),
-            },
-        }
-        Ok(())
-    }
-
-    fn classify_return(ret: &MirType) -> Result<LeafRetKind, KratuError> {
-        Ok(match ret {
-            MirType::Unit => LeafRetKind::Void,
-            MirType::Bool | MirType::U8 | MirType::I8 | MirType::Enum { .. } => {
-                LeafRetKind::Scalar(LeafAbiScalar::I8)
-            }
-            MirType::U16 | MirType::I16 => LeafRetKind::Scalar(LeafAbiScalar::I16),
-            MirType::U32 | MirType::I32 => LeafRetKind::Scalar(LeafAbiScalar::I32),
-            MirType::U64 | MirType::I64 | MirType::Entity | MirType::Usize => {
-                LeafRetKind::Scalar(LeafAbiScalar::I64)
-            }
-            MirType::F32 => LeafRetKind::Scalar(LeafAbiScalar::F32),
-            MirType::F64 => LeafRetKind::Scalar(LeafAbiScalar::F64),
-            MirType::Option(inner) => match MirType::option_niche_layout(inner) {
-                OptionLayout::EntityNiche => LeafRetKind::Scalar(LeafAbiScalar::I64),
-                OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
-                    LeafRetKind::Scalar(LeafAbiScalar::I8)
-                }
-                OptionLayout::PodTag { size, align, .. } => LeafRetKind::OutPtr { size, align },
-            },
-            MirType::Vec2
-            | MirType::Vec3
-            | MirType::Vec4
-            | MirType::Quat
-            | MirType::Mat4
-            | MirType::InlineStr(_)
-            | MirType::Array(_, _)
             | MirType::Struct { .. } => {
-                let (size, align) = ret.layout();
-                LeafRetKind::OutPtr { size, align }
+                let (size, align) = ty.layout();
+                AbiShape::Aggregate { size, align }
             }
-        })
+        }
     }
 }
 
