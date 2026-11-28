@@ -1,5 +1,35 @@
-//! Plugin lifecycle, `ModLifecycleFlush`, `OncePre`/`OncePost` anchors, contextual
-//! `FrameTime` / `InputSnapshot` refresh, `EntityName` sync, and `SimTransport` gating.
+//! Plugin lifecycle wiring, [`ModLifecycleFlush`], permanent `OncePre`/`OncePost` anchors,
+//! contextual [`FrameTime`] / [`InputSnapshot`] refresh, bidirectional [`EntityName`] sync, and
+//! [`SimTransport`] simulation gating.
+//!
+//! # Frame Schedule Order Installed by [`KalpaPlugin`]
+//!
+//! ```text
+//!  Startup         │ OncePre ──► KalpaDynamicSet ──► OncePost
+//!  First           │ refresh_virtual_frame_time (Time<Virtual> -> FrameTime + snapshot)
+//!  PreUpdate       │ refresh_input_snapshot     (ButtonInput/Window/Mouse -> InputSnapshot)
+//!                  │ OncePre ──► KalpaDynamicSet ──► OncePost
+//!  StateTransition │ kalpa_state_transition_system
+//!  FixedFirst      │ refresh_fixed_frame_time   (Time<Fixed> -> FrameTime)
+//!  FixedUpdate     │ OncePre ──► KalpaDynamicSet [run_if(sim_should_run)] ──► OncePost
+//!  FixedLast       │ restore_virtual_frame_time (snapshot -> FrameTime)
+//!  Update          │ OncePre ──► KalpaDynamicSet ──► OncePost
+//!  PostUpdate      │ sync_entity_names (+ KalpaSyncPlugin render sync)
+//!                  │ OncePre ──► KalpaDynamicSet ──► OncePost
+//!  Last            │ clear_step_once (clears SimTransport::step_once after 1 stepped frame)
+//!                  │ OncePre ──► KalpaDynamicSet ──► OncePost
+//!  ModLifecycleFlush (after Last)
+//!                  │ 1. run_mod_lifecycle_flush     (evictions, schedule reorders, heap drops)
+//!                  │ 2. process_kratu_asset_events  (AssetServer .kratu DAG compile/swap/rollback)
+//! ```
+//!
+//! # Why Two Permanent `Once` Anchors?
+//!
+//! Adding or removing a one-shot system dynamically would force Bevy to rebuild the schedule graph
+//! mid-run. Instead, [`KalpaPlugin`] registers two tiny permanent anchor systems (`OncePhase::Pre`
+//! before [`KalpaDynamicSet`] and `OncePhase::Post` after [`KalpaDynamicSet`]) on each of the 6
+//! main schedules, each gated by `run_if(once_queue_non_empty)` so idle frames pay zero exclusive
+//! world access overhead.
 #![forbid(unsafe_code)]
 
 use bevy::app::{FixedFirst, FixedLast, MainScheduleOrder};
@@ -26,9 +56,110 @@ use crate::types::{
     TransformLayoutRes,
 };
 
+/// Saved `Time<Virtual>` snapshot captured in `First` and restored in `FixedLast`.
 #[derive(Resource, Default, Copy, Clone)]
 struct VirtualFrameTimeSnapshot(FrameTime);
 
+/// Ordered ABI key-bit assignments (`0..=81`) backing [`InputSnapshot::keys_down`] and
+/// [`InputSnapshot::keys_just_pressed`].
+///
+/// **ABI invariant:** Never reorder existing entries; `crates/kratu` lowers `Key::*` lookups to
+/// these exact bit indices.
+const KEY_CODE_BITS: [KeyCode; 82] = {
+    use KeyCode::*;
+    [
+        // 0..=25: Latin alphabet
+        KeyA,
+        KeyB,
+        KeyC,
+        KeyD,
+        KeyE,
+        KeyF,
+        KeyG,
+        KeyH,
+        KeyI,
+        KeyJ,
+        KeyK,
+        KeyL,
+        KeyM,
+        KeyN,
+        KeyO,
+        KeyP,
+        KeyQ,
+        KeyR,
+        KeyS,
+        KeyT,
+        KeyU,
+        KeyV,
+        KeyW,
+        KeyX,
+        KeyY,
+        KeyZ,
+        // 26..=35: Top-row digits
+        Digit0,
+        Digit1,
+        Digit2,
+        Digit3,
+        Digit4,
+        Digit5,
+        Digit6,
+        Digit7,
+        Digit8,
+        Digit9,
+        // 36..=44: Arrows & common control keys
+        ArrowUp,
+        ArrowDown,
+        ArrowLeft,
+        ArrowRight,
+        Space,
+        Enter,
+        Escape,
+        Backspace,
+        Tab,
+        // 45..=52: Modifiers
+        ShiftLeft,
+        ShiftRight,
+        ControlLeft,
+        ControlRight,
+        AltLeft,
+        AltRight,
+        SuperLeft,
+        SuperRight,
+        // 53..=64: Function keys
+        F1,
+        F2,
+        F3,
+        F4,
+        F5,
+        F6,
+        F7,
+        F8,
+        F9,
+        F10,
+        F11,
+        F12,
+        // 65..=81: Punctuation & navigation cluster
+        Minus,
+        Equal,
+        BracketLeft,
+        BracketRight,
+        Backslash,
+        Semicolon,
+        Quote,
+        Backquote,
+        Comma,
+        Period,
+        Slash,
+        Delete,
+        Home,
+        End,
+        PageUp,
+        PageDown,
+        CapsLock,
+    ]
+};
+
+/// Installs the permanent `OncePre` and `OncePost` anchor systems on a single schedule.
 fn register_once_anchors<L: ScheduleLabel + Clone>(
     app: &mut App,
     schedule: L,
@@ -48,6 +179,13 @@ fn register_once_anchors<L: ScheduleLabel + Clone>(
     );
 }
 
+/// Registers `OncePre`/`OncePost` anchor pairs for every listed schedule using its type name.
+macro_rules! register_once_schedules {
+    ($app:expr, $($schedule:ident),+ $(,)?) => {
+        $(register_once_anchors($app, $schedule, stringify!($schedule));)+
+    };
+}
+
 impl Plugin for KalpaPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(KalpaSyncPlugin)
@@ -64,13 +202,11 @@ impl Plugin for KalpaPlugin {
         init_ffi_resources(app);
         crate::assets::register_kalpa_assets(app);
 
-        if let Some(mut order) = app.world_mut().get_resource_mut::<MainScheduleOrder>() {
-            order.insert_after(Last, ModLifecycleFlush);
-        } else {
-            let mut order = MainScheduleOrder::default();
-            order.insert_after(Last, ModLifecycleFlush);
-            app.insert_resource(order);
-        }
+        // Place ModLifecycleFlush strictly after `Last` so reloads/evictions never run while a
+        // simulation schedule is leased.
+        app.world_mut()
+            .get_resource_or_init::<MainScheduleOrder>()
+            .insert_after(Last, ModLifecycleFlush);
         app.init_schedule(ModLifecycleFlush);
 
         app.add_systems(ModLifecycleFlush, run_mod_lifecycle_flush)
@@ -83,12 +219,15 @@ impl Plugin for KalpaPlugin {
             .add_systems(Last, clear_step_once)
             .configure_sets(FixedUpdate, KalpaDynamicSet.run_if(sim_should_run));
 
-        register_once_anchors(app, Startup, "Startup");
-        register_once_anchors(app, PreUpdate, "PreUpdate");
-        register_once_anchors(app, Update, "Update");
-        register_once_anchors(app, FixedUpdate, "FixedUpdate");
-        register_once_anchors(app, PostUpdate, "PostUpdate");
-        register_once_anchors(app, Last, "Last");
+        register_once_schedules!(
+            app,
+            Startup,
+            PreUpdate,
+            Update,
+            FixedUpdate,
+            PostUpdate,
+            Last
+        );
     }
 }
 
@@ -106,17 +245,22 @@ impl KalpaAppExt for App {
     }
 }
 
-/// Run condition gating `FixedUpdate` / simulation schedules via [`SimTransport`].
+/// Bevy run condition gating `FixedUpdate` / simulation schedules via [`SimTransport`].
+///
+/// Returns `true` when unpaused or when a single-step pulse (`step_once`) is active for this frame.
 pub fn sim_should_run(transport: Res<SimTransport>) -> bool {
     !transport.paused || transport.step_once
 }
 
+/// Resets [`SimTransport::step_once`] in `Last` after one stepped frame has completed.
 fn clear_step_once(mut transport: ResMut<SimTransport>) {
     if transport.step_once {
         transport.step_once = false;
     }
 }
 
+/// Updates [`FrameTime`] from `Time<Virtual>` at the start of each frame (`First`) and saves a
+/// snapshot so `FixedLast` can restore virtual clock values after `FixedMain`.
 fn refresh_virtual_frame_time(
     mut frame_time: ResMut<FrameTime>,
     mut snapshot: ResMut<VirtualFrameTimeSnapshot>,
@@ -134,6 +278,7 @@ fn refresh_virtual_frame_time(
     snapshot.0 = *frame_time;
 }
 
+/// Temporarily switches [`FrameTime`] to `Time<Fixed>` while `FixedUpdate` runs (`FixedFirst`).
 fn refresh_fixed_frame_time(
     mut frame_time: ResMut<FrameTime>,
     fixed_time: Option<Res<Time<Fixed>>>,
@@ -145,6 +290,7 @@ fn refresh_fixed_frame_time(
     }
 }
 
+/// Restores the virtual [`FrameTime`] snapshot when leaving `FixedMain` (`FixedLast`).
 fn restore_virtual_frame_time(
     mut frame_time: ResMut<FrameTime>,
     snapshot: Res<VirtualFrameTimeSnapshot>,
@@ -152,96 +298,23 @@ fn restore_virtual_frame_time(
     *frame_time = snapshot.0;
 }
 
+/// Maps a Bevy [`KeyCode`] to its stable `0..=81` bit position in [`InputSnapshot`].
 fn key_code_bit(key: KeyCode) -> Option<usize> {
-    use KeyCode::*;
-    let idx = match key {
-        KeyA => 0,
-        KeyB => 1,
-        KeyC => 2,
-        KeyD => 3,
-        KeyE => 4,
-        KeyF => 5,
-        KeyG => 6,
-        KeyH => 7,
-        KeyI => 8,
-        KeyJ => 9,
-        KeyK => 10,
-        KeyL => 11,
-        KeyM => 12,
-        KeyN => 13,
-        KeyO => 14,
-        KeyP => 15,
-        KeyQ => 16,
-        KeyR => 17,
-        KeyS => 18,
-        KeyT => 19,
-        KeyU => 20,
-        KeyV => 21,
-        KeyW => 22,
-        KeyX => 23,
-        KeyY => 24,
-        KeyZ => 25,
-        Digit0 => 26,
-        Digit1 => 27,
-        Digit2 => 28,
-        Digit3 => 29,
-        Digit4 => 30,
-        Digit5 => 31,
-        Digit6 => 32,
-        Digit7 => 33,
-        Digit8 => 34,
-        Digit9 => 35,
-        ArrowUp => 36,
-        ArrowDown => 37,
-        ArrowLeft => 38,
-        ArrowRight => 39,
-        Space => 40,
-        Enter => 41,
-        Escape => 42,
-        Backspace => 43,
-        Tab => 44,
-        ShiftLeft => 45,
-        ShiftRight => 46,
-        ControlLeft => 47,
-        ControlRight => 48,
-        AltLeft => 49,
-        AltRight => 50,
-        SuperLeft => 51,
-        SuperRight => 52,
-        F1 => 53,
-        F2 => 54,
-        F3 => 55,
-        F4 => 56,
-        F5 => 57,
-        F6 => 58,
-        F7 => 59,
-        F8 => 60,
-        F9 => 61,
-        F10 => 62,
-        F11 => 63,
-        F12 => 64,
-        Minus => 65,
-        Equal => 66,
-        BracketLeft => 67,
-        BracketRight => 68,
-        Backslash => 69,
-        Semicolon => 70,
-        Quote => 71,
-        Backquote => 72,
-        Comma => 73,
-        Period => 74,
-        Slash => 75,
-        Delete => 76,
-        Home => 77,
-        End => 78,
-        PageUp => 79,
-        PageDown => 80,
-        CapsLock => 81,
-        _ => return None,
-    };
-    Some(idx)
+    KEY_CODE_BITS.iter().position(|&candidate| candidate == key)
 }
 
+/// Packs an iterator of [`KeyCode`]s into the 256-bit `[u64; 4]` ABI bitset layout.
+fn pack_key_bits<'a>(keys: impl IntoIterator<Item = &'a KeyCode>) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    for &key in keys {
+        if let Some(bit) = key_code_bit(key) {
+            mask[bit / 64] |= 1u64 << (bit % 64);
+        }
+    }
+    mask
+}
+
+/// Maps a Bevy [`MouseButton`] to its bit position (`0..=31`) in [`InputSnapshot::mouse_buttons`].
 fn mouse_button_bit(btn: MouseButton) -> Option<u32> {
     match btn {
         MouseButton::Left => Some(0),
@@ -254,6 +327,8 @@ fn mouse_button_bit(btn: MouseButton) -> Option<u32> {
     }
 }
 
+/// Refreshes the POD [`InputSnapshot`] once per frame in `PreUpdate` from Bevy's input resources
+/// and message queues. Missing input resources (e.g. in headless tests) degrade cleanly to zeros.
 #[allow(clippy::too_many_arguments)]
 fn refresh_input_snapshot(
     mut snapshot: ResMut<InputSnapshot>,
@@ -265,53 +340,41 @@ fn refresh_input_snapshot(
     wheel_msgs: Option<Res<Messages<MouseWheel>>>,
     mut wheel_cursor: Local<MessageCursor<MouseWheel>>,
 ) {
-    snapshot.keys_down = [0; 4];
-    snapshot.keys_just_pressed = [0; 4];
-    if let Some(keys) = keys {
-        for &key in keys.get_pressed() {
-            if let Some(bit) = key_code_bit(key) {
-                snapshot.keys_down[bit / 64] |= 1u64 << (bit % 64);
-            }
-        }
-        for &key in keys.get_just_pressed() {
-            if let Some(bit) = key_code_bit(key) {
-                snapshot.keys_just_pressed[bit / 64] |= 1u64 << (bit % 64);
-            }
-        }
-    }
+    (snapshot.keys_down, snapshot.keys_just_pressed) = keys.map_or(([0; 4], [0; 4]), |k| {
+        (
+            pack_key_bits(k.get_pressed()),
+            pack_key_bits(k.get_just_pressed()),
+        )
+    });
 
-    snapshot.mouse_buttons = 0;
-    if let Some(buttons) = mouse_buttons {
-        for &btn in buttons.get_pressed() {
-            if let Some(bit) = mouse_button_bit(btn) {
-                snapshot.mouse_buttons |= 1u32 << bit;
-            }
-        }
-    }
+    snapshot.mouse_buttons = mouse_buttons.map_or(0, |buttons| {
+        buttons
+            .get_pressed()
+            .filter_map(|&btn| mouse_button_bit(btn))
+            .fold(0u32, |mask, bit| mask | (1u32 << bit))
+    });
 
     if let Some(pos) = windows.iter().find_map(Window::cursor_position) {
         snapshot.cursor_pos = [pos.x, pos.y];
     }
 
-    let mut delta = [0.0f32; 2];
-    if let Some(msgs) = motion_msgs {
-        for ev in motion_cursor.read(&msgs) {
-            delta[0] += ev.delta.x;
-            delta[1] += ev.delta.y;
-        }
-    }
-    snapshot.cursor_delta = delta;
+    snapshot.cursor_delta = motion_msgs.map_or([0.0; 2], |msgs| {
+        motion_cursor.read(&msgs).fold([0.0f32; 2], |[dx, dy], ev| {
+            [dx + ev.delta.x, dy + ev.delta.y]
+        })
+    });
 
-    let mut scroll = [0.0f32; 2];
-    if let Some(msgs) = wheel_msgs {
-        for ev in wheel_cursor.read(&msgs) {
-            scroll[0] += ev.x;
-            scroll[1] += ev.y;
-        }
-    }
-    snapshot.scroll_delta = scroll;
+    snapshot.scroll_delta = wheel_msgs.map_or([0.0; 2], |msgs| {
+        wheel_cursor
+            .read(&msgs)
+            .fold([0.0f32; 2], |[sx, sy], ev| [sx + ev.x, sy + ev.y])
+    });
 }
 
+/// Bidirectionally synchronizes Kalpa's POD [`EntityName`] and Bevy's [`Name`] in `PostUpdate`.
+///
+/// Change detection (`Changed<EntityName>` / `Changed<Name>`) plus equality short-circuiting
+/// prevents write ping-pong across frames while keeping both host and guest queries consistent.
 #[allow(clippy::type_complexity)]
 fn sync_entity_names(
     mut commands: Commands,
@@ -355,6 +418,8 @@ mod tests {
     use super::*;
     use core::time::Duration;
 
+    /// Verifies that `SimTransport::step_once` permits one paused simulation tick and clears
+    /// automatically in `Last`.
     #[test]
     fn sim_transport_gates_and_clears_step_once() {
         let mut app = App::new();
@@ -381,6 +446,8 @@ mod tests {
         );
     }
 
+    /// Verifies that `FrameTime` switches to `Time<Fixed>` during `FixedFirst..FixedLast` and
+    /// restores the exact `First` virtual snapshot afterward.
     #[test]
     fn frame_time_refreshes_contextually_across_first_fixed_first_and_fixed_last() {
         let mut app = App::new();
@@ -407,6 +474,7 @@ mod tests {
         assert_eq!(restored, after_first);
     }
 
+    /// Verifies bidirectional `EntityName` <-> `Name` creation and mutation sync without ping-pong.
     #[test]
     fn entity_name_syncs_bidirectionally_without_ping_pong() {
         let mut app = App::new();
@@ -458,5 +526,22 @@ mod tests {
                 .as_str(),
             "Gamma"
         );
+    }
+
+    /// Guards the frozen ABI bit indices in `KEY_CODE_BITS` against accidental reordering.
+    #[test]
+    fn key_code_bit_landmarks_match_abi_table() {
+        assert_eq!(key_code_bit(KeyCode::KeyA), Some(0));
+        assert_eq!(key_code_bit(KeyCode::KeyF), Some(5));
+        assert_eq!(key_code_bit(KeyCode::KeyZ), Some(25));
+        assert_eq!(key_code_bit(KeyCode::Digit0), Some(26));
+        assert_eq!(key_code_bit(KeyCode::ArrowUp), Some(36));
+        assert_eq!(key_code_bit(KeyCode::Space), Some(40));
+        assert_eq!(key_code_bit(KeyCode::Enter), Some(41));
+        assert_eq!(key_code_bit(KeyCode::ShiftLeft), Some(45));
+        assert_eq!(key_code_bit(KeyCode::F1), Some(53));
+        assert_eq!(key_code_bit(KeyCode::F12), Some(64));
+        assert_eq!(key_code_bit(KeyCode::Minus), Some(65));
+        assert_eq!(key_code_bit(KeyCode::CapsLock), Some(81));
     }
 }

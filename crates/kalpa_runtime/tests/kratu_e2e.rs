@@ -1,187 +1,285 @@
-//! End-to-end integration tests compiling, loading, hot-swapping, rolling back,
-//! executing `once` scripts, unloading, and cascading `.kratu` modules via `kalpa_runtime`.
+//! End-to-end integration tests for live `.kratu` JIT compilation, hot-swapping, rollback,
+//! `once` execution, unloading, asset DAG cascades, and Blueprint 1–3 execution via `kalpa_runtime`.
+//!
+//! # How the Kratu JIT E2E Harness Works
+//!
+//! This test crate is compiled only when `--features kratu-jit` is enabled and enforces
+//! `#![forbid(unsafe_code)]`. All tests drive a headless Bevy [`bevy::prelude::App`] through
+//! [`KratuHarness`] (built atop `tests/common/mod.rs`'s [`common::TestApp`]):
+//!
+//! - **Direct source tests** (`KratuHarness::new()`) compile `.kratu` strings in-memory via
+//!   `World::reload_kratu_source` or `KratuHarness::compile_and_load_timed` (verifying zero parse /
+//!   sema warnings and measuring end-to-end compile+load latency).
+//! - **Live asset DAG tests** (`KratuHarness::with_assets(&dir)`) spin up Bevy's real `AssetPlugin`
+//!   against an RAII [`common::TempAssetDir`], load `.kratu` / `.blob` files asynchronously via
+//!   `AssetServer`, simulate live edits via `AssetEvent::Modified`, and verify atomic topological
+//!   cascades and last-known-good (LKG) rollbacks at `ModLifecycleFlush`.
+//! - **Blueprint 1–3 tests** exercise real multi-feature Kratu programs: the live sandbox
+//!   `cube.kratu` script, the state/substate/FSM/relation/observer arena, and the `@par` hologram
+//!   field calling a direct-linked `extern fn` leaf symbol.
 #![cfg(feature = "kratu-jit")]
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+mod common;
+
+use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
-use bevy::MinimalPlugins;
-use bevy::asset::{AssetEvent, AssetPlugin};
+use bevy::asset::{AssetEvent, AssetServer, Handle};
 use bevy::ecs::message::Messages;
 use bevy::input::ButtonInput;
 use bevy::input::keyboard::KeyCode;
-use bevy::prelude::{App, Assets, ChildOf, Entity, FixedUpdate, Name, Time, Transform};
-use bevy::state::app::StatesPlugin;
+use bevy::prelude::{Assets, ChildOf, Time, Transform, World};
 use bevy::time::Fixed;
 use kalpa_runtime::{
-    BlobAsset, DEFAULT_MOD_HEAP_LIMIT, DynamicStates, EntityName, FrameTime, KalpaDespawnOnExit,
-    KalpaModuleAsset, KalpaPlugin, KalpaWorldExt, KratuAssetRegistry, KratuLoadError, LightParams,
-    MeshSource, ModLifecycleFlush, ShaderUniforms, SurfaceAssets, SurfaceParams, build_host_schema,
-    host_api_syms,
+    BlobAsset, DEFAULT_MOD_HEAP_LIMIT, DynamicStates, FrameTime, KalpaDespawnOnExit,
+    KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry, KratuLoadError, LightParams, MeshSource,
+    ModId, ShaderUniforms, SurfaceAssets, SurfaceParams, build_host_schema, host_api_syms,
 };
 
-struct TempAssetDir {
-    path: PathBuf,
+use common::{TempAssetDir, TestApp, assert_approx_f32};
+
+/// Ergonomic `.kratu` JIT integration-test driver wrapping [`TestApp`].
+struct KratuHarness {
+    inner: TestApp,
 }
 
-impl TempAssetDir {
-    fn new(tag: &str) -> Self {
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let dir = base.join(format!("kalpa_e2e_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create test asset dir");
-        Self { path: dir }
+impl Deref for KratuHarness {
+    type Target = TestApp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
     }
 }
 
-impl Drop for TempAssetDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+impl DerefMut for KratuHarness {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
     }
 }
 
-fn new_headless_app() -> App {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, StatesPlugin, KalpaPlugin::default()));
-    app
-}
-
-fn find_entity(app: &mut App, target: &str) -> Option<Entity> {
-    let world = app.world_mut();
-    let mut q = world.query::<(Entity, Option<&EntityName>, Option<&Name>)>();
-    for (e, en, bn) in q.iter(world) {
-        if en.is_some_and(|n| n.0.as_str() == target) || bn.is_some_and(|n| n.as_str() == target) {
-            return Some(e);
+impl KratuHarness {
+    /// Creates a headless Kratu test harness without filesystem `AssetPlugin`.
+    fn new() -> Self {
+        Self {
+            inner: TestApp::minimal(),
         }
     }
-    None
+
+    /// Creates a headless Kratu test harness backed by `AssetPlugin` rooted at `dir`.
+    fn with_assets(dir: &TempAssetDir) -> Self {
+        Self {
+            inner: TestApp::with_asset_dir(dir.path()),
+        }
+    }
+
+    /// Compiles and loads `src` via [`KalpaWorldExt::reload_kratu_source`], panicking on failure.
+    fn load_source(&mut self, src: &str, file_name: &str) -> ModId {
+        self.try_load_source(src, file_name)
+            .unwrap_or_else(|e| panic!("failed to load `{file_name}`: {e}"))
+    }
+
+    /// Compiles and loads `src` via [`KalpaWorldExt::reload_kratu_source`], returning any error.
+    fn try_load_source(&mut self, src: &str, file_name: &str) -> Result<ModId, KratuLoadError> {
+        self.world_mut()
+            .reload_kratu_source(src, file_name, DEFAULT_MOD_HEAP_LIMIT)
+    }
+
+    /// Parses, analyzes (requiring zero warnings), JIT-compiles, and loads `src` with optional
+    /// host schema/symbol extensions, returning `(ModId, elapsed_ms)`.
+    fn compile_and_load_timed(
+        &mut self,
+        src: &str,
+        name: &str,
+        extra_schema: impl FnOnce(&mut kratu::HostSchema),
+        extra_syms: &[(&'static str, *const u8)],
+    ) -> (ModId, f64) {
+        let mut schema = build_host_schema(self.world());
+        extra_schema(&mut schema);
+        let mut syms = host_api_syms();
+        syms.extend_from_slice(extra_syms);
+
+        let t0 = Instant::now();
+        let parsed = kratu::parse(src);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{name} parse diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        let (mir, warnings) = kratu::sema::analyze_with_warnings(&parsed, &schema)
+            .unwrap_or_else(|e| panic!("{name} sema failed: {e:#?}"));
+        assert!(warnings.is_empty(), "{name} warnings: {warnings:#?}");
+        let compiled = kratu::compile_jit(&mir, &syms)
+            .unwrap_or_else(|e| panic!("{name} compile_jit failed: {e}"));
+        let mod_id = self
+            .world_mut()
+            .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
+            .unwrap_or_else(|e| panic!("{name} load_compiled_kratu failed: {e}"));
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("[kratu_e2e] {name}: compile+load = {ms:.3} ms");
+        (mod_id, ms)
+    }
+
+    /// Clones Bevy's [`AssetServer`] from the test world.
+    fn asset_server(&self) -> AssetServer {
+        self.world().resource::<AssetServer>().clone()
+    }
+
+    /// Borrows [`KratuAssetRegistry`] from the test world.
+    fn registry(&self) -> &KratuAssetRegistry {
+        self.world().resource::<KratuAssetRegistry>()
+    }
+
+    /// Runs `update()` in a bounded loop (up to 100 iterations, 5 ms pause) until `ready(world)`
+    /// becomes `true` so async `AssetServer` background loads settle deterministically.
+    fn spin_until(&mut self, mut ready: impl FnMut(&World) -> bool) {
+        for _ in 0..100 {
+            self.update();
+            if ready(self.world()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Emits a synthetic `AssetEvent<KalpaModuleAsset>` into Bevy's message queue.
+    fn write_asset_event(&mut self, event: AssetEvent<KalpaModuleAsset>) {
+        self.world_mut()
+            .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
+            .write(event);
+    }
+
+    /// Replaces the in-memory source of an existing [`KalpaModuleAsset`] without emitting an event.
+    fn set_asset_source(&mut self, handle: &Handle<KalpaModuleAsset>, source: impl Into<String>) {
+        self.world_mut()
+            .resource_mut::<Assets<KalpaModuleAsset>>()
+            .get_mut(handle)
+            .expect("KalpaModuleAsset mut")
+            .source = source.into();
+    }
+
+    /// Replaces an asset's source and emits `AssetEvent::Modified` to trigger a cascade reload.
+    fn edit_asset_and_notify(
+        &mut self,
+        handle: &Handle<KalpaModuleAsset>,
+        source: impl Into<String>,
+    ) {
+        self.set_asset_source(handle, source);
+        self.write_asset_event(AssetEvent::Modified { id: handle.id() });
+    }
 }
 
-fn compile_and_load_timed(
-    app: &mut App,
-    src: &str,
-    name: &str,
-    extra_schema: impl FnOnce(&mut kratu::HostSchema),
-    extra_syms: &[(&'static str, *const u8)],
-) -> (kalpa_runtime::ModId, f64) {
-    let mut schema = build_host_schema(app.world());
-    extra_schema(&mut schema);
-    let mut syms = host_api_syms();
-    syms.extend_from_slice(extra_syms);
-
-    let t0 = Instant::now();
-    let parsed = kratu::parse(src);
-    assert!(
-        parsed.diagnostics.is_empty(),
-        "{name} parse diagnostics: {:?}",
-        parsed.diagnostics
-    );
-    let (mir, warnings) = kratu::sema::analyze_with_warnings(&parsed, &schema)
-        .unwrap_or_else(|e| panic!("{name} sema failed: {e:#?}"));
-    assert!(warnings.is_empty(), "{name} warnings: {warnings:#?}");
-    let compiled = kratu::compile_jit(&mir, &syms)
-        .unwrap_or_else(|e| panic!("{name} compile_jit failed: {e}"));
-    let mod_id = app
-        .world_mut()
-        .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
-        .unwrap_or_else(|e| panic!("{name} load_compiled_kratu failed: {e}"));
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("[kratu_e2e] {name}: compile+load = {ms:.3} ms");
-    (mod_id, ms)
-}
-
-#[test]
-fn live_compile_load_tick_and_hot_swap_preserves_state() {
-    let mut app = new_headless_app();
-
-    let v1 = r#"
+/// Builds a two-system `test::mover` script parameterized by per-tick `x` and `steps` deltas.
+fn mover_script(dx: &str, dsteps: &str) -> String {
+    format!(
+        r#"
 module test::mover;
 extern component Transform, EntityName;
 
-component StepTag {
+component StepTag {{
     steps: u32 = 0,
-}
+}}
 
-sys spawn_mover {
-    spawn {
+sys spawn_mover {{
+    spawn {{
         EntityName("mover"),
-        StepTag { steps: 10 },
-        Transform { translation: vec3(1.0, 2.0, 3.0) },
-    };
-}
+        StepTag {{ steps: 10 }},
+        Transform {{ translation: vec3(1.0, 2.0, 3.0) }},
+    }};
+}}
 
-sys advance {
+sys advance {{
     query(tf: &mut Transform, st: &mut StepTag)
-        .update(|c| {
-            c.tf.translation.x += 1.0;
-            c.st.steps += 1;
-        });
+        .update(|c| {{
+            c.tf.translation.x += {dx};
+            c.st.steps += {dsteps};
+        }});
+}}
+
+schedule Startup {{ spawn_mover }}
+schedule FixedUpdate {{ advance }}
+"#
+    )
 }
 
-schedule Startup { spawn_mover }
-schedule FixedUpdate { advance }
-"#;
+/// Builds a `test::once_uaf` script whose `once` system adds `delta` to `once_uaf_box.x`.
+fn once_uaf_script(delta: &str) -> String {
+    format!(
+        r#"
+module test::once_uaf;
+extern component Transform, EntityName;
 
-    let (id1, ms1) = compile_and_load_timed(&mut app, v1, "mover_v1", |_| {}, &[]);
+sys setup {{
+    spawn {{
+        EntityName("once_uaf_box"),
+        Transform {{ translation: vec3(0.0, 0.0, 0.0) }},
+    }};
+}}
+
+sys once_step {{
+    query(tf: &mut Transform).update(|c| {{
+        c.tf.translation.x += {delta};
+    }});
+}}
+
+schedule Startup {{ setup }}
+schedule FixedUpdate {{ once once_step }}
+"#
+    )
+}
+
+/// **In-place hot-swap preserves entity state and `ModId` when schedule topology is unchanged.**
+///
+/// Why it matters: Editing system math during live development should swap only the compiled
+/// function pointer (`SystemEntryFn`) without rebuilding Bevy's schedule or re-running `Startup`.
+///
+/// Flow:
+/// 1. Compile and load `mover_v1` (`x += 1.0`), run `update()` + `FixedUpdate`, verify `x == 2.0`.
+/// 2. Hot-swap `mover_v2` (`x += 10.0`) with identical system/query topology -> verify `id1 == id2`.
+/// 3. Run `update()` + `FixedUpdate` -> verify no duplicate entity spawned and `x` advances `2.0 -> 12.0`.
+#[test]
+fn live_compile_load_tick_and_hot_swap_preserves_state() {
+    let mut app = KratuHarness::new();
+
+    let v1 = mover_script("1.0", "1");
+    let (id1, ms1) = app.compile_and_load_timed(&v1, "mover_v1", |_| {}, &[]);
     assert!(
         ms1 < 15.0 || cfg!(debug_assertions),
         "compile took {ms1} ms"
     );
 
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 
-    let e = find_entity(&mut app, "mover").expect("mover entity");
-    let tf1 = *app.world().get::<Transform>(e).expect("Transform");
-    assert!((tf1.translation.x - 2.0).abs() < 1e-6);
+    let e = app.expect_entity("mover");
+    assert_approx_f32(app.translation(e).x, 2.0, "v1 advance");
 
-    // Hot-swap with unchanged topology: +10.0 per tick instead of +1.0, preserving existing Transform/StepTag!
-    let v2 = r#"
-module test::mover;
-extern component Transform, EntityName;
-
-component StepTag {
-    steps: u32 = 0,
-}
-
-sys spawn_mover {
-    spawn {
-        EntityName("mover"),
-        StepTag { steps: 10 },
-        Transform { translation: vec3(1.0, 2.0, 3.0) },
-    };
-}
-
-sys advance {
-    query(tf: &mut Transform, st: &mut StepTag)
-        .update(|c| {
-            c.tf.translation.x += 10.0;
-            c.st.steps += 2;
-        });
-}
-
-schedule Startup { spawn_mover }
-schedule FixedUpdate { advance }
-"#;
-
-    let (id2, _ms2) = compile_and_load_timed(&mut app, v2, "mover_v2", |_| {}, &[]);
+    // Hot-swap with unchanged topology: +10.0 per tick instead of +1.0, preserving existing state.
+    let v2 = mover_script("10.0", "2");
+    let (id2, _ms2) = app.compile_and_load_timed(&v2, "mover_v2", |_| {}, &[]);
     assert_eq!(id1, id2, "unchanged topology should hot-swap in-place");
 
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 
-    // Should NOT have respawned a second mover, and x should advance from 2.0 -> 12.0.
-    let tf2 = *app
-        .world()
-        .get::<Transform>(e)
-        .expect("Transform after swap");
-    assert!((tf2.translation.x - 12.0).abs() < 1e-6);
+    // Must NOT respawn a second mover; `x` advances from 2.0 -> 12.0.
+    assert_approx_f32(app.translation(e).x, 12.0, "v2 hot-swapped advance");
 }
 
+/// **Compile-before-swap preserves the last-known-good (LKG) module on syntax and sema errors.**
+///
+/// Why it matters: Saving a half-typed `.kratu` file must surface compiler diagnostics cleanly
+/// without halting or corrupting the live game world.
+///
+/// Flow:
+/// 1. Load a valid LKG script incrementing `lkg_box.y += 1.0`, tick once (`y == 1.0`).
+/// 2. Attempt reload with a syntax error -> expect `Err(KratuLoadError::Diagnostics(_))`.
+/// 3. Attempt reload with a sema error (mutating read-only `GlobalTransform`) -> expect
+///    `Err(KratuLoadError::Diagnostics(_))`.
+/// 4. Run `FixedUpdate` again -> verify the original LKG system still runs (`y == 2.0`).
 #[test]
 fn syntax_and_sema_error_rollback_preserves_lkg() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
 
     let lkg = r#"
 module test::lkg;
@@ -204,24 +302,21 @@ schedule Startup { init }
 schedule FixedUpdate { tick }
 "#;
 
-    let _id = app
-        .world_mut()
-        .reload_kratu_source(lkg, "lkg.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("load LKG");
+    let _id = app.load_source(lkg, "lkg.kratu");
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 
-    let e = find_entity(&mut app, "lkg_box").expect("lkg_box");
-    assert!((app.world().get::<Transform>(e).expect("tf").translation.y - 1.0).abs() < 1e-6);
+    let e = app.expect_entity("lkg_box");
+    assert_approx_f32(app.translation(e).y, 1.0, "LKG initial tick");
 
     // Syntax error -> rejected cleanly, LKG keeps running.
     let syntax_err = "module test::lkg; sys broken { let x = ; }";
-    let res_syn =
-        app.world_mut()
-            .reload_kratu_source(syntax_err, "lkg.kratu", DEFAULT_MOD_HEAP_LIMIT);
-    assert!(matches!(res_syn, Err(KratuLoadError::Diagnostics(_))));
+    assert!(matches!(
+        app.try_load_source(syntax_err, "lkg.kratu"),
+        Err(KratuLoadError::Diagnostics(_))
+    ));
 
-    // Sema error -> rejected cleanly, LKG keeps running.
+    // Sema error (mutable borrow on read-only GlobalTransform) -> rejected cleanly, LKG keeps running.
     let sema_err = r#"
 module test::lkg;
 extern component GlobalTransform;
@@ -230,21 +325,33 @@ sys bad {
 }
 schedule FixedUpdate { bad }
 "#;
-    let res_sema =
-        app.world_mut()
-            .reload_kratu_source(sema_err, "lkg.kratu", DEFAULT_MOD_HEAP_LIMIT);
-    assert!(matches!(res_sema, Err(KratuLoadError::Diagnostics(_))));
+    assert!(matches!(
+        app.try_load_source(sema_err, "lkg.kratu"),
+        Err(KratuLoadError::Diagnostics(_))
+    ));
 
-    app.world_mut().run_schedule(FixedUpdate);
-    assert!(
-        (app.world().get::<Transform>(e).expect("tf").translation.y - 2.0).abs() < 1e-6,
-        "LKG system must continue executing after failed reloads"
+    app.run_fixed();
+    assert_approx_f32(
+        app.translation(e).y,
+        2.0,
+        "LKG system must continue executing after failed reloads",
     );
 }
 
+/// **`once` scripts execute exactly once on load and re-fire on demand via `trigger_once_systems`.**
+///
+/// Why it matters: One-shot inspection/migration scripts (`schedule FixedUpdate { once ... }`)
+/// power live console checks and the sandbox's `O` hotkey without adding permanent schedule cost.
+///
+/// Flow:
+/// 1. Load a script with `once bump_once(time: &FrameTime)` that asserts on `FrameTime` and query
+///    count, increments `once_target.x += 1.0`, and logs via `info!`.
+/// 2. Tick 1 (`update` + `FixedUpdate`): verify `x == 1.0`.
+/// 3. Tick 2 (`FixedUpdate`): verify `once` does NOT auto-repeat (`x` remains `1.0`).
+/// 4. Call `trigger_once_systems()` (returns `1`) and run `FixedUpdate`: verify `x == 2.0`.
 #[test]
 fn once_script_with_queries_resources_and_assert_plus_trigger_once() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
 
     let src = r#"
 module test::once_check;
@@ -273,30 +380,36 @@ schedule Startup { setup }
 schedule FixedUpdate { once bump_once }
 "#;
 
-    app.world_mut()
-        .reload_kratu_source(src, "once_check.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("load once_check");
+    app.load_source(src, "once_check.kratu");
 
-    // Tick 1: Startup spawns once_target; FixedUpdate runs once bump_once once.
+    // Tick 1: Startup spawns once_target; FixedUpdate runs `once bump_once` once.
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
-    let e = find_entity(&mut app, "once_target").expect("once_target");
-    assert!((app.world().get::<Transform>(e).expect("tf").translation.x - 1.0).abs() < 1e-6);
+    app.run_fixed();
+    let e = app.expect_entity("once_target");
+    assert_approx_f32(app.translation(e).x, 1.0, "first once run");
 
-    // Tick 2: once does NOT auto-repeat.
-    app.world_mut().run_schedule(FixedUpdate);
-    assert!((app.world().get::<Transform>(e).expect("tf").translation.x - 1.0).abs() < 1e-6);
+    // Tick 2: `once` does NOT auto-repeat.
+    app.run_fixed();
+    assert_approx_f32(app.translation(e).x, 1.0, "once must not repeat");
 
-    // Trigger via `O`-hotkey helper (`trigger_once_systems`): runs once again on next FixedUpdate!
-    let re_enqueued = app.world_mut().trigger_once_systems();
-    assert_eq!(re_enqueued, 1);
-    app.world_mut().run_schedule(FixedUpdate);
-    assert!((app.world().get::<Transform>(e).expect("tf").translation.x - 2.0).abs() < 1e-6);
+    // Re-trigger via `O`-hotkey helper (`trigger_once_systems`): runs once again on next FixedUpdate.
+    assert_eq!(app.world_mut().trigger_once_systems(), 1);
+    app.run_fixed();
+    assert_approx_f32(app.translation(e).x, 2.0, "re-triggered once run");
 }
 
+/// **Unloading a Kratu JIT module disarms systems, frees JIT pages at flush, and keeps POD entities.**
+///
+/// Why it matters: Confirms the mandatory safe-point eviction sequence (disarm systems -> drop
+/// `ModHeap` -> `JITModule::free_memory`) leaves surviving Bevy POD entities untouched.
+///
+/// Flow:
+/// 1. Load `unloadable.kratu`, run `update()` + `FixedUpdate` -> `survivor.x` advances `3.0 -> 4.0`.
+/// 2. Call `unload_mod(mod_id)` and run `ModLifecycleFlush`.
+/// 3. Run `FixedUpdate` -> verify `step` no longer runs and `survivor.x` remains `4.0`.
 #[test]
 fn unload_mod_evicts_at_mod_lifecycle_flush_and_frees_jit_memory() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
 
     let src = r#"
 module test::unloadable;
@@ -319,34 +432,41 @@ schedule Startup { setup }
 schedule FixedUpdate { step }
 "#;
 
-    let mod_id = app
-        .world_mut()
-        .reload_kratu_source(src, "unloadable.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("load unloadable");
+    let mod_id = app.load_source(src, "unloadable.kratu");
 
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
-    let e = find_entity(&mut app, "survivor").expect("survivor");
-    assert!((app.world().get::<Transform>(e).expect("tf").translation.x - 4.0).abs() < 1e-6);
+    app.run_fixed();
+    let e = app.expect_entity("survivor");
+    assert_approx_f32(app.translation(e).x, 4.0, "before unload");
 
     app.world_mut().unload_mod(mod_id).expect("unload_mod");
-    app.world_mut().run_schedule(ModLifecycleFlush);
+    app.run_flush();
 
     // System no longer runs, and POD survivor entity remains intact.
-    app.world_mut().run_schedule(FixedUpdate);
-    assert!((app.world().get::<Transform>(e).expect("tf").translation.x - 4.0).abs() < 1e-6);
+    app.run_fixed();
+    assert_approx_f32(app.translation(e).x, 4.0, "after unload + flush");
 }
 
+/// **AssetServer `.kratu` DAG cascade, `.blob` loading, in-place swap, and live edit LKG rollback.**
+///
+/// Why it matters: Exercises the full `KalpaModuleLoader` + `BlobAssetLoader` + `ModLifecycleFlush`
+/// pipeline end-to-end with real files on disk.
+///
+/// Flow:
+/// 1. Write `dep.kratu`, `main.kratu` (`use demo::dep;`), and `data.blob` to a temp asset dir.
+/// 2. Load `main.kratu` and `data.blob` via Bevy `AssetServer` and spin until both settle.
+/// 3. Verify `BlobAsset` bytes, `main.kratu`'s discovered import/dependency handle, and initial
+///    `FixedUpdate` execution (`dag_cube.x == 2.0`).
+/// 4. Emit `AssetEvent::Modified` on `dep.kratu` -> verify cascade hot-swaps `main.kratu` in-place
+///    with identical `ModId`.
+/// 5. Inject a syntax error into `main.kratu` and emit `AssetEvent::Modified` -> verify LKG stays
+///    active and `FixedUpdate` still advances `dag_cube.x` to `4.0`.
 #[test]
 fn kalpa_module_asset_dag_cascade_and_blob_asset_and_lkg_rollback() {
     let tmp = TempAssetDir::new("dag");
-    let dep_path = tmp.path.join("dep.kratu");
-    let main_path = tmp.path.join("main.kratu");
-    let blob_path = tmp.path.join("data.blob");
-
-    std::fs::write(&dep_path, "module demo::dep;\n").expect("write dep");
-    std::fs::write(
-        &main_path,
+    tmp.write("dep.kratu", "module demo::dep;\n");
+    tmp.write(
+        "main.kratu",
         r#"
 module demo::main;
 use demo::dep;
@@ -368,39 +488,21 @@ sys move_it {
 schedule Startup { setup }
 schedule FixedUpdate { move_it }
 "#,
-    )
-    .expect("write main");
-    std::fs::write(&blob_path, [1u8, 2, 3, 4]).expect("write blob");
+    );
+    tmp.write("data.blob", [1u8, 2, 3, 4]);
 
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        AssetPlugin {
-            file_path: tmp.path.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-        StatesPlugin,
-        KalpaPlugin::default(),
-    ));
-
-    let server = app.world().resource::<bevy::asset::AssetServer>().clone();
+    let mut app = KratuHarness::with_assets(&tmp);
+    let server = app.asset_server();
     let main_handle = server.load::<KalpaModuleAsset>("main.kratu");
     let blob_handle = server.load::<BlobAsset>("data.blob");
 
     // Spin until AssetServer finishes async load and ModLifecycleFlush commits `main.kratu`.
-    for _ in 0..100 {
-        app.update();
-        if !app.world().resource::<KratuAssetRegistry>().is_empty()
-            && app
-                .world()
-                .resource::<Assets<BlobAsset>>()
+    app.spin_until(|w| {
+        !w.resource::<KratuAssetRegistry>().is_empty()
+            && w.resource::<Assets<BlobAsset>>()
                 .get(&blob_handle)
                 .is_some()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    });
 
     assert_eq!(
         app.world()
@@ -419,81 +521,63 @@ schedule FixedUpdate { move_it }
     assert_eq!(main_asset.dependencies.len(), 1);
     let dep_id = main_asset.dependencies[0].id();
 
-    app.world_mut().run_schedule(FixedUpdate);
-    let cube = find_entity(&mut app, "dag_cube").expect("dag_cube");
-    assert!(
-        (app.world()
-            .get::<Transform>(cube)
-            .expect("tf")
-            .translation
-            .x
-            - 2.0)
-            .abs()
-            < 1e-6
-    );
+    app.run_fixed();
+    let cube = app.expect_entity("dag_cube");
+    assert_approx_f32(app.translation(cube).x, 2.0, "initial move_it");
 
-    // Edit dependency `dep.kratu` & simulate AssetEvent::Modified(dep_id) -> cascades to `main.kratu` at ModLifecycleFlush!
+    // Edit dependency `dep.kratu` -> cascades to `main.kratu` in-place at ModLifecycleFlush.
     let prev_mod_id = app
-        .world()
-        .resource::<KratuAssetRegistry>()
+        .registry()
         .mod_id_for(main_handle.id())
         .expect("main mod_id");
-    app.world_mut()
-        .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
-        .write(AssetEvent::Modified { id: dep_id });
+    app.write_asset_event(AssetEvent::Modified { id: dep_id });
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<KratuAssetRegistry>()
-            .mod_id_for(main_handle.id()),
+        app.registry().mod_id_for(main_handle.id()),
         Some(prev_mod_id),
         "cascade reload on unchanged topology hot-swaps in-place"
     );
 
-    // Break `main.kratu` source and emit AssetEvent::Modified -> logs `diag.render`, keeps LKG running!
-    app.world_mut()
-        .resource_mut::<Assets<KalpaModuleAsset>>()
-        .get_mut(&main_handle)
-        .expect("main asset mut")
-        .source = "module demo::main; sys broken { let x = ; }".to_owned();
-    app.world_mut()
-        .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
-        .write(AssetEvent::Modified {
-            id: main_handle.id(),
-        });
+    // Break `main.kratu` source -> logs `diag.render`, keeps LKG running.
+    app.edit_asset_and_notify(&main_handle, "module demo::main; sys broken { let x = ; }");
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
-    assert!(
-        (app.world()
-            .get::<Transform>(cube)
-            .expect("tf")
-            .translation
-            .x
-            - 4.0)
-            .abs()
-            < 1e-6,
-        "LKG must keep running when live asset edit fails compilation"
+    app.run_fixed();
+    assert_approx_f32(
+        app.translation(cube).x,
+        4.0,
+        "LKG must keep running when live asset edit fails compilation",
     );
 }
 
+/// **Blueprint 1: Live execution of the real `examples/sandbox/assets/scripts/cube.kratu` script.**
+///
+/// Why it matters: Regression guard ensuring the flagship sandbox script compiles with zero
+/// warnings, spawns its hero cube + child orbit light + 12 `SpawnBatch` pillars, animates
+/// `Transform` via `host_quat_from_euler`, and re-triggers `verify_scene` cleanly via `O`.
+///
+/// Flow:
+/// 1. Run one initial `update()` to simulate `Startup` already having completed before async load.
+/// 2. Compile & load `cube.kratu`, insert 60 Hz `Time<Fixed>`, and run `update()` + `FixedUpdate`.
+/// 3. Verify `hero_cube` mesh/shader assets, `orbit_light` `ChildOf(hero_cube)` + `LightParams`,
+///    non-identity hero rotation, 12 spawned pillars, and `trigger_once_systems() == 1`.
 #[test]
 fn blueprint1_sandbox_cube_kratu_live_execution() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
     // Simulate Startup already having run (async AssetServer load scenario).
     app.update();
 
     let cube_src = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
-    let (_mod_id, ms) = compile_and_load_timed(&mut app, cube_src, "sandbox_cube", |_| {}, &[]);
+    let (_mod_id, ms) = app.compile_and_load_timed(cube_src, "sandbox_cube", |_| {}, &[]);
     assert!(ms < 15.0 || cfg!(debug_assertions), "compile took {ms} ms");
 
     // Advance FixedTime and run main update + FixedUpdate.
     app.world_mut()
         .insert_resource(Time::<Fixed>::from_hz(60.0));
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 
-    let hero = find_entity(&mut app, "hero_cube").expect("hero_cube spawned");
-    let light = find_entity(&mut app, "orbit_light").expect("orbit_light spawned");
+    let hero = app.expect_entity("hero_cube");
+    let light = app.expect_entity("orbit_light");
     assert_eq!(
         app.world().get::<ChildOf>(light).map(ChildOf::parent),
         Some(hero)
@@ -526,12 +610,25 @@ fn blueprint1_sandbox_cube_kratu_live_execution() {
 
     // Verify `O` hotkey re-triggers `verify_scene` cleanly.
     assert_eq!(app.world_mut().trigger_once_systems(), 1);
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 }
 
+/// **Blueprint 2: States, substates, FSM, `@sparse` components, observers, messages, and `ChildOf`.**
+///
+/// Why it matters: End-to-end verification of Kratu's gameplay/ECS feature matrix working together
+/// inside a single live module, plus dynamic `ChildOf` relation linking/unlinking.
+///
+/// Flow:
+/// 1. Load `demo::arena`, press `KeyCode::Enter` to transition `MatchState::Ready -> Active` (which
+///    activates `WavePhase::Fighting`, spawns `arena_boss` + 4 `Raider`s, and links `TargetOf` via
+///    `on add<Raider>`).
+/// 2. Run `FixedUpdate` twice so `AiState` transitions `Idle -> Chase -> Attack`, triggering
+///    `Damaged` observers against `arena_boss`'s `@sparse Shield` + `Health`.
+/// 3. In a second harness, verify `add_relation<ChildOf>` and `remove_relation<ChildOf>` round-trip.
+/// 4. Exit `MatchState::Active` in the arena harness and assert `DespawnOnExit` despawns `arena_boss`.
 #[test]
 fn blueprint2_arena_and_child_of_relation_live_execution() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
 
     let bp2 = r#"
 module demo::arena;
@@ -675,7 +772,7 @@ schedule FixedUpdate when in_state(WavePhase::Fighting) {
 }
 "#;
 
-    let _id = compile_and_load_timed(&mut app, bp2, "blueprint2_arena", |_| {}, &[]);
+    let _id = app.compile_and_load_timed(bp2, "blueprint2_arena", |_| {}, &[]);
 
     // Tick 1: enters Ready state.
     app.update();
@@ -684,21 +781,19 @@ schedule FixedUpdate when in_state(WavePhase::Fighting) {
     keys.press(KeyCode::Enter);
     app.world_mut().insert_resource(keys);
     app.update(); // PreUpdate refreshes InputSnapshot, Update runs begin_match (SetState Active).
-    app.update(); // StateTransition enters Active -> spawn_wave -> on add<Raider> adds TargetOf!
+    app.update(); // StateTransition enters Active -> spawn_wave -> on add<Raider> adds TargetOf.
 
-    assert!(find_entity(&mut app, "arena_boss").is_some());
+    assert!(app.find_entity("arena_boss").is_some());
 
     // Run CombatTick chain steps so Raiders transition Idle -> Chase -> Attack, triggering 4*15 = 60 dmg
-    // against boss's 40 Shield + 250 Health (shattering Shield!).
+    // against boss's 40 Shield + 250 Health (shattering Shield).
     app.world_mut().resource_mut::<FrameTime>().fixed_dt = 0.8;
-    app.world_mut().run_schedule(FixedUpdate); // Idle -> Chase
-    app.world_mut().run_schedule(FixedUpdate); // Chase -> Attack (triggers Damaged x 4 -> 60 dmg!)
+    app.run_fixed(); // Idle -> Chase
+    app.run_fixed(); // Chase -> Attack (triggers Damaged x 4 -> 60 dmg)
 
-    let boss = find_entity(&mut app, "arena_boss").expect("arena_boss alive");
-    // Verify boss survived with reduced health (`40 shield + 250 hp - 60 = 230`), i.e., Shield shattered!
-    let _ = boss;
+    let boss = app.expect_entity("arena_boss");
 
-    // Also verify `DespawnOnExit(MatchState::Active)` + `add_relation<ChildOf>` + `remove_relation<ChildOf>`.
+    // Verify `add_relation<ChildOf>` and `remove_relation<ChildOf>` round-trip.
     let child_rel_src = r#"
 module test::child_rel;
 extern component ChildOf, EntityName;
@@ -730,18 +825,16 @@ schedule Startup { make_tree }
 schedule Update { once link_tree }
 schedule FixedUpdate { once verify_and_unlink }
 "#;
-    let mut app2 = new_headless_app();
-    app2.world_mut()
-        .reload_kratu_source(child_rel_src, "child_rel.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("load child_rel");
+    let mut app2 = KratuHarness::new();
+    app2.load_source(child_rel_src, "child_rel.kratu");
     app2.update();
-    let p = find_entity(&mut app2, "p").expect("p");
-    let c = find_entity(&mut app2, "c").expect("c");
+    let p = app2.expect_entity("p");
+    let c = app2.expect_entity("c");
     assert_eq!(app2.world().get::<ChildOf>(c).map(ChildOf::parent), Some(p));
-    app2.world_mut().run_schedule(FixedUpdate);
+    app2.run_fixed();
     assert!(app2.world().get::<ChildOf>(c).is_none());
 
-    // Test DespawnOnExit by exiting MatchState::Active in `app` via dynamic state handle!
+    // Test DespawnOnExit by exiting MatchState::Active via dynamic state handle.
     let match_state_h = app
         .world()
         .get::<KalpaDespawnOnExit>(boss)
@@ -752,18 +845,30 @@ schedule FixedUpdate { once verify_and_unlink }
         .set_next_state(match_state_h, 0, false);
     app.update();
     assert!(
-        find_entity(&mut app, "arena_boss").is_none(),
+        app.find_entity("arena_boss").is_none(),
         "DespawnOnExit must despawn arena_boss when exiting MatchState::Active"
     );
 }
 
+/// Deterministic direct-linked `extern fn` leaf symbol used by Blueprint 3 (`noise::fbm3`).
 extern "C" fn test_fbm3(px: f32, _py: f32, pz: f32, octaves: u32) -> f32 {
     (px + pz) * 0.1 + (octaves as f32) * 0.25
 }
 
+/// **Blueprint 3: `@par` parallel chunk iteration, `once(pre)`, `extern sys`, and direct-linked `extern fn`.**
+///
+/// Why it matters: Validates Cranelift JIT direct-linking of host pure leaf functions (`noise::fbm3`),
+/// `require(...)` components, `once(pre)` anchor ordering, and parallel `FOR_EACH_PAR` chunk
+/// execution across 64 hologram tile entities.
+///
+/// Flow:
+/// 1. Register `noise::fbm3` and `host::sync_bounds` in `HostSchema` and bind `test_fbm3`.
+/// 2. Load `demo::hologram_field`, run `update()` + `FixedUpdate`.
+/// 3. Verify all 64 tiles spawned and `animate_field` wrote non-zero `Transform.y` and
+///    `ShaderUniforms.params[0][3] == 1.25`.
 #[test]
 fn blueprint3_hologram_field_live_execution() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
 
     let bp3 = r#"
 module demo::hologram_field;
@@ -841,8 +946,7 @@ schedule FixedUpdate {
 }
 "#;
 
-    let _id = compile_and_load_timed(
-        &mut app,
+    let _id = app.compile_and_load_timed(
         bp3,
         "blueprint3_hologram_field",
         |schema| {
@@ -858,7 +962,7 @@ schedule FixedUpdate {
     );
 
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 
     let tiles: Vec<(Transform, ShaderUniforms)> = {
         let world = app.world_mut();
@@ -877,125 +981,69 @@ schedule FixedUpdate {
     );
 }
 
-fn count_entities_named(app: &mut App, target: &str) -> usize {
-    let world = app.world_mut();
-    let mut q = world.query::<(Option<&EntityName>, Option<&Name>)>();
-    q.iter(world)
-        .filter(|(en, bn)| {
-            en.is_some_and(|n| n.0.as_str() == target) || bn.is_some_and(|n| n.as_str() == target)
-        })
-        .count()
-}
-
+/// **In-place hot-swap while `OnceQueues` holds a pending entry avoids UAF and runs the new code.**
+///
+/// Why it matters: When an in-place swap frees the old `JITModule` pages before `FixedUpdate`
+/// drains pending `once` entries, any stale raw function pointer in `OnceQueues` would SIGSEGV.
+///
+/// Flow:
+/// 1. Load `v1` (`once_step` adds `+1.0`) and run `update()` (so `Startup` runs, but `FixedUpdate`
+///    has NOT yet drained `OnceQueues`).
+/// 2. In-place hot-swap `v2` (`+100.0`, asserting `id1 == id2`) and run `FixedUpdate` -> verify
+///    no crash and `x == 100.0` (only `v2` executed).
+/// 3. Call `trigger_once_systems()`, immediately hot-swap `v3` (`+1000.0`, `id2 == id3`), and run
+///    `FixedUpdate` -> verify `x == 1100.0`.
 #[test]
 fn inplace_hotswap_with_pending_once_queue_avoids_uaf_and_runs_new_once() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
 
-    let v1 = r#"
-module test::once_uaf;
-extern component Transform, EntityName;
+    let v1 = once_uaf_script("1.0");
+    let id1 = app.load_source(&v1, "once_uaf_v1.kratu");
 
-sys setup {
-    spawn {
-        EntityName("once_uaf_box"),
-        Transform { translation: vec3(0.0, 0.0, 0.0) },
-    };
-}
-
-sys once_step {
-    query(tf: &mut Transform).update(|c| {
-        c.tf.translation.x += 1.0;
-    });
-}
-
-schedule Startup { setup }
-schedule FixedUpdate { once once_step }
-"#;
-
-    let id1 = app
-        .world_mut()
-        .reload_kratu_source(v1, "once_uaf_v1.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("load once_uaf v1");
-
-    // Startup runs and spawns entity, but FixedUpdate has NOT drained OnceQueues yet!
+    // Startup runs and spawns entity, but FixedUpdate has NOT drained OnceQueues yet.
     app.update();
-    let e = find_entity(&mut app, "once_uaf_box").expect("once_uaf_box");
+    let e = app.expect_entity("once_uaf_box");
 
     // In-place hot-swap while v1's OnceEntry is still pending in OnceQueues.
-    let v2 = r#"
-module test::once_uaf;
-extern component Transform, EntityName;
-
-sys setup {
-    spawn {
-        EntityName("once_uaf_box"),
-        Transform { translation: vec3(0.0, 0.0, 0.0) },
-    };
-}
-
-sys once_step {
-    query(tf: &mut Transform).update(|c| {
-        c.tf.translation.x += 100.0;
-    });
-}
-
-schedule Startup { setup }
-schedule FixedUpdate { once once_step }
-"#;
-
-    let id2 = app
-        .world_mut()
-        .reload_kratu_source(v2, "once_uaf_v2.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("hot-swap once_uaf v2");
+    let v2 = once_uaf_script("100.0");
+    let id2 = app.load_source(&v2, "once_uaf_v2.kratu");
     assert_eq!(id1, id2, "same topology must hot-swap in-place");
 
-    // Draining FixedUpdate must NOT UAF/SIGSEGV on freed v1 JIT pages, and must run only v2 (+100.0).
-    app.world_mut().run_schedule(FixedUpdate);
-    let x1 = app.world().get::<Transform>(e).expect("tf").translation.x;
-    assert!(
-        (x1 - 100.0).abs() < 1e-6,
-        "expected only v2 once_step (+100.0), got {x1}"
+    // Draining FixedUpdate must NOT UAF on freed v1 JIT pages, and must run only v2 (+100.0).
+    app.run_fixed();
+    assert_approx_f32(
+        app.translation(e).x,
+        100.0,
+        "expected only v2 once_step (+100.0)",
     );
 
-    // Also test trigger_once_systems() followed by in-place hot-swap before FixedUpdate drains.
+    // Repeat with explicit `trigger_once_systems()` followed by in-place hot-swap before drain.
     assert_eq!(app.world_mut().trigger_once_systems(), 1);
-    let v3 = r#"
-module test::once_uaf;
-extern component Transform, EntityName;
-
-sys setup {
-    spawn {
-        EntityName("once_uaf_box"),
-        Transform { translation: vec3(0.0, 0.0, 0.0) },
-    };
-}
-
-sys once_step {
-    query(tf: &mut Transform).update(|c| {
-        c.tf.translation.x += 1000.0;
-    });
-}
-
-schedule Startup { setup }
-schedule FixedUpdate { once once_step }
-"#;
-    let id3 = app
-        .world_mut()
-        .reload_kratu_source(v3, "once_uaf_v3.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("hot-swap once_uaf v3");
+    let v3 = once_uaf_script("1000.0");
+    let id3 = app.load_source(&v3, "once_uaf_v3.kratu");
     assert_eq!(id2, id3);
 
-    app.world_mut().run_schedule(FixedUpdate);
-    let x2 = app.world().get::<Transform>(e).expect("tf").translation.x;
-    assert!(
-        (x2 - 1100.0).abs() < 1e-6,
-        "expected v3 once_step (+1000.0) after v2 (+100.0), got {x2}"
+    app.run_fixed();
+    assert_approx_f32(
+        app.translation(e).x,
+        1100.0,
+        "expected v3 once_step (+1000.0) after v2 (+100.0)",
     );
 }
 
+/// **Interleaving `for_each` and standalone `CmdBuf` writes in one system preserves every command.**
+///
+/// Why it matters: Regression guard for Seam 3 — commands emitted inside a Slot 2 `for_each` worker
+/// context and standalone system-level `spawn` commands must append into preserved slab lists rather
+/// than overwriting each other's buffer cursor.
+///
+/// Flow:
+/// 1. Run `mixed_cmds` which alternates: `for_each` (`insert` x=77) -> standalone `spawn` (`after_spawn`)
+///    -> `for_each` (`insert` x=77, y=88) -> standalone `spawn` (`second_after_spawn`).
+/// 2. Verify all four deferred mutations took effect cleanly after `FixedUpdate`.
 #[test]
 fn seam3_mixed_foreach_then_standalone_cmdbuf_in_same_sys_preserves_all_commands() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
 
     let src = r#"
 module test::seam3_mixed;
@@ -1029,37 +1077,40 @@ schedule Startup { setup }
 schedule FixedUpdate { once mixed_cmds }
 "#;
 
-    app.world_mut()
-        .reload_kratu_source(src, "seam3_mixed.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("load seam3_mixed");
+    app.load_source(src, "seam3_mixed.kratu");
 
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 
-    let target = find_entity(&mut app, "target").expect("target entity");
-    let after1 = find_entity(&mut app, "after_spawn").expect("after_spawn entity");
-    let after2 = find_entity(&mut app, "second_after_spawn").expect("second_after_spawn entity");
+    let target = app.expect_entity("target");
+    let after1 = app.expect_entity("after_spawn");
+    let after2 = app.expect_entity("second_after_spawn");
 
-    let target_tf = *app.world().get::<Transform>(target).expect("target tf");
-    let after1_tf = *app.world().get::<Transform>(after1).expect("after1 tf");
-    let after2_tf = *app.world().get::<Transform>(after2).expect("after2 tf");
-
+    let target_pos = app.translation(target);
     assert!(
-        (target_tf.translation.x - 77.0).abs() < 1e-6
-            && (target_tf.translation.y - 88.0).abs() < 1e-6,
-        "for_each insert must not be clobbered by subsequent standalone CmdBuf; got {:?}",
-        target_tf.translation
+        (target_pos.x - 77.0).abs() < 1e-6 && (target_pos.y - 88.0).abs() < 1e-6,
+        "for_each insert must not be clobbered by subsequent standalone CmdBuf; got {target_pos:?}"
     );
-    assert!((after1_tf.translation.x - 5.0).abs() < 1e-6);
-    assert!((after2_tf.translation.x - 9.0).abs() < 1e-6);
+    assert_approx_f32(app.translation(after1).x, 5.0, "after_spawn.x");
+    assert_approx_f32(app.translation(after2).x, 9.0, "second_after_spawn.x");
 }
 
+/// **Mid-batch `SchemaMismatch` during a 3-module DAG cascade rolls back upstream commits to LKG.**
+///
+/// Why it matters: When `plib -> pmain -> pafter` all compile cleanly in Phase A, but `pmain` fails
+/// runtime loading in Phase B (`SchemaMismatch` on resized `MainTag`), `plib` MUST roll back to its
+/// previous LKG implementation instead of leaving a half-upgraded module graph.
+///
+/// Flow:
+/// 1. Load `plib` (`x += 1.0`), `pmain` (`use plib`, `MainTag`), and `pafter` (`use pmain`, `y += 1.0`).
+/// 2. Edit `plib` to `x += 10.0` AND resize `MainTag` in `pmain`, then notify `plib` modified.
+/// 3. Verify `plib` rolled back to `+1.0` (`x == 2.0`), `Startup` did not duplicate `plib_box`, and
+///    `pafter` kept running (`y == 2.0`).
+/// 4. Fix `pmain`'s schema while keeping `plib_v2` (`+10.0`) -> verify the recovered cascade commits
+///    cleanly (`x == 12.0`).
 #[test]
 fn dag_cascade_schema_mismatch_mid_batch_rolls_back_upstream_to_lkg() {
     let tmp = TempAssetDir::new("dag_atomic_rollback");
-    let plib_path = tmp.path.join("plib.kratu");
-    let pmain_path = tmp.path.join("pmain.kratu");
-    let pafter_path = tmp.path.join("pafter.kratu");
 
     let plib_v1 = r#"
 module demo::plib;
@@ -1116,58 +1167,24 @@ sys tick_after {
 schedule FixedUpdate { tick_after }
 "#;
 
-    std::fs::write(&plib_path, plib_v1).expect("write plib");
-    std::fs::write(&pmain_path, pmain_v1).expect("write pmain");
-    std::fs::write(&pafter_path, pafter_v1).expect("write pafter");
+    tmp.write("plib.kratu", plib_v1);
+    tmp.write("pmain.kratu", pmain_v1);
+    tmp.write("pafter.kratu", pafter_v1);
 
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        AssetPlugin {
-            file_path: tmp.path.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-        StatesPlugin,
-        KalpaPlugin::default(),
-    ));
-
-    let server = app.world().resource::<bevy::asset::AssetServer>().clone();
+    let mut app = KratuHarness::with_assets(&tmp);
+    let server = app.asset_server();
     let plib_h = server.load::<KalpaModuleAsset>("plib.kratu");
     let pmain_h = server.load::<KalpaModuleAsset>("pmain.kratu");
     let pafter_h = server.load::<KalpaModuleAsset>("pafter.kratu");
 
-    for _ in 0..100 {
-        app.update();
-        if app.world().resource::<KratuAssetRegistry>().len() == 3 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(app.world().resource::<KratuAssetRegistry>().len(), 3);
+    app.spin_until(|w| w.resource::<KratuAssetRegistry>().len() == 3);
+    assert_eq!(app.registry().len(), 3);
 
-    app.world_mut().run_schedule(FixedUpdate);
-    let plib_box = find_entity(&mut app, "plib_box").expect("plib_box");
-    let pmain_box = find_entity(&mut app, "pmain_box").expect("pmain_box");
-    assert!(
-        (app.world()
-            .get::<Transform>(plib_box)
-            .expect("tf")
-            .translation
-            .x
-            - 1.0)
-            .abs()
-            < 1e-6
-    );
-    assert!(
-        (app.world()
-            .get::<Transform>(pmain_box)
-            .expect("tf")
-            .translation
-            .y
-            - 1.0)
-            .abs()
-            < 1e-6
-    );
+    app.run_fixed();
+    let plib_box = app.expect_entity("plib_box");
+    let pmain_box = app.expect_entity("pmain_box");
+    assert_approx_f32(app.translation(plib_box).x, 1.0, "plib v1 initial");
+    assert_approx_f32(app.translation(pmain_box).y, 1.0, "pafter v1 initial");
 
     // Edit `plib.kratu` (+10.0) AND break `pmain.kratu` with a runtime SchemaMismatch (`MainTag` resized).
     // Both compile cleanly via `kratu`, so failure occurs mid-batch inside `load_compiled_kratu` on `pmain`.
@@ -1176,68 +1193,48 @@ schedule FixedUpdate { tick_after }
         "component MainTag {\n    val: f32 = 1.0,\n}",
         "component MainTag {\n    val: f32 = 1.0,\n    extra: f32 = 2.0,\n}",
     );
-    {
-        let mut assets = app.world_mut().resource_mut::<Assets<KalpaModuleAsset>>();
-        assets.get_mut(&plib_h).expect("plib mut").source = plib_v2;
-        assets.get_mut(&pmain_h).expect("pmain mut").source = pmain_schema_mismatch;
-    }
-    app.world_mut()
-        .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
-        .write(AssetEvent::Modified { id: plib_h.id() });
+    app.set_asset_source(&plib_h, plib_v2);
+    app.set_asset_source(&pmain_h, pmain_schema_mismatch);
+    app.write_asset_event(AssetEvent::Modified { id: plib_h.id() });
     app.update();
 
     // Verify `plib` rolled back atomically to LKG (+1.0, NOT +10.0) and `Startup` was not re-run.
-    assert_eq!(count_entities_named(&mut app, "plib_box"), 1);
-    app.world_mut().run_schedule(FixedUpdate);
-    let x_after_fail = app
-        .world()
-        .get::<Transform>(plib_box)
-        .expect("tf")
-        .translation
-        .x;
-    assert!(
-        (x_after_fail - 2.0).abs() < 1e-6,
-        "upstream plib must roll back atomically to LKG (+1.0 -> 2.0), got {x_after_fail}"
+    assert_eq!(app.count_named("plib_box"), 1);
+    app.run_fixed();
+    assert_approx_f32(
+        app.translation(plib_box).x,
+        2.0,
+        "upstream plib must roll back atomically to LKG (+1.0 -> 2.0)",
     );
-    assert!(
-        (app.world()
-            .get::<Transform>(pmain_box)
-            .expect("tf")
-            .translation
-            .y
-            - 2.0)
-            .abs()
-            < 1e-6
-    );
+    assert_approx_f32(app.translation(pmain_box).y, 2.0, "pafter LKG tick");
 
-    // Restore `pmain.kratu` to matching schema and keep `plib_v2` (+10.0); cascade must now succeed cleanly.
-    app.world_mut()
-        .resource_mut::<Assets<KalpaModuleAsset>>()
-        .get_mut(&pmain_h)
-        .expect("pmain mut")
-        .source = pmain_v1.to_owned();
-    app.world_mut()
-        .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
-        .write(AssetEvent::Modified { id: plib_h.id() });
+    // Restore `pmain.kratu` to matching schema and keep `plib_v2` (+10.0); cascade now succeeds cleanly.
+    app.set_asset_source(&pmain_h, pmain_v1);
+    app.write_asset_event(AssetEvent::Modified { id: plib_h.id() });
     let _ = &pafter_h;
     app.update();
 
-    app.world_mut().run_schedule(FixedUpdate);
-    let x_recovered = app
-        .world()
-        .get::<Transform>(plib_box)
-        .expect("tf")
-        .translation
-        .x;
-    assert!(
-        (x_recovered - 12.0).abs() < 1e-6,
-        "recovered cascade must apply plib_v2 (+10.0 -> 12.0), got {x_recovered}"
+    app.run_fixed();
+    assert_approx_f32(
+        app.translation(plib_box).x,
+        12.0,
+        "recovered cascade must apply plib_v2 (+10.0 -> 12.0)",
     );
 }
 
+/// **Topology-changing hot-swap allocates a new `ModId` without re-running `Startup`.**
+///
+/// Why it matters: Adding a brand-new system (`step_y`) forces a full module swap rather than an
+/// in-place pointer patch, yet existing world entities must NOT be duplicated by re-running `Startup`.
+///
+/// Flow:
+/// 1. Advance one frame (`Startup` already ran), then load `v1` (`setup` + `step_x` adding `+2.0`).
+/// 2. Verify 1 `topo_hero` exists at `x == 2.0`.
+/// 3. Reload `v2` (updates `step_x` to `+3.0` and adds `step_y` adding `y += 5.0`) -> assert
+///    `id1 != id2`, entity count remains `1`, and `topo_hero` moves to `(5.0, 5.0, 0.0)`.
 #[test]
 fn topology_changing_hotswap_does_not_rerun_startup() {
-    let mut app = new_headless_app();
+    let mut app = KratuHarness::new();
     // Advance once so `Startup` has already run before module load (simulating async AssetServer).
     app.update();
 
@@ -1266,25 +1263,13 @@ schedule Startup { setup }
 schedule FixedUpdate { step_x }
 "#;
 
-    let id1 = app
-        .world_mut()
-        .reload_kratu_source(v1, "topo_startup_v1.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("load topo_startup v1");
+    let id1 = app.load_source(v1, "topo_startup_v1.kratu");
 
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
-    assert_eq!(count_entities_named(&mut app, "topo_hero"), 1);
-    let hero = find_entity(&mut app, "topo_hero").expect("topo_hero");
-    assert!(
-        (app.world()
-            .get::<Transform>(hero)
-            .expect("tf")
-            .translation
-            .x
-            - 2.0)
-            .abs()
-            < 1e-6
-    );
+    app.run_fixed();
+    assert_eq!(app.count_named("topo_hero"), 1);
+    let hero = app.expect_entity("topo_hero");
+    assert_approx_f32(app.translation(hero).x, 2.0, "v1 step_x");
 
     // Hot-swap with topology change (adds `step_y` system while keeping `Startup`).
     let v2 = r#"
@@ -1318,32 +1303,43 @@ schedule Startup { setup }
 schedule FixedUpdate { step_x, step_y }
 "#;
 
-    let id2 = app
-        .world_mut()
-        .reload_kratu_source(v2, "topo_startup_v2.kratu", DEFAULT_MOD_HEAP_LIMIT)
-        .expect("hot-swap topo_startup v2");
+    let id2 = app.load_source(v2, "topo_startup_v2.kratu");
     assert_ne!(id1, id2, "topology change must allocate new ModId");
 
     app.update();
-    app.world_mut().run_schedule(FixedUpdate);
+    app.run_fixed();
 
     assert_eq!(
-        count_entities_named(&mut app, "topo_hero"),
+        app.count_named("topo_hero"),
         1,
         "topology-changing hot-swap must NOT re-run Startup or duplicate topo_hero"
     );
-    let tf = *app.world().get::<Transform>(hero).expect("tf");
+    let pos = app.translation(hero);
     assert!(
-        (tf.translation.x - 5.0).abs() < 1e-6 && (tf.translation.y - 5.0).abs() < 1e-6,
-        "updated step_x (+3.0 -> 5.0) and new step_y (+5.0) must execute on existing entity; got {:?}",
-        tf.translation
+        (pos.x - 5.0).abs() < 1e-6 && (pos.y - 5.0).abs() < 1e-6,
+        "updated step_x (+3.0 -> 5.0) and new step_y (+5.0) must execute on existing entity; got {pos:?}"
     );
 }
 
+/// **Rolling back newly-added modules in a failed cascade neither leaks `Startup` entities nor duplicates them on recovery.**
+///
+/// Why it matters: Verifies the deferred `Startup` batch (`begin_startup_batch` /
+/// `discard_startup_batch` / `commit_startup_batch`) in `assets.rs`. Without deferred `Startup`,
+/// a newly-added upstream module `b.kratu` would spawn `b_box` before downstream `c.kratu` fails,
+/// leaking an orphan entity into `World`.
+///
+/// Flow:
+/// 1. Load `a.kratu` defining `SharedComp { x: f32 }` and wait for `a_box` to spawn.
+/// 2. Add two brand-new assets `b.kratu` (`use a`, spawns `b_box` in `Startup`) and broken
+///    `c.kratu` (`use b`, incompatible `SharedComp { x, extra }`), then run `update()`.
+/// 3. Verify `c` fails, `b` rolls back cleanly (`registry.len() == 1`), and ZERO `b_box`/`c_box`
+///    entities leaked into `World`.
+/// 4. Fix `c.kratu`'s `SharedComp` and notify `Modified` on `c` -> verify unloaded `b` and `c` load
+///    together (`registry.len() == 3`), spawning exactly 1 `b_box` and 1 `c_box`, and `b`'s
+///    `FixedUpdate` system advances `b_box.x` from `1.0 -> 3.0`.
 #[test]
 fn dag_cascade_newly_added_startup_module_rolls_back_without_leaking_or_duplicating() {
     let tmp = TempAssetDir::new("dag_new_startup_rollback");
-    let a_path = tmp.path.join("a.kratu");
 
     let a_src = r#"
 module demo::a;
@@ -1363,36 +1359,19 @@ sys setup_a {
 
 schedule Startup { setup_a }
 "#;
-    std::fs::write(&a_path, a_src).expect("write a.kratu");
+    tmp.write("a.kratu", a_src);
 
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        AssetPlugin {
-            file_path: tmp.path.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-        StatesPlugin,
-        KalpaPlugin::default(),
-    ));
-
-    let server = app.world().resource::<bevy::asset::AssetServer>().clone();
-    let a_h = server.load::<KalpaModuleAsset>("a.kratu");
+    let mut app = KratuHarness::with_assets(&tmp);
+    let a_h = app.asset_server().load::<KalpaModuleAsset>("a.kratu");
 
     // Spin until `a.kratu` is loaded and `Startup` has already run (`startup_ran == true`).
-    for _ in 0..100 {
-        app.update();
-        if app.world().resource::<KratuAssetRegistry>().len() == 1 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(app.world().resource::<KratuAssetRegistry>().len(), 1);
-    assert_eq!(count_entities_named(&mut app, "a_box"), 1);
+    app.spin_until(|w| w.resource::<KratuAssetRegistry>().len() == 1);
+    assert_eq!(app.registry().len(), 1);
+    assert_eq!(app.count_named("a_box"), 1);
 
     // Add TWO brand-new modules (`prev_lkg == None`):
     // - `b.kratu` (depends on `a`) with a `Startup` system spawning `b_box`
-    // - `c.kratu` (depends on `b`) that compiles cleanly but fails `load_compiled_kratu` (`SchemaMismatch` on `SharedComp`)
+    // - `c.kratu` (depends on `b`) that compiles cleanly but fails `load_compiled_kratu` (`SchemaMismatch`)
     let b_src = r#"
 module demo::b;
 use demo::a;
@@ -1458,66 +1437,39 @@ schedule Startup { spawn_c_box }
         (b_h, c_h)
     };
 
-    {
-        let mut events = app
-            .world_mut()
-            .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>();
-        events.write(AssetEvent::Added { id: b_h.id() });
-        events.write(AssetEvent::Added { id: c_h.id() });
-    }
+    app.write_asset_event(AssetEvent::Added { id: b_h.id() });
+    app.write_asset_event(AssetEvent::Added { id: c_h.id() });
     app.update();
 
     // `c` failed `load_compiled_kratu`: `b` MUST roll back cleanly (`reg.len() == 1`)
-    // and MUST NOT leak `b_box` into `World`!
-    assert_eq!(app.world().resource::<KratuAssetRegistry>().len(), 1);
-    assert!(
-        app.world()
-            .resource::<KratuAssetRegistry>()
-            .mod_id_for(b_h.id())
-            .is_none()
-    );
-    assert!(
-        app.world()
-            .resource::<KratuAssetRegistry>()
-            .mod_id_for(c_h.id())
-            .is_none()
-    );
+    // and MUST NOT leak `b_box` into `World`.
+    assert_eq!(app.registry().len(), 1);
+    assert!(app.registry().mod_id_for(b_h.id()).is_none());
+    assert!(app.registry().mod_id_for(c_h.id()).is_none());
     assert_eq!(
-        count_entities_named(&mut app, "b_box"),
+        app.count_named("b_box"),
         0,
         "rolled-back newly-added module must NOT execute Startup or leak b_box into World"
     );
-    assert_eq!(count_entities_named(&mut app, "c_box"), 0);
+    assert_eq!(app.count_named("c_box"), 0);
 
     // Fix `c.kratu` and emit `AssetEvent::Modified` on `c`: both unloaded `b` and `c` load atomically.
-    app.world_mut()
-        .resource_mut::<Assets<KalpaModuleAsset>>()
-        .get_mut(&c_h)
-        .expect("c asset mut")
-        .source = c_fixed_src;
-    app.world_mut()
-        .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
-        .write(AssetEvent::Modified { id: c_h.id() });
+    app.edit_asset_and_notify(&c_h, c_fixed_src);
     app.update();
 
-    assert_eq!(app.world().resource::<KratuAssetRegistry>().len(), 3);
+    assert_eq!(app.registry().len(), 3);
     assert_eq!(
-        count_entities_named(&mut app, "b_box"),
+        app.count_named("b_box"),
         1,
         "recovered cascade must spawn exactly 1 b_box (no leak, no duplicate)"
     );
-    assert_eq!(count_entities_named(&mut app, "c_box"), 1);
+    assert_eq!(app.count_named("c_box"), 1);
 
-    app.world_mut().run_schedule(FixedUpdate);
-    let b_box = find_entity(&mut app, "b_box").expect("b_box");
-    let bx = app
-        .world()
-        .get::<Transform>(b_box)
-        .expect("b_box tf")
-        .translation
-        .x;
-    assert!(
-        (bx - 3.0).abs() < 1e-6,
-        "recovered b.kratu FixedUpdate system must advance b_box.x (1.0 -> 3.0), got {bx}"
+    app.run_fixed();
+    let b_box = app.expect_entity("b_box");
+    assert_approx_f32(
+        app.translation(b_box).x,
+        3.0,
+        "recovered b.kratu FixedUpdate system must advance b_box.x (1.0 -> 3.0)",
     );
 }

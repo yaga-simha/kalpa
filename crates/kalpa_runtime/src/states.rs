@@ -1,4 +1,33 @@
-//! Non-generic dynamic state & substate runtime executed in Bevy `StateTransition`.
+//! Non-generic dynamic state & substate runtime executed inside Bevy's `StateTransition` schedule.
+//!
+//! Because guest modules (`.kratu` scripts and `.cdylib` helpers) define new state enums at
+//! runtime rather than compile time, Kalpa cannot instantiate Bevy's generic `State<S>` /
+//! `SubStates` types. Instead, [`DynamicStates`] stores every registered state machine by its
+//! [`HandleId`] and `u32` variant discriminant, and [`kalpa_state_transition_system`] drives the
+//! full transition lifecycle inside Bevy's `StateTransition` schedule.
+//!
+//! # Transition Pipeline (Inside `StateTransition`)
+//!
+//! ```text
+//! Guest CmdBuf::SetState(handle, next, forced)
+//!   └─► DynamicStates::set_next_state(...)       (queues PendingTransition)
+//!
+//! StateTransition :: kalpa_state_transition_system(world)
+//!   ├─ 1. Apply root state transitions           (sorted deterministically by HandleId)
+//!   ├─ 2. Fixed-point cascade across substates:
+//!   │      • parent inactive -> deactivate substate (pod_slot = u32::MAX, record exit)
+//!   │      • parent active & substate inactive -> enter pending or default variant
+//!   │      • parent active & substate active -> apply pending transition if different/forced
+//!   ├─ 3. Despawn entities carrying KalpaDespawnOnExit matching any (state, variant) in `exited`
+//!   └─ 4. Dispatch dynamic OnExit / OnEnter systems via crate::ffi::dispatch_state_transition_systems
+//! ```
+//!
+//! # Pointer Stability for FFI / JIT Reads
+//!
+//! Each state's live discriminant is mirrored into a heap-allocated `Box<u32>` (`u32::MAX` while
+//! inactive). Re-allocating [`DynamicStates`]'s internal `HashMap` on hot-reload or new state
+//! registration never moves the boxed `u32`, so pointers returned by [`DynamicStates::pod_slot_ptr`]
+//! remain valid for direct read-only resource access from compiled guest code.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -8,26 +37,97 @@ use kalpa_abi::HandleId;
 
 use crate::types::KalpaDespawnOnExit;
 
-type TransitionPairs = (Vec<(HandleId, u32)>, Vec<(HandleId, u32)>);
+/// Sentinel stored in [`StateEntry::pod_slot`] whenever a state or substate is inactive.
+const INACTIVE_POD_VARIANT: u32 = u32::MAX;
 
+/// Queued state transition waiting for the next `StateTransition` schedule pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PendingTransition {
+    variant: u32,
+    /// When `false`, transitioning to the currently active variant is a no-op (`set_if_different`).
+    forced: bool,
+}
+
+/// Parent state activation requirement for a dynamic substate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ParentCondition {
+    state: HandleId,
+    variant: u32,
+}
+
+/// Ordered lists of `(state_handle, variant)` exits and entries produced in one transition tick.
+#[derive(Default, Debug)]
+struct TransitionLog {
+    exited: Vec<(HandleId, u32)>,
+    entered: Vec<(HandleId, u32)>,
+}
+
+impl TransitionLog {
+    fn is_empty(&self) -> bool {
+        self.exited.is_empty() && self.entered.is_empty()
+    }
+}
+
+/// Internal runtime record for one dynamic state or substate machine.
 #[derive(Debug)]
 struct StateEntry {
     current_variant: Option<u32>,
-    pending_variant: Option<(u32, bool)>,
-    parent: Option<(HandleId, u32)>,
+    pending: Option<PendingTransition>,
+    parent: Option<ParentCondition>,
     variant_count: u32,
     default_variant: u32,
+    /// Heap-boxed POD mirror (`u32::MAX` when inactive) giving FFI/JIT a stable `*const u32`.
     pod_slot: Box<u32>,
 }
 
-/// Runtime registry of dynamic `StateDesc` state machines and pending transitions.
+impl StateEntry {
+    /// Transitions into `next`, syncing `pod_slot` and recording exit/enter events.
+    fn enter_variant(&mut self, handle: HandleId, next: u32, log: &mut TransitionLog) {
+        if let Some(old) = self.current_variant.replace(next) {
+            log.exited.push((handle, old));
+        }
+        *self.pod_slot = next;
+        log.entered.push((handle, next));
+    }
+
+    /// Applies `self.pending` if present and either `forced` or targeting a new variant.
+    fn apply_pending(&mut self, handle: HandleId, log: &mut TransitionLog) -> bool {
+        let Some(req) = self.pending.take() else {
+            return false;
+        };
+        if req.forced || self.current_variant != Some(req.variant) {
+            self.enter_variant(handle, req.variant, log);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Deactivates a substate whose parent exited its required variant, clearing pending work.
+    fn deactivate(&mut self, handle: HandleId, log: &mut TransitionLog) -> bool {
+        self.pending = None;
+        let Some(old) = self.current_variant.take() else {
+            return false;
+        };
+        *self.pod_slot = INACTIVE_POD_VARIANT;
+        log.exited.push((handle, old));
+        true
+    }
+}
+
+/// Runtime registry of dynamic `StateDesc` state machines, substate links, and queued transitions.
 #[derive(Resource, Default, Debug)]
 pub struct DynamicStates {
     entries: HashMap<HandleId, StateEntry>,
 }
 
 impl DynamicStates {
-    /// Registers a dynamic state or substate machine with its initial default variant.
+    /// Registers (or updates on hot-reload) a dynamic state or substate machine.
+    ///
+    /// - Re-registering an existing `handle` updates its metadata (`parent`, `variant_count`,
+    ///   `default_variant`) while **preserving** `current_variant` and `pod_slot` pointer identity.
+    /// - Registering a brand-new root state (or a substate whose parent is already active in its
+    ///   required variant) queues an initial forced entry into `default_variant`.
     pub fn register_state(
         &mut self,
         handle: HandleId,
@@ -35,39 +135,37 @@ impl DynamicStates {
         variant_count: u32,
         default_variant: u32,
     ) {
+        let parent_cond = parent.map(|(state, variant)| ParentCondition { state, variant });
         if let Some(existing) = self.entries.get_mut(&handle) {
-            existing.parent = parent;
+            existing.parent = parent_cond;
             existing.variant_count = variant_count;
             existing.default_variant = default_variant;
             return;
         }
 
-        let parent_active = parent.is_some_and(|(p_handle, p_var)| {
-            self.entries
-                .get(&p_handle)
-                .is_some_and(|p| p.current_variant == Some(p_var))
+        let should_activate = parent_cond.is_none_or(|p| self.is_in_state(p.state, p.variant));
+        let pending = should_activate.then_some(PendingTransition {
+            variant: default_variant,
+            forced: true,
         });
-
-        let pending_variant = if parent.is_none() || parent_active {
-            Some((default_variant, true))
-        } else {
-            None
-        };
 
         self.entries.insert(
             handle,
             StateEntry {
                 current_variant: None,
-                pending_variant,
-                parent,
+                pending,
+                parent: parent_cond,
                 variant_count,
                 default_variant,
-                pod_slot: Box::new(u32::MAX),
+                pod_slot: Box::new(INACTIVE_POD_VARIANT),
             },
         );
     }
 
-    /// Queues a transition for `handle` (`forced == false` matches `set_if_different`).
+    /// Queues a transition for `handle` to execute on the next `StateTransition` pass.
+    ///
+    /// Unknown handles or out-of-range variant discriminants (`>= variant_count`) are ignored.
+    /// Setting `forced == false` matches Bevy's `NextState::set_if_different`.
     pub fn set_next_state(&mut self, handle: HandleId, next_variant: u32, forced: bool) {
         let Some(entry) = self.entries.get_mut(&handle) else {
             return;
@@ -75,141 +173,135 @@ impl DynamicStates {
         if entry.variant_count > 0 && next_variant >= entry.variant_count {
             return;
         }
-        entry.pending_variant = Some((next_variant, forced));
+        entry.pending = Some(PendingTransition {
+            variant: next_variant,
+            forced,
+        });
     }
 
-    /// Returns `true` when `handle` is active and in `variant`.
+    /// Returns `true` when `handle` is currently active and in `variant`.
     pub fn is_in_state(&self, handle: HandleId, variant: u32) -> bool {
         self.entries
             .get(&handle)
             .is_some_and(|e| e.current_variant == Some(variant))
     }
 
-    /// Returns the active variant discriminant for `handle`, or `None` if inactive/unknown.
+    /// Returns the active variant discriminant for `handle`, or `None` if inactive or unknown.
     pub fn current_variant(&self, handle: HandleId) -> Option<u32> {
         self.entries.get(&handle).and_then(|e| e.current_variant)
     }
 
     /// Returns a stable read-only pointer to the `u32` POD variant slot (`u32::MAX` when inactive).
+    ///
+    /// Because the backing `u32` is heap-boxed per state, this pointer remains valid across
+    /// `HashMap` resizes and hot-reloads for the lifetime of the [`DynamicStates`] resource.
     pub fn pod_slot_ptr(&self, handle: HandleId) -> Option<*const u32> {
         self.entries
             .get(&handle)
             .map(|e| (&*e.pod_slot) as *const u32)
     }
 
-    fn apply_transitions(&mut self) -> TransitionPairs {
-        let mut exited = Vec::new();
-        let mut entered = Vec::new();
+    /// Applies root transitions first, then cascades substates until reaching a fixed point.
+    fn apply_transitions(&mut self) -> TransitionLog {
+        let mut log = TransitionLog::default();
         let mut handles: Vec<HandleId> = self.entries.keys().copied().collect();
+        // Sort by HandleId so transition order is deterministic despite HashMap iteration order.
         handles.sort_by_key(|h| h.0);
 
-        // 1. Apply root state transitions first.
+        // Pass 1: Root state machines (no parent condition).
         for &handle in &handles {
-            let Some(entry) = self.entries.get_mut(&handle) else {
-                continue;
-            };
-            if entry.parent.is_some() {
-                continue;
-            }
-            if let Some((next, forced)) = entry.pending_variant.take()
-                && (forced || entry.current_variant != Some(next))
+            if let Some(entry) = self.entries.get_mut(&handle)
+                && entry.parent.is_none()
             {
-                if let Some(old) = entry.current_variant {
-                    exited.push((handle, old));
-                }
-                entry.current_variant = Some(next);
-                *entry.pod_slot = next;
-                entered.push((handle, next));
+                entry.apply_pending(handle, &mut log);
             }
         }
 
-        // 2. Cascade substates & apply active substate transitions until fixed point.
+        // Pass 2: Fixed-point cascade across nested substates (bounded by `handles.len() + 1`
+        // iterations so even a malformed parent cycle always terminates).
         for _ in 0..=handles.len() {
             let mut progress = false;
             for &handle in &handles {
-                let Some((p_handle, p_var)) = self.entries.get(&handle).and_then(|e| e.parent)
-                else {
-                    continue;
-                };
-                let (parent_active, parent_pending) = self
-                    .entries
-                    .get(&p_handle)
-                    .map(|p| {
-                        (
-                            p.current_variant == Some(p_var),
-                            p.pending_variant.is_some(),
-                        )
-                    })
-                    .unwrap_or((false, false));
-                if parent_pending {
-                    continue;
-                }
-                let Some(entry) = self.entries.get_mut(&handle) else {
-                    continue;
-                };
-                if !parent_active {
-                    entry.pending_variant = None;
-                    if let Some(old) = entry.current_variant.take() {
-                        *entry.pod_slot = u32::MAX;
-                        exited.push((handle, old));
-                        progress = true;
-                    }
-                } else if entry.current_variant.is_none() {
-                    let next = entry
-                        .pending_variant
-                        .take()
-                        .map(|(v, _)| v)
-                        .unwrap_or(entry.default_variant);
-                    entry.current_variant = Some(next);
-                    *entry.pod_slot = next;
-                    entered.push((handle, next));
-                    progress = true;
-                } else if let Some((next, forced)) = entry.pending_variant.take()
-                    && (forced || entry.current_variant != Some(next))
-                {
-                    if let Some(old) = entry.current_variant {
-                        exited.push((handle, old));
-                    }
-                    entry.current_variant = Some(next);
-                    *entry.pod_slot = next;
-                    entered.push((handle, next));
-                    progress = true;
-                }
+                progress |= self.step_substate(handle, &mut log);
             }
             if !progress {
                 break;
             }
         }
 
-        (exited, entered)
+        log
+    }
+
+    /// Advances a single substate by one step once its parent has no pending transition.
+    fn step_substate(&mut self, handle: HandleId, log: &mut TransitionLog) -> bool {
+        let Some(parent) = self.entries.get(&handle).and_then(|e| e.parent) else {
+            return false;
+        };
+
+        let (parent_active, parent_pending) =
+            self.entries.get(&parent.state).map_or((false, false), |p| {
+                (
+                    p.current_variant == Some(parent.variant),
+                    p.pending.is_some(),
+                )
+            });
+
+        // Wait until the parent settles in an earlier pass/iteration.
+        if parent_pending {
+            return false;
+        }
+
+        let Some(entry) = self.entries.get_mut(&handle) else {
+            return false;
+        };
+
+        if !parent_active {
+            entry.deactivate(handle, log)
+        } else if entry.current_variant.is_none() {
+            let next = entry
+                .pending
+                .take()
+                .map_or(entry.default_variant, |req| req.variant);
+            entry.enter_variant(handle, next, log);
+            true
+        } else {
+            entry.apply_pending(handle, log)
+        }
     }
 }
 
-/// Applies queued `SetState` transitions, cascades substates, despawns `KalpaDespawnOnExit`,
-/// and dispatches dynamic `OnExit` / `OnEnter` systems.
+/// Exclusive Bevy system running in `StateTransition` that drives dynamic state lifecycles.
+///
+/// 1. Applies queued transitions in [`DynamicStates`] and cascades all substates.
+/// 2. Despawns every entity tagged with [`KalpaDespawnOnExit`] whose `(state, variant)` exited.
+/// 3. Dispatches registered dynamic `OnExit` and `OnEnter` guest systems.
 pub fn kalpa_state_transition_system(world: &mut World) {
-    let (exited, entered) = {
+    let log = {
         let Some(mut states) = world.get_resource_mut::<DynamicStates>() else {
             return;
         };
         states.apply_transitions()
     };
 
-    if !exited.is_empty() {
-        let mut to_despawn = Vec::new();
-        let mut query = world.query::<(Entity, &KalpaDespawnOnExit)>();
-        for (entity, marker) in query.iter(world) {
-            if exited.contains(&(marker.state, marker.variant)) {
-                to_despawn.push(entity);
-            }
-        }
+    if !log.exited.is_empty() {
+        let to_despawn: Vec<Entity> = {
+            let mut query = world.query::<(Entity, &KalpaDespawnOnExit)>();
+            query
+                .iter(world)
+                .filter_map(|(entity, marker)| {
+                    log.exited
+                        .contains(&(marker.state, marker.variant))
+                        .then_some(entity)
+                })
+                .collect()
+        };
         for entity in to_despawn {
             let _ = world.despawn(entity);
         }
     }
 
-    if !exited.is_empty() || !entered.is_empty() {
-        crate::ffi::dispatch_state_transition_systems(world, &exited, &entered);
+    if !log.is_empty() {
+        crate::ffi::dispatch_state_transition_systems(world, &log.exited, &log.entered);
     }
 }
 
@@ -217,6 +309,9 @@ pub fn kalpa_state_transition_system(world: &mut World) {
 mod tests {
     use super::*;
 
+    /// Verifies root initial entry, `KalpaDespawnOnExit` despawn, substate activation/deactivation
+    /// cascading, hot-reload state preservation, and `Box<u32>` POD slot pointer stability across
+    /// `HashMap` reallocations.
     #[test]
     fn root_initial_enter_hot_reload_and_substate_cascade() {
         let mut world = World::new();
@@ -240,7 +335,7 @@ mod tests {
             assert_eq!(st.pod_slot_ptr(game), Some(game_slot));
             assert_eq!(st.pod_slot_ptr(pause), Some(pause_slot));
             assert_eq!(*st.entries[&game].pod_slot, 0);
-            assert_eq!(*st.entries[&pause].pod_slot, u32::MAX);
+            assert_eq!(*st.entries[&pause].pod_slot, INACTIVE_POD_VARIANT);
         }
 
         // Spawn entity with KalpaDespawnOnExit(game, 0) and transition game 0 -> 1.

@@ -1,9 +1,41 @@
-//! Bevy asset loaders for `.kratu` scripts (`KalpaModuleAsset` with `use` DAG cascade)
-//! and raw binary blobs (`BlobAsset`), processed atomically at [`crate::ModLifecycleFlush`].
+//! Bevy asset loaders for `.kratu` scripts ([`KalpaModuleAsset`] with `use` DAG cascade) and raw
+//! binary payloads ([`BlobAsset`]), processed atomically at [`ModLifecycleFlush`].
+//!
+//! # Live `.kratu` Reload & Atomic Rollback Flow
+//!
+//! ```text
+//! Disk edit (.kratu)
+//!   │
+//!   ▼ (Bevy AssetServer background I/O thread: KalpaModuleLoader::load)
+//! Read UTF-8 ──► UseScanner extracts top-level `use <path>;` imports
+//!            ──► Resolves relative & flat `<leaf>.kratu` handles via LoadContext::load
+//!            ──► Emits AssetEvent::{Added, Modified, LoadedWithDependencies, Removed}
+//!   │
+//!   ▼ (Main thread, safe-point ModLifecycleFlush, after run_mod_lifecycle_flush)
+//! process_kratu_asset_events
+//!   ├─ 1. Drain PendingKratuReloads + AssetEvent cursor (Added/Modified vs Removed)
+//!   ├─ 2. Unload any removed assets and drop their last-known-good (LKG) sources
+//!   ├─ 3. Expand dirty closure transitively:
+//!   │       • Pull in unloaded upstream dependencies (so newly-added dependents compile cleanly)
+//!   │       • Pull in all reverse dependents (any loaded module whose `use` chain reaches dirty)
+//!   ├─ 4. Cycle-safe DFS topological sort (dependencies compiled & loaded BEFORE dependents)
+//!   └─ 5. Atomic Compile-Before-Swap Cascade (when built with `--features kratu-jit`):
+//!           Phase A — Compile ALL modules first (parse -> analyze -> compile_jit):
+//!             └─ Any error? Log diagnostics, free all newly-compiled JITModules, KEEP LKG!
+//!           Phase B — Commit ALL modules under deferred `Startup` batch:
+//!             begin_startup_batch() -> load_compiled_kratu() in topological order
+//!             ├─ All succeed? Save new LKG snapshots -> commit_startup_batch()
+//!             └─ Any fails (e.g. SchemaMismatch mid-batch)?
+//!                  discard_startup_batch() -> free uncommitted JITModules ->
+//!                  rollback_cascade_commits() in reverse order (restore LKG or unload new mods)
+//! ```
+//!
+//! Because `Startup` systems for newly-added modules are deferred until the entire cascade commits,
+//! a mid-batch failure never leaks half-initialized entities into `World`.
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "kratu-jit")]
 use std::time::Instant;
 
@@ -32,9 +64,9 @@ pub struct KalpaModuleAsset {
     pub path: String,
     /// Raw UTF-8 Kratu source text.
     pub source: String,
-    /// Declared `use <path>;` module imports.
+    /// Declared top-level `use <path>;` module imports discovered at load time.
     pub imports: Vec<String>,
-    /// Native Bevy `AssetServer` dependency handles for imported `.kratu` modules.
+    /// Native Bevy `AssetServer` dependency handles for resolved imported `.kratu` modules.
     pub dependencies: Vec<Handle<KalpaModuleAsset>>,
 }
 
@@ -113,15 +145,7 @@ impl AssetLoader for KalpaModuleLoader {
 
         let mut dependencies = Vec::new();
         for imp in &imports {
-            let candidates = import_asset_candidates(parent_dir, imp);
-            let mut resolved = None;
-            for cand in &candidates {
-                if load_context.read_asset_bytes(cand.clone()).await.is_ok() {
-                    resolved = Some(cand.clone());
-                    break;
-                }
-            }
-            if let Some(dep_path) = resolved {
+            if let Some(dep_path) = resolve_import_path(load_context, parent_dir, imp).await {
                 dependencies.push(load_context.load::<KalpaModuleAsset>(dep_path));
             }
         }
@@ -139,7 +163,21 @@ impl AssetLoader for KalpaModuleLoader {
     }
 }
 
-/// Tracks active [`ModId`]s loaded from [`KalpaModuleAsset`]s for cascade & unload management.
+/// Probes candidate relative paths for a `use` import and returns the first readable asset path.
+async fn resolve_import_path(
+    load_context: &mut LoadContext<'_>,
+    parent_dir: Option<&Path>,
+    import_path: &str,
+) -> Option<PathBuf> {
+    for cand in import_asset_candidates(parent_dir, import_path) {
+        if load_context.read_asset_bytes(cand.clone()).await.is_ok() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Tracks active [`ModId`]s and last-known-good source snapshots for asset-backed `.kratu` modules.
 #[derive(Resource, Default, Debug)]
 pub struct KratuAssetRegistry {
     loaded: HashMap<AssetId<KalpaModuleAsset>, ModId>,
@@ -178,7 +216,7 @@ impl PendingKratuReloads {
 }
 
 /// Registers [`KalpaModuleAsset`], [`BlobAsset`], loaders, and `ModLifecycleFlush` reload handling
-/// when Bevy's `AssetServer` is present.
+/// when Bevy's [`AssetServer`] is present in `app`.
 pub(crate) fn register_kalpa_assets(app: &mut App) {
     if !app.world().contains_resource::<AssetServer>() {
         return;
@@ -213,23 +251,28 @@ pub fn reload_kratu_assets(world: &mut World) {
         let _ = world.unload_mod(mod_id);
     }
     if let Some(mut pending) = world.get_resource_mut::<PendingKratuReloads>() {
-        for id in ids {
-            pending.dirty.insert(id);
-        }
+        pending.dirty.extend(ids);
     }
 }
 
-fn process_kratu_asset_events(
+/// Collected dirty and removed asset sets drained at the start of a [`ModLifecycleFlush`] pass.
+#[derive(Default)]
+struct AssetChangeBatch {
+    dirty: HashSet<AssetId<KalpaModuleAsset>>,
+    removed: HashSet<AssetId<KalpaModuleAsset>>,
+}
+
+/// Drains [`PendingKratuReloads`] and any newly-arrived `AssetEvent<KalpaModuleAsset>` messages.
+fn drain_asset_changes(
     world: &mut World,
-    mut cursor: Local<MessageCursor<AssetEvent<KalpaModuleAsset>>>,
-) {
-    let mut dirty = world
+    cursor: &mut MessageCursor<AssetEvent<KalpaModuleAsset>>,
+) -> AssetChangeBatch {
+    let mut batch = world
         .get_resource_mut::<PendingKratuReloads>()
-        .map(|mut p| core::mem::take(&mut p.dirty))
-        .unwrap_or_default();
-    let mut removed = world
-        .get_resource_mut::<PendingKratuReloads>()
-        .map(|mut p| core::mem::take(&mut p.removed))
+        .map(|mut pending| AssetChangeBatch {
+            dirty: core::mem::take(&mut pending.dirty),
+            removed: core::mem::take(&mut pending.removed),
+        })
         .unwrap_or_default();
 
     if let Some(events) = world.get_resource::<Messages<AssetEvent<KalpaModuleAsset>>>() {
@@ -238,18 +281,23 @@ fn process_kratu_asset_events(
                 AssetEvent::Added { id }
                 | AssetEvent::Modified { id }
                 | AssetEvent::LoadedWithDependencies { id } => {
-                    removed.remove(&id);
-                    dirty.insert(id);
+                    batch.removed.remove(&id);
+                    batch.dirty.insert(id);
                 }
                 AssetEvent::Removed { id } => {
-                    dirty.remove(&id);
-                    removed.insert(id);
+                    batch.dirty.remove(&id);
+                    batch.removed.insert(id);
                 }
                 AssetEvent::Unused { .. } => {}
             }
         }
     }
 
+    batch
+}
+
+/// Unloads runtime modules whose backing [`KalpaModuleAsset`] was removed.
+fn unload_removed_assets(world: &mut World, removed: HashSet<AssetId<KalpaModuleAsset>>) {
     for id in removed {
         let mod_id = world
             .get_resource_mut::<KratuAssetRegistry>()
@@ -261,12 +309,22 @@ fn process_kratu_asset_events(
             let _ = world.unload_mod(mid);
         }
     }
+}
 
-    if dirty.is_empty() {
+/// Safe-point system running in [`ModLifecycleFlush`] to process `.kratu` asset additions,
+/// modifications (with `use` DAG cascade), and removals.
+fn process_kratu_asset_events(
+    world: &mut World,
+    mut cursor: Local<MessageCursor<AssetEvent<KalpaModuleAsset>>>,
+) {
+    let batch = drain_asset_changes(world, &mut cursor);
+    unload_removed_assets(world, batch.removed);
+
+    if batch.dirty.is_empty() {
         return;
     }
 
-    let ordered = collect_dirty_topo_order(world, &dirty);
+    let ordered = collect_dirty_topo_order(world, &batch.dirty);
     if ordered.is_empty() {
         return;
     }
@@ -284,8 +342,17 @@ fn process_kratu_asset_events(
     }
 }
 
-/// Expands `initial_dirty` transitively to reverse dependents (plus any unloaded dependencies)
-/// and sorts dependencies before dependents.
+/// DFS node color for cycle-safe topological ordering.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum VisitState {
+    /// Currently on the active recursion stack (re-encountering signals a `use` cycle).
+    Visiting,
+    /// All transitive dependencies have been emitted to the output list.
+    Visited,
+}
+
+/// Expands `initial_dirty` transitively to unloaded upstream dependencies and reverse dependents,
+/// then returns the resulting set in topological order (dependencies before dependents).
 fn collect_dirty_topo_order(
     world: &World,
     initial_dirty: &HashSet<AssetId<KalpaModuleAsset>>,
@@ -294,10 +361,23 @@ fn collect_dirty_topo_order(
         return Vec::new();
     };
     let registry = world.get_resource::<KratuAssetRegistry>();
+    let dirty = expand_dirty_closure(assets, registry, initial_dirty);
+    topo_sort_dirty(assets, &dirty)
+}
 
+/// Computes the fixed-point closure of `initial_dirty`:
+/// - Forward edge: any dependency not yet loaded in [`KratuAssetRegistry`] must load first.
+/// - Reverse edge: any loaded asset whose `use` list reaches a dirty asset must reload too.
+fn expand_dirty_closure(
+    assets: &Assets<KalpaModuleAsset>,
+    registry: Option<&KratuAssetRegistry>,
+    initial_dirty: &HashSet<AssetId<KalpaModuleAsset>>,
+) -> HashSet<AssetId<KalpaModuleAsset>> {
     let mut dirty = initial_dirty.clone();
     loop {
         let mut added = false;
+
+        // Forward: pull in unloaded upstream dependencies so dependents never load against a gap.
         let snapshot: Vec<AssetId<KalpaModuleAsset>> = dirty.iter().copied().collect();
         for id in snapshot {
             if let Some(asset) = assets.get(id) {
@@ -310,6 +390,8 @@ fn collect_dirty_topo_order(
                 }
             }
         }
+
+        // Reverse: cascade changes from any dirty dependency to all assets importing it.
         for (id, asset) in assets.iter() {
             if !dirty.contains(&id)
                 && asset
@@ -321,181 +403,257 @@ fn collect_dirty_topo_order(
                 added = true;
             }
         }
+
         if !added {
-            break;
+            return dirty;
         }
     }
-
-    let mut sorted_ids: Vec<AssetId<KalpaModuleAsset>> = dirty.iter().copied().collect();
-    sorted_ids.sort_by_key(|id| {
-        assets
-            .get(*id)
-            .map(|a| a.path.as_str())
-            .unwrap_or("")
-            .to_owned()
-    });
-
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    let mut out = Vec::with_capacity(sorted_ids.len());
-
-    for id in sorted_ids {
-        topo_visit(id, assets, &dirty, &mut visiting, &mut visited, &mut out);
-    }
-    out
 }
 
+/// Sorts `dirty` assets deterministically so every dependency precedes its dependents.
+///
+/// Cycles (`A -> B -> A`) are broken cleanly without infinite recursion by skipping back-edges
+/// targeting nodes currently in [`VisitState::Visiting`].
+fn topo_sort_dirty(
+    assets: &Assets<KalpaModuleAsset>,
+    dirty: &HashSet<AssetId<KalpaModuleAsset>>,
+) -> Vec<AssetId<KalpaModuleAsset>> {
+    let mut sorted_ids: Vec<AssetId<KalpaModuleAsset>> = dirty.iter().copied().collect();
+    sorted_ids.sort_by(|a, b| {
+        let path_a = assets.get(*a).map_or("", |asset| asset.path.as_str());
+        let path_b = assets.get(*b).map_or("", |asset| asset.path.as_str());
+        path_a.cmp(path_b)
+    });
+
+    let mut marks = HashMap::with_capacity(sorted_ids.len());
+    let mut ordered = Vec::with_capacity(sorted_ids.len());
+    for id in sorted_ids {
+        topo_visit(id, assets, dirty, &mut marks, &mut ordered);
+    }
+    ordered
+}
+
+/// Post-order DFS helper emitting dependencies before `id`.
 fn topo_visit(
     id: AssetId<KalpaModuleAsset>,
     assets: &Assets<KalpaModuleAsset>,
     dirty: &HashSet<AssetId<KalpaModuleAsset>>,
-    visiting: &mut HashSet<AssetId<KalpaModuleAsset>>,
-    visited: &mut HashSet<AssetId<KalpaModuleAsset>>,
+    marks: &mut HashMap<AssetId<KalpaModuleAsset>, VisitState>,
     out: &mut Vec<AssetId<KalpaModuleAsset>>,
 ) {
-    if visited.contains(&id) || !visiting.insert(id) {
-        return;
+    match marks.get(&id) {
+        Some(VisitState::Visited) => return,
+        Some(VisitState::Visiting) => {
+            if let Some(asset) = assets.get(id) {
+                tracing::warn!(
+                    target: "kalpa::kratu",
+                    path = %asset.path,
+                    "Circular `use` dependency detected during Kratu cascade; breaking cycle"
+                );
+            }
+            return;
+        }
+        None => {}
     }
+
+    marks.insert(id, VisitState::Visiting);
     if let Some(asset) = assets.get(id) {
         for dep in &asset.dependencies {
             let dep_id = dep.id();
             if dirty.contains(&dep_id) {
-                topo_visit(dep_id, assets, dirty, visiting, visited, out);
+                topo_visit(dep_id, assets, dirty, marks, out);
             }
         }
     }
-    visiting.remove(&id);
-    visited.insert(id);
+    marks.insert(id, VisitState::Visited);
     if assets.get(id).is_some() {
         out.push(id);
     }
 }
 
+/// Immutable source snapshot captured before entering the JIT compile phase.
+#[cfg(feature = "kratu-jit")]
+struct ModuleSnapshot {
+    id: AssetId<KalpaModuleAsset>,
+    path: String,
+    source: String,
+}
+
+/// Ready-to-commit compiled JIT module paired with its source snapshot and compile timing.
+#[cfg(feature = "kratu-jit")]
+struct CompiledModuleEntry {
+    snapshot: ModuleSnapshot,
+    compiled: kratu::CompiledKratuModule,
+    compile_ms: f64,
+}
+
+/// Record of a module committed during Phase B so it can be rolled back if a downstream module fails.
+#[cfg(feature = "kratu-jit")]
+struct CommittedModule {
+    id: AssetId<KalpaModuleAsset>,
+    mod_id: ModId,
+}
+
+/// Executes the two-phase atomic cascade reload (Phase A: compile all, Phase B: commit or roll back).
 #[cfg(feature = "kratu-jit")]
 fn compile_and_commit_cascade(world: &mut World, ordered: &[AssetId<KalpaModuleAsset>]) {
-    let snapshots: Vec<(AssetId<KalpaModuleAsset>, String, String)> = {
-        let Some(assets) = world.get_resource::<Assets<KalpaModuleAsset>>() else {
-            return;
-        };
-        ordered
-            .iter()
-            .filter_map(|&id| {
-                assets
-                    .get(id)
-                    .map(|a| (id, a.path.clone(), a.source.clone()))
-            })
-            .collect()
-    };
-
+    let snapshots = snapshot_ordered_assets(world, ordered);
     if snapshots.is_empty() {
         return;
     }
 
     let schema = build_host_schema(world);
     let syms = host_api_syms();
-    let mut compiled_batch: Vec<(
-        AssetId<KalpaModuleAsset>,
-        String,
-        String,
-        kratu::CompiledKratuModule,
-        f64,
-    )> = Vec::with_capacity(snapshots.len());
+    let Some(compiled_batch) = compile_cascade_batch(snapshots, &schema, &syms) else {
+        return;
+    };
 
-    // Compile every module in the DAG cascade before swapping any live module (atomic LKG rollback).
-    for (id, path, source) in &snapshots {
-        let t0 = Instant::now();
-        let parsed = kratu::parse(source);
-        if parsed
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == kratu::Severity::Error)
-        {
-            for diag in &parsed.diagnostics {
-                tracing::error!(
-                    target: "kalpa::kratu",
-                    path = %path,
-                    "{}",
-                    diag.render(path, source)
-                );
-            }
-            for (_, _, _, m, _) in compiled_batch {
-                discard_compiled_kratu(m);
-            }
-            return;
-        }
+    commit_cascade_batch(world, compiled_batch);
+}
 
-        let mir = match kratu::analyze(&parsed, &schema) {
-            Ok(m) => m,
-            Err(diags) => {
-                for diag in &diags {
-                    tracing::error!(
-                        target: "kalpa::kratu",
-                        path = %path,
-                        "{}",
-                        diag.render(path, source)
-                    );
-                }
-                for (_, _, _, m, _) in compiled_batch {
-                    discard_compiled_kratu(m);
-                }
-                return;
-            }
-        };
+/// Clones `(id, path, source)` snapshots for all still-present assets in topological order.
+#[cfg(feature = "kratu-jit")]
+fn snapshot_ordered_assets(
+    world: &World,
+    ordered: &[AssetId<KalpaModuleAsset>],
+) -> Vec<ModuleSnapshot> {
+    let Some(assets) = world.get_resource::<Assets<KalpaModuleAsset>>() else {
+        return Vec::new();
+    };
+    ordered
+        .iter()
+        .filter_map(|&id| {
+            assets.get(id).map(|asset| ModuleSnapshot {
+                id,
+                path: asset.path.clone(),
+                source: asset.source.clone(),
+            })
+        })
+        .collect()
+}
 
-        let compiled = match kratu::compile_jit(&mir, &syms) {
-            Ok(c) => c,
-            Err(err) => {
-                tracing::error!(
-                    target: "kalpa::kratu",
-                    path = %path,
-                    error = %err,
-                    "Kratu JIT compile failed; preserving last-known-good module"
-                );
-                for (_, _, _, m, _) in compiled_batch {
-                    discard_compiled_kratu(m);
-                }
-                return;
-            }
-        };
+/// Logs a slice of Kratu compiler diagnostics rendered against `snapshot`.
+#[cfg(feature = "kratu-jit")]
+fn log_kratu_diagnostics(snapshot: &ModuleSnapshot, diagnostics: &[kratu::Diagnostic]) {
+    for diag in diagnostics {
+        tracing::error!(
+            target: "kalpa::kratu",
+            path = %snapshot.path,
+            "{}",
+            diag.render(&snapshot.path, &snapshot.source)
+        );
+    }
+}
 
-        let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        compiled_batch.push((*id, path.clone(), source.clone(), compiled, compile_ms));
+/// Parses, analyzes, and JIT-compiles a single `.kratu` snapshot, logging any diagnostics on failure.
+#[cfg(feature = "kratu-jit")]
+fn compile_single_module(
+    snapshot: ModuleSnapshot,
+    schema: &kratu::HostSchema,
+    syms: &[(&'static str, *const u8)],
+) -> Option<CompiledModuleEntry> {
+    let t0 = Instant::now();
+    let parsed = kratu::parse(&snapshot.source);
+    if parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == kratu::Severity::Error)
+    {
+        log_kratu_diagnostics(&snapshot, &parsed.diagnostics);
+        return None;
     }
 
-    let mut committed_in_batch: Vec<(AssetId<KalpaModuleAsset>, ModId)> =
-        Vec::with_capacity(compiled_batch.len());
-    let mut pending_lkg: Vec<(AssetId<KalpaModuleAsset>, String, String)> =
-        Vec::with_capacity(compiled_batch.len());
+    let mir = match kratu::analyze(&parsed, schema) {
+        Ok(mir) => mir,
+        Err(diags) => {
+            log_kratu_diagnostics(&snapshot, &diags);
+            return None;
+        }
+    };
+
+    let compiled = match kratu::compile_jit(&mir, syms) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            tracing::error!(
+                target: "kalpa::kratu",
+                path = %snapshot.path,
+                error = %err,
+                "Kratu JIT compile failed; preserving last-known-good module"
+            );
+            return None;
+        }
+    };
+
+    Some(CompiledModuleEntry {
+        snapshot,
+        compiled,
+        compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Phase A: compiles every module in the DAG cascade before swapping any live module.
+///
+/// If any module fails parse, sema, or JIT compilation, every previously compiled `JITModule` in
+/// this batch is immediately freed and `None` is returned so the live world keeps its LKG modules.
+#[cfg(feature = "kratu-jit")]
+fn compile_cascade_batch(
+    snapshots: Vec<ModuleSnapshot>,
+    schema: &kratu::HostSchema,
+    syms: &[(&'static str, *const u8)],
+) -> Option<Vec<CompiledModuleEntry>> {
+    let mut compiled_batch = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        if let Some(entry) = compile_single_module(snapshot, schema, syms) {
+            compiled_batch.push(entry);
+        } else {
+            for entry in compiled_batch {
+                discard_compiled_kratu(entry.compiled);
+            }
+            return None;
+        }
+    }
+    Some(compiled_batch)
+}
+
+/// Phase B: loads every compiled module in topological order under a deferred `Startup` batch,
+/// rolling back all earlier commits atomically if any module fails runtime validation.
+#[cfg(feature = "kratu-jit")]
+fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEntry>) {
+    let mut committed = Vec::with_capacity(compiled_batch.len());
+    let mut pending_lkg = Vec::with_capacity(compiled_batch.len());
     let mut iter = compiled_batch.into_iter();
 
     // Defer newly-added modules' `Startup` systems until the entire cascade commits cleanly.
     begin_startup_batch(world);
 
-    while let Some((id, path, source, compiled, compile_ms)) = iter.next() {
-        let mod_name = compiled.metadata.name.clone();
+    while let Some(entry) = iter.next() {
+        let mod_name = entry.compiled.metadata.name.clone();
         let t_load = Instant::now();
-        match world.load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT) {
+        match world.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT) {
             Ok(mod_id) => {
                 let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
                 if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
-                    reg.loaded.insert(id, mod_id);
+                    reg.loaded.insert(entry.snapshot.id, mod_id);
                 }
-                committed_in_batch.push((id, mod_id));
-                pending_lkg.push((id, path.clone(), source));
                 tracing::info!(
                     target: "kalpa::kratu",
-                    path = %path,
+                    path = %entry.snapshot.path,
                     module = %mod_name,
                     mod_id = mod_id.0,
-                    compile_ms = format_args!("{compile_ms:.2}"),
-                    total_ms = format_args!("{:.2}", compile_ms + load_ms),
+                    compile_ms = format_args!("{:.2}", entry.compile_ms),
+                    total_ms = format_args!("{:.2}", entry.compile_ms + load_ms),
                     "Kratu module loaded/hot-reloaded"
                 );
+                committed.push(CommittedModule {
+                    id: entry.snapshot.id,
+                    mod_id,
+                });
+                pending_lkg.push(entry.snapshot);
             }
             Err(err) => {
                 tracing::error!(
                     target: "kalpa::kratu",
-                    path = %path,
+                    path = %entry.snapshot.path,
                     module = %mod_name,
                     error = %err,
                     "Kratu module load failed; rolling back cascade to last-known-good state"
@@ -503,173 +661,211 @@ fn compile_and_commit_cascade(world: &mut World, ordered: &[AssetId<KalpaModuleA
                 // Discard deferred `Startup` runs and reset `defer_startup` before rolling back.
                 discard_startup_batch(world);
                 // Free every remaining uncommitted JITModule before rolling back upstream modules.
-                for (_, _, _, rem_compiled, _) in iter {
-                    discard_compiled_kratu(rem_compiled);
+                for remaining in iter {
+                    discard_compiled_kratu(remaining.compiled);
                 }
-                rollback_cascade_commits(world, committed_in_batch);
+                rollback_cascade_commits(world, committed);
                 return;
             }
         }
     }
 
     if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
-        for (id, path, source) in pending_lkg {
-            reg.last_good_sources.insert(id, (path, source));
+        for snap in pending_lkg {
+            reg.last_good_sources
+                .insert(snap.id, (snap.path, snap.source));
         }
     }
     commit_startup_batch(world);
 }
 
+/// Reverts previously committed modules in reverse topological order:
+/// - Modules with a recorded last-known-good source are recompiled and restored in-place.
+/// - Brand-new modules (no prior LKG) are unloaded cleanly.
 #[cfg(feature = "kratu-jit")]
-fn rollback_cascade_commits(
-    world: &mut World,
-    committed_in_batch: Vec<(AssetId<KalpaModuleAsset>, ModId)>,
-) {
-    for (prev_id, prev_mod_id) in committed_in_batch.into_iter().rev() {
+fn rollback_cascade_commits(world: &mut World, committed: Vec<CommittedModule>) {
+    for prev in committed.into_iter().rev() {
         let lkg = world
             .get_resource::<KratuAssetRegistry>()
-            .and_then(|reg| reg.last_good_sources.get(&prev_id).cloned());
-        if let Some((lkg_path, lkg_source)) = lkg {
-            match world.reload_kratu_source(&lkg_source, &lkg_path, DEFAULT_MOD_HEAP_LIMIT) {
-                Ok(restored_id) => {
-                    if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
-                        reg.loaded.insert(prev_id, restored_id);
-                    }
-                }
-                Err(rb_err) => {
-                    tracing::error!(
-                        target: "kalpa::kratu",
-                        path = %lkg_path,
-                        error = %rb_err,
-                        "Failed to restore last-known-good module during cascade rollback; unloading"
-                    );
-                    let _ = world.unload_mod(prev_mod_id);
-                    if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
-                        reg.loaded.remove(&prev_id);
-                    }
+            .and_then(|reg| reg.last_good_sources.get(&prev.id).cloned());
+
+        let Some((lkg_path, lkg_source)) = lkg else {
+            unload_and_forget(world, prev);
+            continue;
+        };
+
+        match world.reload_kratu_source(&lkg_source, &lkg_path, DEFAULT_MOD_HEAP_LIMIT) {
+            Ok(restored_id) => {
+                if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
+                    reg.loaded.insert(prev.id, restored_id);
                 }
             }
-        } else {
-            let _ = world.unload_mod(prev_mod_id);
-            if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
-                reg.loaded.remove(&prev_id);
+            Err(rb_err) => {
+                tracing::error!(
+                    target: "kalpa::kratu",
+                    path = %lkg_path,
+                    error = %rb_err,
+                    "Failed to restore last-known-good module during cascade rollback; unloading"
+                );
+                unload_and_forget(world, prev);
             }
         }
     }
 }
 
-fn import_asset_candidates(
-    parent_dir: Option<&std::path::Path>,
-    import_path: &str,
-) -> Vec<PathBuf> {
+/// Unloads a module and removes its registry entry during rollback cleanup.
+#[cfg(feature = "kratu-jit")]
+fn unload_and_forget(world: &mut World, entry: CommittedModule) {
+    let _ = world.unload_mod(entry.mod_id);
+    if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
+        reg.loaded.remove(&entry.id);
+    }
+}
+
+/// Resolves candidate relative asset paths for a Kratu `use a::b::c;` import.
+///
+/// Prefers the nested directory layout (`<parent>/a/b/c.kratu`) and falls back to a sibling leaf
+/// file (`<parent>/c.kratu`) for flat script directories.
+fn import_asset_candidates(parent_dir: Option<&Path>, import_path: &str) -> Vec<PathBuf> {
     let parts: Vec<&str> = import_path.split("::").filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
+    let Some((&leaf_stem, dirs)) = parts.split_last() else {
         return Vec::new();
-    }
+    };
 
-    let mut rel_nested = PathBuf::new();
-    for (i, part) in parts.iter().enumerate() {
-        if i + 1 == parts.len() {
-            rel_nested.push(format!("{part}.kratu"));
-        } else {
-            rel_nested.push(part);
-        }
-    }
-    let full_nested = parent_dir.map_or_else(|| rel_nested.clone(), |p| p.join(&rel_nested));
+    let join_parent =
+        |rel: PathBuf| parent_dir.map_or_else(|| rel.clone(), |parent| parent.join(&rel));
 
-    let mut candidates = vec![full_nested];
-    if parts.len() > 1 {
-        let leaf = format!("{}.kratu", parts[parts.len() - 1]);
-        let leaf_path = parent_dir.map_or_else(|| PathBuf::from(&leaf), |p| p.join(&leaf));
-        if !candidates.contains(&leaf_path) {
-            candidates.push(leaf_path);
+    let mut nested_rel = PathBuf::new();
+    for dir in dirs {
+        nested_rel.push(dir);
+    }
+    nested_rel.push(format!("{leaf_stem}.kratu"));
+
+    let mut candidates = vec![join_parent(nested_rel)];
+    if !dirs.is_empty() {
+        let flat = join_parent(PathBuf::from(format!("{leaf_stem}.kratu")));
+        if !candidates.contains(&flat) {
+            candidates.push(flat);
         }
     }
     candidates
 }
 
-/// Extracts top-level `use <path>;` imports from Kratu source while skipping comments and string literals.
-fn extract_use_imports(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut imports = Vec::new();
+/// Lightweight byte scanner extracting top-level `use <path>;` imports while skipping line
+/// comments, nested block comments (`/* /* */ */`), string literals, and braced item bodies.
+struct UseScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    brace_depth: usize,
+}
 
-    while i < len {
-        let b = bytes[i];
-        if block_depth > 0 {
-            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
+impl<'a> UseScanner<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            bytes: source.as_bytes(),
+            pos: 0,
+            brace_depth: 0,
         }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'{' {
-            brace_depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b'}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if brace_depth == 0
-            && bytes[i..].starts_with(b"use")
-            && (i == 0 || !is_ident_continue(bytes[i - 1]))
-            && i + 3 < len
-            && !is_ident_continue(bytes[i + 3])
-        {
-            i += 3;
-            let mut path = String::new();
-            while i < len && bytes[i] != b';' && bytes[i] != b'{' {
-                let ch = bytes[i] as char;
-                if !ch.is_ascii_whitespace() {
-                    path.push(ch);
-                }
-                i += 1;
-            }
-            if !path.is_empty() && !imports.contains(&path) {
-                imports.push(path);
-            }
-            continue;
-        }
-        i += 1;
     }
 
-    imports
+    fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+
+    fn skip_line_comment(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_block_comment(&mut self) {
+        self.pos += 2; // consume opening `/*`
+        let mut depth = 1usize;
+        while self.pos < self.bytes.len() && depth > 0 {
+            if self.rest().starts_with(b"/*") {
+                depth += 1;
+                self.pos += 2;
+            } else if self.rest().starts_with(b"*/") {
+                depth -= 1;
+                self.pos += 2;
+            } else {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_string_literal(&mut self) {
+        self.pos += 1; // consume opening `"`
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => self.pos = (self.pos + 2).min(self.bytes.len()),
+                b'"' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn at_top_level_use_keyword(&self) -> bool {
+        self.brace_depth == 0
+            && self.rest().starts_with(b"use")
+            && (self.pos == 0 || !is_ident_continue(self.bytes[self.pos - 1]))
+            && self
+                .bytes
+                .get(self.pos + 3)
+                .is_some_and(|&next| !is_ident_continue(next))
+    }
+
+    /// Reads the import path after `use` up to `;` or `{`, leaving the delimiter unconsumed so an
+    /// opening `{` still increments `brace_depth` on the next loop step.
+    fn read_import_path(&mut self) -> String {
+        self.pos += 3; // consume `use`
+        let mut path = String::new();
+        while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b';' | b'{') {
+            let ch = self.bytes[self.pos] as char;
+            if !ch.is_ascii_whitespace() {
+                path.push(ch);
+            }
+            self.pos += 1;
+        }
+        path
+    }
+
+    fn collect_imports(mut self) -> Vec<String> {
+        let mut imports = Vec::new();
+        while self.pos < self.bytes.len() {
+            let rest = self.rest();
+            if rest.starts_with(b"//") {
+                self.skip_line_comment();
+            } else if rest.starts_with(b"/*") {
+                self.skip_block_comment();
+            } else if rest[0] == b'"' {
+                self.skip_string_literal();
+            } else if rest[0] == b'{' {
+                self.brace_depth += 1;
+                self.pos += 1;
+            } else if rest[0] == b'}' {
+                self.brace_depth = self.brace_depth.saturating_sub(1);
+                self.pos += 1;
+            } else if self.at_top_level_use_keyword() {
+                let path = self.read_import_path();
+                if !path.is_empty() && !imports.contains(&path) {
+                    imports.push(path);
+                }
+            } else {
+                self.pos += 1;
+            }
+        }
+        imports
+    }
+}
+
+/// Extracts unique top-level `use <path>;` imports from Kratu source while ignoring comments,
+/// string literals, and nested braced bodies.
+fn extract_use_imports(source: &str) -> Vec<String> {
+    UseScanner::new(source).collect_imports()
 }
 
 fn is_ident_continue(b: u8) -> bool {
@@ -680,6 +876,8 @@ fn is_ident_continue(b: u8) -> bool {
 mod tests {
     use super::*;
 
+    /// Verifies that `extract_use_imports` ignores line comments, nested block comments, and
+    /// string literals inside braced system bodies while deduplicating real top-level imports.
     #[test]
     fn extracts_use_imports_ignoring_comments_and_strings() {
         let src = r#"
@@ -696,5 +894,64 @@ mod tests {
             extract_use_imports(src),
             vec!["demo::lighting".to_owned(), "physics".to_owned()]
         );
+    }
+
+    /// Verifies nested-path preference and flat-sibling fallback in `import_asset_candidates`.
+    #[test]
+    fn resolves_nested_and_flat_import_candidates() {
+        let cands = import_asset_candidates(Some(Path::new("scripts")), "demo::lighting");
+        assert_eq!(
+            cands,
+            vec![
+                PathBuf::from("scripts/demo/lighting.kratu"),
+                PathBuf::from("scripts/lighting.kratu"),
+            ]
+        );
+        assert_eq!(
+            import_asset_candidates(None, "physics"),
+            vec![PathBuf::from("physics.kratu")]
+        );
+    }
+
+    /// Verifies that `collect_dirty_topo_order` expands reverse dependents, orders dependencies
+    /// before dependents in a diamond DAG, and terminates cleanly on cyclic `use` edges.
+    #[test]
+    fn topo_order_expands_dependents_and_breaks_cycles() {
+        let mut world = World::new();
+        let mut assets = Assets::<KalpaModuleAsset>::default();
+        let base_h = assets.add(KalpaModuleAsset {
+            path: "a_base.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: Vec::new(),
+        });
+        let left_h = assets.add(KalpaModuleAsset {
+            path: "b_left.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: vec![base_h.clone()],
+        });
+        let app_h = assets.add(KalpaModuleAsset {
+            path: "c_app.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: vec![left_h.clone(), base_h.clone()],
+        });
+        world.insert_resource(assets);
+
+        // Editing only `base` must cascade to `left` and `app`, ordered `base -> left -> app`.
+        let initial = HashSet::from([base_h.id()]);
+        let ordered = collect_dirty_topo_order(&world, &initial);
+        assert_eq!(ordered, vec![base_h.id(), left_h.id(), app_h.id()]);
+
+        // Introduce a cycle (`base -> app`) and confirm topological sort still terminates cleanly.
+        world
+            .resource_mut::<Assets<KalpaModuleAsset>>()
+            .get_mut(&base_h)
+            .expect("base mut")
+            .dependencies
+            .push(app_h);
+        let cyclic = collect_dirty_topo_order(&world, &initial);
+        assert_eq!(cyclic.len(), 3);
     }
 }

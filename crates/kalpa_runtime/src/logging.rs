@@ -1,7 +1,22 @@
-//! Structured logging layer bridging host `tracing` events and Slot 12 guest logs.
+//! Structured logging layer bridging host `tracing` events and Slot 12 guest logs into
+//! [`LogRingBuffer`].
+//!
+//! # Log Flow
+//!
+//! ```text
+//! Host Rust (`tracing::info!`, `warn!`, ...) ──┐
+//!                                              ├─► tracing_subscriber::Registry
+//! Guest FFI Slot 12 (`log_event`) ─────────────┘      └─► KalpaLogLayer::on_event
+//!                                                           └─► Arc<Mutex<LogRingBuffer>> (cap 512)
+//!                                                                 └─► drain_into(&mut world_ring)
+//! ```
+//!
+//! Registering [`KalpaLogLayer`] on the application's `tracing_subscriber` lets a host app inspect
+//! both Rust engine logs and `.kratu` / `.cdylib` script diagnostics in one bounded FIFO buffer
+//! without coupling `kalpa_runtime` to any UI framework.
 #![forbid(unsafe_code)]
 
-use core::fmt;
+use core::fmt::{self, Write};
 use std::sync::Arc;
 
 use kalpa_abi::{
@@ -15,14 +30,18 @@ use tracing_subscriber::layer::Context;
 
 use crate::types::{LogEntry, LogRingBuffer};
 
-/// `tracing_subscriber` layer forwarding structured logs to a shared [`LogRingBuffer`].
+/// `tracing_subscriber::Layer` capturing structured events into a shared [`LogRingBuffer`].
+///
+/// Cloning [`KalpaLogLayer`] shares the same underlying `Arc<Mutex<LogRingBuffer>>`, so a host app
+/// can pass one clone to `tracing_subscriber::registry().with(...)` and keep another to drain into
+/// its Bevy [`LogRingBuffer`] resource each frame.
 #[derive(Default, Debug, Clone)]
 pub struct KalpaLogLayer {
     buffer: Arc<Mutex<LogRingBuffer>>,
 }
 
 impl KalpaLogLayer {
-    /// Creates a new [`KalpaLogLayer`] backed by `buffer`.
+    /// Creates a new [`KalpaLogLayer`] backed by an existing shared `buffer`.
     pub fn new(buffer: Arc<Mutex<LogRingBuffer>>) -> Self {
         Self { buffer }
     }
@@ -42,28 +61,30 @@ impl KalpaLogLayer {
     }
 }
 
+/// `tracing` field visitor formatting the event `message` followed by `key=value` extra fields.
+#[derive(Default)]
 struct EventVisitor {
     message: String,
     fields: String,
 }
 
 impl EventVisitor {
-    fn new() -> Self {
-        Self {
-            message: String::new(),
-            fields: String::new(),
+    fn push_field(&mut self, name: &str, value: fmt::Arguments<'_>) {
+        if !self.fields.is_empty() {
+            self.fields.push_str(", ");
         }
+        let _ = write!(self.fields, "{name}={value}");
     }
 
     fn finish(mut self) -> String {
-        if self.fields.is_empty() {
-            self.message
-        } else if self.message.is_empty() {
-            self.fields
-        } else {
-            self.message.push(' ');
-            self.message.push_str(&self.fields);
-            self.message
+        match (self.message.is_empty(), self.fields.is_empty()) {
+            (_, true) => self.message,
+            (true, false) => self.fields,
+            (false, false) => {
+                self.message.push(' ');
+                self.message.push_str(&self.fields);
+                self.message
+            }
         }
     }
 }
@@ -74,29 +95,21 @@ impl Visit for EventVisitor {
             self.message.clear();
             self.message.push_str(value);
         } else {
-            if !self.fields.is_empty() {
-                self.fields.push_str(", ");
-            }
-            self.fields.push_str(field.name());
-            self.fields.push('=');
-            self.fields.push_str(value);
+            self.push_field(field.name(), format_args!("{value}"));
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        use core::fmt::Write;
         if field.name() == "message" {
             self.message.clear();
             let _ = write!(self.message, "{value:?}");
         } else {
-            if !self.fields.is_empty() {
-                self.fields.push_str(", ");
-            }
-            let _ = write!(self.fields, "{}={value:?}", field.name());
+            self.push_field(field.name(), format_args!("{value:?}"));
         }
     }
 }
 
+/// Converts a `tracing::Level` into the corresponding `kalpa_abi::LOG_LEVEL_*` discriminant.
 fn map_level(level: &Level) -> u32 {
     match *level {
         Level::TRACE => LOG_LEVEL_TRACE,
@@ -110,14 +123,13 @@ fn map_level(level: &Level) -> u32 {
 impl<S: Subscriber> Layer<S> for KalpaLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
-        let mut visitor = EventVisitor::new();
+        let mut visitor = EventVisitor::default();
         event.record(&mut visitor);
-        let entry = LogEntry {
+        self.buffer.lock().push(LogEntry {
             level: map_level(meta.level()),
             target: meta.target().to_owned(),
             message: visitor.finish(),
-        };
-        self.buffer.lock().push(entry);
+        });
     }
 }
 
@@ -126,6 +138,8 @@ mod tests {
     use super::*;
     use tracing_subscriber::prelude::*;
 
+    /// Verifies that structured `tracing` events (message + typed fields + target + level) are
+    /// captured in FIFO order and drained cleanly out of the shared ring buffer.
     #[test]
     fn captures_structured_tracing_events_and_drains() {
         let layer = KalpaLogLayer::default();
