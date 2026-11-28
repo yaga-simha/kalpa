@@ -1,0 +1,799 @@
+//! Clippy-style static linter for Kratu (`.kratu`) ECS scripts.
+//!
+//! # Intent
+//! Provide a zero-Bevy, `#![forbid(unsafe_code)]`, panic-free linter that combines Kratu's
+//! built-in semantic warnings (`W0101`–`W0104`) with Clippy-style code quality, naming,
+//! dead-code, and ECS-ergonomics lints (`W0201`–`W0210`), with configurable `Allow`/`Warn`/`Deny`
+//! levels.
+//!
+//! # How It Delivers
+//! [`lint_kratu`] parses the source into a lossless `rowan` CST via [`crate::parse`], runs
+//! [`crate::sema::analyze_with_warnings`], executes the `W0201`–`W0210` CST and MIR lint passes,
+//! applies [`LintConfig`] overrides (dropping `Allow`ed lints and upgrading `Deny`ed lints to
+//! [`Severity::Error`]), and returns a [`LintReport`] with exact error and warning counts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::diagnostic::{Diagnostic, Severity};
+use crate::mir::{HostSchema, MirModule};
+use crate::syntax::{
+    SyntaxKind, SyntaxNode, first_child, has_token, path_text, span_of, tokens_non_trivia,
+};
+
+/// Effective enforcement level for a Kratu lint rule.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LintLevel {
+    /// Suppress the lint completely.
+    Allow,
+    /// Emit the lint as a [`Severity::Warning`].
+    Warn,
+    /// Promote the lint to a fatal [`Severity::Error`].
+    Deny,
+}
+
+/// Static metadata describing a built-in or Clippy-style Kratu lint rule.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LintRule {
+    /// Stable diagnostic code (e.g. `"W0201"`).
+    pub code: &'static str,
+    /// Human-readable snake_case lint name (e.g. `"naming_convention"`).
+    pub name: &'static str,
+    /// Default enforcement level when not overridden in [`LintConfig`].
+    pub default_level: LintLevel,
+    /// Short description displayed by `kratu-lint --list-lints`.
+    pub description: &'static str,
+}
+
+/// Registry of all built-in semantic warnings (`W0101`–`W0104`) and Clippy-style lints (`W0201`–`W0210`).
+pub const ALL_LINTS: &[LintRule] = &[
+    LintRule {
+        code: "W0101",
+        name: "script_length",
+        default_level: LintLevel::Warn,
+        description: "script exceeds 300 lines; consider splitting into smaller modules",
+    },
+    LintRule {
+        code: "W0102",
+        name: "unused_declaration",
+        default_level: LintLevel::Warn,
+        description: "declared local component, resource, struct, enum, or helper fn is never used",
+    },
+    LintRule {
+        code: "W0103",
+        name: "large_inline_array",
+        default_level: LintLevel::Warn,
+        description: "inline array or POD layout advisory",
+    },
+    LintRule {
+        code: "W0104",
+        name: "large_component",
+        default_level: LintLevel::Warn,
+        description: "dense component exceeds 64 bytes (1 cache line); consider `@sparse`",
+    },
+    LintRule {
+        code: "W0201",
+        name: "naming_convention",
+        default_level: LintLevel::Warn,
+        description: "types should be PascalCase, sys/fn should be snake_case, const should be SCREAMING_SNAKE_CASE",
+    },
+    LintRule {
+        code: "W0202",
+        name: "empty_system",
+        default_level: LintLevel::Warn,
+        description: "`sys` or `on` observer body contains no statements",
+    },
+    LintRule {
+        code: "W0203",
+        name: "unscheduled_system",
+        default_level: LintLevel::Warn,
+        description: "`sys` declared in module is not wired in any `schedule { ... }` block",
+    },
+    LintRule {
+        code: "W0204",
+        name: "redundant_par",
+        default_level: LintLevel::Warn,
+        description: "`@par` attribute on a `sys` that has no parallel query",
+    },
+    LintRule {
+        code: "W0205",
+        name: "unused_extern",
+        default_level: LintLevel::Warn,
+        description: "`extern` component, resource, message, event, or fn is never referenced",
+    },
+    LintRule {
+        code: "W0206",
+        name: "boolean_comparison",
+        default_level: LintLevel::Warn,
+        description: "comparing an expression directly to `true` or `false`",
+    },
+    LintRule {
+        code: "W0207",
+        name: "self_comparison",
+        default_level: LintLevel::Warn,
+        description: "comparing an identical expression to itself",
+    },
+    LintRule {
+        code: "W0208",
+        name: "missing_module_header",
+        default_level: LintLevel::Warn,
+        description: "script omits a `module foo::bar;` header",
+    },
+    LintRule {
+        code: "W0209",
+        name: "unnecessary_mut",
+        default_level: LintLevel::Warn,
+        description: "`let mut` local variable is never mutated",
+    },
+    LintRule {
+        code: "W0210",
+        name: "dead_code_after_return",
+        default_level: LintLevel::Warn,
+        description: "unreachable statement after `return`, `break`, or `continue`",
+    },
+];
+
+/// Looks up a [`LintRule`] by either its code (case-insensitive, e.g. `"W0201"`) or name (e.g. `"naming_convention"`).
+pub fn find_lint_rule(code_or_name: &str) -> Option<&'static LintRule> {
+    ALL_LINTS.iter().find(|rule| {
+        rule.code.eq_ignore_ascii_case(code_or_name) || rule.name.eq_ignore_ascii_case(code_or_name)
+    })
+}
+
+/// Configuration controlling per-lint overrides and global `--deny-warnings` promotion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LintConfig {
+    /// Per-lint overrides keyed by lint code (e.g. `"W0201"`) or name (e.g. `"naming_convention"`).
+    pub overrides: BTreeMap<String, LintLevel>,
+    /// When `true`, any remaining [`LintLevel::Warn`] lint is promoted to [`LintLevel::Deny`].
+    pub deny_warnings: bool,
+}
+
+impl LintConfig {
+    /// Marks a lint (by code or name) as [`LintLevel::Allow`].
+    pub fn allow(&mut self, lint: impl Into<String>) -> &mut Self {
+        let key = normalize_lint_key(&lint.into());
+        self.overrides.insert(key, LintLevel::Allow);
+        self
+    }
+
+    /// Marks a lint (by code or name) as [`LintLevel::Warn`].
+    pub fn warn(&mut self, lint: impl Into<String>) -> &mut Self {
+        let key = normalize_lint_key(&lint.into());
+        self.overrides.insert(key, LintLevel::Warn);
+        self
+    }
+
+    /// Marks a lint (by code or name) as [`LintLevel::Deny`].
+    pub fn deny(&mut self, lint: impl Into<String>) -> &mut Self {
+        let key = normalize_lint_key(&lint.into());
+        self.overrides.insert(key, LintLevel::Deny);
+        self
+    }
+
+    /// Resolves the effective [`LintLevel`] for diagnostic `code` after applying overrides and `deny_warnings`.
+    pub fn effective_level(&self, code: &str) -> LintLevel {
+        let rule = find_lint_rule(code);
+        let default = rule.map_or(LintLevel::Warn, |r| r.default_level);
+
+        let override_level = self
+            .overrides
+            .get(code)
+            .copied()
+            .or_else(|| {
+                let upper = code.to_ascii_uppercase();
+                self.overrides.get(&upper).copied()
+            })
+            .or_else(|| {
+                rule.and_then(|r| {
+                    self.overrides
+                        .get(r.code)
+                        .copied()
+                        .or_else(|| self.overrides.get(r.name).copied())
+                })
+            });
+
+        let level = override_level.unwrap_or(default);
+        if self.deny_warnings && level == LintLevel::Warn {
+            LintLevel::Deny
+        } else {
+            level
+        }
+    }
+}
+
+/// Normalizes a lint code or name to its canonical code when known.
+fn normalize_lint_key(raw: &str) -> String {
+    if let Some(rule) = find_lint_rule(raw) {
+        rule.code.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Aggregated result of running [`lint_kratu`] on a single `.kratu` source string.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LintReport {
+    /// All surviving diagnostics (errors and non-allowed warnings) in emission order.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Number of [`Severity::Error`] diagnostics in [`Self::diagnostics`].
+    pub error_count: usize,
+    /// Number of [`Severity::Warning`] diagnostics in [`Self::diagnostics`].
+    pub warning_count: usize,
+}
+
+/// Parses, semantically analyzes, and lints a `.kratu` script according to `config`.
+pub fn lint_kratu(source: &str, schema: &HostSchema, config: &LintConfig) -> LintReport {
+    let parsed = crate::parse(source);
+    let mut raw_diags: Vec<Diagnostic> = parsed
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .cloned()
+        .collect();
+
+    match crate::sema::analyze_with_warnings(&parsed, schema) {
+        Ok((mir, sema_warnings)) => {
+            raw_diags.extend(sema_warnings);
+            if let Some(root) = parsed.root() {
+                run_cst_and_mir_lints(&root, &mir, &mut raw_diags);
+            }
+        }
+        Err(errors) => {
+            raw_diags.extend(errors);
+            if let Some(root) = parsed.root() {
+                lint_missing_module_header(&root, &mut raw_diags);
+            }
+        }
+    }
+
+    let mut diagnostics = Vec::with_capacity(raw_diags.len());
+    let mut error_count = 0usize;
+    let mut warning_count = 0usize;
+
+    for mut diag in raw_diags {
+        if diag.severity == Severity::Warning {
+            match config.effective_level(diag.code) {
+                LintLevel::Allow => continue,
+                LintLevel::Warn => {}
+                LintLevel::Deny => {
+                    diag.severity = Severity::Error;
+                }
+            }
+        }
+        match diag.severity {
+            Severity::Error => error_count += 1,
+            Severity::Warning => warning_count += 1,
+        }
+        diagnostics.push(diag);
+    }
+
+    LintReport {
+        diagnostics,
+        error_count,
+        warning_count,
+    }
+}
+
+/// Runs all `W0201`–`W0210` CST and MIR lint passes on a validated module.
+fn run_cst_and_mir_lints(root: &SyntaxNode, mir: &MirModule, out: &mut Vec<Diagnostic>) {
+    lint_missing_module_header(root, out);
+    lint_naming_convention(root, out);
+    lint_empty_systems(root, out);
+    lint_unscheduled_systems(root, mir, out);
+    lint_redundant_par(root, mir, out);
+    lint_unused_externs(root, out);
+    lint_binary_exprs(root, out);
+    lint_blocks(root, out);
+}
+
+/// `W0208` (`missing_module_header`): script omits `module foo::bar;`.
+fn lint_missing_module_header(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    if !has_token(root, SyntaxKind::KwModule) {
+        out.push(Diagnostic {
+            code: "W0208",
+            severity: Severity::Warning,
+            span: 0..0,
+            message: "script is missing a `module` header".into(),
+            label: "add `module <name>;` at the top of the file".into(),
+            secondary: None,
+            help: Some("declare a module path such as `module game::main;`".into()),
+        });
+    }
+}
+
+/// `W0201` (`naming_convention`): enforces PascalCase, snake_case, and SCREAMING_SNAKE_CASE.
+fn lint_naming_convention(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for child in root.children() {
+        let kind = child.kind();
+        let expected = match kind {
+            SyntaxKind::CompDecl
+            | SyntaxKind::TagDecl
+            | SyntaxKind::ResDecl
+            | SyntaxKind::StateDecl
+            | SyntaxKind::SubStateDecl
+            | SyntaxKind::EnumDecl
+            | SyntaxKind::StructDecl
+            | SyntaxKind::EventDecl
+            | SyntaxKind::MsgDecl
+            | SyntaxKind::RelDecl
+            | SyntaxKind::FsmDecl => Some(("PascalCase", is_pascal_case as fn(&str) -> bool)),
+            SyntaxKind::SysDecl | SyntaxKind::FnDecl => {
+                Some(("snake_case", is_snake_case as fn(&str) -> bool))
+            }
+            SyntaxKind::ConstDecl => Some((
+                "SCREAMING_SNAKE_CASE",
+                is_screaming_snake_case as fn(&str) -> bool,
+            )),
+            _ => None,
+        };
+
+        let Some((case_label, predicate)) = expected else {
+            continue;
+        };
+
+        let toks = tokens_non_trivia(&child);
+        let ident = if kind == SyntaxKind::EventDecl {
+            // Skip contextual `entity` keyword before `event` in `entity event Name { ... }`.
+            let after_kw = toks
+                .iter()
+                .position(|t| t.kind() == SyntaxKind::KwEvent)
+                .map_or(0, |idx| idx + 1);
+            toks.get(after_kw..)
+                .and_then(|slice| slice.iter().find(|t| t.kind() == SyntaxKind::Ident))
+                .cloned()
+        } else {
+            toks.into_iter().find(|t| t.kind() == SyntaxKind::Ident)
+        };
+        let Some(ident) = ident else {
+            continue;
+        };
+
+        let name = ident.text();
+        if !predicate(name) {
+            let range = ident.text_range();
+            let span = usize::from(range.start())..usize::from(range.end());
+            out.push(Diagnostic {
+                code: "W0201",
+                severity: Severity::Warning,
+                span,
+                message: format!("identifier `{name}` should follow `{case_label}` naming"),
+                label: format!("expected `{case_label}`"),
+                secondary: None,
+                help: Some(format!("rename `{name}` to use `{case_label}`")),
+            });
+        }
+    }
+}
+
+/// Returns `true` if `s` follows `PascalCase` (starts with ASCII uppercase, no `_`, not ALLCAPS for len > 2).
+fn is_pascal_case(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() || s.contains('_') {
+        return false;
+    }
+    s.len() <= 2 || s.chars().any(|c| c.is_ascii_lowercase())
+}
+
+/// Returns `true` if `s` follows `snake_case` (non-empty, no ASCII uppercase letters).
+fn is_snake_case(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_ascii_uppercase())
+}
+
+/// Returns `true` if `s` follows `SCREAMING_SNAKE_CASE` (non-empty, no ASCII lowercase letters).
+fn is_screaming_snake_case(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_ascii_lowercase())
+}
+
+/// `W0202` (`empty_system`): `sys` or `on` body has no statements.
+fn lint_empty_systems(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for child in root.children() {
+        let label_kind = match child.kind() {
+            SyntaxKind::SysDecl => "system",
+            SyntaxKind::ObsDecl => "observer",
+            _ => continue,
+        };
+        let Some(block) = first_child(&child, SyntaxKind::Block) else {
+            continue;
+        };
+        if block.children().next().is_none() {
+            out.push(Diagnostic {
+                code: "W0202",
+                severity: Severity::Warning,
+                span: span_of(&block),
+                message: format!("empty {label_kind} body"),
+                label: "body contains no statements".into(),
+                secondary: None,
+                help: Some(format!(
+                    "remove this empty {label_kind} or add statements to its body"
+                )),
+            });
+        }
+    }
+}
+
+/// `W0203` (`unscheduled_system`): `sys` declared in module is not wired in any `schedule { ... }` block.
+fn lint_unscheduled_systems(root: &SyntaxNode, mir: &MirModule, out: &mut Vec<Diagnostic>) {
+    let scheduled: BTreeSet<&str> = mir.schedules.iter().map(|s| s.system.as_str()).collect();
+    for child in root.children() {
+        if child.kind() != SyntaxKind::SysDecl {
+            continue;
+        }
+        let Some(ident) = tokens_non_trivia(&child)
+            .into_iter()
+            .find(|t| t.kind() == SyntaxKind::Ident)
+        else {
+            continue;
+        };
+        let name = ident.text();
+        if !scheduled.contains(name) {
+            let range = ident.text_range();
+            let span = usize::from(range.start())..usize::from(range.end());
+            out.push(Diagnostic {
+                code: "W0203",
+                severity: Severity::Warning,
+                span,
+                message: format!("system `{name}` is never scheduled"),
+                label: "not wired in any `schedule` block".into(),
+                secondary: None,
+                help: Some(format!(
+                    "wire `{name}` in a `schedule Update {{ {name} }}` block or remove it"
+                )),
+            });
+        }
+    }
+}
+
+/// `W0204` (`redundant_par`): `@par` on a `sys` that has no parallel query (`q.parallel == true`).
+fn lint_redundant_par(root: &SyntaxNode, mir: &MirModule, out: &mut Vec<Diagnostic>) {
+    for child in root.children() {
+        if child.kind() != SyntaxKind::SysDecl {
+            continue;
+        }
+        let par_attr = child.children().find(|c| {
+            c.kind() == SyntaxKind::Attr
+                && tokens_non_trivia(c)
+                    .iter()
+                    .any(|t| t.kind() == SyntaxKind::Ident && t.text() == "par")
+        });
+        let Some(attr) = par_attr else {
+            continue;
+        };
+        let Some(ident) = tokens_non_trivia(&child)
+            .into_iter()
+            .find(|t| t.kind() == SyntaxKind::Ident)
+        else {
+            continue;
+        };
+        let name = ident.text();
+        let has_parallel_query = mir
+            .systems
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|s| s.queries.iter().any(|q| q.parallel));
+        if !has_parallel_query {
+            out.push(Diagnostic {
+                code: "W0204",
+                severity: Severity::Warning,
+                span: span_of(&attr),
+                message: format!("redundant `@par` on system `{name}`"),
+                label: "system has no parallelizable query".into(),
+                secondary: None,
+                help: Some("remove `@par` or add a parallel `query(...)` chain".into()),
+            });
+        }
+    }
+}
+
+/// `W0205` (`unused_extern`): `extern component`/`resource`/`message`/`event`/`fn` declared but never referenced.
+fn lint_unused_externs(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut used_idents: BTreeSet<String> = BTreeSet::new();
+    let mut used_paths: BTreeSet<String> = BTreeSet::new();
+
+    for child in root.children() {
+        if child.kind() == SyntaxKind::ExternDecl {
+            continue;
+        }
+        for elem in child.descendants_with_tokens() {
+            match elem {
+                rowan::NodeOrToken::Token(tok) if tok.kind() == SyntaxKind::Ident => {
+                    used_idents.insert(tok.text().to_owned());
+                }
+                rowan::NodeOrToken::Node(node) if node.kind() == SyntaxKind::Path => {
+                    used_paths.insert(path_text(&node));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for child in root.children() {
+        if child.kind() != SyntaxKind::ExternDecl {
+            continue;
+        }
+        let is_fn = has_token(&child, SyntaxKind::KwFn);
+        let is_tracked_kind = is_fn
+            || has_token(&child, SyntaxKind::KwComponent)
+            || has_token(&child, SyntaxKind::KwResource)
+            || has_token(&child, SyntaxKind::KwMessage)
+            || has_token(&child, SyntaxKind::KwEvent);
+        if !is_tracked_kind {
+            continue;
+        }
+
+        if is_fn {
+            if let Some(path_node) = first_child(&child, SyntaxKind::Path) {
+                let full_path = path_text(&path_node);
+                if !used_paths.contains(&full_path) {
+                    out.push(Diagnostic {
+                        code: "W0205",
+                        severity: Severity::Warning,
+                        span: span_of(&path_node),
+                        message: format!("unused `extern fn {full_path}`"),
+                        label: "extern function is never called".into(),
+                        secondary: None,
+                        help: Some(format!("remove unused `extern fn {full_path}` declaration")),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let (name, span) = if let Some(ident) = tokens_non_trivia(&child)
+            .into_iter()
+            .find(|t| t.kind() == SyntaxKind::Ident)
+        {
+            let range = ident.text_range();
+            (
+                ident.text().to_owned(),
+                usize::from(range.start())..usize::from(range.end()),
+            )
+        } else if let Some(path_node) = first_child(&child, SyntaxKind::Path) {
+            (path_text(&path_node), span_of(&path_node))
+        } else {
+            continue;
+        };
+
+        if !used_idents.contains(&name) && !used_paths.contains(&name) {
+            out.push(Diagnostic {
+                code: "W0205",
+                severity: Severity::Warning,
+                span,
+                message: format!("unused `extern` declaration `{name}`"),
+                label: "never referenced in this module".into(),
+                secondary: None,
+                help: Some(format!("remove unused `extern` declaration `{name}`")),
+            });
+        }
+    }
+}
+
+/// `W0206` (`boolean_comparison`) and `W0207` (`self_comparison`).
+fn lint_binary_exprs(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for node in root.descendants() {
+        if node.kind() != SyntaxKind::BinaryExpr {
+            continue;
+        }
+
+        let op_tok = node
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| {
+                matches!(
+                    t.kind(),
+                    SyntaxKind::EqEq
+                        | SyntaxKind::Ne
+                        | SyntaxKind::Lt
+                        | SyntaxKind::Le
+                        | SyntaxKind::Gt
+                        | SyntaxKind::Ge
+                )
+            });
+        let Some(op) = op_tok else {
+            continue;
+        };
+
+        let is_eq_or_ne = matches!(op.kind(), SyntaxKind::EqEq | SyntaxKind::Ne);
+        if is_eq_or_ne
+            && (has_token(&node, SyntaxKind::KwTrue) || has_token(&node, SyntaxKind::KwFalse))
+        {
+            out.push(Diagnostic {
+                code: "W0206",
+                severity: Severity::Warning,
+                span: span_of(&node),
+                message: "redundant comparison to boolean literal".into(),
+                label: "comparing directly to `true` or `false`".into(),
+                secondary: None,
+                help: Some("use the boolean expression directly (or negate it with `!`)".into()),
+            });
+        }
+
+        let op_range = op.text_range();
+        let mut lhs = String::new();
+        let mut rhs = String::new();
+        let mut after_op = false;
+        for elem in node.children_with_tokens() {
+            if let rowan::NodeOrToken::Token(ref t) = elem
+                && t.text_range() == op_range
+            {
+                after_op = true;
+                continue;
+            }
+            let target = if after_op { &mut rhs } else { &mut lhs };
+            match elem {
+                rowan::NodeOrToken::Token(t) => {
+                    if !t.kind().is_trivia() {
+                        target.push_str(t.text());
+                    }
+                }
+                rowan::NodeOrToken::Node(n) => {
+                    collect_non_trivia_text(&n, target);
+                }
+            }
+        }
+
+        if !lhs.is_empty() && lhs == rhs {
+            out.push(Diagnostic {
+                code: "W0207",
+                severity: Severity::Warning,
+                span: span_of(&node),
+                message: format!("self-comparison `{lhs} {} {rhs}`", op.text()),
+                label: "both sides of comparison are identical".into(),
+                secondary: None,
+                help: Some("check whether one side was meant to be a different variable".into()),
+            });
+        }
+    }
+}
+
+/// Appends all non-trivia token text under `node` into `out`.
+fn collect_non_trivia_text(node: &SyntaxNode, out: &mut String) {
+    for elem in node.descendants_with_tokens() {
+        if let rowan::NodeOrToken::Token(t) = elem
+            && !t.kind().is_trivia()
+        {
+            out.push_str(t.text());
+        }
+    }
+}
+
+/// `W0209` (`unnecessary_mut`) and `W0210` (`dead_code_after_return`).
+fn lint_blocks(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for block in root.descendants() {
+        if block.kind() != SyntaxKind::Block {
+            continue;
+        }
+        let stmts: Vec<SyntaxNode> = block.children().collect();
+
+        // W0210: dead code after return / break / continue.
+        let mut terminated = false;
+        for stmt in &stmts {
+            if terminated {
+                out.push(Diagnostic {
+                    code: "W0210",
+                    severity: Severity::Warning,
+                    span: span_of(stmt),
+                    message: "unreachable statement after control-flow terminator".into(),
+                    label: "dead code".into(),
+                    secondary: None,
+                    help: Some(
+                        "remove unreachable statements after `return`, `break`, or `continue`"
+                            .into(),
+                    ),
+                });
+                break;
+            }
+            if matches!(
+                stmt.kind(),
+                SyntaxKind::ReturnStmt | SyntaxKind::BreakStmt | SyntaxKind::ContinueStmt
+            ) {
+                terminated = true;
+            }
+        }
+
+        // W0209: unnecessary `let mut`.
+        for (idx, stmt) in stmts.iter().enumerate() {
+            if stmt.kind() != SyntaxKind::LetStmt || !has_token(stmt, SyntaxKind::KwMut) {
+                continue;
+            }
+            let Some(ident) = tokens_non_trivia(stmt)
+                .into_iter()
+                .find(|t| t.kind() == SyntaxKind::Ident)
+            else {
+                continue;
+            };
+            let var_name = ident.text();
+            let mutated = stmts[idx + 1..]
+                .iter()
+                .any(|later| node_mutates_var(later, var_name));
+            if !mutated {
+                let mut_span = tokens_non_trivia(stmt)
+                    .into_iter()
+                    .find(|t| t.kind() == SyntaxKind::KwMut)
+                    .map_or_else(
+                        || span_of(stmt),
+                        |t| {
+                            let r = t.text_range();
+                            usize::from(r.start())..usize::from(r.end())
+                        },
+                    );
+                out.push(Diagnostic {
+                    code: "W0209",
+                    severity: Severity::Warning,
+                    span: mut_span,
+                    message: format!("variable `{var_name}` does not need to be mutable"),
+                    label: "never mutated".into(),
+                    secondary: None,
+                    help: Some(format!("remove `mut` from `let mut {var_name}`")),
+                });
+            }
+        }
+    }
+}
+
+/// Returns `true` if `node` (or any descendant) assigns to `var_name` (including field/index targets).
+fn node_mutates_var(node: &SyntaxNode, var_name: &str) -> bool {
+    for desc in node.descendants() {
+        if desc.kind() != SyntaxKind::AssignOrExprStmt {
+            continue;
+        }
+        let has_assign = desc
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .any(|t| t.kind().is_assign_op());
+        if !has_assign {
+            continue;
+        }
+        // The first identifier on the LHS of an assignment statement is the mutated root variable.
+        let first_lhs_ident = desc
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| !t.kind().is_trivia());
+        if let Some(tok) = first_lhs_ident
+            && tok.kind() == SyntaxKind::Ident
+            && tok.text() == var_name
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lint_config_overrides_and_deny_warnings() {
+        let mut cfg = LintConfig::default();
+        assert_eq!(cfg.effective_level("W0201"), LintLevel::Warn);
+        cfg.allow("naming_convention");
+        assert_eq!(cfg.effective_level("W0201"), LintLevel::Allow);
+        cfg.deny("W0202");
+        assert_eq!(cfg.effective_level("W0202"), LintLevel::Deny);
+        cfg.deny_warnings = true;
+        assert_eq!(cfg.effective_level("W0201"), LintLevel::Allow);
+        assert_eq!(cfg.effective_level("W0203"), LintLevel::Deny);
+    }
+
+    #[test]
+    fn clean_script_has_zero_diagnostics() {
+        let src = "\
+module demo::clean;
+
+component Vel { v: f32 = 1.0 }
+
+sys tick {
+    query(v: &Vel).count();
+}
+
+schedule Update { tick }
+";
+        let report = lint_kratu(src, &HostSchema::default(), &LintConfig::default());
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+        assert!(report.diagnostics.is_empty());
+    }
+}

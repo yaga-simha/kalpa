@@ -27,7 +27,7 @@ resource SnkConfig {
 fn snk_wx(gx: i32) -> f32 { (gx as f32 - 7.5) * SNK_CELL }
 fn snk_wy(gy: i32) -> f32 { (gy as f32 - 5.5) * SNK_CELL }
 fn snk_head_angle(dx: i32, dy: i32) -> f32 {
-    if dx > 0 { 0.0 } else if dx < 0 { 3.14159 } else if dy > 0 { 1.5708 } else { -1.5708 }
+    if dy > 0 { 0.0 } else if dy < 0 { 3.14159 } else if dx > 0 { -1.5708 } else { 1.5708 }
 }
 
 @meta(visual: "state_diagram")
@@ -81,7 +81,7 @@ sys snk_setup(cfg: &mut SnkConfig) {
         MeshSource { kind: 0, dims: vec4(15.4, 11.6, 0.04, 0.0) },
         SurfaceParams { unlit: 1, alpha_mode: 0 },
         SurfaceAssets { frag_shader: "shaders/neon_grid.wesl", tex_paths: ["", "", "", ""] },
-        ShaderUniforms { params: [vec4(0.0, 1.05, 0.0, 0.05), vec4(0.12, 0.85, 0.95, 1.0), vec4(0.03, 0.05, 0.09, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        ShaderUniforms { params: [vec4(0.0, 1.0526, 0.0, 0.05), vec4(0.12, 0.85, 0.95, 1.0), vec4(0.03, 0.05, 0.09, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
     };
     spawn {
         EntityName("snk_apple"), SnkAppleTag, SnkSpriteTag,

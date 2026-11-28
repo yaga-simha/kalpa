@@ -67,6 +67,24 @@ sys brk_setup(g: &mut BrkGame, cache: &mut BrkBrickCache) {
         ShaderUniforms { params: [vec4(0.0, 0.4, 1.0, 0.0), vec4(0.03, 0.04, 0.12, 1.0), vec4(0.10, 0.02, 0.16, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
     };
     spawn {
+        EntityName("brk_wall_left"),
+        Transform { translation: vec3(-BRK_HALF_W - 0.14, -0.1, 0.0), rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(0.24, 12.2, 0.08, 0.0) },
+        SurfaceParams { base_color: vec4(0.18, 0.88, 1.0, 1.0), emissive: vec4(0.15, 0.85, 1.0, 1.0), unlit: 1 },
+    };
+    spawn {
+        EntityName("brk_wall_right"),
+        Transform { translation: vec3(BRK_HALF_W + 0.14, -0.1, 0.0), rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(0.24, 12.2, 0.08, 0.0) },
+        SurfaceParams { base_color: vec4(0.18, 0.88, 1.0, 1.0), emissive: vec4(0.15, 0.85, 1.0, 1.0), unlit: 1 },
+    };
+    spawn {
+        EntityName("brk_wall_top"),
+        Transform { translation: vec3(0.0, BRK_TOP_Y + 0.14, 0.0), rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(BRK_HALF_W * 2.0 + 0.52, 0.24, 0.08, 0.0) },
+        SurfaceParams { base_color: vec4(0.18, 0.88, 1.0, 1.0), emissive: vec4(0.15, 0.85, 1.0, 1.0), unlit: 1 },
+    };
+    spawn {
         EntityName("brk_paddle"), BrkSpriteTag, BrkPaddle {},
         Transform { translation: vec3(0.0, BRK_PADDLE_Y, 0.0), rotation: quat::IDENTITY },
         MeshSource { kind: 0, dims: vec4(2.8, 0.42, 0.06, 0.0) },

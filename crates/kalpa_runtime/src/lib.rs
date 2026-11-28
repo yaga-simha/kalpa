@@ -117,7 +117,9 @@ pub mod trust;
 /// Safe host types, POD ABI resources, error enums, and extension traits.
 pub mod types;
 
-pub use assets::{BlobAsset, KalpaModuleAsset, KratuAssetRegistry, reload_kratu_assets};
+pub use assets::{
+    BlobAsset, KalpaModuleAsset, KratuAssetRegistry, reload_kratu_assets, unload_kratu_assets,
+};
 #[cfg(feature = "kratu-jit")]
 pub use ffi::{build_host_schema, host_api_syms};
 pub use kalpa_sync::*;

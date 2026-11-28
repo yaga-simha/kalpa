@@ -7,8 +7,8 @@
 //   - `kalpa_params[1]`: top_color_rgba
 //   - `kalpa_params[2]`: bottom_color_rgba
 
-import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;
@@ -57,8 +57,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var uv = fract(in.world_position.xy * 0.04 + 0.5);
     var tex_mod = vec4<f32>(1.0);
 @if(VERTEX_UVS_A) {
-    uv = in.uv;
-    tex_mod = textureSample(tex0, sampler0, in.uv);
+    uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    tex_mod = textureSample(tex0, sampler0, uv);
 }
 
     // Vertical gradient + gentle nebula wash.

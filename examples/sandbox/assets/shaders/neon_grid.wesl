@@ -8,8 +8,8 @@
 //   - `kalpa_params[2]`: bg_color_rgba (default vec4(0.03, 0.04, 0.09, 1.0))
 //   - `kalpa_params[3]`: (pulse_x, pulse_z, pulse_radius, pulse_intensity)
 
-import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;
@@ -36,8 +36,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let pulse_radius = kalpa_params[3].z;
     let pulse_intensity = max(kalpa_params[3].w, 0.0);
 
-    let xz = in.world_position.xz;
-    let grid_coord = vec2<f32>(xz.x, xz.y + time * scroll_speed_z) * grid_scale;
+    let n = in.world_normal / max(length(in.world_normal), 1e-5);
+    let is_xy = abs(n.z) > 0.5;
+    let plane = select(in.world_position.xz, in.world_position.xy, is_xy);
+    let grid_coord = vec2<f32>(plane.x, plane.y + time * scroll_speed_z) * grid_scale;
 
     // Anti-aliased grid lines computed unconditionally in uniform control flow.
     let fw = max(fwidth(grid_coord), vec2<f32>(1e-4));
@@ -57,7 +59,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let dist_fade = 1.0 / (1.0 + view_dist * 0.004);
 
     // Radial pulse ring centered at (pulse_x, pulse_z).
-    let to_pulse = xz - pulse_center;
+    let to_pulse = plane - pulse_center;
     let pulse_dist = max(length(to_pulse), 1e-5);
     let ring_delta = abs(pulse_dist - pulse_radius);
     let ring_width = max(0.35, line_width * 6.0);

@@ -7,8 +7,8 @@
 //   - `kalpa_params[1]`: tint_rgba (falls back to vec4(1.0) if zero)
 //   - `kalpa_params[2]`: (flash_amt, emissive_boost, time, scanline_strength)
 
-import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;
@@ -42,8 +42,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var tex_color = vec4<f32>(1.0);
     var local_uv = vec2<f32>(0.5, 0.5);
 @if(VERTEX_UVS_A) {
-    local_uv = in.uv;
-    let atlas_uv = (vec2<f32>(col, row) + in.uv) / vec2<f32>(cols, rows);
+    local_uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let atlas_uv = (vec2<f32>(col, row) + local_uv) / vec2<f32>(cols, rows);
     tex_color = textureSample(tex0, sampler0, atlas_uv);
 }
 

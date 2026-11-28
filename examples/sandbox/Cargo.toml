@@ -49,3 +49,4 @@ path = "src/main.rs"
 [[bin]]
 name = "kalpa-arcade"
 path = "src/bin/arcade.rs"
+required-features = ["kratu-jit"]

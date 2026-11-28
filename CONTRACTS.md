@@ -511,7 +511,7 @@ pub struct SurfaceMaterialKey {
 - In `MaterialExtension::specialize(pipeline, descriptor, layout, key)`: override `descriptor.vertex.shader` / `descriptor.fragment.as_mut().shader` ONLY when `Some(handle)`.
 - **VERIFIED Bevy `0.20.1` `.wesl` shader binding syntax** (do NOT hardcode `@group(2)` or `#{MATERIAL_BIND_GROUP}`!):
 ```wesl
-import bevy_pbr::forward_io::VertexOutput;
+import bevy_pbr::render::forward_io::VertexOutput;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;

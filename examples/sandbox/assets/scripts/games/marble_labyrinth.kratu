@@ -100,7 +100,12 @@ sys mrb_setup(cache: &mut MrbArenaCache) {
         Transform { translation: mrb_tile_pos((i % 10_u32) as i32, (i / 10_u32) as i32) + vec3(0.0, if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { 0.62 } else if mrb_is_pit((i % 10_u32) as i32, (i / 10_u32) as i32) { -2.4 } else { 0.0 }, 0.0) },
         MeshSource { kind: 0, dims: if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(1.76, 1.25, 1.76, 0.0) } else { vec4(1.74, 0.22, 1.74, 0.0) } },
         SurfaceParams { base_color: if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.24, 0.28, 0.42, 1.0) } else if mrb_is_pit((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.65, 0.08, 0.14, 1.0) } else { vec4(1.0, 1.0, 1.0, 1.0) }, roughness: 0.45 },
-        ShaderUniforms { params: [vec4(0.0, 0.56, 0.0, 0.05), vec4(0.2, 0.75, 1.0, 1.0), vec4(0.04, 0.04, 0.1, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        ShaderUniforms { params: [
+            if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.0, 2.2, 0.0, 0.0) } else { vec4(0.0, 0.56, 0.0, 0.05) },
+            if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.32, 0.38, 0.62, 1.0) } else if mrb_is_pit((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(1.0, 0.16, 0.22, 1.0) } else { vec4(0.2, 0.75, 1.0, 1.0) },
+            if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.25, 0.88, 1.0, 1.0) } else if mrb_is_pit((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.18, 0.02, 0.04, 1.0) } else { vec4(0.04, 0.04, 0.1, 1.0) },
+            vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO,
+        ] },
         SurfaceAssets { frag_shader: if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { "shaders/toon_rim.wesl" } else { "shaders/neon_grid.wesl" }, tex_paths: ["", "", "", ""] },
     });
     spawn_batch(0..6, |i| {

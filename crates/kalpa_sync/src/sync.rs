@@ -335,6 +335,29 @@ pub(crate) fn sync_cameras(mut commands: Commands, mut query: CameraSyncQuery) {
         let is_active = cp.active != 0;
         let projection = Projection::Perspective(cp.perspective_projection());
 
+        if cam3d.is_none() {
+            // Insert `Camera3d::default()` atomically alongside `Camera` so `Camera3d`'s required
+            // `CameraRenderGraph` attaches before `Camera`'s `on_add` hook fires.
+            if let Some(mut existing_cam) = cam {
+                existing_cam.clear_color = clear_color;
+                existing_cam.is_active = is_active;
+                commands
+                    .entity(entity)
+                    .insert((Camera3d::default(), projection));
+            } else {
+                commands.entity(entity).insert((
+                    Camera3d::default(),
+                    Camera {
+                        clear_color,
+                        is_active,
+                        ..Default::default()
+                    },
+                    projection,
+                ));
+            }
+            continue;
+        }
+
         apply_or_insert(&mut commands, entity, cam, |c| {
             c.clear_color = clear_color;
             c.is_active = is_active;
@@ -344,10 +367,6 @@ pub(crate) fn sync_cameras(mut commands: Commands, mut query: CameraSyncQuery) {
             *existing_proj = projection;
         } else {
             commands.entity(entity).insert(projection);
-        }
-
-        if cam3d.is_none() {
-            commands.entity(entity).insert(Camera3d::default());
         }
     }
 }

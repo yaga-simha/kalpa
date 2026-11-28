@@ -32,6 +32,14 @@ criterion.workspace = true
 name = "kratu-transpile"
 path = "src/bin/kratu-transpile.rs"
 
+[[bin]]
+name = "kratu-fmt"
+path = "src/bin/kratu-fmt.rs"
+
+[[bin]]
+name = "kratu-lint"
+path = "src/bin/kratu-lint.rs"
+
 [[bench]]
 name = "kratu_pipeline"
 harness = false

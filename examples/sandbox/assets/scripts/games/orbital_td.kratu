@@ -134,7 +134,7 @@ sys twd_input(input: &InputSnapshot, game: &mut TwdGame) {
                 Transform { translation: ppos },
                 MeshSource { kind: 3, dims: if kind == 1_u8 { vec4(0.45, 0.95, 0.0, 0.0) } else { vec4(0.3, 1.25, 0.0, 0.0) } },
                 SurfaceParams { base_color: if kind == 1_u8 { vec4(0.75, 0.4, 1.0, 1.0) } else { vec4(0.25, 0.9, 1.0, 1.0) }, metallic: 0.7, roughness: 0.25 },
-                ShaderUniforms { params: [vec4(0.0, 2.5, 0.0, 0.0), vec4(1.0, 1.0, 1.0, 1.0), vec4(0.25, 0.9, 1.0, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+                ShaderUniforms { params: [vec4(0.0, 2.5, 0.0, 0.0), if kind == 1_u8 { vec4(0.75, 0.4, 1.0, 1.0) } else { vec4(0.25, 0.9, 1.0, 1.0) }, if kind == 1_u8 { vec4(0.95, 0.55, 1.0, 1.0) } else { vec4(0.35, 0.98, 1.0, 1.0) }, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
                 SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: [if skin_idx == 1_u32 { "textures/twd_gold.png" } else { "textures/twd_metal.png" }, "", "", ""] },
             };
             info!("Built turret {} at pad {} (gold {})", kind, idx, game.gold);
@@ -142,11 +142,12 @@ sys twd_input(input: &InputSnapshot, game: &mut TwdGame) {
     }
     if input.just_pressed(Key::U) && game.gold >= 60 {
         let mut upgraded = false;
-        query(tur: &mut TwdTurret, tf: &mut Transform, surf: &mut SurfaceParams).update(|c| {
+        query(tur: &mut TwdTurret, tf: &mut Transform, surf: &mut SurfaceParams, uni: &mut ShaderUniforms).update(|c| {
             if c.tur.pad_idx == idx && c.tur.level < 3_u8 {
                 c.tur.level += 1_u8; c.tur.range += 1.0;
                 c.tf.scale = vec3(1.0, 1.0 + (c.tur.level as f32 - 1.0) * 0.28, 1.0);
                 c.surf.base_color = vec4(1.0, 0.82, 0.25, 1.0);
+                c.uni.params[1] = vec4(1.0, 0.85, 0.25, 1.0);
                 upgraded = true;
             }
         });
@@ -174,12 +175,15 @@ sys twd_animate_world(time: &FrameTime) {
         c.uni.params[0] = vec4(t, 2.5, 1.2, 0.0);
     });
     query(uni: &mut ShaderUniforms).with<TwdFloor>().update(|c| { c.uni.params[0] = vec4(t, 0.8, 0.0, 0.04); });
+    for w in 0..5 {
+        debug::gizmo_line(twd_wp_pos(w as u32), twd_wp_pos((w + 1) as u32), vec4(1.0, 0.35, 0.2, 0.9));
+    }
 }
 
 sys twd_move_creeps(time: &FrameTime, game: &mut TwdGame) {
     let dt = time.fixed_dt;
     let mut lost_lives = 0;
-    query(e: Entity, cr: &mut TwdCreep, tf: &mut Transform, surf: &mut SurfaceParams)
+    query(e: Entity, cr: &mut TwdCreep, tf: &mut Transform, surf: &mut SurfaceParams, uni: &mut ShaderUniforms)
         .without<TwdDead>()
         .update(|c| {
             if c.cr.wp >= 5_u32 {
@@ -191,7 +195,9 @@ sys twd_move_creeps(time: &FrameTime, game: &mut TwdGame) {
                 c.cr.t += c.cr.speed * mult * dt * 0.22;
                 if c.cr.t >= 1.0 { c.cr.t -= 1.0; c.cr.wp += 1_u32; }
                 c.tf.translation = mix(twd_wp_pos(c.cr.wp), twd_wp_pos(c.cr.wp + 1_u32), clamp(c.cr.t, 0.0, 1.0));
-                c.surf.base_color = if c.cr.freeze_t > 0.0 { vec4(0.35, 0.85, 1.0, 1.0) } else { vec4(1.0, 0.3, 0.25, 1.0) };
+                let col = if c.cr.freeze_t > 0.0 { vec4(0.35, 0.88, 1.0, 1.0) } else { vec4(1.0, 0.3, 0.25, 1.0) };
+                c.surf.base_color = col;
+                c.uni.params[1] = col;
             }
         });
     if lost_lives > 0 { game.lives = max(0, game.lives - lost_lives); warn!("Core breached! Lives: {}", game.lives); }

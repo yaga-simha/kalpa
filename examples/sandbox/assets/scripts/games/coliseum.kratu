@@ -40,6 +40,12 @@ resource ClmStats { score: i32 = 0, hits: u32 = 0, damage_dealt: f32 = 0.0, mini
 entity event ClmHit { dmg: f32, crit: bool }
 message ClmCombatFeed { pts: i32 }
 
+fn clm_aim_yaw(ax: f32, az: f32) -> f32 {
+    if az <= -0.5 { if ax > 0.5 { -0.7854 } else if ax < -0.5 { 0.7854 } else { 0.0 } }
+    else if az >= 0.5 { if ax > 0.5 { -2.3562 } else if ax < -0.5 { 2.3562 } else { 3.14159 } }
+    else if ax > 0.0 { -1.5708 } else { 1.5708 }
+}
+
 fsm ClmBossAi for entity require(Transform, ClmHealth)
     query(tf: &Transform, ai: &mut ClmBossBrain, sh: ?&ClmBossShield)
 {
@@ -111,6 +117,7 @@ on add<ClmHomingBolt>(bolt: Entity) {
 on remove<ClmBossShield>(target: Entity) {
     insert(target, { ClmBossAi::Staggered });
     query(ai: &mut ClmBossBrain).entity(target).update(|c| { c.ai.timer = 2.6; c.ai.stagger_ready = false; });
+    query(tf: &mut Transform).named("clm_boss_crystal").update(|c| { c.tf.scale = vec3::ZERO; });
     info!("Boss shield shattered on {} — STAGGERED!", target);
 }
 
@@ -165,7 +172,7 @@ sys clm_player_actions(time: &FrameTime, input: &InputSnapshot, cfg: &ClmConfig)
         c.tf.translation += dir * spd * dt;
         let xz = vec2(c.tf.translation.x, c.tf.translation.z);
         if length(xz) > 9.4 { let cl = normalize(xz) * 9.4; c.tf.translation.x = cl.x; c.tf.translation.z = cl.y; }
-        c.tf.rotation = math::quat_from_euler(vec3(0.0, -c.ctrl.aim_x * 1.4, 0.0));
+        c.tf.rotation = math::quat_from_euler(vec3(0.0, clm_aim_yaw(c.ctrl.aim_x, c.ctrl.aim_z), 0.0));
         px = c.tf.translation.x; pz = c.tf.translation.z; ax = c.ctrl.aim_x; az = c.ctrl.aim_z;
         if (input.is_pressed(Key::J) || length(aim) > 0.01) && c.ctrl.fire_cd <= 0.0 { c.ctrl.fire_cd = cfg.fire_rate; do_fire = true; }
         if input.just_pressed(Key::Digit1) && c.ctrl.nova_cd <= 0.0 { c.ctrl.nova_cd = 2.5; do_nova = true; }
@@ -204,7 +211,8 @@ sys clm_boss_behavior(time: &FrameTime, cfg: &ClmConfig) {
         match c.ai_state {
             ClmBossAi::Orbiting => { c.ai.orbit_ang += dt * 0.75 * cfg.boss_rage; c.tf.translation = vec3(cos(c.ai.orbit_ang) * 5.2, 1.3 + sin(t * 2.5) * 0.2, sin(c.ai.orbit_ang) * 5.2); }
             ClmBossAi::Charging => {
-                aim_dir = normalize(vec3(p_pos.x - c.tf.translation.x, 0.0, p_pos.z - c.tf.translation.z));
+                let to_p = vec3(p_pos.x - c.tf.translation.x, 0.0, p_pos.z - c.tf.translation.z);
+                aim_dir = if length(to_p) > 0.01 { normalize(to_p) } else { vec3(0.0, 0.0, 1.0) };
                 c.tf.translation += aim_dir * 6.5 * cfg.boss_rage * dt; debug::gizmo_line(c.tf.translation, p_pos, vec4(1.0, 0.25, 0.2, 1.0));
                 if c.ai.timer < 0.5 && !c.ai.shot_done { c.ai.shot_done = true; fire_aim = true; }
             }
@@ -215,15 +223,11 @@ sys clm_boss_behavior(time: &FrameTime, cfg: &ClmConfig) {
     });
     query(tf: &mut Transform).with<ClmBossHpBar>().update(|c| { c.tf.scale.x = max(0.01, 3.2 * hp_ratio); });
     query(oc: &mut ClmOrbitChild, tf: &mut Transform).update(|c| { c.oc.angle += dt * c.oc.speed; c.tf.translation = vec3(cos(c.oc.angle) * c.oc.radius, c.oc.height, sin(c.oc.angle) * c.oc.radius); });
-    if fire_aim {
-        spawn { DespawnOnExit(ClmMatch::Fighting), ClmProjectile { vel: aim_dir * 13.0, dmg: 14.0, friendly: false, life: 2.0 },
-            Transform { translation: boss_pos }, MeshSource { kind: 1, dims: vec4(0.28, 0.0, 0.0, 0.0) }, SurfaceParams { base_color: vec4(1.0, 0.25, 0.15, 1.0), emissive: vec4(1.0, 0.2, 0.1, 1.0), unlit: 1 } };
-    }
-    if fire_radial {
-        spawn_batch(0..8, |i| { DespawnOnExit(ClmMatch::Fighting), Transform { translation: boss_pos }, MeshSource { kind: 1, dims: vec4(0.24, 0.0, 0.0, 0.0) },
-            ClmProjectile { vel: vec3(cos((i as f32) * 0.785398) * 10.5, 0.0, sin((i as f32) * 0.785398) * 10.5), dmg: 12.0, friendly: false, life: 2.2 },
-            SurfaceParams { base_color: vec4(1.0, 0.15, 0.6, 1.0), emissive: vec4(1.0, 0.1, 0.5, 1.0), unlit: 1 } });
-    }
+    if fire_aim { spawn { DespawnOnExit(ClmMatch::Fighting), ClmProjectile { vel: aim_dir * 13.0, dmg: 14.0, friendly: false, life: 2.0 },
+        Transform { translation: boss_pos }, MeshSource { kind: 1, dims: vec4(0.28, 0.0, 0.0, 0.0) }, SurfaceParams { base_color: vec4(1.0, 0.25, 0.15, 1.0), emissive: vec4(1.0, 0.2, 0.1, 1.0), unlit: 1 } }; }
+    if fire_radial { spawn_batch(0..8, |i| { DespawnOnExit(ClmMatch::Fighting), Transform { translation: boss_pos }, MeshSource { kind: 1, dims: vec4(0.24, 0.0, 0.0, 0.0) },
+        ClmProjectile { vel: vec3(cos((i as f32) * 0.785398) * 10.5, 0.0, sin((i as f32) * 0.785398) * 10.5), dmg: 12.0, friendly: false, life: 2.2 },
+        SurfaceParams { base_color: vec4(1.0, 0.15, 0.6, 1.0), emissive: vec4(1.0, 0.1, 0.5, 1.0), unlit: 1 } }); }
 }
 
 sys clm_steer_homing(time: &FrameTime) {
@@ -231,8 +235,8 @@ sys clm_steer_homing(time: &FrameTime) {
     query(tf: &Transform, p: &mut ClmProjectile, rel: &ClmHomingTarget).for_each(|c| {
         let mut tgt = c.tf.translation + c.p.vel;
         query(btf: &Transform).entity(c.rel.target).for_each(|b| { tgt = b.btf.translation; });
-        let dir = normalize(vec3(tgt.x - c.tf.translation.x, 0.0, tgt.z - c.tf.translation.z));
-        c.p.vel = mix(c.p.vel, dir * 18.0, clamp(dt * 6.0, 0.0, 1.0));
+        let to_t = vec3(tgt.x - c.tf.translation.x, 0.0, tgt.z - c.tf.translation.z);
+        if length(to_t) > 0.01 { c.p.vel = mix(c.p.vel, normalize(to_t) * 18.0, clamp(dt * 6.0, 0.0, 1.0)); }
     });
 }
 
@@ -247,18 +251,10 @@ sys clm_resolve_combat(stats: &mut ClmStats) {
     let mut p_ent: Option<Entity> = None; let mut p_pos = vec3::ZERO;
     query(e: Entity, tf: &Transform).with<ClmBoss>().for_each(|c| { b_ent = Some(c.e); b_pos = c.tf.translation; });
     query(e: Entity, tf: &Transform).with<ClmPlayer>().for_each(|c| { p_ent = Some(c.e); p_pos = c.tf.translation; });
-
     query(e: Entity, tf: &Transform, p: &ClmProjectile).for_each(|c| {
         if c.p.life <= 0.0 || length(vec2(c.tf.translation.x, c.tf.translation.z)) > 12.0 { despawn(c.e); }
-        else if c.p.friendly {
-            if let Some(be) = b_ent {
-                if length(c.tf.translation - b_pos) < 1.35 {
-                    trigger(be, ClmHit { dmg: c.p.dmg, crit: CLM_OVERDRIVE > 1.5 }); send(ClmCombatFeed { pts: 25 }); despawn(c.e);
-                }
-            }
-        } else if let Some(pe) = p_ent {
-            if length(c.tf.translation - p_pos) < 0.75 { trigger(pe, ClmHit { dmg: c.p.dmg, crit: false }); despawn(c.e); }
-        }
+        else if c.p.friendly { if let Some(be) = b_ent { if length(c.tf.translation - b_pos) < 1.35 { trigger(be, ClmHit { dmg: c.p.dmg, crit: CLM_OVERDRIVE > 1.5 }); send(ClmCombatFeed { pts: 25 }); despawn(c.e); } } }
+        else if let Some(pe) = p_ent { if length(c.tf.translation - p_pos) < 0.75 { trigger(pe, ClmHit { dmg: c.p.dmg, crit: false }); despawn(c.e); } }
     });
     let reaped = query(e: Entity, hp: &ClmHealth).with<ClmMinion>().filter(|c| c.hp.current <= 0.0).for_each(|c| { send(ClmCombatFeed { pts: 75 }); despawn(c.e); });
     stats.minions_slain += reaped as u32;

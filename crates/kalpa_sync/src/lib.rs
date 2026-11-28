@@ -743,4 +743,62 @@ mod tests {
         );
         assert!(app.world().get::<Camera>(cam_e).expect("camera").is_active);
     }
+
+    #[test]
+    fn active_camera_attaches_camera3d_and_updates_in_place() {
+        let mut app = headless_sync_app();
+        let cam_e = app.world_mut().spawn(CameraParams::default()).id();
+        app.update();
+
+        assert!(app.world().get::<Camera3d>(cam_e).is_some());
+        let cam = app.world().get::<Camera>(cam_e).expect("camera");
+        assert!(cam.is_active);
+        let proj = app.world().get::<Projection>(cam_e).expect("projection");
+        assert!(matches!(
+            proj,
+            Projection::Perspective(p) if (p.fov - 45.0_f32.to_radians()).abs() < 1e-5
+        ));
+
+        app.world_mut()
+            .get_mut::<CameraParams>(cam_e)
+            .expect("cam params")
+            .fov_deg = 72.0;
+        app.update();
+
+        let updated_proj = app.world().get::<Projection>(cam_e).expect("projection");
+        assert!(matches!(
+            updated_proj,
+            Projection::Perspective(p) if (p.fov - 72.0_f32.to_radians()).abs() < 1e-5
+        ));
+    }
+
+    #[test]
+    fn prepass_pipeline_detection_guards_shadow_shaders() {
+        use bevy::render::render_resource::{FragmentState, RenderPipelineDescriptor, VertexState};
+        use bevy::shader::ShaderDefVal;
+
+        let forward_desc = RenderPipelineDescriptor {
+            label: Some("pbr_opaque_mesh_pipeline".into()),
+            vertex: VertexState::default(),
+            fragment: Some(FragmentState::default()),
+            ..Default::default()
+        };
+        assert!(!material::is_prepass_pipeline(&forward_desc));
+
+        let prepass_labeled = RenderPipelineDescriptor {
+            label: Some("prepass_pipeline".into()),
+            ..Default::default()
+        };
+        assert!(material::is_prepass_pipeline(&prepass_labeled));
+
+        let prepass_def = RenderPipelineDescriptor {
+            label: Some("custom_shadow".into()),
+            vertex: VertexState {
+                shader_defs: vec![ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(material::is_prepass_pipeline(&prepass_def));
+    }
 }

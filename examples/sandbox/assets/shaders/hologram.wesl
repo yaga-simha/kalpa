@@ -37,8 +37,8 @@
 //   SurfaceAssets { frag_shader: "shaders/hologram.wesl" }
 //   ShaderUniforms { params: [vec4(0.0, 48.0, 1.8, 0.0), vec4(0.15, 0.85, 1.0, 0.85)] }
 
-import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 // Matches `KalpaShaderExt` in `crates/kalpa_sync/src/material.rs` (bindings 100..=102).
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)

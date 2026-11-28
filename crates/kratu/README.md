@@ -1,10 +1,12 @@
-# Kratu Transpiler & Compiler (`kratu` / `kratu-transpile`)
+# Kratu Compiler, Transpiler, Formatter & Linter (`kratu`)
 
-`crates/kratu` is the **zero-Bevy, `#![forbid(unsafe_code)]`, zero-panic** compiler and standalone Rust transpiler for the **Kratu (`.kratu`)** declarative Bevy-ECS scripting language.
+`crates/kratu` is the **zero-Bevy, `#![forbid(unsafe_code)]`, zero-panic** compiler, standalone Rust transpiler, formatter, and static linter for the **Kratu (`.kratu`)** declarative Bevy-ECS scripting language.
 
 It ships both:
-- **`kratu` (library)**: Lossless `logos` + `rowan` CST parser, semantic analyzer, 4 ECS-native MIR optimization passes, in-memory `cranelift-jit` backend (`compile_jit`), and Bevy `0.20.1` Rust code generator (`transpile_rust`).
-- **`kratu-transpile` (standalone CLI binary)**: Compiles `.kratu` scripts directly into standalone, `#![forbid(unsafe_code)]` Bevy `0.20.1` Rust `Plugin` modules—with **zero `kalpa_runtime`**, **zero `CmdBuf`**, **zero `unsafe`**, and **zero `bevy*` compile-time dependencies**.
+- **`kratu` (library)**: Lossless `logos` + `rowan` CST parser, semantic analyzer, 4 ECS-native MIR optimization passes, in-memory `cranelift-jit` backend (`compile_jit`), Bevy `0.20.1` Rust code generator (`transpile_rust`), lossless CST formatter (`format_kratu`), and Clippy-style static linter (`lint_kratu`).
+- **`kratu-transpile` (CLI binary)**: Compiles `.kratu` scripts directly into standalone, `#![forbid(unsafe_code)]` Bevy `0.20.1` Rust `Plugin` modules—with **zero `kalpa_runtime`**, **zero `CmdBuf`**, **zero `unsafe`**, and **zero `bevy*` compile-time dependencies**.
+- **`kratu-fmt` (CLI binary)**: Rustfmt-style lossless CST formatter for `.kratu` files, directories, and stdin (`-`), preserving comments and `@meta(...)` attributes verbatim.
+- **`kratu-lint` (CLI binary)**: Clippy-style static linter combining Kratu's built-in semantic warnings (`W0101`–`W0104`) with code-quality and ECS-ergonomics lints (`W0201`–`W0210`).
 
 ---
 
@@ -12,9 +14,11 @@ It ships both:
 
 1. [Build & Install Instructions](#build--install-instructions)
 2. [CLI Reference (`kratu-transpile`)](#cli-reference-kratu-transpile)
-3. [Transpilation Examples](#transpilation-examples)
-4. [Suggestions & Best Practices](#suggestions--best-practices)
-5. [Cautions & Limitations](#cautions--limitations)
+3. [CLI Reference (`kratu-fmt`)](#cli-reference-kratu-fmt)
+4. [CLI Reference (`kratu-lint`)](#cli-reference-kratu-lint)
+5. [Transpilation Examples](#transpilation-examples)
+6. [Suggestions & Best Practices](#suggestions--best-practices)
+7. [Cautions & Limitations](#cautions--limitations)
 
 ---
 
@@ -79,6 +83,99 @@ EXIT CODES:
     1    Parse, semantic, transpilation, --deny-warnings, or I/O error
     2    CLI usage error
 ```
+
+---
+
+## CLI Reference (`kratu-fmt`)
+
+```bash
+# Run directly from the workspace
+cargo run -p kratu --bin kratu-fmt -- examples/sandbox/assets/scripts/cube.kratu
+cargo run -p kratu --bin kratu-fmt -- --check examples/sandbox/assets/scripts/
+
+# Build / install
+cargo build --release -p kratu --bin kratu-fmt
+cargo install --path crates/kratu --bin kratu-fmt
+```
+
+```text
+USAGE:
+    kratu-fmt [OPTIONS] <INPUT>...
+
+ARGS:
+    <INPUT>...    One or more .kratu files, `-` for stdin, or directories (scanned recursively for *.kratu)
+
+OPTIONS:
+        --check       Exit 0 if all inputs are formatted, 1 if any would change (prints unformatted paths)
+        --stdout      Print formatted output to stdout without modifying files
+        --diff        Print a unified-style line diff to stdout without modifying files (exits 1 if changes)
+    -h, --help        Print this help message and exit
+    -V, --version     Print version information and exit
+
+EXIT CODES:
+    0    Success (or all inputs already formatted)
+    1    Needs formatting (--check/--diff), parse error, or I/O error
+    2    CLI usage error
+```
+
+---
+
+## CLI Reference (`kratu-lint`)
+
+```bash
+# Run directly from the workspace
+cargo run -p kratu --bin kratu-lint -- examples/sandbox/assets/scripts/cube.kratu
+cargo run -p kratu --bin kratu-lint -- --deny-warnings examples/sandbox/assets/scripts/
+cargo run -p kratu --bin kratu-lint -- --list-lints
+
+# Build / install
+cargo build --release -p kratu --bin kratu-lint
+cargo install --path crates/kratu --bin kratu-lint
+```
+
+```text
+USAGE:
+    kratu-lint [OPTIONS] <INPUT>...
+
+ARGS:
+    <INPUT>...    One or more .kratu files, `-` for stdin, or directories (scanned recursively)
+
+OPTIONS:
+        --deny-warnings          Treat all warnings as fatal errors (exit 1)
+    -D <LINT>                    Deny a lint or `warnings` (e.g. `-D warnings`, `-D W0201`)
+        --allow <CODE|NAME>      Allow (suppress) a specific lint (repeatable)
+        --warn <CODE|NAME>       Set a specific lint to warning level (repeatable)
+        --deny <CODE|NAME>       Promote a specific lint to error level (repeatable)
+        --no-std-schema          Use empty HostSchema::default() instead of HostSchema::standard()
+        --list-lints             Print all lint codes, names, default levels, and descriptions
+    -q, --quiet                  Suppress warning output on stderr (errors are still printed)
+    -h, --help                   Print this help message and exit
+    -V, --version                Print version information and exit
+
+EXIT CODES:
+    0    Success (no errors and no denied warnings)
+    1    Parse/sema error, denied lint/warning, or I/O error
+    2    CLI usage error
+```
+
+### Lint Rules (`W0101`–`W0104`, `W0201`–`W0210`)
+
+| Code | Name | Default | Description |
+| --- | --- | --- | --- |
+| `W0101` | `script_length` | `warn` | Script exceeds 300 lines; consider splitting into smaller modules. |
+| `W0102` | `unused_declaration` | `warn` | Declared local component, resource, struct, enum, or helper `fn` is never used. |
+| `W0103` | `large_inline_array` | `warn` | Inline array or POD layout advisory. |
+| `W0104` | `large_component` | `warn` | Dense component exceeds 64 bytes (1 cache line); consider `@sparse`. |
+| `W0201` | `naming_convention` | `warn` | Types should be `PascalCase`, `sys`/`fn` should be `snake_case`, `const` should be `SCREAMING_SNAKE_CASE`. |
+| `W0202` | `empty_system` | `warn` | `sys` or `on` observer body contains no statements. |
+| `W0203` | `unscheduled_system` | `warn` | `sys` declared in module is not wired in any `schedule { ... }` block. |
+| `W0204` | `redundant_par` | `warn` | `@par` attribute on a `sys` that has no parallel query. |
+| `W0205` | `unused_extern` | `warn` | `extern` component, resource, message, event, or `fn` is never referenced. |
+| `W0206` | `boolean_comparison` | `warn` | Comparing an expression directly to `true` or `false`. |
+| `W0207` | `self_comparison` | `warn` | Comparing an identical expression to itself. |
+| `W0208` | `missing_module_header` | `warn` | Script omits a `module foo::bar;` header. |
+| `W0209` | `unnecessary_mut` | `warn` | `let mut` local variable is never mutated. |
+| `W0210` | `dead_code_after_return` | `warn` | Unreachable statement after `return`, `break`, or `continue`. |
 
 ---
 

@@ -124,7 +124,7 @@ sys hop_setup(stats: &mut HopStats) {
         Transform { translation: vec3(hop_lane_to_x(hop_init_lane(i as i32)), if i % 3_u32 == 2_u32 { 1.05 } else { 0.58 }, hop_init_z(i as i32)) },
         MeshSource { kind: if i % 3_u32 == 2_u32 { 1_u8 } else { 0_u8 }, dims: if i % 3_u32 == 2_u32 { vec4(0.45, 0.0, 0.0, 0.0) } else { vec4(1.65, 1.15, 0.75, 0.0) } },
         SurfaceParams { base_color: if i % 3_u32 == 2_u32 { vec4(1.0, 0.85, 0.2, 1.0) } else { vec4(0.95, 0.22, 0.32, 1.0) }, metallic: 0.3, roughness: 0.3 },
-        ShaderUniforms { params: [vec4(0.0, 2.2, 0.0, 0.0), vec4(1.0, 0.85, 0.2, 1.0), vec4(1.0, 0.35, 0.1, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        ShaderUniforms { params: [vec4(0.0, 2.2, 0.0, 0.0), if i % 3_u32 == 2_u32 { vec4(1.0, 0.85, 0.2, 1.0) } else { vec4(0.98, 0.20, 0.30, 1.0) }, if i % 3_u32 == 2_u32 { vec4(0.25, 0.98, 1.0, 1.0) } else { vec4(1.0, 0.55, 0.15, 1.0) }, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
         SurfaceAssets { frag_shader: if i % 3_u32 == 2_u32 { "shaders/plasma_core.wesl" } else { "shaders/toon_rim.wesl" }, tex_paths: ["textures/hop_hull_alt.png", "", "", ""] },
     });
 }

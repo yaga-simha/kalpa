@@ -7,8 +7,8 @@
 //   - `kalpa_params[1]`: base_tint_rgba (default vec4(1.0))
 //   - `kalpa_params[2]`: rim_color_rgba (default vec4(0.2, 0.85, 1.0, 1.0))
 
-import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;

@@ -78,8 +78,8 @@ const CLM_CFG_ANCHOR_CLOSE: &str = "} // @hotpatch-anchor-cfg";
 const CLM_CFG_INJECTED_FIELD: &str = "    overdrive_mult: f32 = 2.2,\n";
 
 /// Preset 0 `.wesl` shader source: Electric Aether Weave (Cyan).
-const LIVE_FX_PRESET_AETHER: &str = r#"import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+const LIVE_FX_PRESET_AETHER: &str = r#"import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;
@@ -119,8 +119,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 "#;
 
 /// Preset 1 `.wesl` shader source: Molten Solar Forge (Orange/Gold).
-const LIVE_FX_PRESET_SOLAR: &str = r#"import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+const LIVE_FX_PRESET_SOLAR: &str = r#"import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;
@@ -159,8 +159,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 "#;
 
 /// Preset 2 `.wesl` shader source: Void Matrix Grid Pulse (Amethyst/Emerald).
-const LIVE_FX_PRESET_VOID: &str = r#"import bevy_pbr::forward_io::VertexOutput;
-import bevy_pbr::mesh_view_bindings::view;
+const LIVE_FX_PRESET_VOID: &str = r#"import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;
@@ -483,9 +483,29 @@ fn resolve_assets_dir() -> Option<PathBuf> {
     None
 }
 
-/// Entry point configuring `AssetPlugin`, `KalpaLogLayer`, `KalpaPlugin`, `FeathersPlugins`,
-/// and the Arcade Studio host systems.
+/// Parses an optional `--cartridge <0..7>` CLI argument, falling back to [`DEFAULT_CARTRIDGE_INDEX`].
+fn parse_initial_cartridge_index() -> usize {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--cartridge=")
+            && let Ok(idx) = val.parse::<usize>()
+        {
+            return idx.min(CARTRIDGES.len() - 1);
+        }
+        if arg == "--cartridge"
+            && let Some(val) = args.next()
+            && let Ok(idx) = val.parse::<usize>()
+        {
+            return idx.min(CARTRIDGES.len() - 1);
+        }
+    }
+    DEFAULT_CARTRIDGE_INDEX
+}
+
+/// Entry point configuring `AssetPlugin`, `WindowPlugin`, `KalpaLogLayer`, `KalpaPlugin`,
+/// `FeathersPlugins`, and the Arcade Studio host systems.
 fn main() {
+    let initial_cartridge = parse_initial_cartridge_index();
     let assets_dir = resolve_assets_dir();
     let asset_plugin = match &assets_dir {
         Some(dir) => AssetPlugin {
@@ -502,6 +522,14 @@ fn main() {
                 custom_layer: attach_kalpa_log_layer,
                 ..default()
             })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Kalpa Arcade — Live Kratu Studio".to_owned(),
+                    resolution: bevy::window::WindowResolution::new(1440, 860),
+                    ..default()
+                }),
+                ..default()
+            })
             .set(asset_plugin),
         KalpaPlugin::default(),
         FeathersPlugins,
@@ -509,7 +537,7 @@ fn main() {
     .insert_resource(UiTheme(create_dark_theme()))
     .insert_resource(ArcadePaths { assets_dir })
     .insert_resource(ActiveCartridge {
-        index: DEFAULT_CARTRIDGE_INDEX,
+        index: initial_cartridge,
         #[cfg(feature = "kratu-jit")]
         handle: None,
     })
@@ -552,16 +580,17 @@ fn setup_host_camera(mut commands: Commands) {
     ));
 }
 
-/// Loads the initial default cartridge (`F8`: `games::coliseum`) on startup.
+/// Loads the initial default cartridge (or CLI `--cartridge <0..7>`) on startup.
 fn load_default_cartridge(
     #[cfg(feature = "kratu-jit")] asset_server: Res<AssetServer>,
     #[cfg(feature = "kratu-jit")] mut active: ResMut<ActiveCartridge>,
     mut ring: ResMut<LogRingBuffer>,
 ) {
-    let spec = &CARTRIDGES[DEFAULT_CARTRIDGE_INDEX];
+    let idx = active.index.min(CARTRIDGES.len() - 1);
+    let spec = &CARTRIDGES[idx];
     #[cfg(feature = "kratu-jit")]
     {
-        active.index = DEFAULT_CARTRIDGE_INDEX;
+        active.index = idx;
         active.handle = Some(asset_server.load::<KalpaModuleAsset>(spec.script_path));
         bevy::log::info!(
             target: "kalpa::arcade",
@@ -1184,6 +1213,18 @@ fn despawn_game_entities(world: &mut World) {
 /// 4. Resets `SimTransport` and loads the new cartridge via `AssetServer`.
 fn switch_cartridge(world: &mut World, index: usize) {
     let clamped_index = index.min(CARTRIDGES.len() - 1);
+    let current_index = world
+        .get_resource::<ActiveCartridge>()
+        .map_or(DEFAULT_CARTRIDGE_INDEX, |a| a.index);
+    if clamped_index == current_index
+        && world
+            .get_resource::<ActiveCartridge>()
+            .is_some_and(|a| a.handle.is_some())
+    {
+        reset_active_cartridge(world);
+        return;
+    }
+
     let spec = &CARTRIDGES[clamped_index];
 
     if let Some(mut guard) = world.get_resource_mut::<DiskMutationGuard>() {
@@ -1203,25 +1244,13 @@ fn switch_cartridge(world: &mut World, index: usize) {
             .get_resource_mut::<ActiveCartridge>()
             .and_then(|mut active| active.handle.take());
 
+        kalpa_runtime::unload_kratu_assets(world);
+
         if let Some(root_handle) = prev_handle {
             let asset_ids = world
                 .get_resource::<Assets<KalpaModuleAsset>>()
                 .map(|assets| collect_transitive_asset_ids(root_handle.id(), assets))
                 .unwrap_or_else(|| vec![root_handle.id()]);
-
-            let mod_ids: Vec<_> = world
-                .get_resource::<KratuAssetRegistry>()
-                .map(|reg| {
-                    asset_ids
-                        .iter()
-                        .filter_map(|id| reg.mod_id_for(*id))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            for mod_id in mod_ids {
-                let _ = world.unload_mod(mod_id);
-            }
 
             drop(root_handle);
 

@@ -298,6 +298,26 @@ pub fn reload_kratu_assets(world: &mut World) {
     }
 }
 
+/// Unloads every asset-backed Kratu module, clears [`KratuAssetRegistry`] snapshots, and
+/// discards queued [`PendingKratuReloads`] (used before clean cartridge switches).
+pub fn unload_kratu_assets(world: &mut World) {
+    let old_mods: Vec<ModId> = world
+        .get_resource_mut::<KratuAssetRegistry>()
+        .map(|mut reg| {
+            reg.last_good_sources.clear();
+            reg.last_good_sigs.clear();
+            reg.loaded.drain().map(|(_, m)| m).collect()
+        })
+        .unwrap_or_default();
+    for mod_id in old_mods {
+        let _ = world.unload_mod(mod_id);
+    }
+    if let Some(mut pending) = world.get_resource_mut::<PendingKratuReloads>() {
+        pending.dirty.clear();
+        pending.removed.clear();
+    }
+}
+
 /// Collected dirty and removed asset sets drained at the start of a [`ModLifecycleFlush`] pass.
 #[derive(Default)]
 struct AssetChangeBatch {

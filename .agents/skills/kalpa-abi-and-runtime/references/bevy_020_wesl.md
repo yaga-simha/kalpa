@@ -34,7 +34,7 @@ impl MaterialExtension for KalpaShaderExt {
 ### Exact `.wesl` Material Bind-Group Syntax (`bevy_pbr 0.20.1`)
 `bevy_shader` `0.20.1` ships `wesl@0.6.0` natively—**do NOT hardcode `@group(2)` or `#{MATERIAL_BIND_GROUP}`**:
 ```wesl
-import bevy_pbr::forward_io::VertexOutput;
+import bevy_pbr::render::forward_io::VertexOutput;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> kalpa_params: array<vec4<f32>, 8>;

@@ -49,7 +49,7 @@
 //! Minimal Bevy `0.20.1` `.wesl` fragment shader reading `kalpa_params`:
 //!
 //! ```wgsl
-//! import bevy_pbr::forward_io::VertexOutput;
+//! import bevy_pbr::render::forward_io::VertexOutput;
 //!
 //! @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 //! var<uniform> kalpa_params: array<vec4<f32>, 8>;
@@ -71,7 +71,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError,
 };
-use bevy::shader::Shader;
+use bevy::shader::{Shader, ShaderDefVal};
 
 use crate::SurfaceMaterialKey;
 
@@ -195,6 +195,21 @@ impl From<&KalpaShaderExt> for KalpaShaderKey {
     }
 }
 
+/// Returns `true` when `descriptor` belongs to a shadow/depth prepass (`PREPASS_PIPELINE`),
+/// whose shader signatures differ from forward PBR and must not be overwritten.
+pub(crate) fn is_prepass_pipeline(descriptor: &RenderPipelineDescriptor) -> bool {
+    let has_prepass_def = |defs: &[ShaderDefVal]| {
+        defs.iter()
+            .any(|d| matches!(d, ShaderDefVal::Bool(k, true) if k == "PREPASS_PIPELINE"))
+    };
+    descriptor.label.as_deref() == Some("prepass_pipeline")
+        || has_prepass_def(&descriptor.vertex.shader_defs)
+        || descriptor
+            .fragment
+            .as_ref()
+            .is_some_and(|f| has_prepass_def(&f.shader_defs))
+}
+
 impl MaterialExtension for KalpaShaderExt {
     fn specialize(
         _pipeline: &MaterialExtensionPipeline,
@@ -203,14 +218,16 @@ impl MaterialExtension for KalpaShaderExt {
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         let data = key.bind_group_data;
-        if let Some(vert) = data.vert_shader.and_then(resolve_shader_handle) {
-            descriptor.vertex.shader = vert;
-        }
-        if let (Some(frag), Some(frag_state)) = (
-            data.frag_shader.and_then(resolve_shader_handle),
-            descriptor.fragment.as_mut(),
-        ) {
-            frag_state.shader = frag;
+        if !is_prepass_pipeline(descriptor) {
+            if let Some(vert) = data.vert_shader.and_then(resolve_shader_handle) {
+                descriptor.vertex.shader = vert;
+            }
+            if let (Some(frag), Some(frag_state)) = (
+                data.frag_shader.and_then(resolve_shader_handle),
+                descriptor.fragment.as_mut(),
+            ) {
+                frag_state.shader = frag;
+            }
         }
         descriptor.primitive.cull_mode = cull_mode_from_u8(data.cull_mode);
         Ok(())

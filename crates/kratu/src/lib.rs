@@ -64,8 +64,10 @@
 //!
 //! # Module Guide
 //! - [`diagnostic`]: Structured compiler diagnostics and pure-Rust Rustc-style snippet rendering.
+//! - [`fmt`]: Lossless CST source formatter (`format_kratu`, `FormatConfig`, `check_formatted`).
 //! - [`syntax`]: `logos` lexer, 13-tier Pratt EBNF parser, and lossless `rowan` CST.
 //! - [`sema`]: Type checker, POD `#[repr(C)]` layout solver, borrow/access checker, and `fsm` desugaring.
+//! - [`lint`]: Clippy-style static linter (`lint_kratu`, `LintConfig`, `LintReport`, `ALL_LINTS`).
 //! - [`mir`]: Frozen MIR data structures (`mir::types`), CST lowering (`mir::lower`), and 4 ECS passes (`mir::passes`).
 //! - [`jit`]: In-memory `cranelift-jit` lowering, direct-linked C ABI leaf functions, and [`CompiledKratuModule`].
 //! - [`transpile`]: Standalone `#![forbid(unsafe_code)]` Bevy `0.20.1` Rust codegen.
@@ -73,14 +75,18 @@
 //! See `KRATU_SPEC.md` and `CONTRACTS.md` at the workspace root for full language and ABI contracts.
 
 pub mod diagnostic;
+pub mod fmt;
 pub mod jit;
+pub mod lint;
 pub mod mir;
 pub mod sema;
 pub mod syntax;
 pub mod transpile;
 
 pub use diagnostic::{Diagnostic, Severity};
+pub use fmt::format_kratu;
 pub use jit::{CompiledKratuModule, KratuError, KratuModuleMeta};
+pub use lint::lint_kratu;
 pub use mir::{
     HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirModule, standard_host_schema,
 };
