@@ -3696,6 +3696,7 @@ version = "0.1.0"
 name = "kalpa_cli"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "kratu",
 ]
 
@@ -3729,6 +3730,7 @@ name = "kalpa_sync"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "criterion",
  "kalpa_abi",
 ]
 
@@ -3773,6 +3775,7 @@ dependencies = [
 name = "kratu_lsp"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "kalpa_abi",
  "kratu",
  "lsp-server",
@@ -5314,6 +5317,7 @@ name = "sandbox"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "criterion",
  "kalpa_abi",
  "kalpa_runtime",
  "kalpa_sync",
@@ -6031,6 +6035,7 @@ name = "ved"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "criterion",
  "kalpa_abi",
  "kalpa_runtime",
  "kalpa_sync",

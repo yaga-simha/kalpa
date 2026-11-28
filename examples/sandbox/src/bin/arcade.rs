@@ -24,12 +24,10 @@ use std::path::{Path, PathBuf};
 use bevy::asset::AssetPlugin;
 use bevy::camera::ClearColorConfig;
 use bevy::feathers::{
-    FeathersPlugins,
     controls::{ButtonVariant, FeathersButton},
-    dark_theme::create_dark_theme,
     display::{caption, label, label_small},
     rounded_corners::RoundedCorners,
-    theme::{ThemeBackgroundColor, UiTheme},
+    theme::ThemeBackgroundColor,
     tokens,
 };
 use bevy::input_focus::InputFocus;
@@ -43,6 +41,7 @@ use kalpa_runtime::{
 };
 #[cfg(feature = "kratu-jit")]
 use kalpa_runtime::{KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry};
+use ved::{VedEditorCamera, VedInputFocus, VedPlugin, VedState};
 
 /// Default cartridge on startup (`F8`: Flagship 3D Aether Coliseum).
 const DEFAULT_CARTRIDGE_INDEX: usize = 7;
@@ -368,15 +367,22 @@ struct ActiveCartridge {
     handle: Option<Handle<KalpaModuleAsset>>,
 }
 
-/// Resource tracking whether the Studio HUD is currently visible (`Tab` toggle).
+/// Resource tracking whether the Studio HUD is currently visible (`Tab` toggle) and auto-hide state
+/// while VEd (`F12`) is expanded.
 #[derive(Resource)]
 struct HudVisibility {
     visible: bool,
+    was_open_before_ved: bool,
+    ved_was_open: bool,
 }
 
 impl Default for HudVisibility {
     fn default() -> Self {
-        Self { visible: true }
+        Self {
+            visible: true,
+            was_open_before_ved: false,
+            ved_was_open: false,
+        }
     }
 }
 
@@ -503,16 +509,22 @@ fn parse_initial_cartridge_index() -> usize {
 }
 
 /// Entry point configuring `AssetPlugin`, `WindowPlugin`, `KalpaLogLayer`, `KalpaPlugin`,
-/// `FeathersPlugins`, and the Arcade Studio host systems.
+/// `VedPlugin`, and the Arcade Studio host systems.
 fn main() {
     let initial_cartridge = parse_initial_cartridge_index();
     let assets_dir = resolve_assets_dir();
     let asset_plugin = match &assets_dir {
         Some(dir) => AssetPlugin {
             file_path: dir.to_string_lossy().into_owned(),
+            #[cfg(target_arch = "wasm32")]
+            meta_check: bevy::asset::AssetMetaCheck::Never,
             ..default()
         },
-        None => AssetPlugin::default(),
+        None => AssetPlugin {
+            #[cfg(target_arch = "wasm32")]
+            meta_check: bevy::asset::AssetMetaCheck::Never,
+            ..default()
+        },
     };
 
     let mut app = App::new();
@@ -526,15 +538,19 @@ fn main() {
                 primary_window: Some(Window {
                     title: "Kalpa Arcade — Live Kratu Studio".to_owned(),
                     resolution: bevy::window::WindowResolution::new(1440, 860),
+                    #[cfg(target_arch = "wasm32")]
+                    fit_canvas_to_parent: true,
                     ..default()
                 }),
                 ..default()
             })
             .set(asset_plugin),
         KalpaPlugin::default(),
-        FeathersPlugins,
+        VedPlugin {
+            assets_root: assets_dir.clone(),
+            ..Default::default()
+        },
     ))
-    .insert_resource(UiTheme(create_dark_theme()))
     .insert_resource(ArcadePaths { assets_dir })
     .insert_resource(ActiveCartridge {
         index: initial_cartridge,
@@ -552,7 +568,7 @@ fn main() {
         (
             drain_kalpa_logs,
             handle_arcade_hotkeys,
-            sync_hud_visibility,
+            sync_hud_visibility.after(handle_arcade_hotkeys),
             sync_cartridge_button_variants,
             refresh_hud_status_text,
         ),
@@ -648,7 +664,7 @@ fn setup_arcade_hud(mut commands: Commands) {
             ThemeBackgroundColor(tokens::WINDOW_BG)
             ArcadeHostEntity
             Children [
-                @label("KALPA ARCADE  [Tab: HUD]")
+                @label("KALPA ARCADE [Tab|F12:VEd]")
                 --
                 @label_small("Select Cartridge (F1-F8):")
                 --
@@ -901,15 +917,27 @@ fn on_restore_files_btn(
 
 /// Handles `F1`–`F8` cartridge switching, `Tab` HUD collapse, `F9`/`.`/`O`/`R` transport,
 /// `F10` hot-patch toggle, and `F11` live disk asset cycling.
+#[allow(clippy::too_many_arguments)]
 fn handle_arcade_hotkeys(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
+    ved_focus: Res<VedInputFocus>,
+    mut ved_state: ResMut<VedState>,
     mut transport: ResMut<SimTransport>,
     mut hud_vis: ResMut<HudVisibility>,
     mut focus: Option<ResMut<InputFocus>>,
 ) {
+    if *ved_focus == VedInputFocus::VedTextInput {
+        return;
+    }
+
     if keys.just_pressed(KeyCode::Tab) {
         hud_vis.visible = !hud_vis.visible;
+        if hud_vis.visible && ved_state.open {
+            ved_state.open = false;
+            hud_vis.was_open_before_ved = false;
+            hud_vis.ved_was_open = false;
+        }
         if let Some(ref mut f) = focus {
             f.clear();
         }
@@ -934,14 +962,16 @@ fn handle_arcade_hotkeys(
     if keys.just_pressed(KeyCode::F9) {
         toggle_pause(&mut transport);
     }
-    if keys.just_pressed(KeyCode::Period) {
-        trigger_step(&mut transport);
-    }
-    if keys.just_pressed(KeyCode::KeyO) {
-        trigger_once_command(&mut commands);
-    }
-    if keys.just_pressed(KeyCode::KeyR) {
-        commands.queue(reset_active_cartridge);
+    if !ved_state.open {
+        if keys.just_pressed(KeyCode::Period) {
+            trigger_step(&mut transport);
+        }
+        if keys.just_pressed(KeyCode::KeyO) {
+            trigger_once_command(&mut commands);
+        }
+        if keys.just_pressed(KeyCode::KeyR) {
+            commands.queue(reset_active_cartridge);
+        }
     }
     if keys.just_pressed(KeyCode::F10) {
         commands.queue(toggle_active_hotpatch);
@@ -951,11 +981,25 @@ fn handle_arcade_hotkeys(
     }
 }
 
-/// Syncs [`HudVisibility`] into the root HUD node's `Node::display`.
+/// Auto-hides the Arcade Studio HUD whenever VEd (`F12`) opens, restores it when VEd closes
+/// (if it was previously open), and syncs [`HudVisibility`] into the root HUD node's `Node::display`.
 fn sync_hud_visibility(
-    hud_vis: Res<HudVisibility>,
+    ved_state: Res<VedState>,
+    mut hud_vis: ResMut<HudVisibility>,
     mut query: Query<&mut Node, With<ArcadeHudRoot>>,
 ) {
+    if ved_state.open && !hud_vis.ved_was_open {
+        hud_vis.was_open_before_ved = hud_vis.visible;
+        hud_vis.visible = false;
+        hud_vis.ved_was_open = true;
+    } else if !ved_state.open && hud_vis.ved_was_open {
+        if hud_vis.was_open_before_ved {
+            hud_vis.visible = true;
+        }
+        hud_vis.was_open_before_ved = false;
+        hud_vis.ved_was_open = false;
+    }
+
     if !hud_vis.is_changed() {
         return;
     }
@@ -1149,11 +1193,15 @@ fn collect_transitive_asset_ids(
 }
 
 /// Despawns every game-owned entity while preserving [`ArcadeHostEntity`] cameras, HUD nodes,
-/// and non-game internal Bevy entities.
+/// [`VedEditorCamera`], and non-game internal Bevy entities.
 fn despawn_game_entities(world: &mut World) {
     let mut host_protected: HashSet<Entity> = HashSet::new();
     {
-        let mut q_host = world.query_filtered::<Entity, Or<(With<ArcadeHostEntity>, With<Node>)>>();
+        let mut q_host = world.query_filtered::<Entity, Or<(
+            With<ArcadeHostEntity>,
+            With<Node>,
+            With<VedEditorCamera>,
+        )>>();
         for entity in q_host.iter(world) {
             host_protected.insert(entity);
         }
@@ -1163,6 +1211,7 @@ fn despawn_game_entities(world: &mut World) {
         let mut q_game = world.query_filtered::<(Entity, Option<&ChildOf>), (
             Without<ArcadeHostEntity>,
             Without<Node>,
+            Without<VedEditorCamera>,
             Or<(
                 With<Transform>,
                 With<MeshSource>,
@@ -1264,6 +1313,11 @@ fn switch_cartridge(world: &mut World, index: usize) {
 
     despawn_game_entities(world);
 
+    if let Some(mut ved_state) = world.get_resource_mut::<VedState>() {
+        ved_state.selected = None;
+        ved_state.detach_cam = false;
+    }
+
     if let Some(mut transport) = world.get_resource_mut::<SimTransport>() {
         transport.paused = false;
         transport.step_once = false;
@@ -1305,6 +1359,10 @@ fn reset_active_cartridge(world: &mut World) {
         .get_resource::<ActiveCartridge>()
         .map_or(DEFAULT_CARTRIDGE_INDEX, |a| a.index);
     despawn_game_entities(world);
+    if let Some(mut ved_state) = world.get_resource_mut::<VedState>() {
+        ved_state.selected = None;
+        ved_state.detach_cam = false;
+    }
     if let Some(mut transport) = world.get_resource_mut::<SimTransport>() {
         transport.paused = false;
         transport.step_once = false;

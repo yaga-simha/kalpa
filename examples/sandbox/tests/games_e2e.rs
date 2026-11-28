@@ -1296,3 +1296,409 @@ fn suite5_coliseum_dag_cascade_lkg_rollback_and_sync_plugin() {
     );
     assert_no_guest_faults(&mut app, "suite5 dag cascade + sync");
 }
+
+#[test]
+fn suite5_multi_reload_stress_lkg_rollback_and_recovery() {
+    let tmp = TempAssetDir::new("multi_reload_stress");
+    tmp.write("scripts/games/neon_breaker.kratu", NEON_BREAKER_SRC);
+
+    let real_assets = sandbox_assets_dir();
+    for rel in [
+        "textures/brk_neon.png",
+        "textures/brk_retro.png",
+        "textures/brk_gold.png",
+        "shaders/retro_crt_bg.wesl",
+        "shaders/sprite_2d.wesl",
+    ] {
+        let bytes = fs::read(real_assets.join(rel)).expect("read sandbox asset");
+        tmp.write(rel, bytes);
+    }
+
+    let mut app = new_asset_app(tmp.path());
+    let server = app.world().resource::<AssetServer>().clone();
+    let handle: Handle<KalpaModuleAsset> = server.load("scripts/games/neon_breaker.kratu");
+
+    for _ in 0..120 {
+        app.update();
+        if !app.world().resource::<KratuAssetRegistry>().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.world().resource::<KratuAssetRegistry>().len(),
+        1,
+        "AssetServer must load neon_breaker.kratu"
+    );
+    app.update();
+
+    let initial_mod_id = app
+        .world()
+        .resource::<KratuAssetRegistry>()
+        .mod_id_for(handle.id())
+        .expect("initial neon_breaker ModId");
+    let ball = expect_named(&mut app, "brk_ball");
+    let paddle = expect_named(&mut app, "brk_paddle");
+
+    // 1. Six consecutive valid in-place hot-reloads updating BRK_BALL_SPEED.
+    for speed in [12.0_f32, 14.0, 16.0, 18.0, 20.0, 22.0] {
+        let patched = NEON_BREAKER_SRC.replacen(
+            "const BRK_BALL_SPEED: f32 = 10.5; // @hotpatch-anchor",
+            &format!("const BRK_BALL_SPEED: f32 = {speed:.1}; // @hotpatch-anchor"),
+            1,
+        );
+        assert_ne!(patched, NEON_BREAKER_SRC);
+        app.world_mut()
+            .resource_mut::<Assets<KalpaModuleAsset>>()
+            .get_mut(&handle)
+            .expect("asset mut")
+            .source = patched;
+        app.world_mut()
+            .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
+            .write(AssetEvent::Modified { id: handle.id() });
+        app.update();
+        app.update();
+
+        let registry = app.world().resource::<KratuAssetRegistry>();
+        assert!(
+            !registry.has_lkg_failure(),
+            "valid reload at speed={speed} must not set LKG failure"
+        );
+        assert_eq!(
+            registry.mod_id_for(handle.id()),
+            Some(initial_mod_id),
+            "consecutive reload at speed={speed} must preserve ModId"
+        );
+        assert_eq!(expect_named(&mut app, "brk_ball"), ball);
+        assert_eq!(expect_named(&mut app, "brk_paddle"), paddle);
+    }
+
+    // 2. Broken syntax edit followed by broken semantic edit: LKG must keep gameplay alive.
+    for broken_src in [
+        format!("{NEON_BREAKER_SRC}\nsys __lkg_broken {{ let x = ; }}\n"),
+        NEON_BREAKER_SRC.replacen(
+            "const BRK_BALL_SPEED: f32 = 10.5; // @hotpatch-anchor",
+            "const BRK_BALL_SPEED: f32 = \"bad_type\"; // @hotpatch-anchor",
+            1,
+        ),
+    ] {
+        app.world_mut()
+            .resource_mut::<Assets<KalpaModuleAsset>>()
+            .get_mut(&handle)
+            .expect("asset mut")
+            .source = broken_src;
+        app.world_mut()
+            .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
+            .write(AssetEvent::Modified { id: handle.id() });
+        app.update();
+
+        let registry = app.world().resource::<KratuAssetRegistry>();
+        assert!(
+            registry.has_lkg_failure(),
+            "broken reload must record failure in KratuAssetRegistry"
+        );
+        assert_eq!(
+            registry.mod_id_for(handle.id()),
+            Some(initial_mod_id),
+            "broken edit must retain LKG ModId"
+        );
+    }
+
+    let paddle_x_before = app
+        .world()
+        .get::<Transform>(paddle)
+        .expect("paddle tf")
+        .translation
+        .x;
+    hold_keys_for(&mut app, &[KeyCode::KeyD], 4);
+    let paddle_x_after = app
+        .world()
+        .get::<Transform>(paddle)
+        .expect("paddle tf")
+        .translation
+        .x;
+    assert!(
+        paddle_x_after > paddle_x_before + 0.2,
+        "LKG neon_breaker must stay responsive after consecutive broken edits"
+    );
+
+    // 3. Valid recovery edit clears LKG error and applies new speed (24.0 u/s).
+    let recovered = NEON_BREAKER_SRC.replacen(
+        "const BRK_BALL_SPEED: f32 = 10.5; // @hotpatch-anchor",
+        "const BRK_BALL_SPEED: f32 = 24.0; // @hotpatch-anchor",
+        1,
+    );
+    app.world_mut()
+        .resource_mut::<Assets<KalpaModuleAsset>>()
+        .get_mut(&handle)
+        .expect("asset mut")
+        .source = recovered;
+    app.world_mut()
+        .resource_mut::<Messages<AssetEvent<KalpaModuleAsset>>>()
+        .write(AssetEvent::Modified { id: handle.id() });
+    app.update();
+    app.update();
+
+    {
+        let registry = app.world().resource::<KratuAssetRegistry>();
+        assert!(
+            !registry.has_lkg_failure(),
+            "valid recovery edit must clear LKG failure status"
+        );
+        assert_eq!(
+            registry.mod_id_for(handle.id()),
+            Some(initial_mod_id),
+            "recovery after LKG must keep same ModId"
+        );
+    }
+
+    tap_key(&mut app, KeyCode::Space);
+    let before = app
+        .world()
+        .get::<Transform>(ball)
+        .expect("ball tf")
+        .translation;
+    app.update();
+    let after = app
+        .world()
+        .get::<Transform>(ball)
+        .expect("ball tf")
+        .translation;
+    let step = (after - before).length();
+    let expected = 24.0_f32 / 60.0;
+    assert!(
+        (step - expected).abs() < 0.04,
+        "recovered ball speed should be ~{expected:.4}, got {step:.4}"
+    );
+
+    // 4. Consecutive direct JIT reloads on Coliseum (migration + follow-up constant patches).
+    let mut clm_app = new_headless_app();
+    compile_and_load(&mut clm_app, COLISEUM_FX_SRC, "coliseum_fx");
+    let clm_id = compile_and_load(&mut clm_app, COLISEUM_SRC, "coliseum_base");
+    clm_app.update();
+    clm_app.update();
+    let clm_player = expect_named(&mut clm_app, "clm_player");
+
+    let mut migrated = COLISEUM_SRC.replacen(
+        "} // @hotpatch-anchor-cfg",
+        "    overdrive_mult: f32 = 2.2,\n} // @hotpatch-anchor-cfg",
+        1,
+    );
+    for (idx, overdrive) in [1.8_f32, 2.2, 2.6].iter().enumerate() {
+        let patched = migrated.replacen(
+            "const CLM_OVERDRIVE: f32 = 1.0; // @hotpatch-anchor",
+            &format!("const CLM_OVERDRIVE: f32 = {overdrive:.1}; // @hotpatch-anchor"),
+            1,
+        );
+        let reloaded_id = compile_and_load(&mut clm_app, &patched, &format!("clm_reload_{idx}"));
+        if idx == 0 {
+            let _ = reloaded_id;
+        }
+        clm_app.update();
+        assert_eq!(expect_named(&mut clm_app, "clm_player"), clm_player);
+        migrated = patched;
+    }
+    let _ = clm_id;
+    assert_no_guest_faults(&mut app, "suite5 multi-reload stress neon_breaker");
+    assert_no_guest_faults(&mut clm_app, "suite5 multi-reload stress coliseum");
+}
+
+// ============================================================================
+// Suite 6: Deterministic Multi-Tick Stability Across All 8 Games + coliseum_fx
+// ============================================================================
+
+fn assert_all_transforms_finite(app: &mut App, label: &str) {
+    let world = app.world_mut();
+    let mut q = world.query::<(Entity, &Transform)>();
+    for (entity, tf) in q.iter(world) {
+        assert!(
+            tf.translation.is_finite(),
+            "{label}: non-finite translation on {entity:?}: {:?}",
+            tf.translation
+        );
+        assert!(
+            tf.rotation.is_finite(),
+            "{label}: non-finite rotation on {entity:?}: {:?}",
+            tf.rotation
+        );
+        assert!(
+            tf.scale.is_finite(),
+            "{label}: non-finite scale on {entity:?}: {:?}",
+            tf.scale
+        );
+    }
+}
+
+fn collect_sorted_named_transforms(app: &mut App) -> Vec<(String, Vec3, Quat)> {
+    let world = app.world_mut();
+    let mut q = world.query::<(&EntityName, &Transform)>();
+    let mut rows: Vec<(String, Vec3, Quat)> = q
+        .iter(world)
+        .map(|(n, tf)| (n.0.as_str().to_owned(), tf.translation, tf.rotation))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn run_deterministic_pair(
+    label: &str,
+    mods: &[(&str, &str)],
+    tap_sequence: &[KeyCode],
+    hold_keys: &[KeyCode],
+    hold_ticks: usize,
+    tail_ticks: usize,
+) {
+    let mut app_a = new_headless_app();
+    let mut app_b = new_headless_app();
+
+    for &(mod_name, src) in mods {
+        compile_and_load(&mut app_a, src, mod_name);
+        compile_and_load(&mut app_b, src, mod_name);
+    }
+
+    step_frames(&mut app_a, 2);
+    step_frames(&mut app_b, 2);
+
+    for &key in tap_sequence {
+        tap_key(&mut app_a, key);
+        tap_key(&mut app_b, key);
+    }
+    if !hold_keys.is_empty() && hold_ticks > 0 {
+        hold_keys_for(&mut app_a, hold_keys, hold_ticks);
+        hold_keys_for(&mut app_b, hold_keys, hold_ticks);
+    }
+
+    step_frames(&mut app_a, tail_ticks);
+    step_frames(&mut app_b, tail_ticks);
+
+    assert_all_transforms_finite(&mut app_a, label);
+    assert_all_transforms_finite(&mut app_b, label);
+    assert_no_guest_faults(&mut app_a, label);
+    assert_no_guest_faults(&mut app_b, label);
+
+    assert_eq!(
+        count_with::<Transform>(&mut app_a),
+        count_with::<Transform>(&mut app_b),
+        "{label}: Transform entity count diverged across deterministic runs"
+    );
+
+    let named_a = collect_sorted_named_transforms(&mut app_a);
+    let named_b = collect_sorted_named_transforms(&mut app_b);
+    assert_eq!(
+        named_a.len(),
+        named_b.len(),
+        "{label}: named entity count diverged"
+    );
+    assert!(
+        !named_a.is_empty(),
+        "{label}: expected at least one named entity"
+    );
+
+    for ((na, pa, ra), (nb, pb, rb)) in named_a.iter().zip(named_b.iter()) {
+        assert_eq!(na, nb, "{label}: named entity mismatch");
+        assert!(
+            pa.abs_diff_eq(*pb, 1e-5),
+            "{label}: entity `{na}` translation diverged: {pa:?} vs {pb:?}"
+        );
+        assert!(
+            ra.abs_diff_eq(*rb, 1e-5),
+            "{label}: entity `{na}` rotation diverged: {ra:?} vs {rb:?}"
+        );
+    }
+}
+
+type DeterministicCase<'a> = (
+    &'a str,
+    CartridgeMods<'a>,
+    &'a [KeyCode],
+    &'a [KeyCode],
+    usize,
+    usize,
+);
+
+#[test]
+fn suite6_all_games_deterministic_multi_tick_stability() {
+    let cases: [DeterministicCase<'_>; 9] = [
+        (
+            "det_neon_breaker",
+            &[("neon_breaker", NEON_BREAKER_SRC)],
+            &[KeyCode::Space, KeyCode::KeyT],
+            &[KeyCode::KeyD],
+            12,
+            60,
+        ),
+        (
+            "det_cyber_snake",
+            &[("cyber_snake", CYBER_SNAKE_SRC)],
+            &[KeyCode::KeyW, KeyCode::KeyT],
+            &[],
+            0,
+            60,
+        ),
+        (
+            "det_astro_vector",
+            &[("astro_vector", ASTRO_VECTOR_SRC)],
+            &[KeyCode::KeyT],
+            &[KeyCode::KeyA, KeyCode::KeyW, KeyCode::Space],
+            15,
+            60,
+        ),
+        (
+            "det_dungeon_tactics",
+            &[("dungeon_tactics", DUNGEON_TACTICS_SRC)],
+            &[KeyCode::KeyJ, KeyCode::KeyT],
+            &[KeyCode::KeyD],
+            4,
+            60,
+        ),
+        (
+            "det_sky_hopper",
+            &[("sky_hopper", SKY_HOPPER_SRC)],
+            &[KeyCode::KeyD, KeyCode::Space, KeyCode::KeyT],
+            &[],
+            0,
+            60,
+        ),
+        (
+            "det_orbital_td",
+            &[("orbital_td", ORBITAL_TD_SRC)],
+            &[
+                KeyCode::Digit1,
+                KeyCode::KeyD,
+                KeyCode::Space,
+                KeyCode::KeyT,
+            ],
+            &[],
+            0,
+            60,
+        ),
+        (
+            "det_marble_labyrinth",
+            &[("marble_labyrinth", MARBLE_LABYRINTH_SRC)],
+            &[KeyCode::KeyT],
+            &[KeyCode::KeyD, KeyCode::KeyW],
+            15,
+            60,
+        ),
+        (
+            "det_coliseum_fx",
+            &[("coliseum_fx", COLISEUM_FX_SRC)],
+            &[KeyCode::KeyT, KeyCode::KeyT],
+            &[],
+            0,
+            90,
+        ),
+        (
+            "det_coliseum_full",
+            &[("coliseum_fx", COLISEUM_FX_SRC), ("coliseum", COLISEUM_SRC)],
+            &[KeyCode::Digit1, KeyCode::KeyT],
+            &[KeyCode::KeyW, KeyCode::KeyJ],
+            10,
+            60,
+        ),
+    ];
+
+    for (label, mods, taps, holds, hold_ticks, tail_ticks) in cases {
+        run_deterministic_pair(label, mods, taps, holds, hold_ticks, tail_ticks);
+    }
+}

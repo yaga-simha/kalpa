@@ -101,13 +101,57 @@ type CubeSurfaceRow = (
     &'static mut SurfaceAssets,
 );
 
+/// Resolves `examples/sandbox/assets` safely for `VedPlugin::assets_root`.
+fn resolve_assets_dir() -> Option<std::path::PathBuf> {
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        let candidate = std::path::Path::new(manifest).join("assets");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let sandbox_assets = cwd.join("examples/sandbox/assets");
+        if sandbox_assets.is_dir() {
+            return Some(sandbox_assets);
+        }
+        let direct_assets = cwd.join("assets");
+        if direct_assets.is_dir() {
+            return Some(direct_assets);
+        }
+    }
+    None
+}
+
 /// Builds and runs the Bevy `App` with [`DefaultPlugins`], [`KalpaPlugin`], [`VedPlugin`],
 /// `Startup` scene setup, and transport-gated `FixedUpdate` loops.
 fn main() {
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins, KalpaPlugin::default(), VedPlugin::default()))
-        .add_systems(Startup, setup_scene)
-        .add_systems(Update, keyboard_shortcuts);
+    #[cfg(target_arch = "wasm32")]
+    let plugins = DefaultPlugins
+        .set(AssetPlugin {
+            meta_check: bevy::asset::AssetMetaCheck::Never,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Kalpa Sandbox — Live Kratu".into(),
+                fit_canvas_to_parent: true,
+                ..default()
+            }),
+            ..default()
+        });
+    #[cfg(not(target_arch = "wasm32"))]
+    let plugins = DefaultPlugins;
+    app.add_plugins((
+        plugins,
+        KalpaPlugin::default(),
+        VedPlugin {
+            assets_root: resolve_assets_dir(),
+            ..Default::default()
+        },
+    ))
+    .add_systems(Startup, setup_scene)
+    .add_systems(Update, keyboard_shortcuts);
 
     #[cfg(not(feature = "kratu-jit"))]
     app.add_systems(
@@ -334,4 +378,124 @@ fn orbit_cube(time: Res<Time>, mut query: Query<(&mut OrbitCube, &mut Transform)
 fn update_shader_uniforms(time: Res<Time>, mut query: CubeQuery<&mut ShaderUniforms>) {
     let dt = time.delta_secs();
     for_each_target_cube(&mut query, |mut u| u.params[0][0] += dt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn resolve_assets_dir_finds_sandbox_assets_and_hologram_shader() {
+        let dir = resolve_assets_dir().expect("examples/sandbox/assets must resolve");
+        assert!(dir.is_dir());
+        assert!(dir.join(HOLOGRAM_SHADER).is_file());
+        assert!(dir.join("scripts/cube.kratu").is_file());
+    }
+
+    #[test]
+    fn name_helper_preserves_and_truncates_utf8_safely() {
+        let short = name("hero_cube");
+        assert_eq!(short.0.as_str(), "hero_cube");
+
+        let long = "a".repeat(128);
+        let trunc = name(&long);
+        assert!(trunc.0.as_str().len() <= 64);
+        assert!(!trunc.0.as_str().is_empty());
+    }
+
+    #[test]
+    fn toggle_hologram_switches_shader_and_alpha_mode() {
+        let mut surf = SurfaceParams {
+            alpha_mode: 2,
+            ..Default::default()
+        };
+        let mut assets = SurfaceAssets {
+            frag_shader: InlineStr::from_str_trunc(HOLOGRAM_SHADER),
+            ..Default::default()
+        };
+
+        toggle_hologram(&mut surf, &mut assets);
+        assert!(assets.frag_shader.as_str().is_empty());
+        assert_eq!(surf.alpha_mode, 0);
+
+        toggle_hologram(&mut surf, &mut assets);
+        assert_eq!(assets.frag_shader.as_str(), HOLOGRAM_SHADER);
+        assert_eq!(surf.alpha_mode, 2);
+    }
+
+    #[test]
+    fn target_cube_matching_and_uniform_advance_work_in_headless_app() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_secs_f32(0.25),
+        ));
+        app.add_systems(Update, update_shader_uniforms);
+
+        let orbit_ent = app
+            .world_mut()
+            .spawn((OrbitCube::default(), ShaderUniforms::default()))
+            .id();
+        let hero_ent = app
+            .world_mut()
+            .spawn((name("hero_cube"), ShaderUniforms::default()))
+            .id();
+        let bystander_ent = app
+            .world_mut()
+            .spawn((name("Floor"), ShaderUniforms::default()))
+            .id();
+
+        app.update();
+        app.update();
+
+        let orbit_t = app
+            .world()
+            .get::<ShaderUniforms>(orbit_ent)
+            .expect("orbit uniforms")
+            .params[0][0];
+        let hero_t = app
+            .world()
+            .get::<ShaderUniforms>(hero_ent)
+            .expect("hero uniforms")
+            .params[0][0];
+        let bystander_t = app
+            .world()
+            .get::<ShaderUniforms>(bystander_ent)
+            .expect("bystander uniforms")
+            .params[0][0];
+
+        assert!(orbit_t > 0.0, "OrbitCube shader time should advance");
+        assert!(hero_t > 0.0, "hero_cube shader time should advance");
+        assert_eq!(bystander_t, 0.0, "unrelated entities must remain untouched");
+    }
+
+    #[cfg(not(feature = "kratu-jit"))]
+    #[test]
+    fn fallback_cube_bundle_and_orbit_step_behave_cleanly() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_secs_f32(0.1),
+        ));
+        app.add_systems(Update, orbit_cube);
+
+        let ent = app.world_mut().spawn(cube_bundle()).id();
+        let init_tf = *app.world().get::<Transform>(ent).expect("tf");
+        assert_eq!(
+            app.world()
+                .get::<SurfaceAssets>(ent)
+                .expect("assets")
+                .frag_shader
+                .as_str(),
+            HOLOGRAM_SHADER
+        );
+
+        app.update();
+        app.update();
+
+        let next_tf = *app.world().get::<Transform>(ent).expect("tf");
+        assert_ne!(next_tf.translation, init_tf.translation);
+        assert_ne!(next_tf.rotation, init_tf.rotation);
+    }
 }

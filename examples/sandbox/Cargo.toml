@@ -44,6 +44,7 @@ bevy = { workspace = true, features = ["webgpu"] }
 kratu.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 kratu.workspace = true
 
 [lints]
@@ -56,4 +57,9 @@ path = "src/main.rs"
 [[bin]]
 name = "kalpa-arcade"
 path = "src/bin/arcade.rs"
+required-features = ["kratu-jit"]
+
+[[bench]]
+name = "sandbox_games"
+harness = false
 required-features = ["kratu-jit"]

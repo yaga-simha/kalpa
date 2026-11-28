@@ -346,3 +346,128 @@ fn combat_arena_10_tick_jit_vs_rust_parity() {
     assert_eq!(count_entities_with::<KalpaDespawnOnExit>(&mut a), 0);
     assert_eq!(count_entities_with::<Raider>(&mut b), 0);
 }
+
+/// Verifies 60-tick (`1.0 s`) long-horizon parity between JIT `cube.kratu` and
+/// `orbit_cube_mod::SandboxCubePlugin`, plus in-place hot-reload, LKG failure isolation, and
+/// valid recovery on the JIT world.
+#[test]
+fn orbit_cube_60_tick_parity_and_hot_reload_lkg_recovery() {
+    let (mut a, mut b) = (
+        new_headless_app(KalpaPlugin::default()),
+        new_headless_app(orbit_cube_mod::SandboxCubePlugin),
+    );
+    let mod_id = {
+        let schema = build_host_schema(a.world());
+        let parsed = kratu::parse(CUBE_SRC);
+        assert!(parsed.diagnostics.is_empty());
+        let (mir, warns) = kratu::sema::analyze_with_warnings(&parsed, &schema).expect("sema");
+        assert!(warns.is_empty());
+        let compiled = kratu::compile_jit(&mir, &host_api_syms()).expect("compile_jit");
+        a.world_mut()
+            .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
+            .expect("load_jit")
+    };
+
+    step_both(&mut a, &mut b, 61);
+
+    let ha = find_named_entity(&mut a, "hero_cube").expect("jit hero_cube");
+    let hb = find_named_entity(&mut b, "hero_cube").expect("rust hero_cube");
+    let la = find_named_entity(&mut a, "orbit_light").expect("jit orbit_light");
+    let lb = find_named_entity(&mut b, "orbit_light").expect("rust orbit_light");
+
+    let (tfa, tfb) = (
+        get_component::<Transform>(&a, ha),
+        get_component::<Transform>(&b, hb),
+    );
+    assert!(tfa.translation.abs_diff_eq(tfb.translation, 1e-4));
+    assert!(tfa.rotation.abs_diff_eq(tfb.rotation, 1e-4));
+    assert!(
+        get_component::<Transform>(&a, la)
+            .translation
+            .abs_diff_eq(get_component::<Transform>(&b, lb).translation, 1e-4)
+    );
+
+    let (spa, spb) = (
+        get_component::<SurfaceParams>(&a, ha),
+        get_component::<SurfaceParams>(&b, hb),
+    );
+    assert!(Vec4::from_array(spa.base_color).abs_diff_eq(Vec4::from_array(spb.base_color), 1e-4));
+
+    // In-place hot-reload changing SandboxConfig default & verifying entity + ModId preservation.
+    let patched_cube = CUBE_SRC.replacen("orbit_speed: f32 = 1.4,", "orbit_speed: f32 = 2.8,", 1);
+    assert_ne!(patched_cube, CUBE_SRC);
+    {
+        let schema = build_host_schema(a.world());
+        let parsed = kratu::parse(&patched_cube);
+        assert!(parsed.diagnostics.is_empty());
+        let (mir, _) = kratu::sema::analyze_with_warnings(&parsed, &schema).expect("sema");
+        let compiled = kratu::compile_jit(&mir, &host_api_syms()).expect("compile_jit");
+        let reloaded = a
+            .world_mut()
+            .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
+            .expect("hot reload");
+        assert_eq!(reloaded, mod_id);
+    }
+
+    // Broken edit fails parse cleanly without touching running LKG world.
+    let broken = format!("{CUBE_SRC}\nsys __broken_cube {{ let bad = ; }}\n");
+    assert!(!kratu::parse(&broken).diagnostics.is_empty());
+
+    let before = get_component::<Transform>(&a, ha).translation;
+    for _ in 0..5 {
+        a.update();
+    }
+    let after = get_component::<Transform>(&a, ha).translation;
+    assert_ne!(after, before);
+    assert_eq!(find_named_entity(&mut a, "hero_cube"), Some(ha));
+}
+
+/// Verifies multi-cycle `Ready -> Active -> Ready -> Active` state transitions, `DespawnOnExit`
+/// cleanup, and fresh wave respawn parity between JIT `arena.kratu` and `DemoArenaPlugin`.
+#[test]
+fn combat_arena_multi_cycle_state_reset_parity() {
+    let mut a = new_headless_app(KalpaPlugin::default());
+    let mut b = new_headless_app(DemoArenaPlugin);
+    load_jit(&mut a, ARENA_SRC, "arena.kratu");
+
+    // Cycle 1: Ready -> Active -> 15 ticks -> Ready.
+    step_both(&mut a, &mut b, 1);
+    press_enter(&mut a);
+    press_enter(&mut b);
+    step_both(&mut a, &mut b, 14);
+
+    let ba1 = find_named_entity(&mut a, "arena_boss").expect("cycle 1 boss a");
+    let bb1 = find_named_entity(&mut b, "arena_boss").expect("cycle 1 boss b");
+    assert_eq!(sparse_component_count(&a, ba1), 0);
+    assert!(b.world().get::<Shield>(bb1).is_none());
+
+    let match_h = get_component::<KalpaDespawnOnExit>(&a, ba1).state;
+    a.world_mut()
+        .resource_mut::<DynamicStates>()
+        .set_next_state(match_h, 0, false);
+    b.world_mut()
+        .resource_mut::<NextState<MatchState>>()
+        .set_if_different(MatchState::Ready);
+    step_both(&mut a, &mut b, 1);
+    assert!(find_named_entity(&mut a, "arena_boss").is_none());
+    assert!(find_named_entity(&mut b, "arena_boss").is_none());
+
+    // Cycle 2: Ready -> Active again; verify fresh boss with @sparse Shield + 4 raiders respawn.
+    press_enter(&mut a);
+    press_enter(&mut b);
+    let ba2 = find_named_entity(&mut a, "arena_boss").expect("cycle 2 boss a");
+    let bb2 = find_named_entity(&mut b, "arena_boss").expect("cycle 2 boss b");
+    assert_eq!(
+        (
+            sparse_component_count(&a, ba2),
+            sparse_component_count(&b, bb2)
+        ),
+        (1, 1)
+    );
+    assert_eq!(count_entities_with::<Raider>(&mut b), 4);
+
+    step_both(&mut a, &mut b, 9);
+    assert_eq!(sparse_component_count(&a, ba2), 0);
+    assert!(b.world().get::<Shield>(bb2).is_none());
+    assert!((get_component::<Health>(&b, bb2).current - 230.0).abs() < 1e-4);
+}

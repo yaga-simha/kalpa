@@ -9,17 +9,16 @@
 //!
 //! # How It Delivers
 //! 1. Registers `cargo:rerun-if-changed` paths for both `.kratu` scripts.
-//! 2. Returns immediately when `--features kratu-jit` is disabled so default `sandbox` builds
-//!    incur zero extra build work.
-//! 3. Otherwise builds a [`HostSchema`] via [`host_schema`], runs `kratu::parse` ->
+//! 2. Builds a [`HostSchema`] via [`host_schema`], runs `kratu::parse` ->
 //!    `kratu::analyze` -> `kratu::transpile_rust` inside [`transpile_to`], and writes
-//!    `orbit_cube.rs`, `combat_arena.rs`, and the `parity_mods.rs` include file into `$OUT_DIR`.
+//!    `orbit_cube.rs`, `combat_arena.rs`, and the `parity_mods.rs` include file into `$OUT_DIR`
+//!    so both default-feature codegen checks (`assets_and_codegen.rs`) and `kratu-jit` parity
+//!    tests/benchmarks can compile and verify the transpiled modules directly.
 //!
 //! # Constraints & Order of Operations
 //! - Enforces `#![forbid(unsafe_code)]`.
 //! - Field sizes, alignments, byte offsets, and `default_bytes` in [`host_schema`] must stay
 //!   synchronized with `kalpa_sync` and `kalpa_runtime::build_host_schema`.
-//! - Gated on `CARGO_FEATURE_KRATU_JIT` so non-JIT builds stay fast.
 //!
 //! # Outcomes
 //! Exposes `mod orbit_cube_mod;` and `mod combat_arena_mod;` for
@@ -352,14 +351,10 @@ fn transpile_to(
     Ok(())
 }
 
-/// Build script entry point: emits Cargo watch directives and transpiles `cube.kratu` & `arena.kratu` under `kratu-jit`.
+/// Build script entry point: emits Cargo watch directives and transpiles `cube.kratu` & `arena.kratu`.
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets/scripts/cube.kratu");
     println!("cargo:rerun-if-changed=tests/fixtures/arena.kratu");
-
-    if env::var_os("CARGO_FEATURE_KRATU_JIT").is_none() {
-        return Ok(());
-    }
 
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR")?);

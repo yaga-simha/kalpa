@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Kalpa Sandbox — WebAssembly + Live Kratu</title>
+    <title>Kalpa — WebAssembly + Live Kratu</title>
     <style>
       html,
       body {
@@ -23,16 +23,69 @@
       }
       #hud {
         position: fixed;
-        top: 12px;
+        bottom: 12px;
         right: 12px;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 8px;
+        z-index: 20;
+        pointer-events: none;
+      }
+      #hudPill {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px;
+        background: rgba(15, 23, 42, 0.9);
+        border: 1px solid #334155;
+        border-radius: 999px;
+        pointer-events: auto;
+        font-size: 12px;
+      }
+      #hudPill a,
+      #hudPill button {
+        padding: 4px 10px;
+        border-radius: 999px;
+        border: 1px solid #475569;
+        background: #1e293b;
+        color: #cbd5e1;
+        text-decoration: none;
+        cursor: pointer;
+        font-family: inherit;
+        font-size: 11px;
+      }
+      #hudPill a.active,
+      #hudPill button.active {
+        background: #0284c7;
+        border-color: #38bdf8;
+        color: #ffffff;
+      }
+      #patchPanel {
+        display: none;
         width: 360px;
-        background: rgba(15, 23, 42, 0.88);
+        background: rgba(15, 23, 42, 0.94);
         border: 1px solid #334155;
         border-radius: 8px;
         padding: 10px;
-        z-index: 10;
+        pointer-events: auto;
       }
-      #hud textarea {
+      #patchPanel.open {
+        display: block;
+      }
+      #patchPanel input {
+        width: 100%;
+        box-sizing: border-box;
+        margin: 6px 0;
+        padding: 4px 6px;
+        background: #020617;
+        color: #f8fafc;
+        border: 1px solid #475569;
+        border-radius: 4px;
+        font-family: inherit;
+        font-size: 11px;
+      }
+      #patchPanel textarea {
         width: 100%;
         height: 180px;
         box-sizing: border-box;
@@ -44,8 +97,12 @@
         font-size: 11px;
         padding: 6px;
       }
-      #hud button {
+      #patchActions {
+        display: flex;
+        gap: 6px;
         margin-top: 6px;
+      }
+      #patchPanel button {
         padding: 6px 12px;
         background: #0284c7;
         color: #ffffff;
@@ -53,30 +110,82 @@
         border-radius: 4px;
         cursor: pointer;
         font-family: inherit;
+        font-size: 11px;
+      }
+      #patchPanel button.secondary {
+        background: #334155;
       }
     </style>
   </head>
   <body>
     <div id="hud">
-      <div><strong>Live .kratu Hot-Patch (WASM)</strong></div>
-      <textarea id="src" placeholder="Paste scripts/cube.kratu override or edit via kalpa_hot_patch_kratu(...)"></textarea>
-      <button id="patchBtn" type="button">Hot-Patch scripts/cube.kratu</button>
+      <div id="patchPanel">
+        <div><strong>Live .kratu Hot-Patch (WASM)</strong></div>
+        <input id="path" type="text" value="scripts/cube.kratu" aria-label="Script asset path" />
+        <textarea id="src" placeholder="Paste .kratu override or edit via kalpa_hot_patch_kratu(...)"></textarea>
+        <div id="patchActions">
+          <button id="patchBtn" type="button">Hot-Patch</button>
+          <button id="loadBtn" class="secondary" type="button">Reload Source</button>
+        </div>
+      </div>
+      <div id="hudPill">
+        <a id="linkSandbox" href="?app=sandbox">Sandbox</a>
+        <a id="linkArcade" href="?app=arcade">Arcade</a>
+        <button id="togglePanelBtn" type="button">Live .kratu</button>
+      </div>
     </div>
     <script type="module">
-      import init, { kalpa_hot_patch_kratu } from "./sandbox.js";
+      const params = new URLSearchParams(window.location.search);
+      const isArcade = params.get("app") === "arcade";
+      const entryModule = isArcade ? "./kalpa-arcade.js" : "./sandbox.js";
+      const defaultScript = isArcade
+        ? "scripts/games/coliseum.kratu"
+        : "scripts/cube.kratu";
 
-      async function boot() {
-        const wasm = await init();
-        window.kalpa_hot_patch_kratu = kalpa_hot_patch_kratu;
-        const srcEl = document.getElementById("src");
+      document.title = isArcade
+        ? "Kalpa Arcade — WebAssembly + Live Kratu"
+        : "Kalpa Sandbox — WebAssembly + Live Kratu";
+      document
+        .getElementById(isArcade ? "linkArcade" : "linkSandbox")
+        .classList.add("active");
+
+      const pathEl = document.getElementById("path");
+      const srcEl = document.getElementById("src");
+      const panelEl = document.getElementById("patchPanel");
+      const toggleBtn = document.getElementById("togglePanelBtn");
+      pathEl.value = defaultScript;
+
+      async function loadScriptSource() {
+        const clean = pathEl.value.trim().replace(/^\/+/, "");
+        if (!clean) return;
         try {
-          const resp = await fetch("./assets/scripts/cube.kratu");
+          const resp = await fetch(`./assets/${clean}`);
           if (resp.ok) srcEl.value = await resp.text();
         } catch (_) {}
+      }
+
+      toggleBtn.addEventListener("click", async () => {
+        const willOpen = !panelEl.classList.contains("open");
+        panelEl.classList.toggle("open", willOpen);
+        toggleBtn.classList.toggle("active", willOpen);
+        if (willOpen && !srcEl.value) {
+          await loadScriptSource();
+        }
+      });
+
+      document.getElementById("loadBtn").addEventListener("click", loadScriptSource);
+
+      async function boot() {
+        const mod = await import(entryModule);
+        const wasm = await mod.default();
+        window.kalpa_hot_patch_kratu = mod.kalpa_hot_patch_kratu;
         document.getElementById("patchBtn").addEventListener("click", () => {
-          kalpa_hot_patch_kratu("scripts/cube.kratu", srcEl.value);
+          mod.kalpa_hot_patch_kratu(pathEl.value.trim(), srcEl.value);
         });
-        console.log("Kalpa WASM booted; call window.kalpa_hot_patch_kratu(path, source) at any time.", wasm);
+        console.log(
+          `Kalpa WASM (${isArcade ? "arcade" : "sandbox"}) booted; call window.kalpa_hot_patch_kratu(path, source) at any time.`,
+          wasm,
+        );
       }
 
       boot().catch((err) => {
