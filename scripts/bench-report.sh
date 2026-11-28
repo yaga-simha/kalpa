@@ -113,10 +113,8 @@ SHORT_SHA="$(git rev-parse --short "$COMMIT_REV")"
 FULL_SHA="$(git rev-parse "$COMMIT_REV")"
 COMMIT_TITLE="$(git log -1 --format=%s "$COMMIT_REV")"
 COMMIT_DATE="$(git log -1 --format=%cI "$COMMIT_REV")"
-SLUG="$(echo "$COMMIT_TITLE" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-48)"
-REPORT_DIR="docs/benchmarks/commits"
-REPORT_PATH="${REPORT_DIR}/${SHORT_SHA}-${SLUG}.md"
-mkdir -p "$REPORT_DIR"
+REPORT_PATH="docs/benchmarks/README.md"
+mkdir -p "$(dirname "$REPORT_PATH")"
 
 CRIT_ARGS=()
 if [[ "$QUICK" -eq 1 ]]; then
