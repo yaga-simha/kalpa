@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+if [[ "$BRANCH" != "main" ]]; then
+    exit 0
+fi
+
+if [[ "${KALPA_AUTO_BENCH:-1}" == "0" ]]; then
+    exit 0
+fi
+
+MSG="$(git log -1 --format=%s HEAD 2>/dev/null || true)"
+if [[ "$MSG" == docs\(benchmarks\):* ]]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec "${REPO_ROOT}/scripts/bench-report.sh" --commit HEAD --quick
