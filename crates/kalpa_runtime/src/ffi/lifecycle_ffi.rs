@@ -189,16 +189,19 @@ struct KalpaModSet(ModId);
 struct KalpaNamedSet(String);
 
 /// Compiled observer record stored in [`KalpaRuntimeState`].
+///
+/// Immutable string/query/resource metadata is reference-counted so cloning matched observers into
+/// a reusable replay buffer allocates zero heap memory.
 #[derive(Clone)]
 pub(crate) struct CompiledObserver {
     pub(crate) mod_id: ModId,
-    pub(crate) mod_name: String,
-    pub(crate) name: String,
+    pub(crate) mod_name: Arc<str>,
+    pub(crate) name: Arc<str>,
     pub(crate) event_handle: HandleId,
     pub(crate) target_entity: EntityBits,
     pub(crate) entry_fn: kalpa_abi::ObserverEntryFn,
-    pub(crate) queries: Vec<CompiledQuery>,
-    pub(crate) resources: Vec<CompiledResAccess>,
+    pub(crate) queries: Arc<[CompiledQuery]>,
+    pub(crate) resources: Arc<[CompiledResAccess]>,
     pub(crate) flags: u32,
     pub(crate) active: bool,
     pub(crate) faulted: Arc<AtomicBool>,
@@ -213,13 +216,13 @@ fn compile_observer(
 ) -> CompiledObserver {
     CompiledObserver {
         mod_id,
-        mod_name: mod_name.to_owned(),
-        name: obs.name,
+        mod_name: Arc::from(mod_name),
+        name: Arc::from(obs.name),
         event_handle: obs.event_handle,
         target_entity: obs.target_entity,
         entry_fn: obs.entry_fn,
-        queries: obs.queries,
-        resources: obs.resources,
+        queries: Arc::from(obs.queries),
+        resources: Arc::from(obs.resources),
         flags: obs.flags,
         active: obs.target_entity == EntityBits::INVALID
             || (obs.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) != 0,
@@ -228,7 +231,6 @@ fn compile_observer(
 }
 
 /// Stored `OnEnter`/`OnExit` system record dispatched during `StateTransition`.
-#[derive(Clone)]
 struct StateTransitionSystem {
     mod_id: ModId,
     name: String,
@@ -374,7 +376,9 @@ impl SystemTopologyKey {
 pub(crate) struct KalpaRuntimeState {
     modules: Vec<LoadedModule>,
     observers: Vec<CompiledObserver>,
-    state_systems: Vec<StateTransitionSystem>,
+    has_on_add_observers: bool,
+    has_on_remove_observers: bool,
+    state_systems: Vec<Arc<StateTransitionSystem>>,
     startup_ran: bool,
     #[cfg(feature = "kratu-jit")]
     defer_startup: bool,
@@ -383,26 +387,51 @@ pub(crate) struct KalpaRuntimeState {
 }
 
 impl KalpaRuntimeState {
-    /// Returns all active, non-faulted observers matching `(event_handle, required_flag, target_bits)`.
-    pub(crate) fn matching_observers(
+    /// Recomputes `has_on_add_observers` and `has_on_remove_observers` after observer table mutations.
+    pub(crate) fn recompute_observer_flags(&mut self) {
+        self.has_on_add_observers = self
+            .observers
+            .iter()
+            .any(|o| o.active && (o.flags & OBS_FLAG_ON_ADD) != 0);
+        self.has_on_remove_observers = self
+            .observers
+            .iter()
+            .any(|o| o.active && (o.flags & OBS_FLAG_ON_REMOVE) != 0);
+    }
+
+    /// Returns `true` if any active observer is registered for `flag` (`OBS_FLAG_ON_ADD` / `OBS_FLAG_ON_REMOVE`).
+    #[inline]
+    pub(crate) fn has_lifecycle_observers(&self, flag: u32) -> bool {
+        if flag == OBS_FLAG_ON_ADD {
+            self.has_on_add_observers
+        } else if flag == OBS_FLAG_ON_REMOVE {
+            self.has_on_remove_observers
+        } else {
+            !self.observers.is_empty()
+        }
+    }
+
+    /// Appends all active, non-faulted observers matching `(event_handle, required_flag, target_bits)`
+    /// into `out` without allocating when `out` already has capacity.
+    pub(crate) fn matching_observers_into(
         &self,
         event_handle: HandleId,
         required_flag: u32,
         target_bits: EntityBits,
-    ) -> Vec<CompiledObserver> {
-        self.observers
-            .iter()
-            .filter(|o| {
-                o.active
-                    && !o.faulted.load(Ordering::Relaxed)
-                    && o.event_handle == event_handle
-                    && ((required_flag == 0
-                        && (o.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) == 0)
-                        || (required_flag != 0 && (o.flags & required_flag) != 0))
-                    && (o.target_entity == EntityBits::INVALID || o.target_entity == target_bits)
-            })
-            .cloned()
-            .collect()
+        out: &mut Vec<CompiledObserver>,
+    ) {
+        out.clear();
+        for o in &self.observers {
+            if o.active
+                && o.event_handle == event_handle
+                && ((required_flag == 0 && (o.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) == 0)
+                    || (required_flag != 0 && (o.flags & required_flag) != 0))
+                && (o.target_entity == EntityBits::INVALID || o.target_entity == target_bits)
+                && !o.faulted.load(Ordering::Relaxed)
+            {
+                out.push(o.clone());
+            }
+        }
     }
 
     /// Binds an entity-scoped observer slot (`CmdOpcode::Observe`) to `target` and activates it.
@@ -410,6 +439,12 @@ impl KalpaRuntimeState {
         if let Some(obs) = self.observers.get_mut(observer_idx as usize) {
             obs.target_entity = target;
             obs.active = true;
+            if (obs.flags & OBS_FLAG_ON_ADD) != 0 {
+                self.has_on_add_observers = true;
+            }
+            if (obs.flags & OBS_FLAG_ON_REMOVE) != 0 {
+                self.has_on_remove_observers = true;
+            }
         }
     }
 
@@ -417,6 +452,7 @@ impl KalpaRuntimeState {
     #[cfg(test)]
     pub(crate) fn push_test_observer(&mut self, obs: CompiledObserver) {
         self.observers.push(obs);
+        self.recompute_observer_flags();
     }
 }
 
@@ -483,6 +519,7 @@ struct KalpaDynamicSystem {
     faulted: Arc<AtomicBool>,
     last_run: Tick,
     pending_cmds: Vec<OwnedCmdSlab>,
+    reusable_cmd_slab: OwnedCmdSlab,
     dyn_states_comp_id: Option<ComponentId>,
     msg_queues_comp_id: Option<ComponentId>,
     last_duration_us: Arc<AtomicU64>,
@@ -502,63 +539,30 @@ impl System for KalpaDynamicSystem {
     }
 
     unsafe fn run_unsafe(&mut self, (): (), world: UnsafeWorldCell) -> Result<(), RunSystemError> {
-        if !self.enabled.load(Ordering::Relaxed) || self.faulted.load(Ordering::Relaxed) {
-            return Ok(());
+        #[cfg(feature = "profiling")]
+        {
+            // SAFETY: `world` satisfies `System::run_unsafe` invariants for `KalpaDynamicSystem`.
+            hotpath::measure_block!("KalpaDynamicSystem::run_unsafe", unsafe {
+                self.run_unsafe_inner(world)
+            })
         }
-        if let Some((state_h, variant)) = self.when_state {
-            // SAFETY: `initialize` declared shared read access on `DynamicStates`.
-            let in_state = unsafe { world.get_resource::<DynamicStates>() }
-                .is_some_and(|s| s.is_in_state(state_h, variant));
-            if !in_state {
-                return Ok(());
-            }
+        #[cfg(not(feature = "profiling"))]
+        {
+            // SAFETY: `world` satisfies `System::run_unsafe` invariants for `KalpaDynamicSystem`.
+            unsafe { self.run_unsafe_inner(world) }
         }
-
-        let ptr = self.entry_ptr.load(Ordering::Acquire);
-        if ptr.is_null() {
-            return Ok(());
-        }
-        // SAFETY: `entry_ptr` stores a `SystemEntryFn` from `entry_fn_to_ptr`; module eviction
-        // removes/disarms this system at `ModLifecycleFlush` before freeing backing code pages.
-        let entry_fn = unsafe { ptr_to_entry_fn(ptr) };
-
-        // SAFETY: `initialize` declared shared read access on `KalpaHostRegistry`, which is never
-        // mutated outside `ModLifecycleFlush`.
-        let exported = unsafe { world.get_resource::<KalpaHostRegistry>() }
-            .map(KalpaHostRegistry::exported_snapshot)
-            .unwrap_or_default();
-
-        let this_run = world.change_tick();
-        let shared = SharedSysData {
-            world_cell: world,
-            mod_name: &self.mod_name,
-            sys_name: &self.sys_name,
-            last_run: self.last_run,
-            this_run,
-            queries: &self.queries,
-            resources: &self.resources,
-            exported_fns: &exported,
-            faulted: &self.faulted,
-            worker_cmds: Mutex::new(Vec::new()),
-        };
-        let t0 = bevy::platform::time::Instant::now();
-        let collected = shared.exec_with_worker(|sys_ctx_ptr| {
-            // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation.
-            unsafe { entry_fn(sys_ctx_ptr) };
-        });
-        let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        self.last_duration_us.store(elapsed_us, Ordering::Relaxed);
-        self.peak_duration_us
-            .fetch_max(elapsed_us, Ordering::Relaxed);
-        self.pending_cmds.extend(collected);
-        self.last_run = this_run;
-        Ok(())
     }
 
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn apply_deferred(&mut self, world: &mut World) {
         if !self.pending_cmds.is_empty() {
-            let slabs = core::mem::take(&mut self.pending_cmds);
-            replay_cmd_slabs(world, slabs, 0);
+            super::cmd_replay::replay_cmd_slabs_slice(world, &self.pending_cmds, 0);
+            for mut slab in self.pending_cmds.drain(..) {
+                slab.clear_keep_cap();
+                if slab.cap() > self.reusable_cmd_slab.cap() {
+                    self.reusable_cmd_slab = slab;
+                }
+            }
         }
     }
 
@@ -644,6 +648,63 @@ impl System for KalpaDynamicSystem {
 
     fn set_last_run(&mut self, last_run: Tick) {
         self.last_run = last_run;
+    }
+}
+
+impl KalpaDynamicSystem {
+    unsafe fn run_unsafe_inner(&mut self, world: UnsafeWorldCell) -> Result<(), RunSystemError> {
+        if !self.enabled.load(Ordering::Relaxed) || self.faulted.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some((state_h, variant)) = self.when_state {
+            // SAFETY: `initialize` declared shared read access on `DynamicStates`.
+            let in_state = unsafe { world.get_resource::<DynamicStates>() }
+                .is_some_and(|s| s.is_in_state(state_h, variant));
+            if !in_state {
+                return Ok(());
+            }
+        }
+
+        let ptr = self.entry_ptr.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `entry_ptr` stores a `SystemEntryFn` from `entry_fn_to_ptr`; module eviction
+        // removes/disarms this system at `ModLifecycleFlush` before freeing backing code pages.
+        let entry_fn = unsafe { ptr_to_entry_fn(ptr) };
+
+        // SAFETY: `initialize` declared shared read access on `KalpaHostRegistry`, which is never
+        // mutated outside `ModLifecycleFlush`.
+        let exported = unsafe { world.get_resource::<KalpaHostRegistry>() }
+            .map(KalpaHostRegistry::exported_snapshot)
+            .unwrap_or_default();
+
+        let this_run = world.change_tick();
+        let shared = SharedSysData {
+            world_cell: world,
+            mod_name: &self.mod_name,
+            sys_name: &self.sys_name,
+            last_run: self.last_run,
+            this_run,
+            queries: &self.queries,
+            resources: &self.resources,
+            exported_fns: &exported,
+            faulted: &self.faulted,
+            worker_cmds: Mutex::new(Vec::new()),
+        };
+        let t0 = bevy::platform::time::Instant::now();
+        let initial_slab = core::mem::replace(&mut self.reusable_cmd_slab, OwnedCmdSlab::empty());
+        let pending_cmds = &mut self.pending_cmds;
+        shared.exec_with_reused_worker(initial_slab, pending_cmds, |sys_ctx_ptr| {
+            // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation.
+            unsafe { entry_fn(sys_ctx_ptr) };
+        });
+        let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+        self.peak_duration_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
+        self.last_run = this_run;
+        Ok(())
     }
 }
 
@@ -1001,6 +1062,7 @@ fn hot_swap_same_topology(
                 &existing_faulted,
             ));
         }
+        rt.recompute_observer_flags();
         rt.state_systems.retain(|ss| ss.mod_id != mod_id);
         (
             mod_id,
@@ -1115,6 +1177,7 @@ fn install_fresh_module(
             faulted: Arc::clone(&faulted),
             last_run: Tick::new(0),
             pending_cmds: Vec::new(),
+            reusable_cmd_slab: OwnedCmdSlab::empty(),
             dyn_states_comp_id: None,
             msg_queues_comp_id: None,
             last_duration_us,
@@ -1128,6 +1191,7 @@ fn install_fresh_module(
             rt.observers
                 .push(compile_observer(mod_id, &staged.name, obs, &faulted));
         }
+        rt.recompute_observer_flags();
         rt.modules.push(LoadedModule {
             id: mod_id,
             name: staged.name.clone(),
@@ -1251,7 +1315,7 @@ fn push_state_systems_into(
                 peak_duration_us: Arc::new(AtomicU64::new(0)),
             });
         }
-        new_states.push(StateTransitionSystem {
+        new_states.push(Arc::new(StateTransitionSystem {
             mod_id,
             name: sys.name.clone(),
             schedule_name: sys.schedule_name.clone(),
@@ -1262,7 +1326,7 @@ fn push_state_systems_into(
             resources: sys.resources.clone(),
             enabled,
             faulted: Arc::clone(faulted),
-        });
+        }));
     }
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
         rt.state_systems.extend(new_states);
@@ -1369,6 +1433,7 @@ fn evict_module_with_preserved_exports(
             let m = rt.modules.remove(pos);
             m.faulted.store(true, Ordering::Release);
             rt.observers.retain(|o| o.mod_id != mod_id);
+            rt.recompute_observer_flags();
             rt.state_systems.retain(|s| s.mod_id != mod_id);
             #[cfg(feature = "kratu-jit")]
             rt.pending_batch_startups
@@ -1501,19 +1566,36 @@ pub(crate) fn dispatch_state_transition_systems_impl(
     exited: &[(HandleId, u32)],
     entered: &[(HandleId, u32)],
 ) {
-    let candidates: Vec<StateTransitionSystem> = world
-        .get_resource::<KalpaRuntimeState>()
-        .map(|rt| rt.state_systems.clone())
-        .unwrap_or_default();
+    let candidates: Vec<Arc<StateTransitionSystem>> = {
+        let Some(rt) = world.get_resource::<KalpaRuntimeState>() else {
+            return;
+        };
+        if rt.state_systems.is_empty() {
+            return;
+        }
+        rt.state_systems
+            .iter()
+            .filter(|s| {
+                let target_list = if s.schedule_name == "OnExit" {
+                    exited
+                } else {
+                    entered
+                };
+                target_list.contains(&(s.state_handle, s.state_variant))
+                    && s.enabled.load(Ordering::Relaxed)
+                    && !s.faulted.load(Ordering::Relaxed)
+            })
+            .cloned()
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
 
     for (sched_name, transitions) in [("OnExit", exited), ("OnEnter", entered)] {
         for &(state_h, var) in transitions {
             for sys in candidates.iter().filter(|s| {
-                s.schedule_name == sched_name
-                    && s.state_handle == state_h
-                    && s.state_variant == var
-                    && s.enabled.load(Ordering::Relaxed)
-                    && !s.faulted.load(Ordering::Relaxed)
+                s.schedule_name == sched_name && s.state_handle == state_h && s.state_variant == var
             }) {
                 run_one_shot_entry(
                     world,

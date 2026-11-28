@@ -361,6 +361,7 @@ pub(crate) struct RegisteredEntry {
     pub(crate) default_bytes: PodBytes,
     pub(crate) fields: Vec<RegisteredField>,
     pub(crate) required_comps: Vec<HandleId>,
+    pub(crate) required_closure: Vec<HandleId>,
     pub(crate) builtin_default_fn: Option<fn() -> PodBytes>,
 }
 
@@ -380,6 +381,7 @@ impl RegisteredEntry {
             default_bytes: PodBytes::empty(),
             fields: Vec::new(),
             required_comps: Vec::new(),
+            required_closure: Vec::new(),
             builtin_default_fn: None,
         }
     }
@@ -765,10 +767,13 @@ impl KalpaHostRegistry {
             }
         }
 
-        // Reject cyclic `require(...)` chains before exposing handles to systems.
+        // Reject cyclic `require(...)` chains and cache transitive closures before exposing handles.
         for &h in &local_handles {
-            if self.expand_required_closure(h).is_err() {
-                return Err((KalpaResult::ERR_INVALID_ARG, String::new()));
+            let closure = self
+                .expand_required_closure(h)
+                .map_err(|_| (KalpaResult::ERR_INVALID_ARG, String::new()))?;
+            if let Some(entry) = self.get_mut(h) {
+                entry.required_closure = closure;
             }
         }
 
@@ -989,11 +994,21 @@ impl KalpaHostRegistry {
         Ok(self.alloc_entry(entry))
     }
 
+    /// Returns the precomputed transitive `required_comps` slice for `root` with zero allocation.
+    pub(crate) fn required_closure(&self, root: HandleId) -> &[HandleId] {
+        self.get(root)
+            .map_or(&[], |entry| entry.required_closure.as_slice())
+    }
+
     /// Expands transitive `required_comps` for `root` in dependency-safe order, rejecting cycles.
     pub(crate) fn expand_required_closure(
         &self,
         root: HandleId,
     ) -> Result<Vec<HandleId>, KalpaResult> {
+        let entry = self.get(root).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        if entry.required_comps.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         let mut visiting = HashSet::new();
         let mut visited = HashSet::new();
@@ -1311,6 +1326,7 @@ impl MessageChannel {
 }
 
 /// Persistent cursor key `(module_name, system_name, msg_schema_hash)` surviving hot reloads.
+#[cfg(any(test, miri, kani))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MessageCursorKey {
     pub(crate) mod_name: String,
@@ -1322,7 +1338,7 @@ pub(crate) struct MessageCursorKey {
 #[derive(Resource, Default, Debug)]
 pub(crate) struct DynamicMessageQueues {
     channels: HashMap<HandleId, MessageChannel>,
-    cursors: HashMap<MessageCursorKey, usize>,
+    cursors: HashMap<String, HashMap<String, HashMap<u64, usize>>>,
 }
 
 impl DynamicMessageQueues {
@@ -1349,14 +1365,44 @@ impl DynamicMessageQueues {
         ch.push(bytes)
     }
 
-    /// Returns the last read message index for `key` (`0` if never read).
-    pub(crate) fn cursor(&self, key: &MessageCursorKey) -> usize {
-        self.cursors.get(key).copied().unwrap_or(0)
+    /// Returns the last read message index for `(mod_name, sys_name, msg_schema_hash)` with zero allocation.
+    pub(crate) fn cursor_for(&self, mod_name: &str, sys_name: &str, msg_schema_hash: u64) -> usize {
+        self.cursors
+            .get(mod_name)
+            .and_then(|by_sys| by_sys.get(sys_name))
+            .and_then(|by_hash| by_hash.get(&msg_schema_hash))
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Persists the updated message cursor for `key`.
-    pub(crate) fn set_cursor(&mut self, key: MessageCursorKey, next: usize) {
-        self.cursors.insert(key, next);
+    /// Persists the updated message cursor for `(mod_name, sys_name, msg_schema_hash)` with zero
+    /// allocation once the cursor slot already exists.
+    pub(crate) fn set_cursor_for(
+        &mut self,
+        mod_name: &str,
+        sys_name: &str,
+        msg_schema_hash: u64,
+        next: usize,
+    ) {
+        if let Some(by_sys) = self.cursors.get_mut(mod_name)
+            && let Some(by_hash) = by_sys.get_mut(sys_name)
+            && let Some(slot) = by_hash.get_mut(&msg_schema_hash)
+        {
+            *slot = next;
+            return;
+        }
+        self.cursors
+            .entry(mod_name.to_owned())
+            .or_default()
+            .entry(sys_name.to_owned())
+            .or_default()
+            .insert(msg_schema_hash, next);
+    }
+
+    /// Returns the last read message index for `key` (`0` if never read).
+    #[cfg(any(test, miri, kani))]
+    pub(crate) fn cursor(&self, key: &MessageCursorKey) -> usize {
+        self.cursor_for(&key.mod_name, &key.sys_name, key.msg_schema_hash)
     }
 
     /// Mutably borrows the [`MessageChannel`] for `handle`, if registered.

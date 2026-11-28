@@ -507,13 +507,13 @@ fn cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth() {
         .resource_mut::<KalpaRuntimeState>()
         .push_test_observer(CompiledObserver {
             mod_id: ModId(99),
-            mod_name: "obs_mod".to_owned(),
-            name: "rec_obs".to_owned(),
+            mod_name: Arc::from("obs_mod"),
+            name: Arc::from("rec_obs"),
             event_handle: ev_h,
             target_entity: EntityBits::INVALID,
             entry_fn: recursive_observer,
-            queries: Vec::new(),
-            resources: Vec::new(),
+            queries: Arc::from([]),
+            resources: Arc::from([]),
             flags: 0,
             active: true,
             faulted: Arc::new(AtomicBool::new(false)),

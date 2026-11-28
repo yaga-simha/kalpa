@@ -84,7 +84,7 @@ use kalpa_abi::{
 };
 use parking_lot::Mutex;
 
-use super::registry::{DynamicMessageQueues, MessageCursorKey};
+use super::registry::DynamicMessageQueues;
 
 // ABI layout proofs: Bevy's `UnsafeCell<Tick>` must match the ABI's 4-byte `u32` tick arrays,
 // and `Entity` must match `EntityBits(u64)` for zero-copy entity column exposure on little-endian.
@@ -170,6 +170,18 @@ impl OwnedCmdSlab {
         Ok(())
     }
 
+    /// Resets `cursor` to `0` while keeping the allocated slab capacity for steady-state reuse.
+    #[inline]
+    pub(crate) fn clear_keep_cap(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Returns the allocated byte capacity of this slab.
+    #[inline]
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+
     /// Returns the bytes written by the guest so far (`0..self.cursor`).
     pub(crate) fn as_written_slice(&self) -> &[u8] {
         let Some(ptr) = self.ptr else {
@@ -251,16 +263,38 @@ impl SharedSysData<'_> {
     ///
     /// Using this scoped helper makes it impossible for a `*mut SysCtx` to outlive `SharedSysData`
     /// or to forget syncing/draining `worker_cmds` after a guest invocation.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub(crate) fn exec_with_worker(self, call: impl FnOnce(*mut SysCtx)) -> Vec<OwnedCmdSlab> {
         let mut slabs = Vec::new();
-        {
-            let mut worker = WorkerSysCtx::new(&self);
-            let sys_ctx_ptr = ptr::from_mut(&mut worker).cast::<SysCtx>();
-            call(sys_ctx_ptr);
-            worker.finish_into(&mut slabs);
-        }
-        slabs.extend(self.worker_cmds.into_inner());
+        self.exec_with_reused_worker(OwnedCmdSlab::empty(), &mut slabs, call);
         slabs
+    }
+
+    /// Runs `call` using a caller-supplied pre-allocated [`OwnedCmdSlab`] and output buffer,
+    /// avoiding per-invocation slab reallocations on steady-state ticks.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    pub(crate) fn exec_with_reused_worker(
+        self,
+        mut initial_slab: OwnedCmdSlab,
+        out_slabs: &mut Vec<OwnedCmdSlab>,
+        call: impl FnOnce(*mut SysCtx),
+    ) {
+        initial_slab.clear_keep_cap();
+        let mut worker = WorkerSysCtx::with_slab(self.clone_shared_ref(), initial_slab);
+        let sys_ctx_ptr = ptr::from_mut(&mut worker).cast::<SysCtx>();
+        call(sys_ctx_ptr);
+        worker.finish_into_always(out_slabs);
+        let extra = self.worker_cmds.into_inner();
+        if !extra.is_empty() {
+            out_slabs.extend(extra);
+        }
+    }
+}
+
+impl<'w> SharedSysData<'w> {
+    #[inline]
+    fn clone_shared_ref(&self) -> &Self {
+        self
     }
 }
 
@@ -274,12 +308,17 @@ pub(crate) struct WorkerSysCtx<'a, 'w> {
     pub(crate) cmd_buf: CmdBuf,
     sparse_gather: Vec<Vec<*mut u8>>,
     col_views: Vec<ColView>,
+    matching_tables: Vec<(TableId, usize)>,
 }
 
 impl<'a, 'w> WorkerSysCtx<'a, 'w> {
     /// Creates a worker-local execution context bound to `shared` with an empty `CmdBuf` slab.
     pub(crate) fn new(shared: &'a SharedSysData<'w>) -> Self {
-        let cmd_slab = OwnedCmdSlab::empty();
+        Self::with_slab(shared, OwnedCmdSlab::empty())
+    }
+
+    /// Creates a worker-local execution context bound to `shared` reusing `cmd_slab`.
+    pub(crate) fn with_slab(shared: &'a SharedSysData<'w>, cmd_slab: OwnedCmdSlab) -> Self {
         let cmd_buf = cmd_slab.as_cmd_buf();
         Self {
             shared,
@@ -287,6 +326,7 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
             cmd_buf,
             sparse_gather: Vec::new(),
             col_views: Vec::new(),
+            matching_tables: Vec::new(),
         }
     }
 
@@ -319,6 +359,14 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
             out.push(self.cmd_slab);
         }
     }
+
+    /// Pushes this worker's slab into `out` if non-empty or already holding capacity for reuse.
+    pub(crate) fn finish_into_always(mut self, out: &mut Vec<OwnedCmdSlab>) {
+        self.cmd_slab.cursor = self.cmd_buf.cursor.min(self.cmd_slab.cap);
+        if self.cmd_slab.cursor > 0 || self.cmd_slab.cap() > 0 {
+            out.push(self.cmd_slab);
+        }
+    }
 }
 
 /// `Send + Sync` wrapper transporting a guest `ChunkCallbackFn` + `user_data` across
@@ -336,6 +384,7 @@ unsafe impl Send for SendChunkCb {}
 unsafe impl Sync for SendChunkCb {}
 
 /// Slot 2 `for_each_chunk` implementation supporting sequential, parallel, and message-queue push.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn for_each_chunk_impl(
     worker: &mut WorkerSysCtx<'_, '_>,
     query_idx: u32,
@@ -359,8 +408,10 @@ pub(crate) fn for_each_chunk_impl(
         return KalpaResult::ERR_INVALID_ARG;
     }
 
-    let matching_tables = collect_matching_tables(shared.world_cell, query);
+    let mut matching_tables = core::mem::take(&mut worker.matching_tables);
+    collect_matching_tables(shared.world_cell, query, &mut matching_tables);
     if matching_tables.is_empty() {
+        worker.matching_tables = matching_tables;
         return KalpaResult::OK;
     }
 
@@ -371,19 +422,20 @@ pub(crate) fn for_each_chunk_impl(
         && total_rows >= 64;
 
     if !run_par {
-        for (table_id, _) in matching_tables {
+        for &(table_id, _) in &matching_tables {
             if push_table_chunk(worker, query, table_id, cb, user_data) {
                 break;
             }
         }
         worker.cmd_slab.cursor = worker.cmd_buf.cursor.min(worker.cmd_slab.cap);
+        worker.matching_tables = matching_tables;
         return KalpaResult::OK;
     }
 
     let stop_flag = AtomicBool::new(false);
     let send_cb = SendChunkCb { cb, user_data };
     ComputeTaskPool::get().scope(|scope| {
-        for (table_id, _) in matching_tables {
+        for &(table_id, _) in &matching_tables {
             let stop_ref = &stop_flag;
             scope.spawn(async move {
                 let send_cb = send_cb;
@@ -405,29 +457,31 @@ pub(crate) fn for_each_chunk_impl(
         }
     });
 
+    worker.matching_tables = matching_tables;
     KalpaResult::OK
 }
 
 /// Collects unique non-empty Bevy `TableId`s matching `query`'s required/without filters.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn collect_matching_tables(
     world_cell: UnsafeWorldCell<'_>,
     query: &CompiledQuery,
-) -> Vec<(TableId, usize)> {
-    let mut matching_tables = Vec::new();
-    let mut seen_tables = std::collections::HashSet::new();
+    matching_tables: &mut Vec<(TableId, usize)>,
+) {
+    matching_tables.clear();
     for arch in world_cell.archetypes().iter() {
-        if !arch.is_empty()
-            && archetype_matches(arch, query)
-            && seen_tables.insert(arch.table_id().as_u32())
-        {
-            matching_tables.push((arch.table_id(), arch.entities().len()));
+        if !arch.is_empty() && archetype_matches(arch, query) {
+            let tid = arch.table_id();
+            if !matching_tables.iter().any(|&(existing, _)| existing == tid) {
+                matching_tables.push((tid, arch.entities().len()));
+            }
         }
     }
-    matching_tables
 }
 
 /// Pushes unread message halves `(buf_a, buf_b)` for `QUERY_KIND_MESSAGE` and updates the
 /// persistent `(mod_name, sys_name, msg_schema_hash)` reader cursor.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn push_message_chunks(
     worker: &mut WorkerSysCtx<'_, '_>,
     query: &CompiledQuery,
@@ -446,12 +500,7 @@ fn push_message_chunks(
         return KalpaResult::ERR_NOT_FOUND;
     };
 
-    let key = MessageCursorKey {
-        mod_name: shared.mod_name.to_owned(),
-        sys_name: shared.sys_name.to_owned(),
-        msg_schema_hash: query.schema_hash,
-    };
-    let cursor = queues.cursor(&key);
+    let cursor = queues.cursor_for(shared.mod_name, shared.sys_name, query.schema_hash);
     let Some(ch) = queues.channel_mut(term.handle) else {
         return KalpaResult::OK;
     };
@@ -501,7 +550,12 @@ fn push_message_chunks(
         }
     }
 
-    queues.set_cursor(key, consumed);
+    queues.set_cursor_for(
+        shared.mod_name,
+        shared.sys_name,
+        query.schema_hash,
+        consumed,
+    );
     KalpaResult::OK
 }
 
@@ -634,6 +688,7 @@ fn build_dense_col_view(
 
 /// Assembles `ColView`s for `table_id`, invokes `cb`, stamps `summary_tick`s from the returned
 /// dirty bitmask, and returns `true` if `CHUNK_STOP` was requested.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn push_table_chunk(
     worker: &mut WorkerSysCtx<'_, '_>,
     query: &CompiledQuery,
@@ -764,6 +819,7 @@ fn invoke_chunk_cb(
 }
 
 /// Slot 5 `entity_get` implementation (`is_mut == 1` stamps entity `changed_tick` and column `summary_tick`).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn entity_get_impl(
     worker: &WorkerSysCtx<'_, '_>,
     query_idx: u32,

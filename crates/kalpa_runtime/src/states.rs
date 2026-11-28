@@ -52,6 +52,7 @@
 
 use std::collections::HashMap;
 
+use bevy::ecs::query::QueryState;
 use bevy::prelude::{Entity, Resource, World};
 use kalpa_abi::HandleId;
 
@@ -142,10 +143,25 @@ impl StateEntry {
     }
 }
 
+#[derive(Default)]
+struct DespawnQueryCache(Option<QueryState<(Entity, &'static KalpaDespawnOnExit)>>);
+
+impl core::fmt::Debug for DespawnQueryCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("DespawnQueryCache")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// Runtime registry of dynamic `StateDesc` state machines, substate links, and queued transitions.
 #[derive(Resource, Default, Debug)]
 pub struct DynamicStates {
     entries: HashMap<HandleId, StateEntry>,
+    sorted_handles: Vec<HandleId>,
+    has_pending: bool,
+    despawn_scratch: Vec<Entity>,
+    despawn_query: DespawnQueryCache,
 }
 
 impl DynamicStates {
@@ -167,6 +183,7 @@ impl DynamicStates {
             existing.parent = parent_cond;
             existing.variant_count = variant_count;
             existing.default_variant = default_variant;
+            self.has_pending = true;
             return;
         }
 
@@ -175,6 +192,9 @@ impl DynamicStates {
             variant: default_variant,
             forced: true,
         });
+        if pending.is_some() || parent_cond.is_some() {
+            self.has_pending = true;
+        }
 
         self.entries.insert(
             handle,
@@ -189,6 +209,9 @@ impl DynamicStates {
                 pod_slot: Box::new(INACTIVE_POD_VARIANT),
             },
         );
+        if let Err(pos) = self.sorted_handles.binary_search_by_key(&handle.0, |h| h.0) {
+            self.sorted_handles.insert(pos, handle);
+        }
     }
 
     /// Stores human-readable state and variant names on an existing state entry.
@@ -250,6 +273,7 @@ impl DynamicStates {
             variant: next_variant,
             forced,
         });
+        self.has_pending = true;
     }
 
     /// Returns `true` when `handle` is currently active and in `variant`.
@@ -275,14 +299,16 @@ impl DynamicStates {
     }
 
     /// Applies root transitions first, then cascades substates until reaching a fixed point.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn apply_transitions(&mut self) -> TransitionLog {
         let mut log = TransitionLog::default();
-        let mut handles: Vec<HandleId> = self.entries.keys().copied().collect();
-        // Sort by HandleId so transition order is deterministic despite HashMap iteration order.
-        handles.sort_by_key(|h| h.0);
+        if !self.has_pending || self.sorted_handles.is_empty() {
+            return log;
+        }
+        self.has_pending = false;
 
-        // Pass 1: Root state machines (no parent condition).
-        for &handle in &handles {
+        // Pass 1: Root state machines (no parent condition), in deterministic HandleId order.
+        for &handle in &self.sorted_handles {
             if let Some(entry) = self.entries.get_mut(&handle)
                 && entry.parent.is_none()
             {
@@ -290,11 +316,13 @@ impl DynamicStates {
             }
         }
 
-        // Pass 2: Fixed-point cascade across nested substates (bounded by `handles.len() + 1`
+        // Pass 2: Fixed-point cascade across nested substates (bounded by `sorted_handles.len() + 1`
         // iterations so even a malformed parent cycle always terminates).
-        for _ in 0..=handles.len() {
+        let max_iters = self.sorted_handles.len();
+        for _ in 0..=max_iters {
             let mut progress = false;
-            for &handle in &handles {
+            for i in 0..self.sorted_handles.len() {
+                let handle = self.sorted_handles[i];
                 progress |= self.step_substate(handle, &mut log);
             }
             if !progress {
@@ -348,28 +376,54 @@ impl DynamicStates {
 /// 1. Applies queued transitions in [`DynamicStates`] and cascades all substates.
 /// 2. Despawns every entity tagged with [`KalpaDespawnOnExit`] whose `(state, variant)` exited.
 /// 3. Dispatches registered dynamic `OnExit` and `OnEnter` guest systems.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn kalpa_state_transition_system(world: &mut World) {
-    let log = {
+    let (log, cached_qs, mut scratch) = {
         let Some(mut states) = world.get_resource_mut::<DynamicStates>() else {
             return;
         };
-        states.apply_transitions()
+        let log = states.apply_transitions();
+        if log.is_empty() {
+            return;
+        }
+        let qs = if log.exited.is_empty() {
+            None
+        } else {
+            states.despawn_query.0.take()
+        };
+        let scratch = if log.exited.is_empty() {
+            Vec::new()
+        } else {
+            core::mem::take(&mut states.despawn_scratch)
+        };
+        (log, qs, scratch)
     };
 
     if !log.exited.is_empty() {
-        let to_despawn: Vec<Entity> = {
-            let mut query = world.query::<(Entity, &KalpaDespawnOnExit)>();
-            query
-                .iter(world)
-                .filter_map(|(entity, marker)| {
-                    log.exited
-                        .contains(&(marker.state, marker.variant))
-                        .then_some(entity)
-                })
-                .collect()
-        };
-        for entity in to_despawn {
+        let mut qs =
+            cached_qs.unwrap_or_else(|| world.query::<(Entity, &'static KalpaDespawnOnExit)>());
+        scratch.clear();
+        if log.exited.len() == 1 {
+            let target = log.exited[0];
+            for (entity, marker) in qs.iter(world) {
+                if (marker.state, marker.variant) == target {
+                    scratch.push(entity);
+                }
+            }
+        } else {
+            for (entity, marker) in qs.iter(world) {
+                if log.exited.contains(&(marker.state, marker.variant)) {
+                    scratch.push(entity);
+                }
+            }
+        }
+        // Despawn in reverse order so Bevy table swap-remove pops from the tail without copying rows.
+        for entity in scratch.drain(..).rev() {
             let _ = world.despawn(entity);
+        }
+        if let Some(mut states) = world.get_resource_mut::<DynamicStates>() {
+            states.despawn_query.0 = Some(qs);
+            states.despawn_scratch = scratch;
         }
     }
 

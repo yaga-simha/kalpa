@@ -293,6 +293,7 @@ fn clear_step_once(mut transport: ResMut<SimTransport>) {
 
 /// Updates [`FrameTime`] from `Time<Virtual>` at the start of each frame (`First`) and saves a
 /// snapshot so `FixedLast` can restore virtual clock values after `FixedMain`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn refresh_virtual_frame_time(
     mut frame_time: ResMut<FrameTime>,
     mut snapshot: ResMut<VirtualFrameTimeSnapshot>,
@@ -362,6 +363,7 @@ fn mouse_button_bit(btn: MouseButton) -> Option<u32> {
 /// Refreshes the POD [`InputSnapshot`] once per frame in `PreUpdate` from Bevy's input resources
 /// and message queues. Missing input resources (e.g. in headless tests) degrade cleanly to zeros.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn refresh_input_snapshot(
     mut snapshot: ResMut<InputSnapshot>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
@@ -408,6 +410,7 @@ fn refresh_input_snapshot(
 /// Change detection (`Changed<EntityName>` / `Changed<Name>`) plus equality short-circuiting
 /// prevents write ping-pong across frames while keeping both host and guest queries consistent.
 #[allow(clippy::type_complexity)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn sync_entity_names(
     mut commands: Commands,
     mut query: Query<

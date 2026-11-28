@@ -11,12 +11,13 @@
 //!
 //! ```text
 //!  OwnedCmdSlab (16 B-aligned byte stream)
-//!     └── CmdRecordIter  ->  (CmdOpcode, flags, payload: &[u8])
-//!            └── CmdReader<'a>  (bounds-checked cursor; zero slice-index panics)
-//!                   ├── Spawn / SpawnBatch / Insert -> single-move `insert_by_ids` + `required_comps`
-//!                   ├── Despawn / Remove / InsertRes / RemoveRes / SetState / SendMsg
+//!     └── ReplayContext (per-pass HandleId -> ComponentId/meta LUT + reusable scratch buffers)
+//!            └── CmdRecordIter  ->  (CmdOpcode, flags, payload: &[u8])
+//!                   ├── Spawn / SpawnBatch / Insert -> single-move `insert_by_id`/`insert_by_ids`
+//!                   ├── Despawn / Remove / InsertRes / RemoveRes / SetState
+//!                   ├── SendMsg (coalesced contiguous channel pushes)
 //!                   ├── AddRelation / RemoveRelation / Observe / DebugGizmo
-//!                   └── Trigger / OnAdd / OnRemove  ->  synchronous observer dispatch
+//!                   └── Trigger / OnAdd / OnRemove  ->  zero-alloc synchronous observer dispatch
 //!                                                        └── nested `CmdBuf` replay (`depth + 1`)
 //!                                                            capped strictly at `MAX_OBSERVER_DEPTH = 16`
 //! ```
@@ -24,12 +25,13 @@
 //! # Constraints & Order of Operations
 //!
 //! - **Single-archetype placement:** Explicit components and transitive `required_comps` defaults
-//!   are merged before calling `EntityWorldMut::insert_by_ids` once per entity.
+//!   are merged before calling `EntityWorldMut::insert_by_ids` once per entity (or `insert_by_id`
+//!   for single-component fast paths).
 //! - **Zero-copy fast path:** Payloads inside a 16 B-aligned slab with `align <= 16` whose slice
-//!   pointer satisfies alignment are borrowed directly via `PodStorage::Borrowed`; higher alignments
-//!   or default bytes allocate a temporary `AlignedPodBuf`.
-//! - **Bounded re-entrancy:** `replay_cmd_slabs` and `run_matched_observers` abort nested cascades
-//!   above `MAX_OBSERVER_DEPTH = 16` to prevent stack overflow from cyclic observers.
+//!   pointer satisfies alignment are borrowed directly; higher alignments or unaligned default
+//!   bytes reuse `ReplayContext`'s scratch `AlignedPodBuf`s.
+//! - **Bounded re-entrancy:** `replay_cmd_slabs_slice` and `run_matched_observers` abort nested
+//!   cascades above `MAX_OBSERVER_DEPTH = 16` to prevent stack overflow from cyclic observers.
 //! - **Panic-free decoding:** `CmdReader` checks every byte range with `.get(..)` and checked
 //!   arithmetic so malformed or truncated slabs fail softly.
 //!
@@ -37,12 +39,12 @@
 //!
 //! Deferred spawns can reference earlier spawns in the same slab via 1-based `TempSlot` indices
 //! (`ENTITY_REF_TEMP`), `EntityName` auto-syncs to Bevy `Name`, and lifecycle observers (`on add` /
-//! `on remove`) fire synchronously inside the replay loop.
+//! `on remove`) fire synchronously inside the replay loop with zero per-record heap churn.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
-//! - `EntityWorldMut::insert_by_ids` accepts untyped [`OwningPtr`] values and requires proving
-//!   alignment, validity, and layout match against each `ComponentId`.
+//! - `EntityWorldMut::insert_by_id` / `insert_by_ids` accept untyped [`OwningPtr`] values and
+//!   require proving alignment, validity, and layout match against each `ComponentId`.
 //! - `read_unaligned` / `copy_nonoverlapping` decode packed `#[repr(C)]` command headers and
 //!   relation `EntityBits` values safely without alignment assumptions.
 //! - Synchronous observer invocation calls guest [`kalpa_abi::ObserverEntryFn`] machine code.
@@ -59,7 +61,7 @@
 
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{self, NonNull};
-use std::collections::HashSet;
+use std::sync::Arc;
 
 use bevy::app::AppExit;
 use bevy::color::Color;
@@ -73,8 +75,8 @@ use bevy::prelude::{ChildOf, Entity, Name, Resource, Transform};
 use bevy::ptr::OwningPtr;
 use kalpa_abi::{
     CmdCompHeader, CmdHeader, CmdOpcode, ENTITY_REF_EXISTING, ENTITY_REF_ROOT, ENTITY_REF_TEMP,
-    EntityBits, GIZMO_KIND_AABB, GIZMO_KIND_LINE, GIZMO_KIND_SPHERE, HandleId, InlineStr,
-    KalpaResult, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE,
+    EntityBits, ExportedEntryFn, GIZMO_KIND_AABB, GIZMO_KIND_LINE, GIZMO_KIND_SPHERE, HandleId,
+    InlineStr, KalpaResult, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE,
 };
 
 use super::chunk_push::{OwnedCmdSlab, SharedSysData};
@@ -177,6 +179,7 @@ impl<'a> CmdReader<'a> {
     }
 
     /// Consumes and returns `len` bytes, returning `None` if fewer than `len` bytes remain.
+    #[inline]
     fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(len)?;
         let slice = self.bytes.get(self.pos..end)?;
@@ -184,7 +187,20 @@ impl<'a> CmdReader<'a> {
         Some(slice)
     }
 
+    /// Consumes `len` bytes and returns its `(start, len)` range within `self.bytes`.
+    #[inline]
+    fn take_range(&mut self, len: usize) -> Option<(usize, usize)> {
+        let start = self.pos;
+        let end = start.checked_add(len)?;
+        if end > self.bytes.len() {
+            return None;
+        }
+        self.pos = end;
+        Some((start, len))
+    }
+
     /// Advances the cursor by `len` padding/reserved bytes without returning a slice.
+    #[inline]
     fn skip(&mut self, len: usize) -> Option<()> {
         let end = self.pos.checked_add(len)?;
         if end > self.bytes.len() {
@@ -195,28 +211,33 @@ impl<'a> CmdReader<'a> {
     }
 
     /// Reads one `u8`.
+    #[inline]
     fn read_u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
 
     /// Reads a native-endian `u32`.
+    #[inline]
     fn read_u32(&mut self) -> Option<u32> {
         let arr: [u8; 4] = self.take(4)?.try_into().ok()?;
         Some(u32::from_ne_bytes(arr))
     }
 
     /// Reads a native-endian `u64`.
+    #[inline]
     fn read_u64(&mut self) -> Option<u64> {
         let arr: [u8; 8] = self.take(8)?.try_into().ok()?;
         Some(u64::from_ne_bytes(arr))
     }
 
     /// Reads a native-endian `f32`.
+    #[inline]
     fn read_f32(&mut self) -> Option<f32> {
         Some(f32::from_bits(self.read_u32()?))
     }
 
     /// Reads a fixed `[f32; N]` vector.
+    #[inline]
     fn read_f32_array<const N: usize>(&mut self) -> Option<[f32; N]> {
         let mut out = [0.0f32; N];
         for slot in &mut out {
@@ -226,29 +247,36 @@ impl<'a> CmdReader<'a> {
     }
 
     /// Reads a `#[repr(C)]` `Copy` POD value unaligned from the next `size_of::<T>()` bytes.
+    #[inline]
     fn read_pod<T: Copy>(&mut self) -> Option<T> {
         let slice = self.take(size_of::<T>())?;
         read_unaligned_pod::<T>(slice)
     }
 
-    /// Reads `count` `CmdCompHeader` + 16-byte-padded component payloads starting at `self.pos`.
-    fn read_comp_entries(&mut self, count: usize) -> Option<Vec<(HandleId, &'a [u8], usize)>> {
-        let mut out = Vec::with_capacity(count);
+    /// Reads `count` `CmdCompHeader` + 16-byte-padded payload ranges into `out` without allocating.
+    fn read_comp_ranges_into(&mut self, count: usize, out: &mut Vec<RawCompRange>) -> Option<()> {
+        out.clear();
         for _ in 0..count {
             let ch = self.read_pod::<CmdCompHeader>()?;
             let len = ch.byte_len as usize;
-            let data = self.take(len)?;
-            out.push((ch.comp, data, ch.align.max(1) as usize));
+            let (start, _) = self.take_range(len)?;
+            out.push(RawCompRange {
+                handle: ch.comp,
+                start,
+                len,
+                align: ch.align.max(1) as usize,
+            });
             // Advance past 16 B alignment padding without rejecting if the final record ended right
             // at `payload_len` (the next header read will fail cleanly if more entries remain).
             let pad = align16(len) - len;
             self.pos = self.pos.checked_add(pad)?;
         }
-        Some(out)
+        Some(())
     }
 }
 
 /// Copies a `T: Copy` value out of an arbitrarily aligned byte slice via `MaybeUninit`.
+#[inline]
 fn read_unaligned_pod<T: Copy>(bytes: &[u8]) -> Option<T> {
     if bytes.len() < size_of::<T>() {
         return None;
@@ -276,11 +304,40 @@ impl<'a> CmdRecordIter<'a> {
     const fn new(buf: &'a [u8]) -> Self {
         Self { buf, offset: 0 }
     }
+
+    /// Consumes the next record immediately if it is a valid `CmdOpcode::SendMsg` targeting
+    /// `expected_handle`, enabling contiguous message batching without re-acquiring resources.
+    #[inline]
+    fn next_if_send_msg_for(&mut self, expected_handle: HandleId) -> Option<&'a [u8]> {
+        let hdr_bytes = self.buf.get(self.offset..self.offset + 16)?;
+        let hdr = read_unaligned_pod::<CmdHeader>(hdr_bytes)?;
+        if hdr.opcode != CmdOpcode::SendMsg as u8 {
+            return None;
+        }
+        let payload_len = hdr.payload_len as usize;
+        let record_total = 16usize.checked_add(align16(payload_len))?;
+        let end = self.offset.checked_add(record_total)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let payload = self
+            .buf
+            .get(self.offset + 16..self.offset + 16 + payload_len)?;
+        let mut r = CmdReader::new(payload);
+        let (msg_raw, byte_len, ()) = (r.read_u32()?, r.read_u32()?, r.skip(8)?);
+        if msg_raw != expected_handle.0 {
+            return None;
+        }
+        let bytes = r.take(byte_len as usize)?;
+        self.offset = end;
+        Some(bytes)
+    }
 }
 
 impl<'a> Iterator for CmdRecordIter<'a> {
     type Item = (CmdOpcode, u8, &'a [u8]);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(hdr_bytes) = self.buf.get(self.offset..self.offset + 16) {
             let hdr = read_unaligned_pod::<CmdHeader>(hdr_bytes)?;
@@ -316,6 +373,12 @@ impl<'a> Iterator for CmdRecordIter<'a> {
 struct TempSlots(Vec<Option<Entity>>);
 
 impl TempSlots {
+    #[inline]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
     fn resolve(&self, kind: u8, raw: u64) -> Option<Entity> {
         match kind {
             ENTITY_REF_EXISTING => Entity::try_from_bits(raw),
@@ -329,6 +392,7 @@ impl TempSlots {
 
     /// Resolves `ENTITY_REF_ROOT` as `Some(None)`, a valid entity/temp ref as `Some(Some(e))`,
     /// or an invalid/dangling reference as `None`.
+    #[inline]
     fn resolve_or_root(&self, kind: u8, raw: u64) -> Option<Option<Entity>> {
         if kind == ENTITY_REF_ROOT {
             Some(None)
@@ -349,52 +413,243 @@ impl TempSlots {
 }
 
 // ---------------------------------------------------------------------------
-// Single-Move Component Insertion & EntityName Sync
+// Per-Replay Metadata Cache & Zero-Alloc Scratch Buffers
 // ---------------------------------------------------------------------------
 
-/// Source of component bytes prepared for single-move `EntityWorldMut::insert_by_ids`.
-enum CompData<'a> {
-    /// Zero-copy slice inside a 16-byte-aligned `CmdBuf` slab.
-    Slab(&'a [u8]),
-    /// Owned padding-safe bytes (used for expanded `required_comps` defaults).
-    Owned(PodBytes),
+#[derive(Copy, Clone)]
+struct RawCompRange {
+    handle: HandleId,
+    start: usize,
+    len: usize,
+    align: usize,
 }
 
-/// Validated component entry ready for `insert_prepared_into_entity`.
-struct PreparedComp<'a> {
+#[derive(Clone)]
+struct CachedRequiredComp {
     handle: HandleId,
     comp_id: ComponentId,
     align: usize,
-    data: CompData<'a>,
+    default_bytes: PodBytes,
 }
 
-/// Backing storage producing an aligned [`OwningPtr`] for `insert_by_ids`.
-enum PodStorage<'a> {
-    /// Borrowed directly from the aligned `CmdBuf` slab (`Drop = None` POD bytes).
-    Borrowed(&'a [u8]),
-    /// Heap-aligned copy used when `align > 16`, slab offset is unaligned, or bytes are owned.
-    Owned(AlignedPodBuf),
+#[derive(Clone)]
+struct CachedCompMeta {
+    comp_id: ComponentId,
+    size: usize,
+    align: usize,
+    is_entity_name: bool,
+    required_closure: Vec<CachedRequiredComp>,
 }
 
-impl PodStorage<'_> {
-    /// Returns an [`OwningPtr`] valid for the bitwise move performed by `insert_by_ids`.
-    fn owning_ptr(&mut self) -> OwningPtr<'_> {
-        match self {
-            Self::Owned(buf) => buf.owning_ptr(),
-            Self::Borrowed(slice) => {
-                let nn = if slice.is_empty() {
-                    NonNull::<u8>::dangling()
-                } else {
-                    // SAFETY: `slice.as_ptr()` is non-null, verified aligned to `item.align <= 16`,
-                    // and valid for `slice.len()` POD bytes inside the live `CmdBuf` slab.
-                    unsafe { NonNull::new_unchecked(slice.as_ptr().cast_mut()) }
-                };
-                // SAFETY: `nn` points to valid POD component bytes (`drop = None`) matching the
-                // target `ComponentId`'s layout.
-                unsafe { OwningPtr::new(nn) }
-            }
+#[derive(Copy, Clone)]
+struct CachedMsgMeta {
+    size: usize,
+    schema_hash: u64,
+}
+
+#[derive(Copy, Clone)]
+enum PreparedSource {
+    Slab { start: usize, len: usize },
+    OwnedClosure { comp_idx: usize, req_idx: usize },
+}
+
+#[derive(Copy, Clone)]
+struct PreparedItem {
+    handle: HandleId,
+    comp_id: ComponentId,
+    align: usize,
+    already_on_entity: bool,
+    source: PreparedSource,
+}
+
+enum BatchColData {
+    Column {
+        start: usize,
+        stride: usize,
+        zero_copy: bool,
+    },
+    Default(AlignedPodBuf),
+}
+
+struct BatchColumnPlan {
+    handle: HandleId,
+    comp_id: ComponentId,
+    align: usize,
+    is_entity_name: bool,
+    data: BatchColData,
+}
+
+/// Replay-pass cache and reusable scratch buffers eliminating per-command heap allocations.
+struct ReplayContext {
+    comp_cache: Vec<Option<CachedCompMeta>>,
+    msg_cache: Vec<Option<CachedMsgMeta>>,
+    entity_name_handle: HandleId,
+    app_exit_handle: HandleId,
+    child_of_handle: HandleId,
+    exported: Arc<Vec<Option<ExportedEntryFn>>>,
+    has_on_add: bool,
+    has_on_remove: bool,
+    temp_slots: TempSlots,
+    raw_comps: Vec<RawCompRange>,
+    prepared: Vec<PreparedItem>,
+    comp_ids: Vec<ComponentId>,
+    ptr_slots: Vec<NonNull<u8>>,
+    aligned_bufs: Vec<AlignedPodBuf>,
+    batch_cols: Vec<BatchColumnPlan>,
+    despawn_handles: Vec<HandleId>,
+    matched_obs: Vec<CompiledObserver>,
+    observer_cmd_slab: OwnedCmdSlab,
+    observer_slabs: Vec<OwnedCmdSlab>,
+}
+
+impl ReplayContext {
+    fn new(world: &World) -> Self {
+        let (entity_name_handle, app_exit_handle, child_of_handle, exported) =
+            world.get_resource::<KalpaHostRegistry>().map_or_else(
+                || {
+                    (
+                        HandleId::INVALID,
+                        HandleId::INVALID,
+                        HandleId::INVALID,
+                        Arc::default(),
+                    )
+                },
+                |reg| {
+                    (
+                        reg.entity_name_handle,
+                        reg.app_exit_handle,
+                        reg.child_of_handle,
+                        reg.exported_snapshot(),
+                    )
+                },
+            );
+        let (has_on_add, has_on_remove) =
+            world
+                .get_resource::<KalpaRuntimeState>()
+                .map_or((false, false), |rt| {
+                    (
+                        rt.has_lifecycle_observers(OBS_FLAG_ON_ADD),
+                        rt.has_lifecycle_observers(OBS_FLAG_ON_REMOVE),
+                    )
+                });
+        Self {
+            comp_cache: Vec::new(),
+            msg_cache: Vec::new(),
+            entity_name_handle,
+            app_exit_handle,
+            child_of_handle,
+            exported,
+            has_on_add,
+            has_on_remove,
+            temp_slots: TempSlots::default(),
+            raw_comps: Vec::new(),
+            prepared: Vec::new(),
+            comp_ids: Vec::new(),
+            ptr_slots: Vec::new(),
+            aligned_bufs: Vec::new(),
+            batch_cols: Vec::new(),
+            despawn_handles: Vec::new(),
+            matched_obs: Vec::new(),
+            observer_cmd_slab: OwnedCmdSlab::empty(),
+            observer_slabs: Vec::new(),
         }
     }
+
+    #[inline]
+    fn refresh_observer_flags(&mut self, world: &World) {
+        if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
+            self.has_on_add = rt.has_lifecycle_observers(OBS_FLAG_ON_ADD);
+            self.has_on_remove = rt.has_lifecycle_observers(OBS_FLAG_ON_REMOVE);
+        }
+    }
+
+    /// Resolves and caches component metadata for `handle` once per replay pass.
+    #[inline]
+    fn ensure_comp_meta(&mut self, world: &World, handle: HandleId) -> Result<usize, KalpaResult> {
+        let idx = handle.0 as usize;
+        if let Some(Some(_)) = self.comp_cache.get(idx) {
+            return Ok(idx);
+        }
+        let reg = world
+            .get_resource::<KalpaHostRegistry>()
+            .ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        if entry.kind != HandleKind::Component {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
+        let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        let closure_handles = reg.required_closure(handle);
+        let mut required_closure = Vec::with_capacity(closure_handles.len());
+        for &req_h in closure_handles {
+            let Some(req_entry) = reg.get(req_h) else {
+                continue;
+            };
+            let Some(req_cid) = req_entry.comp_id else {
+                continue;
+            };
+            let Some(def_bytes) = reg.default_bytes_for(req_h) else {
+                continue;
+            };
+            required_closure.push(CachedRequiredComp {
+                handle: req_h,
+                comp_id: req_cid,
+                align: req_entry.align.max(1),
+                default_bytes: def_bytes,
+            });
+        }
+        if self.comp_cache.len() <= idx {
+            self.comp_cache.resize(idx + 1, None);
+        }
+        self.comp_cache[idx] = Some(CachedCompMeta {
+            comp_id,
+            size: entry.size,
+            align: entry.align.max(1),
+            is_entity_name: handle == reg.entity_name_handle,
+            required_closure,
+        });
+        Ok(idx)
+    }
+
+    /// Resolves and caches message metadata for `handle` once per replay pass.
+    #[inline]
+    fn msg_meta(&mut self, world: &World, handle: HandleId) -> Option<CachedMsgMeta> {
+        let idx = handle.0 as usize;
+        if let Some(Some(cached)) = self.msg_cache.get(idx) {
+            return Some(*cached);
+        }
+        let reg = world.get_resource::<KalpaHostRegistry>()?;
+        let entry = reg.get(handle).filter(|e| e.kind == HandleKind::Message)?;
+        let meta = CachedMsgMeta {
+            size: entry.size,
+            schema_hash: entry.schema_hash,
+        };
+        if self.msg_cache.len() <= idx {
+            self.msg_cache.resize(idx + 1, None);
+        }
+        self.msg_cache[idx] = Some(meta);
+        Some(meta)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Move Component Insertion & EntityName Sync
+// ---------------------------------------------------------------------------
+
+/// Creates an [`OwningPtr`] directly from a POD byte slice known to be aligned and non-dropping.
+///
+/// # Safety
+/// - `slice` MUST be properly aligned for the target component (`slice.is_empty()` uses dangling)
+///   and valid for the component's byte size (`drop = None`).
+#[inline]
+unsafe fn pod_slice_owning_ptr(slice: &[u8]) -> OwningPtr<'_> {
+    let nn = if slice.is_empty() {
+        NonNull::<u8>::dangling()
+    } else {
+        // SAFETY: `slice.as_ptr()` is non-null, aligned per caller contract, and valid for reading.
+        unsafe { NonNull::new_unchecked(slice.as_ptr().cast_mut()) }
+    };
+    // SAFETY: `nn` points to valid POD bytes matching the target `ComponentId`'s layout.
+    unsafe { OwningPtr::new(nn) }
 }
 
 /// Extracts a UTF-8 entity name when `handle` matches `EntityName`.
@@ -402,117 +657,167 @@ fn extract_entity_name(
     handle: HandleId,
     entity_name_handle: HandleId,
     bytes: &[u8],
-) -> Option<String> {
+) -> Option<InlineStr<64>> {
     if handle == entity_name_handle && bytes.len() == size_of::<InlineStr<64>>() {
-        read_unaligned_pod::<InlineStr<64>>(bytes).map(|inline| inline.as_str().to_owned())
+        read_unaligned_pod::<InlineStr<64>>(bytes)
     } else {
         None
     }
 }
 
 /// Immediately mirrors `EntityName` into Bevy's [`Name`] on spawn/insert (avoiding a 1-frame delay).
-fn sync_bevy_name(world: &mut World, entity: Entity, name: Option<String>, overwrite: bool) {
-    if let Some(name_str) = name
+fn sync_bevy_name(world: &mut World, entity: Entity, name: Option<InlineStr<64>>, overwrite: bool) {
+    if let Some(inline) = name
         && let Ok(mut em) = world.get_entity_mut(entity)
         && (overwrite || !em.contains::<Name>())
     {
-        em.insert(Name::new(name_str));
+        em.insert(Name::new(inline.as_str().to_owned()));
     }
 }
 
-/// Validates explicit components and expands transitive `required_comps` defaults into one list.
-fn prepare_spawn_or_insert_comps<'a>(
-    registry: &KalpaHostRegistry,
-    explicit: &[(HandleId, &'a [u8], usize)],
-    existing_on_entity: Option<&HashSet<ComponentId>>,
-) -> Result<(Vec<PreparedComp<'a>>, Option<String>), KalpaResult> {
-    let mut seen_handles = HashSet::new();
-    let mut prepared = Vec::with_capacity(explicit.len());
-    let mut synced_name: Option<String> = None;
+/// Resolves explicit components + cached `required_comps` into `ctx.prepared` without heap churn.
+fn prepare_components_into(
+    world: &World,
+    ctx: &mut ReplayContext,
+    payload: &[u8],
+    existing_entity: Option<Entity>,
+) -> Result<Option<InlineStr<64>>, KalpaResult> {
+    ctx.prepared.clear();
+    let mut synced_name: Option<InlineStr<64>> = None;
+    let ent_ref = existing_entity.and_then(|e| world.get_entity(e).ok());
 
-    for &(handle, bytes, req_align) in explicit {
-        let entry = registry.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
-        if entry.kind != HandleKind::Component {
-            return Err(KalpaResult::ERR_INVALID_ARG);
-        }
-        let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
-        if bytes.len() != entry.size {
+    for idx in 0..ctx.raw_comps.len() {
+        let raw = ctx.raw_comps[idx];
+        let bytes = payload
+            .get(raw.start..raw.start + raw.len)
+            .ok_or(KalpaResult::ERR_INVALID_ARG)?;
+        let cache_idx = ctx.ensure_comp_meta(world, raw.handle)?;
+        let meta = ctx.comp_cache[cache_idx]
+            .as_ref()
+            .ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        if bytes.len() != meta.size {
             return Err(KalpaResult::ERR_SCHEMA_MISMATCH);
         }
-        if !seen_handles.insert(handle) {
+        if ctx.prepared.iter().any(|p| p.handle == raw.handle) {
             continue;
         }
-        if let Some(name) = extract_entity_name(handle, registry.entity_name_handle, bytes) {
-            synced_name = Some(name);
+        if meta.is_entity_name {
+            synced_name = extract_entity_name(raw.handle, ctx.entity_name_handle, bytes);
         }
-        prepared.push(PreparedComp {
-            handle,
-            comp_id,
-            align: entry.align.max(req_align).max(1),
-            data: CompData::Slab(bytes),
+        let already = ctx.has_on_add
+            && ent_ref
+                .as_ref()
+                .is_some_and(|er| er.contains_id(meta.comp_id));
+        ctx.prepared.push(PreparedItem {
+            handle: raw.handle,
+            comp_id: meta.comp_id,
+            align: meta.align.max(raw.align).max(1),
+            already_on_entity: already,
+            source: PreparedSource::Slab {
+                start: raw.start,
+                len: raw.len,
+            },
         });
     }
 
-    // Expand transitive `required_comps` into the same batch so `insert_by_ids` performs ONE
-    // archetype move.
-    for &(handle, _, _) in explicit {
-        for req_handle in registry.expand_required_closure(handle)? {
-            if !seen_handles.insert(req_handle) {
+    // Expand transitive `required_comps` from cache into the same batch for 1 archetype move.
+    for idx in 0..ctx.raw_comps.len() {
+        let handle = ctx.raw_comps[idx].handle;
+        let cache_idx = handle.0 as usize;
+        let req_len = ctx
+            .comp_cache
+            .get(cache_idx)
+            .and_then(|m| m.as_ref())
+            .map_or(0, |m| m.required_closure.len());
+        for req_idx in 0..req_len {
+            let (req_handle, req_comp_id, req_align) = {
+                let Some(meta) = ctx.comp_cache[cache_idx].as_ref() else {
+                    continue;
+                };
+                let r = &meta.required_closure[req_idx];
+                (r.handle, r.comp_id, r.align)
+            };
+            if ctx.prepared.iter().any(|p| p.handle == req_handle) {
                 continue;
             }
-            let Some(req_entry) = registry.get(req_handle) else {
-                continue;
-            };
-            let Some(req_comp_id) = req_entry.comp_id else {
-                continue;
-            };
-            if existing_on_entity.is_some_and(|existing| existing.contains(&req_comp_id)) {
+            if ent_ref
+                .as_ref()
+                .is_some_and(|er| er.contains_id(req_comp_id))
+            {
                 continue;
             }
-            let Some(def_bytes) = registry.default_bytes_for(req_handle) else {
-                continue;
-            };
-            prepared.push(PreparedComp {
+            ctx.prepared.push(PreparedItem {
                 handle: req_handle,
                 comp_id: req_comp_id,
-                align: req_entry.align.max(1),
-                data: CompData::Owned(def_bytes),
+                align: req_align,
+                already_on_entity: false,
+                source: PreparedSource::OwnedClosure {
+                    comp_idx: cache_idx,
+                    req_idx,
+                },
             });
         }
     }
 
-    Ok((prepared, synced_name))
+    // Sort by ComponentId when small/multi-component to maximize Bevy's bundle-cache hit rate.
+    if ctx.prepared.len() > 1 {
+        ctx.prepared.sort_unstable_by_key(|p| p.comp_id);
+    }
+
+    Ok(synced_name)
 }
 
-/// Moves all `prepared` components into `entity` in a single `insert_by_ids` archetype move.
-fn insert_prepared_into_entity(
+/// Inserts all `ctx.prepared` components into `entity` in a single `insert_by_id` / `insert_by_ids`
+/// move using `ctx`'s reusable buffers (zero per-call `Vec` allocations).
+fn insert_prepared_ctx(
     world: &mut World,
+    ctx: &mut ReplayContext,
     entity: Entity,
-    prepared: &[PreparedComp<'_>],
+    payload: &[u8],
 ) -> Result<(), KalpaResult> {
-    let mut comp_ids = Vec::with_capacity(prepared.len());
-    let mut storage = Vec::with_capacity(prepared.len());
+    if ctx.prepared.is_empty() {
+        return Ok(());
+    }
+    ctx.comp_ids.clear();
+    ctx.ptr_slots.clear();
+    ctx.aligned_bufs.clear();
 
-    for item in prepared {
-        comp_ids.push(item.comp_id);
-        match &item.data {
-            CompData::Slab(slice)
+    for i in 0..ctx.prepared.len() {
+        let item = ctx.prepared[i];
+        ctx.comp_ids.push(item.comp_id);
+        match item.source {
+            PreparedSource::Slab { start, len } => {
+                let slice = payload
+                    .get(start..start + len)
+                    .ok_or(KalpaResult::ERR_INVALID_ARG)?;
                 if item.align <= MAX_POD_STACK_ALIGN
-                    && (slice.is_empty()
-                        || (slice.as_ptr() as usize).is_multiple_of(item.align)) =>
-            {
-                storage.push(PodStorage::Borrowed(slice));
+                    && (slice.is_empty() || (slice.as_ptr() as usize).is_multiple_of(item.align))
+                {
+                    let nn = if slice.is_empty() {
+                        NonNull::<u8>::dangling()
+                    } else {
+                        // SAFETY: `slice.as_ptr()` is non-null, aligned to `item.align <= 16`, and
+                        // valid inside the live `CmdBuf` slab for the duration of `insert_by_ids`.
+                        unsafe { NonNull::new_unchecked(slice.as_ptr().cast_mut()) }
+                    };
+                    ctx.ptr_slots.push(nn);
+                } else {
+                    let mut buf = AlignedPodBuf::from_slice(slice, item.align)?;
+                    let nn = NonNull::from_ptr_nonnull(buf.owning_ptr().as_ptr());
+                    ctx.ptr_slots.push(nn);
+                    ctx.aligned_bufs.push(buf);
+                }
             }
-            CompData::Slab(slice) => {
-                storage.push(PodStorage::Owned(AlignedPodBuf::from_slice(
-                    slice, item.align,
-                )?));
-            }
-            CompData::Owned(pod) => {
-                storage.push(PodStorage::Owned(AlignedPodBuf::from_pod(
-                    pod.as_slice(),
-                    item.align,
-                )?));
+            PreparedSource::OwnedClosure { comp_idx, req_idx } => {
+                let pod = &ctx.comp_cache[comp_idx]
+                    .as_ref()
+                    .ok_or(KalpaResult::ERR_NOT_FOUND)?
+                    .required_closure[req_idx]
+                    .default_bytes;
+                let mut buf = AlignedPodBuf::from_pod(pod.as_slice(), item.align)?;
+                let nn = NonNull::from_ptr_nonnull(buf.owning_ptr().as_ptr());
+                ctx.ptr_slots.push(nn);
+                ctx.aligned_bufs.push(buf);
             }
         }
     }
@@ -520,21 +825,50 @@ fn insert_prepared_into_entity(
     let mut em = world
         .get_entity_mut(entity)
         .map_err(|_| KalpaResult::ERR_NOT_FOUND)?;
-    let ptrs: Vec<OwningPtr<'_>> = storage.iter_mut().map(PodStorage::owning_ptr).collect();
-    // SAFETY: Every `ComponentId` in `comp_ids` was registered in `world`, and every paired
-    // `OwningPtr` is aligned and sized to match that `ComponentId`'s POD layout.
-    unsafe { em.insert_by_ids(&comp_ids, ptrs.into_iter()) };
+    if ctx.comp_ids.len() == 1 {
+        // SAFETY: `ctx.comp_ids[0]` is registered in `world` and `ctx.ptr_slots[0]` points to
+        // aligned, valid POD bytes (`drop = None`) matching its layout.
+        unsafe { em.insert_by_id(ctx.comp_ids[0], OwningPtr::new(ctx.ptr_slots[0])) };
+    } else {
+        // SAFETY: Every `ComponentId` in `ctx.comp_ids` was registered in `world`, and every paired
+        // `OwningPtr` is aligned and sized to match that `ComponentId`'s POD layout.
+        unsafe {
+            em.insert_by_ids(
+                &ctx.comp_ids,
+                ctx.ptr_slots.iter().map(|&nn| OwningPtr::new(nn)),
+            )
+        };
+    }
     Ok(())
 }
 
+trait NonNullExt {
+    fn from_ptr_nonnull(p: *mut u8) -> Self;
+}
+
+impl NonNullExt for NonNull<u8> {
+    #[inline]
+    fn from_ptr_nonnull(p: *mut u8) -> Self {
+        // SAFETY: Caller only passes non-null pointers derived from `OwningPtr` / `AlignedPodBuf`.
+        unsafe { NonNull::new_unchecked(p) }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Top-Level Replay Entry Point & Per-Opcode Handlers
+// Top-Level Replay Entry Points & Per-Opcode Handlers
 // ---------------------------------------------------------------------------
 
-/// Replays one or more worker `CmdBuf` slabs with bounded re-entrant observer flushing
+/// Replays one or more owned worker `CmdBuf` slabs with bounded re-entrant observer flushing
 /// (`MAX_OBSERVER_DEPTH = 16`).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn replay_cmd_slabs(world: &mut World, slabs: Vec<OwnedCmdSlab>, depth: usize) {
-    if slabs.is_empty() {
+    replay_cmd_slabs_slice(world, &slabs, depth);
+}
+
+/// Replays a slice of worker `CmdBuf` slabs without taking ownership of the caller's slab storage.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+pub(crate) fn replay_cmd_slabs_slice(world: &mut World, slabs: &[OwnedCmdSlab], depth: usize) {
+    if slabs.is_empty() || slabs.iter().all(|s| s.cursor == 0) {
         return;
     }
     if depth > MAX_OBSERVER_DEPTH {
@@ -546,52 +880,60 @@ pub(crate) fn replay_cmd_slabs(world: &mut World, slabs: Vec<OwnedCmdSlab>, dept
         return;
     }
 
+    let mut ctx = ReplayContext::new(world);
     for slab in slabs {
         let buf = slab.as_written_slice();
         if buf.is_empty() {
             continue;
         }
-        let mut temp_slots = TempSlots::default();
-        for (opcode, flags, payload) in CmdRecordIter::new(buf) {
-            replay_one_cmd(world, opcode, flags, payload, &mut temp_slots, depth);
+        ctx.temp_slots.clear();
+        let mut records = CmdRecordIter::new(buf);
+        while let Some((opcode, flags, payload)) = records.next() {
+            if opcode == CmdOpcode::SendMsg {
+                replay_send_msg_coalesced(world, &mut ctx, payload, &mut records);
+            } else {
+                replay_one_cmd(world, &mut ctx, opcode, flags, payload, depth);
+            }
         }
     }
 }
 
-/// Dispatches one decoded `CmdOpcode` record against `world` and the slab's `temp_slots`.
+/// Dispatches one decoded `CmdOpcode` record against `world` and `ctx`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn replay_one_cmd(
     world: &mut World,
+    ctx: &mut ReplayContext,
     opcode: CmdOpcode,
     flags: u8,
     payload: &[u8],
-    temp_slots: &mut TempSlots,
     depth: usize,
 ) {
     match opcode {
-        CmdOpcode::Spawn => replay_spawn(world, flags, payload, temp_slots, depth),
-        CmdOpcode::SpawnBatch => replay_spawn_batch(world, payload, depth),
-        CmdOpcode::Despawn => replay_despawn(world, flags, payload, temp_slots, depth),
-        CmdOpcode::Insert => replay_insert(world, flags, payload, temp_slots, depth),
-        CmdOpcode::Remove => replay_remove(world, flags, payload, temp_slots, depth),
+        CmdOpcode::Spawn => replay_spawn(world, ctx, flags, payload, depth),
+        CmdOpcode::SpawnBatch => replay_spawn_batch(world, ctx, payload, depth),
+        CmdOpcode::Despawn => replay_despawn(world, ctx, flags, payload, depth),
+        CmdOpcode::Insert => replay_insert(world, ctx, flags, payload, depth),
+        CmdOpcode::Remove => replay_remove(world, ctx, flags, payload, depth),
         CmdOpcode::InsertRes => replay_insert_res(world, payload),
         CmdOpcode::RemoveRes => replay_remove_res(world, payload),
         CmdOpcode::SetState => replay_set_state(world, flags, payload),
-        CmdOpcode::Trigger => replay_trigger(world, flags, payload, temp_slots, depth),
-        CmdOpcode::SendMsg => replay_send_msg(world, payload),
-        CmdOpcode::Observe => replay_observe(world, payload, temp_slots),
-        CmdOpcode::AddRelation => replay_relation(world, payload, temp_slots, true),
-        CmdOpcode::RemoveRelation => replay_relation(world, payload, temp_slots, false),
+        CmdOpcode::Trigger => replay_trigger(world, ctx, flags, payload, depth),
+        CmdOpcode::SendMsg => replay_send_msg(world, ctx, payload),
+        CmdOpcode::Observe => replay_observe(world, ctx, payload),
+        CmdOpcode::AddRelation => replay_relation(world, ctx, payload, true),
+        CmdOpcode::RemoveRelation => replay_relation(world, ctx, payload, false),
         CmdOpcode::DebugGizmo => replay_debug_gizmo(world, payload),
     }
 }
 
 /// Replays `CmdOpcode::Spawn`: spawns an entity, optionally attaches `ChildOf`, inserts
 /// components + `required_comps` in one move, records `temp_slot`, and fires `on add` observers.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn replay_spawn(
     world: &mut World,
+    ctx: &mut ReplayContext,
     parent_kind: u8,
     payload: &[u8],
-    temp_slots: &mut TempSlots,
     depth: usize,
 ) {
     let mut r = CmdReader::new(payload);
@@ -600,22 +942,20 @@ fn replay_spawn(
     else {
         return;
     };
-    let Some(raw_comps) = r.read_comp_entries(comp_count as usize) else {
+    if r.read_comp_ranges_into(comp_count as usize, &mut ctx.raw_comps)
+        .is_none()
+    {
         tracing::error!("kalpa: malformed Spawn CmdBuf record");
         return;
-    };
+    }
 
     let parent_entity = if parent_kind == ENTITY_REF_ROOT {
         None
     } else {
-        temp_slots.resolve(parent_kind, parent_ref)
+        ctx.temp_slots.resolve(parent_kind, parent_ref)
     };
 
-    let Ok((prepared, synced_name)) =
-        world.resource_scope(|_w, reg: bevy::prelude::Mut<KalpaHostRegistry>| {
-            prepare_spawn_or_insert_comps(&reg, &raw_comps, None)
-        })
-    else {
+    let Ok(synced_name) = prepare_components_into(world, ctx, payload, None) else {
         return;
     };
 
@@ -626,172 +966,242 @@ fn replay_spawn(
     {
         em.insert(ChildOf(parent));
     }
-    if insert_prepared_into_entity(world, entity, &prepared).is_err() {
+    if insert_prepared_ctx(world, ctx, entity, payload).is_err() {
         world.despawn(entity);
         return;
     }
     sync_bevy_name(world, entity, synced_name, false);
-    temp_slots.set(temp_slot, entity);
+    ctx.temp_slots.set(temp_slot, entity);
 
-    for p in &prepared {
-        fire_lifecycle_observers(world, p.handle, OBS_FLAG_ON_ADD, entity, depth);
+    if ctx.has_on_add {
+        for i in 0..ctx.prepared.len() {
+            let h = ctx.prepared[i].handle;
+            fire_lifecycle_observers(world, ctx, h, OBS_FLAG_ON_ADD, entity, depth);
+        }
     }
 }
 
-/// Replays `CmdOpcode::SpawnBatch`: spawns `count` entities from columnar component slices.
-fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
+/// Replays `CmdOpcode::SpawnBatch`: spawns `count` entities from columnar component slices with
+/// pre-sorted `ComponentId`s and zero per-row heap allocations.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn replay_spawn_batch(world: &mut World, ctx: &mut ReplayContext, payload: &[u8], depth: usize) {
     let mut r = CmdReader::new(payload);
     let (Some(count), Some(comp_count), Some(())) = (r.read_u32(), r.read_u32(), r.skip(8)) else {
         return;
     };
     let count = count as usize;
-    let Some(raw_cols) = r.read_comp_entries(comp_count as usize) else {
+    if r.read_comp_ranges_into(comp_count as usize, &mut ctx.raw_comps)
+        .is_none()
+    {
         tracing::error!("kalpa: malformed SpawnBatch CmdBuf record");
         return;
-    };
+    }
     if count == 0 {
         return;
     }
 
-    enum BatchColSource<'a> {
-        Column { slice: &'a [u8], stride: usize },
-        Default(PodBytes),
-    }
-
-    struct BatchMeta<'a> {
-        handle: HandleId,
-        comp_id: ComponentId,
-        align: usize,
-        source: BatchColSource<'a>,
-    }
-
-    let meta_res: Result<(Vec<BatchMeta<'_>>, HandleId), KalpaResult> =
-        world.resource_scope(|_w, reg: bevy::prelude::Mut<KalpaHostRegistry>| {
-            let mut seen = HashSet::new();
-            let mut metas = Vec::with_capacity(raw_cols.len());
-            for &(handle, bytes, req_align) in &raw_cols {
-                let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
-                if entry.kind != HandleKind::Component {
-                    return Err(KalpaResult::ERR_INVALID_ARG);
-                }
-                let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
-                let expected = count
-                    .checked_mul(entry.size)
-                    .ok_or(KalpaResult::ERR_INVALID_ARG)?;
-                if bytes.len() != expected {
-                    return Err(KalpaResult::ERR_SCHEMA_MISMATCH);
-                }
-                if seen.insert(handle) {
-                    metas.push(BatchMeta {
-                        handle,
-                        comp_id,
-                        align: entry.align.max(req_align).max(1),
-                        source: BatchColSource::Column {
-                            slice: bytes,
-                            stride: entry.size,
-                        },
-                    });
-                }
-            }
-            for &(handle, _, _) in &raw_cols {
-                for req_h in reg.expand_required_closure(handle)? {
-                    if !seen.insert(req_h) {
-                        continue;
-                    }
-                    let Some(req_entry) = reg.get(req_h) else {
-                        continue;
-                    };
-                    let Some(req_cid) = req_entry.comp_id else {
-                        continue;
-                    };
-                    let Some(def) = reg.default_bytes_for(req_h) else {
-                        continue;
-                    };
-                    metas.push(BatchMeta {
-                        handle: req_h,
-                        comp_id: req_cid,
-                        align: req_entry.align.max(1),
-                        source: BatchColSource::Default(def),
-                    });
-                }
-            }
-            Ok((metas, reg.entity_name_handle))
-        });
-
-    let Ok((metas, entity_name_handle)) = meta_res else {
-        return;
-    };
-
-    for row in 0..count {
-        let mut prepared = Vec::with_capacity(metas.len());
-        let mut synced_name: Option<String> = None;
-        for m in &metas {
-            let data = match &m.source {
-                BatchColSource::Column { slice, stride } => {
-                    let start = row * *stride;
-                    let row_bytes = &slice[start..start + *stride];
-                    if let Some(name) = extract_entity_name(m.handle, entity_name_handle, row_bytes)
-                    {
-                        synced_name = Some(name);
-                    }
-                    CompData::Slab(row_bytes)
-                }
-                BatchColSource::Default(def) => CompData::Owned(def.clone()),
-            };
-            prepared.push(PreparedComp {
-                handle: m.handle,
-                comp_id: m.comp_id,
-                align: m.align,
-                data,
-            });
-        }
-        let entity = world.spawn_empty().id();
-        if insert_prepared_into_entity(world, entity, &prepared).is_err() {
-            world.despawn(entity);
+    ctx.batch_cols.clear();
+    for idx in 0..ctx.raw_comps.len() {
+        let raw = ctx.raw_comps[idx];
+        let Ok(cache_idx) = ctx.ensure_comp_meta(world, raw.handle) else {
+            return;
+        };
+        let Some(meta) = ctx.comp_cache[cache_idx].as_ref() else {
+            return;
+        };
+        let Some(expected) = count.checked_mul(meta.size) else {
+            return;
+        };
+        if raw.len != expected {
             return;
         }
-        sync_bevy_name(world, entity, synced_name, false);
-        for m in &metas {
-            fire_lifecycle_observers(world, m.handle, OBS_FLAG_ON_ADD, entity, depth);
+        if ctx.batch_cols.iter().any(|c| c.handle == raw.handle) {
+            continue;
+        }
+        let align = meta.align.max(raw.align).max(1);
+        let Some(slice) = payload.get(raw.start..raw.start + raw.len) else {
+            return;
+        };
+        let zero_copy = align <= MAX_POD_STACK_ALIGN
+            && (meta.size == 0
+                || ((slice.as_ptr() as usize).is_multiple_of(align)
+                    && meta.size.is_multiple_of(align)));
+        ctx.batch_cols.push(BatchColumnPlan {
+            handle: raw.handle,
+            comp_id: meta.comp_id,
+            align,
+            is_entity_name: meta.is_entity_name,
+            data: BatchColData::Column {
+                start: raw.start,
+                stride: meta.size,
+                zero_copy,
+            },
+        });
+    }
+
+    // Expand cached transitive `required_comps` ONCE for the entire batch.
+    for idx in 0..ctx.raw_comps.len() {
+        let handle = ctx.raw_comps[idx].handle;
+        let cache_idx = handle.0 as usize;
+        let req_len = ctx
+            .comp_cache
+            .get(cache_idx)
+            .and_then(|m| m.as_ref())
+            .map_or(0, |m| m.required_closure.len());
+        for req_idx in 0..req_len {
+            let Some(meta) = ctx.comp_cache[cache_idx].as_ref() else {
+                continue;
+            };
+            let req = &meta.required_closure[req_idx];
+            if ctx.batch_cols.iter().any(|c| c.handle == req.handle) {
+                continue;
+            }
+            let Ok(def_buf) = AlignedPodBuf::from_pod(req.default_bytes.as_slice(), req.align)
+            else {
+                return;
+            };
+            ctx.batch_cols.push(BatchColumnPlan {
+                handle: req.handle,
+                comp_id: req.comp_id,
+                align: req.align,
+                is_entity_name: req.handle == ctx.entity_name_handle,
+                data: BatchColData::Default(def_buf),
+            });
         }
     }
+
+    // Sort columns once by `ComponentId` so every `insert_by_ids` hits Bevy's sorted bundle cache.
+    if ctx.batch_cols.len() > 1 {
+        ctx.batch_cols.sort_unstable_by_key(|c| c.comp_id);
+    }
+
+    ctx.comp_ids.clear();
+    let mut has_entity_name = false;
+    for col in &ctx.batch_cols {
+        ctx.comp_ids.push(col.comp_id);
+        has_entity_name |= col.is_entity_name;
+    }
+
+    let mut batch_cols = core::mem::take(&mut ctx.batch_cols);
+    let comp_ids = core::mem::take(&mut ctx.comp_ids);
+    let mut ptr_slots = core::mem::take(&mut ctx.ptr_slots);
+    let mut aligned_bufs = core::mem::take(&mut ctx.aligned_bufs);
+
+    for row in 0..count {
+        ptr_slots.clear();
+        aligned_bufs.clear();
+        let mut synced_name: Option<InlineStr<64>> = None;
+
+        for col in &mut batch_cols {
+            match &mut col.data {
+                BatchColData::Column {
+                    start,
+                    stride,
+                    zero_copy,
+                } => {
+                    let row_start = *start + row * *stride;
+                    let row_bytes = &payload[row_start..row_start + *stride];
+                    if has_entity_name && col.is_entity_name {
+                        synced_name =
+                            extract_entity_name(col.handle, ctx.entity_name_handle, row_bytes);
+                    }
+                    if *zero_copy {
+                        let nn = if row_bytes.is_empty() {
+                            NonNull::<u8>::dangling()
+                        } else {
+                            // SAFETY: `zero_copy` proved `row_bytes.as_ptr()` is aligned to
+                            // `col.align <= 16` and valid for `stride` POD bytes.
+                            unsafe { NonNull::new_unchecked(row_bytes.as_ptr().cast_mut()) }
+                        };
+                        ptr_slots.push(nn);
+                    } else {
+                        let Ok(mut buf) = AlignedPodBuf::from_slice(row_bytes, col.align) else {
+                            ctx.batch_cols = batch_cols;
+                            ctx.comp_ids = comp_ids;
+                            ctx.ptr_slots = ptr_slots;
+                            ctx.aligned_bufs = aligned_bufs;
+                            return;
+                        };
+                        ptr_slots.push(NonNull::from_ptr_nonnull(buf.owning_ptr().as_ptr()));
+                        aligned_bufs.push(buf);
+                    }
+                }
+                BatchColData::Default(def_buf) => {
+                    ptr_slots.push(NonNull::from_ptr_nonnull(def_buf.owning_ptr().as_ptr()));
+                }
+            }
+        }
+
+        let mut em = world.spawn_empty();
+        let entity = em.id();
+        if comp_ids.len() == 1 {
+            // SAFETY: `comp_ids[0]` is registered and `ptr_slots[0]` holds valid POD bytes (`drop = None`).
+            unsafe { em.insert_by_id(comp_ids[0], OwningPtr::new(ptr_slots[0])) };
+        } else {
+            // SAFETY: `comp_ids` are registered and `ptr_slots` hold valid POD bytes (`drop = None`).
+            unsafe {
+                em.insert_by_ids(&comp_ids, ptr_slots.iter().map(|&nn| OwningPtr::new(nn)));
+            }
+        }
+        if has_entity_name {
+            sync_bevy_name(world, entity, synced_name, false);
+        }
+        if ctx.has_on_add {
+            for col in &batch_cols {
+                fire_lifecycle_observers(world, ctx, col.handle, OBS_FLAG_ON_ADD, entity, depth);
+            }
+        }
+    }
+
+    ctx.batch_cols = batch_cols;
+    ctx.comp_ids = comp_ids;
+    ctx.ptr_slots = ptr_slots;
+    ctx.aligned_bufs = aligned_bufs;
 }
 
-/// Replays `CmdOpcode::Despawn`: fires `on remove` observers for all tracked components, then despawns.
+/// Replays `CmdOpcode::Despawn`: fires `on remove` observers for tracked components when active,
+/// then despawns `entity`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn replay_despawn(
     world: &mut World,
+    ctx: &mut ReplayContext,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &TempSlots,
     depth: usize,
 ) {
     let Some(bits) = CmdReader::new(payload).read_u64() else {
         return;
     };
-    let Some(entity) = temp_slots.resolve(target_kind, bits) else {
+    let Some(entity) = ctx.temp_slots.resolve(target_kind, bits) else {
         return;
     };
-    if !world.entities().contains(entity) {
+    if !ctx.has_on_remove {
+        let _ = world.despawn(entity);
         return;
     }
 
-    let present_handles: Vec<HandleId> = {
+    if !world.entities().contains(entity) {
+        return;
+    }
+    ctx.despawn_handles.clear();
+    {
         let Ok(er) = world.get_entity(entity) else {
             return;
         };
-        let comp_ids: Vec<ComponentId> = er.archetype().components().to_vec();
         let Some(reg) = world.get_resource::<KalpaHostRegistry>() else {
             world.despawn(entity);
             return;
         };
-        comp_ids
-            .into_iter()
-            .filter_map(|cid| reg.get_handle_for_comp_id(cid))
-            .collect()
-    };
+        for &cid in er.archetype().components() {
+            if let Some(h) = reg.get_handle_for_comp_id(cid) {
+                ctx.despawn_handles.push(h);
+            }
+        }
+    }
 
-    for h in present_handles {
-        fire_lifecycle_observers(world, h, OBS_FLAG_ON_REMOVE, entity, depth);
+    for i in 0..ctx.despawn_handles.len() {
+        let h = ctx.despawn_handles[i];
+        fire_lifecycle_observers(world, ctx, h, OBS_FLAG_ON_REMOVE, entity, depth);
     }
     if world.entities().contains(entity) {
         world.despawn(entity);
@@ -799,79 +1209,149 @@ fn replay_despawn(
 }
 
 /// Replays `CmdOpcode::Insert`: inserts components + missing `required_comps` and fires `on add`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn replay_insert(
     world: &mut World,
+    ctx: &mut ReplayContext,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &TempSlots,
     depth: usize,
 ) {
     let mut r = CmdReader::new(payload);
     let (Some(bits), Some(comp_count), Some(())) = (r.read_u64(), r.read_u32(), r.skip(4)) else {
         return;
     };
-    let Some(entity) = temp_slots.resolve(target_kind, bits) else {
+    let Some(entity) = ctx.temp_slots.resolve(target_kind, bits) else {
         return;
     };
-    if !world.entities().contains(entity) {
-        return;
-    }
-    let Some(raw_comps) = r.read_comp_entries(comp_count as usize) else {
-        return;
-    };
-    let existing: HashSet<ComponentId> = world
-        .get_entity(entity)
-        .map(|er| er.archetype().components().iter().copied().collect())
-        .unwrap_or_default();
 
-    let Ok((prepared, synced_name)) =
-        world.resource_scope(|_w, reg: bevy::prelude::Mut<KalpaHostRegistry>| {
-            prepare_spawn_or_insert_comps(&reg, &raw_comps, Some(&existing))
-        })
-    else {
+    // Fast path: 1 component, no `required_comps`, not `EntityName`, no `on add` observers.
+    if comp_count == 1 {
+        let Some(ch) = r.read_pod::<CmdCompHeader>() else {
+            return;
+        };
+        let Some(bytes) = r.take(ch.byte_len as usize) else {
+            return;
+        };
+        let Ok(cache_idx) = ctx.ensure_comp_meta(world, ch.comp) else {
+            return;
+        };
+        let Some(meta) = ctx.comp_cache[cache_idx].as_ref() else {
+            return;
+        };
+        if bytes.len() != meta.size {
+            return;
+        }
+        if meta.required_closure.is_empty() && !meta.is_entity_name && !ctx.has_on_add {
+            let align = meta.align.max(ch.align.max(1) as usize);
+            let comp_id = meta.comp_id;
+            let need_owned = align > MAX_POD_STACK_ALIGN
+                || (!bytes.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(align));
+            let mut owned_buf = if need_owned {
+                let Ok(b) = AlignedPodBuf::from_slice(bytes, align) else {
+                    return;
+                };
+                Some(b)
+            } else {
+                None
+            };
+            let ptr = if let Some(b) = owned_buf.as_mut() {
+                b.owning_ptr()
+            } else {
+                // SAFETY: `bytes` is aligned to `align` and valid for `meta.size` POD bytes (`drop = None`).
+                unsafe { pod_slice_owning_ptr(bytes) }
+            };
+            if let Ok(mut em) = world.get_entity_mut(entity) {
+                // SAFETY: `comp_id` is registered in `world` and `ptr` owns matching POD bytes.
+                unsafe { em.insert_by_id(comp_id, ptr) };
+            }
+            return;
+        }
+        if !world.entities().contains(entity) {
+            return;
+        }
+        // Fallback into general path for single component with required_comps / EntityName / on_add.
+        ctx.raw_comps.clear();
+        let start = payload.len() - bytes.len();
+        // Recover exact offset of `bytes` inside `payload`:
+        let payload_base = payload.as_ptr() as usize;
+        let bytes_base = bytes.as_ptr() as usize;
+        let rel_start = bytes_base.saturating_sub(payload_base);
+        let _ = start;
+        ctx.raw_comps.push(RawCompRange {
+            handle: ch.comp,
+            start: rel_start,
+            len: bytes.len(),
+            align: ch.align.max(1) as usize,
+        });
+    } else {
+        if !world.entities().contains(entity) {
+            return;
+        }
+        if r.read_comp_ranges_into(comp_count as usize, &mut ctx.raw_comps)
+            .is_none()
+        {
+            return;
+        }
+    }
+
+    let Ok(synced_name) = prepare_components_into(world, ctx, payload, Some(entity)) else {
         return;
     };
-    if insert_prepared_into_entity(world, entity, &prepared).is_err() {
+    if insert_prepared_ctx(world, ctx, entity, payload).is_err() {
         return;
     }
     sync_bevy_name(world, entity, synced_name, true);
-    for p in prepared {
-        if !existing.contains(&p.comp_id) {
-            fire_lifecycle_observers(world, p.handle, OBS_FLAG_ON_ADD, entity, depth);
+    if ctx.has_on_add {
+        for i in 0..ctx.prepared.len() {
+            let p = ctx.prepared[i];
+            if !p.already_on_entity {
+                fire_lifecycle_observers(world, ctx, p.handle, OBS_FLAG_ON_ADD, entity, depth);
+            }
         }
     }
 }
 
 /// Replays `CmdOpcode::Remove`: fires `on remove` observers while component data still exists, then removes.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn replay_remove(
     world: &mut World,
+    ctx: &mut ReplayContext,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &TempSlots,
     depth: usize,
 ) {
     let mut r = CmdReader::new(payload);
     let (Some(bits), Some(comp_raw)) = (r.read_u64(), r.read_u32()) else {
         return;
     };
-    let Some(entity) = temp_slots.resolve(target_kind, bits) else {
+    let Some(entity) = ctx.temp_slots.resolve(target_kind, bits) else {
         return;
     };
     let handle = HandleId(comp_raw);
-    let Some(comp_id) = world
-        .get_resource::<KalpaHostRegistry>()
-        .and_then(|reg| reg.get(handle))
-        .and_then(|e| e.comp_id)
-    else {
+    let Ok(cache_idx) = ctx.ensure_comp_meta(world, handle) else {
         return;
     };
+    let Some(comp_id) = ctx.comp_cache[cache_idx].as_ref().map(|m| m.comp_id) else {
+        return;
+    };
+
+    if !ctx.has_on_remove {
+        if let Ok(mut em) = world.get_entity_mut(entity)
+            && em.contains_id(comp_id)
+        {
+            em.remove_by_id(comp_id);
+        }
+        return;
+    }
+
     if !world
         .get_entity(entity)
         .is_ok_and(|er| er.contains_id(comp_id))
     {
         return;
     }
-    fire_lifecycle_observers(world, handle, OBS_FLAG_ON_REMOVE, entity, depth);
+    fire_lifecycle_observers(world, ctx, handle, OBS_FLAG_ON_REMOVE, entity, depth);
     if let Ok(mut em) = world.get_entity_mut(entity) {
         em.remove_by_id(comp_id);
     }
@@ -932,11 +1412,12 @@ fn replay_set_state(world: &mut World, flags: u8, payload: &[u8]) {
 }
 
 /// Replays `CmdOpcode::Trigger`: dispatches matching global or entity-scoped custom event observers.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn replay_trigger(
     world: &mut World,
+    ctx: &mut ReplayContext,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &TempSlots,
     depth: usize,
 ) {
     let mut r = CmdReader::new(payload);
@@ -948,51 +1429,51 @@ fn replay_trigger(
     let Some(event_bytes) = r.take(byte_len as usize) else {
         return;
     };
-    let Some(resolved) = temp_slots.resolve_or_root(target_kind, target_ref) else {
+    let Some(resolved) = ctx.temp_slots.resolve_or_root(target_kind, target_ref) else {
         return;
     };
     let target_bits = resolved.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
-    let observers = matching_observers(world, HandleId(event_raw), 0, target_bits);
-    run_matched_observers(world, observers, target_bits, event_bytes, depth);
+    if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
+        rt.matching_observers_into(HandleId(event_raw), 0, target_bits, &mut ctx.matched_obs);
+    } else {
+        ctx.matched_obs.clear();
+    }
+    if !ctx.matched_obs.is_empty() {
+        run_matched_observers(world, ctx, target_bits, event_bytes, depth);
+    }
 }
 
 /// Dispatches `OBS_FLAG_ON_ADD` or `OBS_FLAG_ON_REMOVE` lifecycle observers for `(comp_handle, entity)`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn fire_lifecycle_observers(
     world: &mut World,
+    ctx: &mut ReplayContext,
     comp_handle: HandleId,
     obs_flag: u32,
     entity: Entity,
     depth: usize,
 ) {
     let target_bits = EntityBits(entity.to_bits());
-    let observers = matching_observers(world, comp_handle, obs_flag, target_bits);
-    if !observers.is_empty() {
-        run_matched_observers(world, observers, target_bits, &[], depth);
+    if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
+        rt.matching_observers_into(comp_handle, obs_flag, target_bits, &mut ctx.matched_obs);
+    } else {
+        ctx.matched_obs.clear();
+    }
+    if !ctx.matched_obs.is_empty() {
+        run_matched_observers(world, ctx, target_bits, &[], depth);
     }
 }
 
-/// Queries `KalpaRuntimeState` for active, non-faulted observers matching `(event_handle, flag, target)`.
-fn matching_observers(
-    world: &World,
-    event_handle: HandleId,
-    required_flag: u32,
-    target_bits: EntityBits,
-) -> Vec<CompiledObserver> {
-    world
-        .get_resource::<KalpaRuntimeState>()
-        .map(|rt| rt.matching_observers(event_handle, required_flag, target_bits))
-        .unwrap_or_default()
-}
-
 /// Executes matched observers synchronously and replays any emitted nested `CmdBuf` slabs at `depth + 1`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn run_matched_observers(
     world: &mut World,
-    observers: Vec<CompiledObserver>,
+    ctx: &mut ReplayContext,
     target_bits: EntityBits,
     event_bytes: &[u8],
     depth: usize,
 ) {
-    if observers.is_empty() {
+    if ctx.matched_obs.is_empty() {
         return;
     }
     if depth + 1 > MAX_OBSERVER_DEPTH {
@@ -1004,19 +1485,16 @@ fn run_matched_observers(
         return;
     }
 
-    let exported = world
-        .get_resource::<KalpaHostRegistry>()
-        .map(KalpaHostRegistry::exported_snapshot)
-        .unwrap_or_default();
+    let observers = core::mem::take(&mut ctx.matched_obs);
+    let ev_ptr = if event_bytes.is_empty() {
+        ptr::null()
+    } else {
+        event_bytes.as_ptr()
+    };
 
-    for obs in observers {
+    for obs in &observers {
         let this_run = world.change_tick();
         let last_run = world.last_change_tick();
-        let ev_ptr = if event_bytes.is_empty() {
-            ptr::null()
-        } else {
-            event_bytes.as_ptr()
-        };
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
             mod_name: &obs.mod_name,
@@ -1025,23 +1503,47 @@ fn run_matched_observers(
             this_run,
             queries: &obs.queries,
             resources: &obs.resources,
-            exported_fns: &exported,
+            exported_fns: &ctx.exported,
             faulted: &obs.faulted,
             worker_cmds: parking_lot::Mutex::new(Vec::new()),
         };
-        let nested_slabs = shared.exec_with_worker(|sys_ctx_ptr| {
+        let initial_slab = core::mem::replace(&mut ctx.observer_cmd_slab, OwnedCmdSlab::empty());
+        ctx.observer_slabs.clear();
+        shared.exec_with_reused_worker(initial_slab, &mut ctx.observer_slabs, |sys_ctx_ptr| {
             // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation, and
             // `ev_ptr` is null (when len == 0) or valid for reading `event_bytes.len()` bytes.
             unsafe { (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, event_bytes.len()) };
         });
-        if !nested_slabs.is_empty() {
-            replay_cmd_slabs(world, nested_slabs, depth + 1);
+        if ctx.observer_slabs.iter().any(|s| s.cursor > 0) {
+            let nested = core::mem::take(&mut ctx.observer_slabs);
+            replay_cmd_slabs_slice(world, &nested, depth + 1);
+            for mut slab in nested {
+                slab.clear_keep_cap();
+                if slab.cap() > ctx.observer_cmd_slab.cap() {
+                    ctx.observer_cmd_slab = slab;
+                }
+            }
+        } else {
+            for mut slab in ctx.observer_slabs.drain(..) {
+                slab.clear_keep_cap();
+                if slab.cap() > ctx.observer_cmd_slab.cap() {
+                    ctx.observer_cmd_slab = slab;
+                }
+            }
         }
     }
+    ctx.matched_obs = observers;
 }
 
-/// Replays `CmdOpcode::SendMsg`: writes `AppExit` to Bevy and appends POD bytes to `DynamicMessageQueues`.
-fn replay_send_msg(world: &mut World, payload: &[u8]) {
+/// Replays one `CmdOpcode::SendMsg` and coalesces any immediately following `SendMsg` records for
+/// the same `HandleId` into a single `DynamicMessageQueues` channel borrow.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn replay_send_msg_coalesced<'a>(
+    world: &mut World,
+    ctx: &mut ReplayContext,
+    payload: &'a [u8],
+    records: &mut CmdRecordIter<'a>,
+) {
     let mut r = CmdReader::new(payload);
     let (Some(msg_raw), Some(byte_len), Some(())) = (r.read_u32(), r.read_u32(), r.skip(8)) else {
         return;
@@ -1050,45 +1552,74 @@ fn replay_send_msg(world: &mut World, payload: &[u8]) {
         return;
     };
     let msg_handle = HandleId(msg_raw);
-    let Some((app_exit_handle, msg_meta)) = world.get_resource::<KalpaHostRegistry>().map(|reg| {
-        let meta = reg
-            .get(msg_handle)
-            .filter(|e| e.kind == HandleKind::Message)
-            .map(|e| (e.size, e.schema_hash));
-        (reg.app_exit_handle, meta)
-    }) else {
+    if msg_handle == ctx.app_exit_handle {
+        let code = bytes.first().copied().unwrap_or(0);
+        world.write_message(AppExit::from_code(code));
+        if let Some(meta) = ctx.msg_meta(world, msg_handle)
+            && let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>()
+        {
+            let _ = queues.push(msg_handle, meta.size, meta.schema_hash, bytes);
+        }
+        return;
+    }
+
+    let Some(meta) = ctx.msg_meta(world, msg_handle) else {
         return;
     };
+    let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() else {
+        return;
+    };
+    queues.ensure_channel(msg_handle, meta.size, meta.schema_hash);
+    let Some(ch) = queues.channel_mut(msg_handle) else {
+        return;
+    };
+    let _ = ch.push(bytes);
+    while let Some(next_bytes) = records.next_if_send_msg_for(msg_handle) {
+        let _ = ch.push(next_bytes);
+    }
+}
 
-    if msg_handle == app_exit_handle {
+/// Replays a single `CmdOpcode::SendMsg` record.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn replay_send_msg(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]) {
+    let mut r = CmdReader::new(payload);
+    let (Some(msg_raw), Some(byte_len), Some(())) = (r.read_u32(), r.read_u32(), r.skip(8)) else {
+        return;
+    };
+    let Some(bytes) = r.take(byte_len as usize) else {
+        return;
+    };
+    let msg_handle = HandleId(msg_raw);
+    if msg_handle == ctx.app_exit_handle {
         let code = bytes.first().copied().unwrap_or(0);
         world.write_message(AppExit::from_code(code));
     }
-    if let Some((size, schema_hash)) = msg_meta
+    if let Some(meta) = ctx.msg_meta(world, msg_handle)
         && let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>()
     {
-        let _ = queues.push(msg_handle, size, schema_hash, bytes);
+        let _ = queues.push(msg_handle, meta.size, meta.schema_hash, bytes);
     }
 }
 
 /// Replays `CmdOpcode::Observe`: attaches an entity-scoped observer index to `target_ref`.
-fn replay_observe(world: &mut World, payload: &[u8], temp_slots: &TempSlots) {
+fn replay_observe(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]) {
     let mut r = CmdReader::new(payload);
     let (Some(target_ref), Some(observer_idx)) = (r.read_u64(), r.read_u32()) else {
         return;
     };
     let target_kind = r.read_u8().unwrap_or(ENTITY_REF_ROOT);
-    let Some(resolved) = temp_slots.resolve_or_root(target_kind, target_ref) else {
+    let Some(resolved) = ctx.temp_slots.resolve_or_root(target_kind, target_ref) else {
         return;
     };
     let target = resolved.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
         rt.attach_observer_index(observer_idx, target);
     }
+    ctx.refresh_observer_flags(world);
 }
 
 /// Replays `CmdOpcode::AddRelation` / `RemoveRelation`: updates `RelationEdges` and Bevy `ChildOf` or relation components.
-fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &TempSlots, add: bool) {
+fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: bool) {
     let mut r = CmdReader::new(payload);
     let (Some(src_ref), Some(dst_ref), Some(rel_raw)) = (r.read_u64(), r.read_u64(), r.read_u32())
     else {
@@ -1097,8 +1628,8 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &TempSlots, ad
     let src_kind = r.read_u8().unwrap_or(0);
     let dst_kind = r.read_u8().unwrap_or(0);
     let (Some(src), Some(dst)) = (
-        temp_slots.resolve(src_kind, src_ref),
-        temp_slots.resolve(dst_kind, dst_ref),
+        ctx.temp_slots.resolve(src_kind, src_ref),
+        ctx.temp_slots.resolve(dst_kind, dst_ref),
     ) else {
         return;
     };
@@ -1112,18 +1643,19 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &TempSlots, ad
         }
     }
 
-    let Some((is_child_of, comp_id_opt)) =
-        world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
-            if rel_h == reg.child_of_handle {
-                return Some((true, None));
-            }
-            reg.get(rel_h)
-                .filter(|e| e.kind == HandleKind::Relation)
-                .and_then(|e| e.comp_id)
-                .map(|cid| (false, Some(cid)))
-        })
-    else {
-        return;
+    let is_child_of = rel_h == ctx.child_of_handle;
+    let comp_id_opt = if is_child_of {
+        None
+    } else {
+        let Some(cid) = world
+            .get_resource::<KalpaHostRegistry>()
+            .and_then(|reg| reg.get(rel_h))
+            .filter(|e| e.kind == HandleKind::Relation)
+            .and_then(|e| e.comp_id)
+        else {
+            return;
+        };
+        Some(cid)
     };
     if !world.entities().contains(src) {
         return;
@@ -1149,7 +1681,7 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &TempSlots, ad
             {
                 let ptr = buf.owning_ptr();
                 // SAFETY: `ptr` owns an initialized 8 B / align 8 `EntityBits` matching `comp_id`.
-                unsafe { em.insert_by_ids(&[comp_id], core::iter::once(ptr)) };
+                unsafe { em.insert_by_id(comp_id, ptr) };
             }
         } else if let Ok(mut em) = world.get_entity_mut(src) {
             let matches_dst = em.get_by_id(comp_id).is_ok_and(|ptr| {
