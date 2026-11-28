@@ -6,5 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Frozen 13-slot C99/C11 narrow-waist ABI for Kalpa (zero external deps, #![no_std])"
 
+[[bench]]
+name = "abi_wire"
+harness = false
+
 [lints]
 workspace = true
