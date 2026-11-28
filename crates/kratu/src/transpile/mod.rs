@@ -267,6 +267,7 @@ struct TranspileCtx<'a> {
 
 /// Formats generated Rust source with `rustfmt --edition 2024`, returning `None` if `rustfmt`
 /// is unavailable, running on `wasm32`, or exits non-zero so callers fall back cleanly.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn format_rust(code: &str) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -324,6 +325,7 @@ pub fn format_rust(code: &str) -> Option<String> {
 /// let rust_code = kratu::transpile_rust(&mir)?;
 /// assert!(rust_code.starts_with("#![forbid(unsafe_code)]"));
 /// ```
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn transpile_rust(mir: &MirModule) -> Result<String, KratuError> {
     let raw = transpile_rust_unformatted(mir)?;
     Ok(format_rust(&raw).unwrap_or(raw))
@@ -331,6 +333,7 @@ pub fn transpile_rust(mir: &MirModule) -> Result<String, KratuError> {
 
 /// Transpiles an analyzed [`MirModule`] into standalone Bevy `0.20.1` Rust source without
 /// invoking `rustfmt`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn transpile_rust_unformatted(mir: &MirModule) -> Result<String, KratuError> {
     let mut c = TranspileCtx {
         mir,

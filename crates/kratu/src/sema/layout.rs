@@ -194,6 +194,7 @@ impl SemaCtx<'_> {
     ///
     /// Returns `(total_size, max_align, solved_fields, default_bytes)` with explicit `_kalpa_pad_N`
     /// fields inserted for every alignment gap (and `E0104` emitted when `@no_pad` forbids gaps).
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub(super) fn solve_field_block(
         &mut self,
         owner: &SyntaxNode,

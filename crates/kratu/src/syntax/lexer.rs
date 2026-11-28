@@ -206,9 +206,10 @@ fn lex_err(
 }
 
 /// Tokenizes `source` into a complete, lossless [`Token`] stream plus any `E0001` diagnostics.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn tokenize(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let mut lex = RawTok::lexer(source);
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(source.len() / 4);
     let mut diags = Vec::new();
 
     while let Some(res) = lex.next() {

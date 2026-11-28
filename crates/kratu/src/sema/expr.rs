@@ -49,7 +49,8 @@ use super::builtins::{
 use super::check::{BodyChecker, OptColInfo, validate_state_variant_path};
 use super::cst::{
     ExprRef, binary_op_kind, expr_children, find_field, is_unsuffixed_num_expr, key_of, last_ident,
-    parse_float_f64, parse_int_u64, pattern_binding_token, token_key, token_span, unescape_str,
+    non_trivia_tokens, nth_expr_child, parse_float_f64, parse_int_u64, pattern_binding_token,
+    token_key, token_span, two_expr_children, unescape_str,
 };
 use super::layout::{MAX_ARRAY_LEN, MAX_POD_BYTES, check_array_pod_budget};
 use super::query::QueryScope;
@@ -174,8 +175,7 @@ impl BodyChecker<'_, '_> {
     /// Validates field-level assignment targets: cursor columns (`c.pos`), single-lane vector
     /// swizzles (`v.x`, recording `swizzle_lvalues`), and mutable struct fields.
     fn check_lvalue_field(&mut self, node: &SyntaxNode) -> MirType {
-        let (Some(base), Some(ftok)) = (expr_children(node).into_iter().next(), last_ident(node))
-        else {
+        let (Some(base), Some(ftok)) = (nth_expr_child(node, 0), last_ident(node)) else {
             return MirType::Unit;
         };
         let fname = ftok.text();
@@ -314,15 +314,15 @@ impl BodyChecker<'_, '_> {
     /// Type-checks any composite expression CST node and caches the result in `SemaCtx::expr_types`.
     pub(super) fn check_expr_node(&mut self, node: &SyntaxNode, expected: &MirType) -> MirType {
         let ty = match node.kind() {
-            SyntaxKind::ParenExpr => expr_children(node)
-                .first()
-                .map_or(MirType::Unit, |i| self.check_expr_ref(i, expected)),
+            SyntaxKind::ParenExpr => {
+                nth_expr_child(node, 0).map_or(MirType::Unit, |i| self.check_expr_ref(&i, expected))
+            }
             SyntaxKind::Block => self.check_block(node, expected),
             SyntaxKind::UnaryExpr => self.check_unary_expr(node, expected),
             SyntaxKind::BinaryExpr => self.check_binary_expr(node, expected),
             SyntaxKind::CastExpr => {
-                if let Some(ex) = expr_children(node).first() {
-                    self.check_expr_ref(ex, &MirType::Unit);
+                if let Some(ex) = nth_expr_child(node, 0) {
+                    self.check_expr_ref(&ex, &MirType::Unit);
                 }
                 first_child(node, SyntaxKind::Type)
                     .map_or(MirType::Unit, |t| self.ctx.resolve_type_node(&t, false))
@@ -335,9 +335,8 @@ impl BodyChecker<'_, '_> {
                     MirType::Option(i) => (**i).clone(),
                     _ => MirType::Unit,
                 };
-                let inner_ty = expr_children(node)
-                    .first()
-                    .map_or(MirType::Unit, |ex| self.check_expr_ref(ex, &inner_exp));
+                let inner_ty = nth_expr_child(node, 0)
+                    .map_or(MirType::Unit, |ex| self.check_expr_ref(&ex, &inner_exp));
                 if !self.ctx.check_option_budget(&inner_ty, span_of(node)) {
                     return MirType::Option(Box::new(MirType::Unit));
                 }
@@ -364,8 +363,8 @@ impl BodyChecker<'_, '_> {
 
     /// Type-checks unary `-`, `!` (`bool`), and `~` (integer) prefix operators.
     fn check_unary_expr(&mut self, node: &SyntaxNode, expected: &MirType) -> MirType {
-        let op = tokens_non_trivia(node).first().map(|t| t.kind());
-        let Some(inner) = expr_children(node).into_iter().next() else {
+        let op = non_trivia_tokens(node).next().map(|t| t.kind());
+        let Some(inner) = nth_expr_child(node, 0) else {
             return MirType::Unit;
         };
         let it = self.check_expr_ref(&inner, expected);
@@ -494,15 +493,14 @@ impl BodyChecker<'_, '_> {
 
     /// Type-checks `arr[idx]` array indexing, requiring integer indices and `[T; N]` base types.
     fn check_index_expr(&mut self, node: &SyntaxNode) -> MirType {
-        let ch = expr_children(node);
-        if ch.len() != 2 {
+        let (Some(arr_ex), Some(idx_ex)) = two_expr_children(node) else {
             return MirType::Unit;
-        }
-        let arr_ty = self.check_expr_ref(&ch[0], &MirType::Unit);
-        if !self.check_expr_ref(&ch[1], &MirType::U32).is_int() {
+        };
+        let arr_ty = self.check_expr_ref(&arr_ex, &MirType::Unit);
+        if !self.check_expr_ref(&idx_ex, &MirType::U32).is_int() {
             self.ctx.err(
                 "E0102",
-                ch[1].span(),
+                idx_ex.span(),
                 "array index must be an integer",
                 "expected integer",
             );
@@ -512,7 +510,7 @@ impl BodyChecker<'_, '_> {
         } else {
             self.ctx.err(
                 "E0102",
-                ch[0].span(),
+                arr_ex.span(),
                 format!("cannot index into `{}`", arr_ty.canonical_name()),
                 "not an array",
             );
@@ -554,20 +552,19 @@ impl BodyChecker<'_, '_> {
     /// Type-checks binary operators, including unsuffixed LHS promotion (`1 + x_u32`) and
     /// vector/quaternion/matrix linear algebra products (`vec3 * f32`, `quat * vec3`, `mat4 * vec4`).
     fn check_binary_expr(&mut self, node: &SyntaxNode, expected: &MirType) -> MirType {
-        let ch = expr_children(node);
-        let op = binary_op_kind(node);
-        if ch.len() < 2 {
+        let (Some(lhs), Some(rhs)) = two_expr_children(node) else {
             return MirType::Unit;
-        }
+        };
+        let op = binary_op_kind(node);
         let class = binary_op_class(op);
-        let mut lty = self.check_expr_ref(&ch[0], &binary_lhs_hint(class, expected));
-        let rty = self.check_expr_ref(&ch[1], &lty);
-        if is_unsuffixed_num_expr(&ch[0])
+        let mut lty = self.check_expr_ref(&lhs, &binary_lhs_hint(class, expected));
+        let rty = self.check_expr_ref(&rhs, &lty);
+        if is_unsuffixed_num_expr(&lhs)
             && lty != rty
             && ((lty == MirType::I32 && rty.is_int())
                 || (lty == MirType::F32 && rty == MirType::F64))
         {
-            lty = self.check_expr_ref(&ch[0], &rty);
+            lty = self.check_expr_ref(&lhs, &rty);
         }
 
         match class {
@@ -700,8 +697,7 @@ impl BodyChecker<'_, '_> {
     /// Type-checks method calls, query/message cursor column reads (`c.pos`, `msg.dmg`), vector
     /// swizzles (`.xy`, `.rgb`), and struct field reads.
     fn check_field_expr(&mut self, node: &SyntaxNode) -> MirType {
-        let (Some(base), Some(ftok)) = (expr_children(node).into_iter().next(), last_ident(node))
-        else {
+        let (Some(base), Some(ftok)) = (nth_expr_child(node, 0), last_ident(node)) else {
             return MirType::Unit;
         };
         let fname = ftok.text();

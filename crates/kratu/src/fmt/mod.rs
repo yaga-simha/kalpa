@@ -53,6 +53,7 @@ pub fn format_kratu(source: &str) -> Result<String, Vec<Diagnostic>> {
 /// Formats a Kratu source string using the supplied [`FormatConfig`].
 ///
 /// Returns `Err(diagnostics)` if `source` contains any lexical or syntactic errors.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn format_kratu_with_config(
     source: &str,
     config: &FormatConfig,
@@ -91,6 +92,7 @@ struct PrevToken {
 }
 
 /// Walks the lossless CST and emits canonically formatted Kratu source text.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn format_tree(root: &SyntaxNode, config: &FormatConfig) -> String {
     let mut out = String::with_capacity(usize::from(root.text_range().len()));
 

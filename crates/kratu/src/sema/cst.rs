@@ -35,9 +35,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::mir::types::MirField;
-use crate::syntax::{
-    SyntaxKind, SyntaxNode, SyntaxToken, children_of, path_text, span_of, tokens_non_trivia,
-};
+use crate::syntax::{SyntaxKind, SyntaxNode, SyntaxToken, path_text, span_of};
 
 /// Compact identity key for a CST node: `(SyntaxKind as u16, start_byte, end_byte)`.
 ///
@@ -121,15 +119,36 @@ pub(crate) fn is_expr_kind(kind: SyntaxKind) -> bool {
     )
 }
 
+/// Iterates direct expression children (composite nodes and bare literal tokens) without allocating.
+pub(crate) fn expr_children_iter(node: &SyntaxNode) -> impl Iterator<Item = ExprRef> + '_ {
+    node.children_with_tokens().filter_map(|e| match e {
+        rowan::NodeOrToken::Node(n) if is_expr_kind(n.kind()) => Some(ExprRef::Node(n)),
+        rowan::NodeOrToken::Token(t) if is_lit_token(t.kind()) => Some(ExprRef::Tok(t)),
+        _ => None,
+    })
+}
+
+/// Returns the first two direct expression children of `node` without heap allocation.
+pub(crate) fn two_expr_children(node: &SyntaxNode) -> (Option<ExprRef>, Option<ExprRef>) {
+    let mut it = expr_children_iter(node);
+    (it.next(), it.next())
+}
+
+/// Returns the `idx`-th direct expression child of `node` without heap allocation.
+pub(crate) fn nth_expr_child(node: &SyntaxNode, idx: usize) -> Option<ExprRef> {
+    expr_children_iter(node).nth(idx)
+}
+
+/// Iterates direct non-trivia tokens of `node` without heap allocation.
+pub(crate) fn non_trivia_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + '_ {
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia())
+}
+
 /// Collects all direct expression children (composite nodes and bare literal tokens) of `node`.
 pub(crate) fn expr_children(node: &SyntaxNode) -> Vec<ExprRef> {
-    node.children_with_tokens()
-        .filter_map(|e| match e {
-            rowan::NodeOrToken::Node(n) if is_expr_kind(n.kind()) => Some(ExprRef::Node(n)),
-            rowan::NodeOrToken::Token(t) if is_lit_token(t.kind()) => Some(ExprRef::Tok(t)),
-            _ => None,
-        })
-        .collect()
+    expr_children_iter(node).collect()
 }
 
 /// Collects direct expression children of `node` that appear after its first `(` token.
@@ -178,8 +197,8 @@ pub(crate) fn pattern_binding_token(pat: &SyntaxNode) -> Option<SyntaxToken> {
 
 /// Returns the first direct `Ident` token of `node`, if any.
 pub(super) fn first_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
-    tokens_non_trivia(node)
-        .into_iter()
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
         .find(|t| t.kind() == SyntaxKind::Ident)
 }
 
@@ -190,16 +209,17 @@ pub(super) fn first_ident_name_span(node: &SyntaxNode) -> Option<(String, Range<
 
 /// Returns the last direct `Ident` token of `node` (e.g. the field/method name in `base.field`).
 pub(super) fn last_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
-    tokens_non_trivia(node)
-        .into_iter()
-        .rev()
-        .find(|t| t.kind() == SyntaxKind::Ident)
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::Ident)
+        .last()
 }
 
 /// Returns the first bare literal token occurring after `=` inside a `FieldDecl` or `ConstDecl`.
 pub(super) fn after_eq_lit_token(node: &SyntaxNode) -> Option<SyntaxToken> {
-    tokens_non_trivia(node)
-        .into_iter()
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia())
         .skip_while(|t| t.kind() != SyntaxKind::Eq)
         .skip(1)
         .find(|t| is_lit_token(t.kind()))
@@ -207,9 +227,9 @@ pub(super) fn after_eq_lit_token(node: &SyntaxNode) -> Option<SyntaxToken> {
 
 /// Returns `true` if `node` carries an attribute `@<name>` (e.g. `@no_pad`, `@sparse`, `@par`).
 pub(crate) fn has_attr(node: &SyntaxNode, name: &str) -> bool {
-    children_of(node, SyntaxKind::Attr)
-        .into_iter()
-        .any(|a| attr_name(&a) == name)
+    node.children()
+        .filter(|c| c.kind() == SyntaxKind::Attr)
+        .any(|a| first_ident(&a).is_some_and(|t| t.text() == name))
 }
 
 /// Returns the attribute identifier name (without `@`) of an `Attr` CST node.
@@ -236,8 +256,8 @@ pub(super) fn type_mentions_any(ty_node: &SyntaxNode, names: &HashSet<String>) -
 
 /// Extracts the operator token kind from a `BinaryExpr` CST node.
 pub(crate) fn binary_op_kind(node: &SyntaxNode) -> Option<SyntaxKind> {
-    tokens_non_trivia(node)
-        .into_iter()
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
         .map(|t| t.kind())
         .find(|k| {
             matches!(

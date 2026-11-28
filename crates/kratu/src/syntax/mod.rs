@@ -334,6 +334,7 @@ impl ParseOutput {
 ///
 /// Lexical errors (`E0001`) and syntactic errors (`E0002`/`E0205`/`E0303`) are accumulated in
 /// [`ParseOutput::diagnostics`] without aborting tree construction.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn parse(source: &str) -> ParseOutput {
     let (tokens, mut diagnostics) = lexer::tokenize(source);
     let (green, parse_diags) = parser::parse_tokens(source, &tokens);
@@ -380,10 +381,15 @@ pub(crate) fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
 
 /// Concatenates the non-trivia tokens of a `Path` node into its canonical string (e.g. `"State::Playing"`).
 pub(crate) fn path_text(node: &SyntaxNode) -> String {
-    tokens_non_trivia(node)
-        .into_iter()
-        .map(|t| t.text().to_owned())
-        .collect()
+    let mut out = String::with_capacity(usize::from(node.text_range().len()));
+    for elem in node.children_with_tokens() {
+        if let Some(tok) = elem.into_token()
+            && !tok.kind().is_trivia()
+        {
+            out.push_str(tok.text());
+        }
+    }
+    out
 }
 
 #[cfg(test)]

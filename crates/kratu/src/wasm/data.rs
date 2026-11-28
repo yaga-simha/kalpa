@@ -220,6 +220,7 @@ pub(crate) struct PackedWasmData {
 impl WasmModuleData {
     /// Plans all 32-bit descriptor tables and freezes every offset *except* `__kalpa_strs`, which
     /// is placed at the tail of the segment by [`Self::pack`] after function codegen completes.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub(crate) fn build(
         mir: &MirModule,
         sys_table_indices: &[u32],

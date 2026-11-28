@@ -444,6 +444,19 @@ impl FnEmitCtx<'_, '_> {
             MirExpr::Literal(MirConst::Vec3([x, y, z])) => Ok(self.f32x4_const([*x, *y, *z, 0.0])),
             MirExpr::Literal(MirConst::Vec4(a) | MirConst::Quat(a)) => Ok(self.f32x4_const(*a)),
             MirExpr::ConstructVec { elems, .. } => {
+                if elems.len() <= 4
+                    && elems
+                        .iter()
+                        .all(|e| matches!(e, MirExpr::Literal(MirConst::F32(_))))
+                {
+                    let mut vals = [0.0f32; 4];
+                    for (i, e) in elems.iter().enumerate() {
+                        if let MirExpr::Literal(MirConst::F32(f)) = e {
+                            vals[i] = *f;
+                        }
+                    }
+                    return Ok(self.f32x4_const(vals));
+                }
                 let mut acc = self.zero_f32x4();
                 for (i, e) in elems.iter().take(4).enumerate() {
                     let v = self.eval_expr(e)?;
@@ -955,6 +968,18 @@ impl FnEmitCtx<'_, '_> {
             return Ok(());
         }
         let ty = expr.ty();
+        if let MirExpr::ConstructVec { elems, .. } = expr
+            && let Some(lanes) = vec_lanes(&ty)
+            && !elems
+                .iter()
+                .all(|e| matches!(e, MirExpr::Literal(MirConst::F32(_))))
+        {
+            for (i, e) in elems.iter().take(lanes as usize).enumerate() {
+                let v = self.eval_expr(e)?;
+                self.store_f32_lane(v, dst, i as i32);
+            }
+            return Ok(());
+        }
         if vec_lanes(&ty).is_some() {
             let v = self.eval_vec_simd(expr)?;
             self.store_f32x4_to_mem(dst, &ty, v);
@@ -1586,11 +1611,20 @@ impl FnEmitCtx<'_, '_> {
     /// Rotates a `vec3` by a unit quaternion in `F32X4`:
     /// `t = 2 * cross(q.xyz, v); v + q.w * t + cross(q.xyz, t)`.
     fn emit_quat_mul_vec3_simd(&mut self, q: Value, v: Value) -> Value {
-        let two_f = self.builder.ins().f32const(2.0);
-        let two = self.splat_f32x4(two_f);
-        let c1 = self.cross3_simd(q, v);
+        let two = self.f32x4_const([2.0; 4]);
+        let q_yzx = self.shuffle_f32x4(q, q, [1, 2, 0, 3]);
+        let q_zxy = self.shuffle_f32x4(q, q, [2, 0, 1, 3]);
+        let v_zxy = self.shuffle_f32x4(v, v, [2, 0, 1, 3]);
+        let v_yzx = self.shuffle_f32x4(v, v, [1, 2, 0, 3]);
+        let c1_p0 = self.builder.ins().fmul(q_yzx, v_zxy);
+        let c1_p1 = self.builder.ins().fmul(q_zxy, v_yzx);
+        let c1 = self.builder.ins().fsub(c1_p0, c1_p1);
         let t = self.builder.ins().fmul(two, c1);
-        let c2 = self.cross3_simd(q, t);
+        let t_zxy = self.shuffle_f32x4(t, t, [2, 0, 1, 3]);
+        let t_yzx = self.shuffle_f32x4(t, t, [1, 2, 0, 3]);
+        let c2_p0 = self.builder.ins().fmul(q_yzx, t_zxy);
+        let c2_p1 = self.builder.ins().fmul(q_zxy, t_yzx);
+        let c2 = self.builder.ins().fsub(c2_p0, c2_p1);
         let qw = self.builder.ins().extractlane(q, 3);
         let qw_s = self.splat_f32x4(qw);
         let wt = self.builder.ins().fmul(qw_s, t);
@@ -1634,11 +1668,10 @@ impl FnEmitCtx<'_, '_> {
     }
 
     fn cross3_simd(&mut self, a: Value, b: Value) -> Value {
-        let zero = self.zero_f32x4();
-        let a_yzx = self.shuffle_f32x4(a, zero, [1, 2, 0, 4]);
-        let b_zxy = self.shuffle_f32x4(b, zero, [2, 0, 1, 4]);
-        let a_zxy = self.shuffle_f32x4(a, zero, [2, 0, 1, 4]);
-        let b_yzx = self.shuffle_f32x4(b, zero, [1, 2, 0, 4]);
+        let a_yzx = self.shuffle_f32x4(a, a, [1, 2, 0, 3]);
+        let b_zxy = self.shuffle_f32x4(b, b, [2, 0, 1, 3]);
+        let a_zxy = self.shuffle_f32x4(a, a, [2, 0, 1, 3]);
+        let b_yzx = self.shuffle_f32x4(b, b, [1, 2, 0, 3]);
         let p0 = self.builder.ins().fmul(a_yzx, b_zxy);
         let p1 = self.builder.ins().fmul(a_zxy, b_yzx);
         self.builder.ins().fsub(p0, p1)

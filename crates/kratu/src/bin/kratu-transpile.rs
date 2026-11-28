@@ -385,7 +385,7 @@ fn process_input(input: &InputSource, args: &CliArgs, schema: &HostSchema) -> Re
         }
     }
 
-    let res = if args.no_fmt {
+    let res = if args.no_fmt || args.check {
         kratu::transpile::transpile_rust_unformatted(&mir)
     } else {
         kratu::transpile_rust(&mir)

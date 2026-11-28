@@ -41,7 +41,8 @@ use std::ops::Range;
 use super::builtins::{VALID_SCHEDULES, is_loggable_type};
 use super::cst::{
     ExprRef, expr_children, expr_children_after_lparen, find_field, first_ident, has_attr,
-    is_expr_kind, key_of, last_ident, paths_before_lparen, token_span, unescape_str,
+    is_expr_kind, key_of, last_ident, non_trivia_tokens, nth_expr_child, paths_before_lparen,
+    token_span, two_expr_children, unescape_str,
 };
 use super::query::{QueryScope, check_fsm};
 use super::{RepeatCountEval, SemaCtx};
@@ -110,6 +111,7 @@ pub(super) struct BodyChecker<'a, 'b> {
 }
 
 /// Pass 4 entry point: type-checks all helper functions, systems, observers, FSMs, and schedules.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn check_bodies(ctx: &mut SemaCtx<'_>, root: &SyntaxNode) {
     for f in children_of(root, SyntaxKind::FnDecl) {
         check_fn(ctx, &f);
@@ -844,18 +846,15 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
     /// Type-checks `let [mut] name [: Type] = expr;` and propagates optional annotation hints.
     fn check_let_stmt(&mut self, stmt: &SyntaxNode) {
-        let mut toks = tokens_non_trivia(stmt).into_iter();
+        let mut toks = non_trivia_tokens(stmt);
         let _ = toks.next(); // `let`
         let mutable = has_token(stmt, SyntaxKind::KwMut);
         let name_tok = toks.find(|t| t.kind() == SyntaxKind::Ident);
         let ann_ty =
             first_child(stmt, SyntaxKind::Type).map(|t| self.ctx.resolve_type_node(&t, false));
-        let init_ty = expr_children(stmt)
-            .into_iter()
-            .next()
-            .map_or(MirType::Unit, |ex| {
-                self.check_expr_ref(&ex, ann_ty.as_ref().unwrap_or(&MirType::Unit))
-            });
+        let init_ty = nth_expr_child(stmt, 0).map_or(MirType::Unit, |ex| {
+            self.check_expr_ref(&ex, ann_ty.as_ref().unwrap_or(&MirType::Unit))
+        });
         if let Some(ref ann) = ann_ty {
             self.expect_ty(
                 &init_ty,
@@ -881,25 +880,28 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
     /// Type-checks `lhs op= rhs;` assignments (including `vec *= f32` / `vec /= f32`) or expr statements.
     fn check_assign_or_expr_stmt(&mut self, stmt: &SyntaxNode) {
-        let exprs = expr_children(stmt);
-        if exprs.len() == 2 {
-            let lhs_ty = self.check_lvalue(&exprs[0]);
-            let rhs_ty = self.check_expr_ref(&exprs[1], &lhs_ty);
-            let valid_vec_scale = (has_token(stmt, SyntaxKind::StarEq)
-                || has_token(stmt, SyntaxKind::SlashEq))
-                && matches!(lhs_ty, MirType::Vec2 | MirType::Vec3 | MirType::Vec4)
-                && rhs_ty == MirType::F32;
-            if !valid_vec_scale {
-                self.expect_ty(
-                    &rhs_ty,
-                    &lhs_ty,
-                    exprs[1].span(),
-                    "mismatched assignment types",
-                    "incompatible types",
-                );
+        match two_expr_children(stmt) {
+            (Some(lhs), Some(rhs)) => {
+                let lhs_ty = self.check_lvalue(&lhs);
+                let rhs_ty = self.check_expr_ref(&rhs, &lhs_ty);
+                let valid_vec_scale = (has_token(stmt, SyntaxKind::StarEq)
+                    || has_token(stmt, SyntaxKind::SlashEq))
+                    && matches!(lhs_ty, MirType::Vec2 | MirType::Vec3 | MirType::Vec4)
+                    && rhs_ty == MirType::F32;
+                if !valid_vec_scale {
+                    self.expect_ty(
+                        &rhs_ty,
+                        &lhs_ty,
+                        rhs.span(),
+                        "mismatched assignment types",
+                        "incompatible types",
+                    );
+                }
             }
-        } else if let Some(ex) = exprs.first() {
-            self.check_expr_ref(ex, &MirType::Unit);
+            (Some(ex), None) => {
+                self.check_expr_ref(&ex, &MirType::Unit);
+            }
+            _ => {}
         }
     }
 

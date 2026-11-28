@@ -156,6 +156,7 @@ pub fn run_passes(module: &mut MirModule) -> Result<(), Vec<Diagnostic>> {
 ///
 /// Keeps `queries[q.query_idx]` synchronized with every embedded [`MirStmt::QueryChain`] and
 /// [`MirExpr::QueryExpr`] on every [`super::MirSystem`] and [`super::MirObserver`].
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn run_passes_with_profile(
     module: &mut MirModule,
     profile: BuildProfile,
@@ -205,6 +206,7 @@ pub fn run_passes_with_profile(
 }
 
 /// Executes Passes 1–4 on a single system or observer body, syncing `queries` after each pass.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn run_body_passes(
     body: &mut Vec<MirStmt>,
     queries: &mut [MirQueryChain],
@@ -223,6 +225,7 @@ fn run_body_passes(
         ReleaseStripper.visit_stmts(body);
     }
 
+    let has_queries = !queries.is_empty();
     ChunkFusionAndHoistPass {
         ro_res: &ro_flags,
         has_mut_res,
@@ -231,16 +234,24 @@ fn run_body_passes(
         diags,
     }
     .visit_stmts(body);
-    sync_queries(body, queries);
+    if has_queries {
+        sync_queries(body, queries);
+    }
 
     SelectiveDirtyPass.visit_stmts(body);
-    sync_queries(body, queries);
+    if has_queries {
+        sync_queries(body, queries);
+    }
 
     infer_param_sets_and_disjointness(body, queries, diags);
-    sync_queries(body, queries);
+    if has_queries {
+        sync_queries(body, queries);
+    }
 
     SpawnBatchAndTempSlotPass { next_slot: 1 }.visit_stmts(body);
-    sync_queries(body, queries);
+    if has_queries {
+        sync_queries(body, queries);
+    }
 }
 
 /// Constructs a pass-level `Diagnostic` (`E0201` / `E0203`) when a MIR invariant fails.
@@ -521,8 +532,48 @@ define_mir_visitor! {
 // Query Table Sync & Release Stripping
 // ============================================================================
 
+/// Returns `true` if `chain` reads `QueryEntity` for its own `query_idx` or despawns matched entities.
+pub(crate) fn query_uses_entity(chain: &MirQueryChain) -> bool {
+    struct EntityFinder {
+        target_q: u32,
+        found: bool,
+    }
+    impl MirVisit for EntityFinder {
+        fn visit_query(&mut self, q: &MirQueryChain) {
+            if matches!(q.sink, MirSink::Despawn) {
+                self.found = true;
+            }
+            if !self.found {
+                walk_query(self, q);
+            }
+        }
+        fn visit_expr(&mut self, expr: &MirExpr) {
+            if self.found {
+                return;
+            }
+            if let MirExpr::QueryEntity(qid) = expr
+                && *qid == self.target_q
+            {
+                self.found = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut finder = EntityFinder {
+        target_q: chain.query_idx,
+        found: false,
+    };
+    finder.visit_query(chain);
+    finder.found
+}
+
 /// Mirrors every embedded [`MirQueryChain`] in `stmts` back into `queries[q.query_idx]`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn sync_queries(stmts: &[MirStmt], queries: &mut [MirQueryChain]) {
+    if queries.is_empty() {
+        return;
+    }
     struct QuerySyncer<'a>(&'a mut [MirQueryChain]);
     impl MirVisit for QuerySyncer<'_> {
         fn visit_query(&mut self, q: &MirQueryChain) {

@@ -172,9 +172,10 @@ mod query;
 
 pub(crate) use const_eval::{ConstVal, RepeatCountEval};
 pub(crate) use cst::{
-    ExprRef, SpanKey, binary_op_kind, expr_children, expr_children_after_lparen, has_attr,
-    is_expr_kind, key_of, parse_float_f64, parse_int_u64, paths_before_lparen,
-    pattern_binding_token, token_key, unescape_str,
+    ExprRef, SpanKey, binary_op_kind, expr_children, expr_children_after_lparen,
+    expr_children_iter, has_attr, is_expr_kind, key_of, non_trivia_tokens, nth_expr_child,
+    parse_float_f64, parse_int_u64, paths_before_lparen, pattern_binding_token, token_key,
+    two_expr_children, unescape_str,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -235,6 +236,7 @@ pub fn analyze(parse: &ParseOutput, schema: &HostSchema) -> Result<MirModule, Ve
 ///
 /// # Outcomes
 /// Returns `Ok((MirModule, warnings))` or `Err(errors)`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn analyze_with_warnings(
     parse: &ParseOutput,
     schema: &HostSchema,
@@ -766,6 +768,7 @@ impl<'a> SemaCtx<'a> {
     // --- 5-Pass Pipeline Driver ---
 
     /// Runs the advisory script-length lint (`W0101`) followed by Semantic Passes 1 through 5.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn collect_and_check(&mut self, root: &SyntaxNode) {
         let lines = self.source.lines().count();
         if lines > 300 {
@@ -812,6 +815,7 @@ impl<'a> SemaCtx<'a> {
 
     /// Pass 1: imports, `extern` bindings, zero-sized tags, relations, enums, states/substates,
     /// `fsm` headers, and local `sys` names (order-independent so later passes can resolve forward refs).
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn collect_pass_1(&mut self, root: &SyntaxNode) {
         for child in root.children() {
             match child.kind() {
@@ -1324,6 +1328,7 @@ impl<'a> SemaCtx<'a> {
 
     /// Pass 2: solves constants, structs, components, resources, events, messages, `require(...)`,
     /// and pure helper `fn` signatures in strict dependency order.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn collect_pass_2(&mut self, root: &SyntaxNode) {
         let struct_nodes = children_of(root, SyntaxKind::StructDecl);
         let struct_names: HashSet<String> = struct_nodes
@@ -1516,6 +1521,7 @@ impl<'a> SemaCtx<'a> {
     // --- Pass 3: Helper Function Call-Graph Cycle Detection (E0206) ---
 
     /// Runs a 3-color DFS over local `fn` definitions to reject direct and mutual recursion (`E0206`).
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn check_fn_recursion(&mut self, root: &SyntaxNode) {
         let mut adj: HashMap<String, Vec<(String, Range<usize>)>> = HashMap::new();
         for f in children_of(root, SyntaxKind::FnDecl) {
@@ -1580,6 +1586,7 @@ impl<'a> SemaCtx<'a> {
 
     /// Emits `W0102` warnings for unreferenced local declarations and unscheduled `sys` items
     /// (unless prefixed with `_`), sorted deterministically by source byte offset.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn emit_unused_warnings(&mut self) {
         let mut unused: Vec<(Range<usize>, String, &'static str)> = Vec::new();
         let mut record = |name: &str, sp: &Range<usize>, kind: &'static str, used: bool| {

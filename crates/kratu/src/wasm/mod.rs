@@ -26,6 +26,7 @@ use self::encode::{ValType, WasmImport, WasmModuleBuilder};
 
 /// Compiles an analyzed [`MirModule`] into a dynamic WebAssembly 2.0 byte image targeting
 /// Bevy `wasm32-unknown-unknown` shared memory and indirect function table (`dylink.0`).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
     let mut builder = WasmModuleBuilder {
         elem_table_base_global: 1,

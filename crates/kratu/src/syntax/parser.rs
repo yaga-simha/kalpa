@@ -76,6 +76,7 @@ const CAST_L_BP: u8 = 21;
 const PREFIX_R_BP: u8 = 24;
 
 /// Parses a lossless [`Token`] slice into a [`GreenNode`] (`SourceFile`) and diagnostics.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn parse_tokens(source: &str, tokens: &[Token]) -> (GreenNode, Vec<Diagnostic>) {
     let mut p = Parser {
         source,

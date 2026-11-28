@@ -764,6 +764,7 @@ impl ModulePlanner {
 impl ModuleData {
     /// Plans and emits all static ABI descriptor sections (except `__kalpa_strs`, which is
     /// declared here and defined after codegen via [`Self::define_strs`]).
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub(crate) fn build<M: Module>(
         module: &mut M,
         mir: &MirModule,

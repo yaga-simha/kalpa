@@ -222,6 +222,7 @@ pub struct LintReport {
 }
 
 /// Parses, semantically analyzes, and lints a `.kratu` script according to `config`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn lint_kratu(source: &str, schema: &HostSchema, config: &LintConfig) -> LintReport {
     let parsed = crate::parse(source);
     let mut raw_diags: Vec<Diagnostic> = parsed
@@ -331,18 +332,19 @@ fn lint_naming_convention(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             continue;
         };
 
-        let toks = tokens_non_trivia(&child);
         let ident = if kind == SyntaxKind::EventDecl {
             // Skip contextual `entity` keyword before `event` in `entity event Name { ... }`.
-            let after_kw = toks
-                .iter()
-                .position(|t| t.kind() == SyntaxKind::KwEvent)
-                .map_or(0, |idx| idx + 1);
-            toks.get(after_kw..)
-                .and_then(|slice| slice.iter().find(|t| t.kind() == SyntaxKind::Ident))
-                .cloned()
+            child
+                .children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .skip_while(|t| t.kind() != SyntaxKind::KwEvent)
+                .skip(1)
+                .find(|t| t.kind() == SyntaxKind::Ident)
         } else {
-            toks.into_iter().find(|t| t.kind() == SyntaxKind::Ident)
+            child
+                .children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .find(|t| t.kind() == SyntaxKind::Ident)
         };
         let Some(ident) = ident else {
             continue;
@@ -421,8 +423,9 @@ fn lint_unscheduled_systems(root: &SyntaxNode, mir: &MirModule, out: &mut Vec<Di
         if child.kind() != SyntaxKind::SysDecl {
             continue;
         }
-        let Some(ident) = tokens_non_trivia(&child)
-            .into_iter()
+        let Some(ident) = child
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
             .find(|t| t.kind() == SyntaxKind::Ident)
         else {
             continue;
@@ -461,8 +464,9 @@ fn lint_redundant_par(root: &SyntaxNode, mir: &MirModule, out: &mut Vec<Diagnost
         let Some(attr) = par_attr else {
             continue;
         };
-        let Some(ident) = tokens_non_trivia(&child)
-            .into_iter()
+        let Some(ident) = child
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
             .find(|t| t.kind() == SyntaxKind::Ident)
         else {
             continue;

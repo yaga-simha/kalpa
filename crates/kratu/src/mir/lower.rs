@@ -58,8 +58,9 @@ use super::types::{
 };
 use crate::sema::{
     CallTarget, ConstVal, ExprRef, MethodTarget, SemaCtx, TypeDefInfo, binary_op_kind,
-    expr_children, expr_children_after_lparen, has_attr, is_expr_kind, key_of, parse_float_f64,
-    parse_int_u64, paths_before_lparen, pattern_binding_token, token_key, unescape_str,
+    expr_children, expr_children_after_lparen, expr_children_iter, has_attr, is_expr_kind, key_of,
+    non_trivia_tokens, nth_expr_child, parse_float_f64, parse_int_u64, paths_before_lparen,
+    pattern_binding_token, token_key, two_expr_children, unescape_str,
 };
 use crate::syntax::{
     SyntaxKind, SyntaxNode, SyntaxToken, children_of, first_child, has_token, path_text,
@@ -71,6 +72,7 @@ use crate::syntax::{
 // ============================================================================
 
 /// Lowers a validated CST root and `SemaCtx` side-tables into an unoptimized [`MirModule`].
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
     let mut structs: Vec<_> = ctx.structs.iter().collect();
     structs.sort_by_key(|(k, _)| *k);
@@ -421,20 +423,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn lower_stmt(&mut self, stmt: &SyntaxNode, out: &mut Vec<MirStmt>) {
         match stmt.kind() {
             SyntaxKind::LetStmt => self.lower_let_stmt(stmt, out),
-            SyntaxKind::AssignOrExprStmt => {
-                let exprs = expr_children(stmt);
-                if let [lhs_ref, rhs_ref] = exprs.as_slice() {
-                    let target = self.lower_lvalue(lhs_ref, out);
-                    let expr = self.lower_expr_ref(rhs_ref, out);
+            SyntaxKind::AssignOrExprStmt => match two_expr_children(stmt) {
+                (Some(lhs_ref), Some(rhs_ref)) => {
+                    let target = self.lower_lvalue(&lhs_ref, out);
+                    let expr = self.lower_expr_ref(&rhs_ref, out);
                     out.push(MirStmt::Assign {
                         target,
                         op: assign_op_of(stmt),
                         expr,
                     });
-                } else if let Some(ex) = exprs.first() {
-                    self.lower_expr_stmt(ex, out);
                 }
-            }
+                (Some(ex), None) => {
+                    self.lower_expr_stmt(&ex, out);
+                }
+                _ => {}
+            },
             SyntaxKind::SpawnStmt => {
                 if let Some(sb) = first_child(stmt, SyntaxKind::SpawnBody) {
                     let sp = self.lower_spawn_body(&sb, out);
@@ -609,12 +612,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// Lowers `let [mut] name = expr;`, synchronizing `QueryChain::bind_result` when present.
     fn lower_let_stmt(&mut self, stmt: &SyntaxNode, out: &mut Vec<MirStmt>) {
         let mutable = has_token(stmt, SyntaxKind::KwMut);
-        let name = tokens_non_trivia(stmt)
-            .into_iter()
+        let name = non_trivia_tokens(stmt)
             .skip(1)
             .find(|t| t.kind() == SyntaxKind::Ident)
             .map_or_else(String::new, |t| t.text().to_owned());
-        let Some(ex) = expr_children(stmt).into_iter().next() else {
+        let Some(ex) = nth_expr_child(stmt, 0) else {
             return;
         };
         let mut expr = self.lower_expr_ref(&ex, out);
@@ -1003,7 +1005,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 MirLValue::Local { name, ty }
             }
             SyntaxKind::FieldExpr => {
-                let Some(base) = expr_children(node).into_iter().next() else {
+                let Some(base) = nth_expr_child(node, 0) else {
                     return dummy_lvalue(ty);
                 };
                 let fname = last_ident(node).unwrap_or_default();
@@ -1034,12 +1036,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
             }
             SyntaxKind::IndexExpr => {
-                let ch = expr_children(node);
-                let [base_ref, idx_ref, ..] = ch.as_slice() else {
+                let (Some(base_ref), Some(idx_ref)) = two_expr_children(node) else {
                     return dummy_lvalue(ty);
                 };
-                let base_lv = self.lower_lvalue(base_ref, out);
-                let index = self.lower_expr_ref(idx_ref, out);
+                let base_lv = self.lower_lvalue(&base_ref, out);
+                let index = self.lower_expr_ref(&idx_ref, out);
                 let (elem_size, len, elem_ty) = array_elem_meta(lvalue_ty(&base_lv), ty);
                 MirLValue::Index {
                     base: Box::new(base_lv),
@@ -1094,7 +1095,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
             }
             SyntaxKind::UnaryExpr => {
-                let op = match tokens_non_trivia(node).first().map(|t| t.kind()) {
+                let op = match non_trivia_tokens(node).next().map(|t| t.kind()) {
                     Some(SyntaxKind::Bang) => UnaryOp::Not,
                     Some(SyntaxKind::Tilde) => UnaryOp::BitNot,
                     _ => UnaryOp::Neg,
@@ -1106,12 +1107,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
             }
             SyntaxKind::BinaryExpr => {
-                let ch = expr_children(node);
-                let [lhs_ref, rhs_ref, ..] = ch.as_slice() else {
+                let (Some(lhs_ref), Some(rhs_ref)) = two_expr_children(node) else {
                     return MirExpr::Literal(MirConst::Unit);
                 };
-                let lhs = self.lower_expr_ref(lhs_ref, out);
-                let rhs = self.lower_expr_ref(rhs_ref, out);
+                let lhs = self.lower_expr_ref(&lhs_ref, out);
+                let rhs = self.lower_expr_ref(&rhs_ref, out);
                 MirExpr::Binary {
                     op: bin_op_from_kind(binary_op_kind(node)),
                     lhs: Box::new(lhs),
@@ -1129,37 +1129,39 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
             }
             SyntaxKind::ArrayExpr => {
-                let elems_raw = expr_children(node);
-                let (elem_ty, count) = match &ty {
-                    MirType::Array(e, n) => ((**e).clone(), *n),
-                    _ => (MirType::Unit, elems_raw.len() as u32),
-                };
                 if has_token(node, SyntaxKind::Semi)
-                    && let Some(first) = elems_raw.first()
+                    && let Some(first) = nth_expr_child(node, 0)
                 {
+                    let (elem_ty, count) = match &ty {
+                        MirType::Array(e, n) => ((**e).clone(), *n),
+                        _ => (MirType::Unit, 1),
+                    };
                     MirExpr::ConstructArray {
                         elem_ty,
-                        elems: vec![self.lower_expr_ref(first, out)],
+                        elems: vec![self.lower_expr_ref(&first, out)],
                         repeat: Some(count),
                     }
                 } else {
+                    let elems: Vec<MirExpr> = expr_children_iter(node)
+                        .map(|e| self.lower_expr_ref(&e, out))
+                        .collect();
+                    let elem_ty = match &ty {
+                        MirType::Array(e, _) => (**e).clone(),
+                        _ => MirType::Unit,
+                    };
                     MirExpr::ConstructArray {
                         elem_ty,
-                        elems: elems_raw
-                            .iter()
-                            .map(|e| self.lower_expr_ref(e, out))
-                            .collect(),
+                        elems,
                         repeat: None,
                     }
                 }
             }
             SyntaxKind::IndexExpr => {
-                let ch = expr_children(node);
-                let [base_ref, idx_ref, ..] = ch.as_slice() else {
+                let (Some(base_ref), Some(idx_ref)) = two_expr_children(node) else {
                     return MirExpr::Literal(MirConst::Unit);
                 };
-                let base = self.lower_expr_ref(base_ref, out);
-                let index = self.lower_expr_ref(idx_ref, out);
+                let base = self.lower_expr_ref(&base_ref, out);
+                let index = self.lower_expr_ref(&idx_ref, out);
                 let (elem_size, len, elem_ty) = array_elem_meta(base.ty(), ty);
                 MirExpr::Index {
                     base: Box::new(base),
@@ -1331,7 +1333,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             };
         }
 
-        let Some(base) = expr_children(node).into_iter().next() else {
+        let Some(base) = nth_expr_child(node, 0) else {
             return MirExpr::Literal(MirConst::Unit);
         };
         let fname = last_ident(node).unwrap_or_default();

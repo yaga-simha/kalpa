@@ -135,10 +135,13 @@ pub mod types;
 pub use types::*;
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use cranelift_codegen::ir;
 use cranelift_codegen::ir::types as clif_types;
+use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
@@ -314,27 +317,34 @@ pub(crate) fn chunk_cb_signature(module: &JITModule) -> ir::Signature {
 }
 
 /// Core 4-step JIT compilation pipeline shared by [`compile_jit`] and [`compile_jit_with_clif`].
+fn cached_host_isa() -> Result<OwnedTargetIsa, KratuError> {
+    static CACHED_ISA: OnceLock<Result<OwnedTargetIsa, String>> = OnceLock::new();
+    CACHED_ISA
+        .get_or_init(|| {
+            let mut flag_builder = settings::builder();
+            for (key, val) in [
+                ("use_colocated_libcalls", "false"),
+                ("is_pic", "false"),
+                ("opt_level", "speed"),
+            ] {
+                flag_builder.set(key, val).map_err(|e| e.to_string())?;
+            }
+            let isa_builder = cranelift_native::builder().map_err(|msg| msg.to_owned())?;
+            isa_builder
+                .finish(settings::Flags::new(flag_builder))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(KratuError::JitInit)
+}
+
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn compile_jit_module(
     mir: &MirModule,
     host_api_syms: &[(&str, *const u8)],
     capture_clif: bool,
 ) -> Result<(CompiledKratuModule, String), KratuError> {
-    let mut flag_builder = settings::builder();
-    for (key, val) in [
-        ("use_colocated_libcalls", "false"),
-        ("is_pic", "false"),
-        ("opt_level", "speed"),
-    ] {
-        flag_builder
-            .set(key, val)
-            .map_err(|e| KratuError::JitInit(e.to_string()))?;
-    }
-
-    let isa_builder =
-        cranelift_native::builder().map_err(|msg| KratuError::JitInit(msg.to_owned()))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| KratuError::JitInit(e.to_string()))?;
+    let isa = cached_host_isa()?;
 
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     let mut host_syms: HashMap<&str, *const u8> = HashMap::with_capacity(host_api_syms.len());
@@ -377,6 +387,9 @@ fn compile_jit_module(
 
     // 2. Plan static C-ABI descriptors, `__kalpa_rt` handle table, and default byte images.
     let mut data = ModuleData::build(&mut module, mir, &sys_funcs, &obs_funcs)?;
+    let sys_plans = std::mem::take(&mut data.sys_plans);
+    let obs_plans = std::mem::take(&mut data.obs_plans);
+    let cranelift_ctx = module.make_context();
     let mut env = SharedEmitEnv {
         mir,
         helper_funcs: &helper_funcs,
@@ -384,14 +397,18 @@ fn compile_jit_module(
         leaf_funcs: HashMap::new(),
         chunk_cb_queue: Vec::new(),
         next_cb_id: 0,
+        cranelift_ctx,
+        fb_ctx: FunctionBuilderContext::new(),
     };
     let mut clif_ir = String::new();
 
-    // 3. Emit, verify, and define every function body (clearing each Context immediately).
+    // 3. Emit, verify, and define every function body (reusing `cranelift_ctx` & `fb_ctx`).
     emit_init_fn(
         &mut module,
         &mut data,
         init_func,
+        &mut env.cranelift_ctx,
+        &mut env.fb_ctx,
         capture_clif.then_some(&mut clif_ir),
     )?;
 
@@ -407,7 +424,6 @@ fn compile_jit_module(
         )?;
     }
 
-    let sys_plans = data.sys_plans.clone();
     for (i, sys) in mir.systems.iter().enumerate() {
         emit_system_fn(
             &mut module,
@@ -420,7 +436,6 @@ fn compile_jit_module(
         )?;
     }
 
-    let obs_plans = data.obs_plans.clone();
     for (i, obs) in mir.observers.iter().enumerate() {
         emit_observer_fn(
             &mut module,
