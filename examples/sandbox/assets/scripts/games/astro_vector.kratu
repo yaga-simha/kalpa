@@ -192,7 +192,11 @@ sys ast_collide_bolts(cache: &AstTargetCache) {
 sys ast_collide_ship(cache: &AstTargetCache, game: &mut AstGame) {
     let n = cache.count;
     query(sh: &mut AstShip, tf: &Transform, shld: ?&AstShield).with<AstShipTag>().update(|c| {
-        if c.sh.invuln <= 0.0 && c.shld.is_none() {
+        let mut shielded = false;
+        if let Some(s) = c.shld {
+            shielded = s.timer > 0.0;
+        }
+        if c.sh.invuln <= 0.0 && !shielded {
             let sp = vec2(c.tf.translation.x, c.tf.translation.y);
             for i in 0..32 {
                 if (i as u32) < n && length(sp - cache.pos[i]) < cache.rad[i] + 0.42 {
