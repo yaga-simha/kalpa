@@ -1,0 +1,268 @@
+@meta(title: "Cyber Snake", color: "#22d3ee")
+module games::cyber_snake;
+
+extern resource FrameTime, InputSnapshot;
+extern component Transform, SurfaceParams, ShaderUniforms, SurfaceAssets, MeshSource, LightParams, CameraParams, EntityName;
+extern fn math::quat_from_euler(v: vec3) -> quat;
+
+const SNK_WRAP_WALLS: bool = false; // @hotpatch-anchor
+const SNK_GRID_W: i32 = 16;
+const SNK_GRID_H: i32 = 12;
+const SNK_CELL: f32 = 0.95;
+
+state SnkState { @default Playing, GameOver }
+tag SnkAppleTag, SnkArenaTag, SnkBackdrop, SnkSpriteTag;
+
+component SnkSegment require(Transform) { idx: u32 = 0 }
+component SnkDrone require(Transform) { vel_x: f32 = 2.4, vel_y: f32 = 1.8, stun_timer: f32 = 0.0, speed: f32 = 3.2, mode: u8 = 0 }
+
+resource SnkConfig {
+    seg_x: [i32; 64] = [0; 64],
+    seg_y: [i32; 64] = [0; 64],
+    len: u32 = 4, dir_x: i32 = 1, dir_y: i32 = 0, next_dir_x: i32 = 1, next_dir_y: i32 = 0,
+    apple_x: i32 = 11, apple_y: i32 = 6, score: u32 = 0, skin_idx: u32 = 0,
+    step_accum: f32 = 0.0, rng: u32 = 1337, drone_stun: f32 = 0.0,
+}
+
+fn snk_wx(gx: i32) -> f32 { (gx as f32 - 7.5) * SNK_CELL }
+fn snk_wy(gy: i32) -> f32 { (gy as f32 - 5.5) * SNK_CELL }
+fn snk_head_angle(dx: i32, dy: i32) -> f32 {
+    if dx > 0 { 0.0 } else if dx < 0 { 3.14159 } else if dy > 0 { 1.5708 } else { -1.5708 }
+}
+
+@meta(visual: "state_diagram")
+fsm SnkDroneAi(cfg: &SnkConfig) for entity require(Transform)
+    query(tf: &Transform, drone: &mut SnkDrone)
+{
+    @default Patrol,
+    Chase,
+    Stunned,
+
+    transition Patrol -> Stunned when |c| c.drone.stun_timer > 0.0 do |c| { c.drone.mode = 2_u8; };
+    transition Chase -> Stunned when |c| c.drone.stun_timer > 0.0 do |c| { c.drone.mode = 2_u8; };
+    transition Patrol -> Chase
+        when |c| length(vec2(snk_wx(cfg.seg_x[0]), snk_wy(cfg.seg_y[0])) - vec2(c.tf.translation.x, c.tf.translation.y)) < 4.8 && c.drone.stun_timer <= 0.0
+        do |c| { c.drone.mode = 1_u8; };
+    transition Chase -> Patrol
+        when |c| length(vec2(snk_wx(cfg.seg_x[0]), snk_wy(cfg.seg_y[0])) - vec2(c.tf.translation.x, c.tf.translation.y)) > 6.5 && c.drone.stun_timer <= 0.0
+        do |c| { c.drone.mode = 0_u8; };
+    transition Stunned -> Patrol when |c| c.drone.stun_timer <= 0.0 do |c| { c.drone.mode = 0_u8; };
+}
+
+sys snk_setup(cfg: &mut SnkConfig) {
+    cfg.skin_idx = 0_u32; cfg.rng = 1337_u32; cfg.len = 4_u32;
+    cfg.dir_x = 1; cfg.dir_y = 0; cfg.next_dir_x = 1; cfg.next_dir_y = 0;
+    cfg.seg_x[0] = 6; cfg.seg_y[0] = 6; cfg.seg_x[1] = 5; cfg.seg_y[1] = 6;
+    cfg.seg_x[2] = 4; cfg.seg_y[2] = 6; cfg.seg_x[3] = 3; cfg.seg_y[3] = 6;
+    cfg.apple_x = 11; cfg.apple_y = 6; cfg.score = 0_u32; cfg.step_accum = 0.0; cfg.drone_stun = 0.0;
+    set_state(SnkState::Playing);
+
+    spawn {
+        EntityName("snk_camera"),
+        CameraParams { fov_deg: 36.0, clear_color: vec4(0.01, 0.03, 0.05, 1.0) },
+        Transform { translation: vec3(0.0, 0.0, 22.0), rotation: quat::IDENTITY },
+    };
+    spawn {
+        EntityName("snk_light"),
+        LightParams { kind: 1, color: vec4(0.9, 1.0, 1.0, 1.0), intensity: 4000.0 },
+        Transform { translation: vec3(0.0, 4.0, 12.0), rotation: quat::IDENTITY },
+    };
+    spawn {
+        EntityName("snk_backdrop"), SnkBackdrop,
+        Transform { translation: vec3(0.0, 0.0, -2.5), rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(28.0, 19.0, 0.05, 0.0) },
+        SurfaceParams { unlit: 1, alpha_mode: 0 },
+        SurfaceAssets { frag_shader: "shaders/retro_crt_bg.wesl", tex_paths: ["", "", "", ""] },
+        ShaderUniforms { params: [vec4(0.0, 0.3, 1.2, 0.0), vec4(0.02, 0.05, 0.10, 1.0), vec4(0.04, 0.01, 0.08, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+    };
+    spawn {
+        EntityName("snk_arena_grid"), SnkArenaTag,
+        Transform { translation: vec3(0.0, 0.0, -0.5), rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(15.4, 11.6, 0.04, 0.0) },
+        SurfaceParams { unlit: 1, alpha_mode: 0 },
+        SurfaceAssets { frag_shader: "shaders/neon_grid.wesl", tex_paths: ["", "", "", ""] },
+        ShaderUniforms { params: [vec4(0.0, 1.05, 0.0, 0.05), vec4(0.12, 0.85, 0.95, 1.0), vec4(0.03, 0.05, 0.09, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+    };
+    spawn {
+        EntityName("snk_apple"), SnkAppleTag, SnkSpriteTag,
+        Transform { translation: vec3(snk_wx(11), snk_wy(6), 0.0), rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(0.84, 0.84, 0.06, 0.0) },
+        SurfaceParams { unlit: 1, alpha_mode: 1 },
+        SurfaceAssets { frag_shader: "shaders/sprite_2d.wesl", tex_paths: ["textures/snk_cyber.png", "", "", ""] },
+        ShaderUniforms { params: [vec4(0.0, 1.0, 2.0, 2.0), vec4(1.0, 0.9, 0.3, 1.0), vec4(0.0, 0.45, 0.0, 0.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+    };
+    spawn {
+        EntityName("snk_drone"), SnkDrone {}, SnkDroneAi::Patrol, SnkSpriteTag,
+        Transform { translation: vec3(snk_wx(13), snk_wy(9), 0.1), rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(0.92, 0.92, 0.06, 0.0) },
+        SurfaceParams { unlit: 1, alpha_mode: 1 },
+        SurfaceAssets { frag_shader: "shaders/sprite_2d.wesl", tex_paths: ["textures/snk_cyber.png", "", "", ""] },
+        ShaderUniforms { params: [vec4(1.0, 1.0, 2.0, 2.0), vec4(1.0, 0.28, 0.35, 1.0), vec4(0.0, 0.5, 0.0, 0.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+    };
+    spawn_batch(0..64, |i| {
+        SnkSpriteTag, SnkSegment { idx: i as u32 },
+        Transform { translation: vec3(snk_wx(6 - (i as i32)), snk_wy(6), 0.0), scale: if i < 4_u32 { vec3::ONE } else { vec3::ZERO }, rotation: quat::IDENTITY },
+        MeshSource { kind: 0, dims: vec4(0.86, 0.86, 0.06, 0.0) },
+        SurfaceParams { unlit: 1, alpha_mode: 1 },
+        SurfaceAssets { frag_shader: "shaders/sprite_2d.wesl", tex_paths: ["textures/snk_cyber.png", "", "", ""] },
+        ShaderUniforms { params: [vec4(if i == 0 { 0.0 } else { 1.0 }, 0.0, 2.0, 2.0), if i == 0 { vec4(0.3, 1.0, 0.95, 1.0) } else { vec4(0.15, 0.82, 1.0, 1.0) }, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+    });
+    info!("Cyber Snake ready: WASD/Arrows steer, T cycle skin, Enter restart");
+}
+
+sys snk_input(input: &InputSnapshot, cfg: &mut SnkConfig) {
+    if (input.just_pressed(Key::W) || input.just_pressed(Key::Up)) && cfg.dir_y == 0 {
+        cfg.next_dir_x = 0; cfg.next_dir_y = 1;
+    } else if (input.just_pressed(Key::S) || input.just_pressed(Key::Down)) && cfg.dir_y == 0 {
+        cfg.next_dir_x = 0; cfg.next_dir_y = -1;
+    } else if (input.just_pressed(Key::A) || input.just_pressed(Key::Left)) && cfg.dir_x == 0 {
+        cfg.next_dir_x = -1; cfg.next_dir_y = 0;
+    } else if (input.just_pressed(Key::D) || input.just_pressed(Key::Right)) && cfg.dir_x == 0 {
+        cfg.next_dir_x = 1; cfg.next_dir_y = 0;
+    }
+
+    if input.just_pressed(Key::T) {
+        cfg.skin_idx = (cfg.skin_idx + 1_u32) % 2_u32;
+        let jade = cfg.skin_idx == 1_u32;
+        query(sa: &mut SurfaceAssets).with<SnkSpriteTag>().update(|c| {
+            c.sa.tex_paths[0] = if jade { "textures/snk_jade.png" } else { "textures/snk_cyber.png" };
+        });
+        query(sa: &mut SurfaceAssets, uni: &mut ShaderUniforms).with<SnkArenaTag>().update(|c| {
+            c.sa.frag_shader = if jade { "shaders/live_fx.wesl" } else { "shaders/neon_grid.wesl" };
+            c.uni.params[1] = if jade { vec4(0.25, 0.98, 0.52, 1.0) } else { vec4(0.12, 0.85, 0.95, 1.0) };
+        });
+        info!("Cyber Snake skin_idx -> {}", cfg.skin_idx);
+    }
+}
+
+sys snk_restart(input: &InputSnapshot, cfg: &mut SnkConfig) {
+    if !input.just_pressed(Key::Enter) && !input.just_pressed(Key::Space) { return; }
+    cfg.len = 4_u32; cfg.dir_x = 1; cfg.dir_y = 0; cfg.next_dir_x = 1; cfg.next_dir_y = 0;
+    cfg.seg_x[0] = 6; cfg.seg_y[0] = 6; cfg.seg_x[1] = 5; cfg.seg_y[1] = 6;
+    cfg.seg_x[2] = 4; cfg.seg_y[2] = 6; cfg.seg_x[3] = 3; cfg.seg_y[3] = 6;
+    cfg.apple_x = 11; cfg.apple_y = 6; cfg.score = 0_u32; cfg.step_accum = 0.0; cfg.drone_stun = 0.0;
+    query(drone: &mut SnkDrone, tf: &mut Transform).update(|c| {
+        c.drone.stun_timer = 0.0; c.drone.mode = 0_u8;
+        c.tf.translation = vec3(snk_wx(13), snk_wy(9), 0.1);
+    });
+    set_state(SnkState::Playing);
+    info!("Cyber Snake restarted");
+}
+
+sys snk_step_snake(time: &FrameTime, cfg: &mut SnkConfig) {
+    cfg.step_accum += time.fixed_dt;
+    if cfg.step_accum < 0.14 { return; }
+    cfg.step_accum -= 0.14;
+    cfg.dir_x = cfg.next_dir_x; cfg.dir_y = cfg.next_dir_y;
+
+    let mut nx = cfg.seg_x[0] + cfg.dir_x;
+    let mut ny = cfg.seg_y[0] + cfg.dir_y;
+    if SNK_WRAP_WALLS {
+        nx = (nx + SNK_GRID_W) % SNK_GRID_W;
+        ny = (ny + SNK_GRID_H) % SNK_GRID_H;
+    } else if nx < 0 || nx >= SNK_GRID_W || ny < 0 || ny >= SNK_GRID_H {
+        set_state(SnkState::GameOver);
+        info!("Snake hit wall! Final score: {}", cfg.score);
+        return;
+    }
+
+    for i in 1..64 {
+        if (i as u32) < cfg.len && cfg.seg_x[i] == nx && cfg.seg_y[i] == ny {
+            set_state(SnkState::GameOver);
+            info!("Snake self-collision! Final score: {}", cfg.score);
+            return;
+        }
+    }
+
+    let ate = nx == cfg.apple_x && ny == cfg.apple_y;
+    if ate && cfg.len < 64_u32 { cfg.len += 1_u32; }
+    for rev in 1..64 {
+        let idx = 64 - rev;
+        if (idx as u32) < cfg.len {
+            cfg.seg_x[idx] = cfg.seg_x[idx - 1];
+            cfg.seg_y[idx] = cfg.seg_y[idx - 1];
+        }
+    }
+    cfg.seg_x[0] = nx; cfg.seg_y[0] = ny;
+
+    if ate {
+        cfg.score += 100_u32;
+        cfg.rng = cfg.rng * 1664525_u32 + 1013904223_u32;
+        cfg.apple_x = ((cfg.rng >> 8) % (SNK_GRID_W as u32)) as i32;
+        cfg.apple_y = ((cfg.rng >> 16) % (SNK_GRID_H as u32)) as i32;
+        cfg.drone_stun = 3.0;
+        info!("Apple collected! Score: {} (len: {}, drone stunned)", cfg.score, cfg.len);
+    }
+}
+
+sys snk_move_drone(time: &FrameTime, cfg: &mut SnkConfig) {
+    let dt = time.fixed_dt;
+    let hx = snk_wx(cfg.seg_x[0]); let hy = snk_wy(cfg.seg_y[0]);
+    let apply_stun = cfg.drone_stun > 0.0;
+    if apply_stun { cfg.drone_stun = 0.0; }
+
+    query(d: &mut SnkDrone, tf: &mut Transform, uni: &mut ShaderUniforms).update(|c| {
+        if apply_stun { c.d.stun_timer = 3.0; c.d.mode = 2_u8; }
+        if c.d.stun_timer > 0.0 { c.d.stun_timer = max(0.0, c.d.stun_timer - dt); }
+        let dx = hx - c.tf.translation.x; let dy = hy - c.tf.translation.y;
+        if c.d.mode == 2_u8 {
+            c.uni.params[1] = vec4(0.45, 0.75, 1.0, 1.0);
+            c.uni.params[2].x = 0.6;
+        } else if c.d.mode == 1_u8 {
+            let dir = normalize(vec2(dx, dy));
+            c.tf.translation.x += dir.x * c.d.speed * dt;
+            c.tf.translation.y += dir.y * c.d.speed * dt;
+            c.uni.params[1] = vec4(1.0, 0.18, 0.25, 1.0);
+            c.uni.params[2].x = 0.2;
+        } else {
+            c.tf.translation.x += c.d.vel_x * dt;
+            c.tf.translation.y += c.d.vel_y * dt;
+            if c.tf.translation.x < -7.0 || c.tf.translation.x > 7.0 { c.d.vel_x = -c.d.vel_x; }
+            if c.tf.translation.y < -5.0 || c.tf.translation.y > 5.0 { c.d.vel_y = -c.d.vel_y; }
+            c.uni.params[1] = vec4(1.0, 0.4, 0.3, 1.0);
+            c.uni.params[2].x = 0.0;
+        }
+        if c.d.mode != 2_u8 && length(vec2(dx, dy)) < 0.65 {
+            set_state(SnkState::GameOver);
+            info!("Hunter Drone caught snake! Final score: {}", cfg.score);
+        }
+    });
+}
+
+@par
+sys snk_sync_visuals(time: &FrameTime, cfg: &SnkConfig) {
+    let t = time.elapsed as f32;
+    let head_rot = math::quat_from_euler(vec3(0.0, 0.0, snk_head_angle(cfg.dir_x, cfg.dir_y)));
+    query(seg: &SnkSegment, tf: &mut Transform, uni: &mut ShaderUniforms).update(|c| {
+        if c.seg.idx < cfg.len {
+            let idx = c.seg.idx as usize;
+            c.tf.translation = vec3(snk_wx(cfg.seg_x[idx]), snk_wy(cfg.seg_y[idx]), 0.0);
+            c.tf.scale = vec3::ONE;
+            c.tf.rotation = if c.seg.idx == 0_u32 { head_rot } else { quat::IDENTITY };
+        } else {
+            c.tf.scale = vec3::ZERO;
+        }
+        c.uni.params[2].z = t;
+    });
+    query(tf: &mut Transform, uni: &mut ShaderUniforms).with<SnkAppleTag>().update(|c| {
+        c.tf.translation = vec3(snk_wx(cfg.apple_x), snk_wy(cfg.apple_y), 0.0);
+        c.uni.params[2].z = t;
+    });
+    query(uni: &mut ShaderUniforms).with<SnkArenaTag>().update(|c| { c.uni.params[0].x = t; });
+    query(uni: &mut ShaderUniforms).with<SnkBackdrop>().update(|c| { c.uni.params[0].x = t; });
+}
+
+sys snk_verify(cfg: &SnkConfig) {
+    let segs = query(s: &SnkSegment).count();
+    let drones = query(d: &SnkDrone).count();
+    assert!(segs == 64 && drones == 1 && cfg.len >= 4_u32, "Snake entity invariants violated");
+    info!("snk_verify passed: {} segments, {} drone, len={}", segs, drones, cfg.len);
+}
+
+schedule Startup { snk_setup }
+schedule Update when in_state(SnkState::Playing) { snk_input }
+schedule Update when in_state(SnkState::GameOver) { snk_restart }
+schedule FixedUpdate when in_state(SnkState::Playing) {
+    chain SnkTick { snk_step_snake, SnkDroneAi, snk_move_drone, snk_sync_visuals }
+    once snk_verify,
+}
