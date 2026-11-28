@@ -1,12 +1,127 @@
-//! Four zero-magic ECS MIR optimization passes keeping `queries[q.query_idx]` synchronized.
+//! Four zero-magic ECS MIR optimization passes and generic MIR traversal visitors.
+//!
+//! # Pipeline Overview
+//!
+//! After `crate::mir::lower` lowers the CST + semantic side-tables into a [`MirModule`],
+//! [`run_passes`] (or [`run_passes_with_profile`] for Release/transpile stripping) runs
+//! **four deterministic, zero-magic ECS passes** over every [`super::MirSystem`] and
+//! [`super::MirObserver`].
+//!
+//! After every pass, `sync_queries` mirrors each embedded [`MirStmt::QueryChain`] and
+//! [`MirExpr::QueryExpr`] back into the parent's flat `queries[q.query_idx]` table so
+//! downstream backends (`cranelift-jit` and Bevy Rust transpilation) never see stale metadata.
+//!
+//! ```text
+//!   MirModule (from mir::lower)
+//!       │
+//!       ├──[Release only]──► ReleaseStripper  (strip `debug::gizmo_*` & `.probe(...)`)
+//!       ├──► Pass 1: Chunk-Loop Fusion, Invariant Hoisting & Auto-@par   ──► sync_queries
+//!       ├──► Pass 2: Selective Changed<T> Dirty Mask & Lazy entity_get   ──► sync_queries
+//!       ├──► Pass 3: Static FilteredAccessSet / ParamSet & Disjointness  ──► sync_queries
+//!       └──► Pass 4: SpawnBatch Coalescing & 1-Based TempSlot Assignment ──► sync_queries
+//! ```
+//!
+//! # The 4 Zero-Magic ECS Passes (Before / After Guide)
+//!
+//! ## Pass 1 — Chunk-Loop Fusion, Loop-Invariant Hoisting & Auto-`@par`
+//!
+//! **Why:** Slot 2 `for_each_chunk` uses a `u64` dirty mask (`0..=62` for columns, bit `63` for
+//! `CHUNK_STOP`), so queries cannot exceed 63 data columns (`E0203`). Reading immutable singleton
+//! resources inside a per-entity closure redundantly loads via Slot 4 `res_ptr` on every row, and
+//! running pure mutations sequentially leaves Bevy's `ComputeTaskPool` idle.
+//!
+//! 1. Re-indexes `term_idx` / `col_idx` and emits `E0203` if `col_count > 63`.
+//! 2. Hoists immutable `ResRead` and `Field(ResRead)` (`<= 16 B`) out of `.filter(...)` and sink
+//!    closures into `let __kratu_hoist_N = ...;` immediately before the query, preserving
+//!    short-circuit (`&&`/`||`) and loop-local (`spawn_batch`) evaluation boundaries.
+//! 3. Enables `parallel = true` (`FOR_EACH_PAR`) **only** on non-message, non-`.entity(...)`
+//!    `.update` / `.count` / `.any` chains with zero `&mut Res`, zero ECS commands, and zero
+//!    nested queries.
+//! 4. In [`BuildProfile::Release`], strips [`MirStmt::DebugGizmo`] and `.probe(...)` labels.
+//!
+//! ```text
+//! BEFORE Pass 1:
+//!   query(tf: &mut Transform).update(|c| { c.tf.translation.y += time.dt; }) // parallel=false
+//!
+//! AFTER Pass 1:
+//!   let __kratu_hoist_1 = time.dt;                                           // loaded once
+//!   query(tf: &mut Transform).update(|c| { c.tf.translation.y += __kratu_hoist_1; }) // PAR
+//! ```
+//!
+//! ## Pass 2 — Selective `Changed<T>` Marking & Lazy `entity_get`
+//!
+//! **Why:** Marking every `&mut T` column dirty on every chunk visit falsely triggers Bevy
+//! `Changed<T>` / `Column::get_summary_tick()` observers on filtered-out rows or read-only paths.
+//! For `.entity(target)` queries, Slot 5 `entity_get(..., is_mut = 1)` stamps change ticks, so
+//! reads/guards should stay `is_mut = 0` and only written columns should escalate lazily.
+//!
+//! 1. Collects the exact sorted set of `col_idx` columns appearing in [`MirLValue::QueryCol`]
+//!    assignments inside each `.update` body into `MirSink::Update::selective_dirty_cols`.
+//! 2. On `.entity(target)` queries, sets `term.lazy_mut = true` only for `Write`/`OptWrite` terms
+//!    present in `selective_dirty_cols`.
+//!
+//! ```text
+//! BEFORE Pass 2:
+//!   query(hp: &mut Health, sh: ?&mut Shield).entity(target).update(|c| {
+//!       if c.hp.current > 0.0 { c.hp.current -= 10.0; } // `sh` never written
+//!   })
+//! AFTER Pass 2:
+//!   selective_dirty_cols = [0], hp.lazy_mut = true, sh.lazy_mut = false
+//! ```
+//!
+//! ## Pass 3 — Static `FilteredAccessSet` / `ParamSet` Inference & Nested Disjointness
+//!
+//! **Why:** Two top-level queries in one system touching the same component (with at least one
+//! writer) would panic in Bevy unless wrapped in `ParamSet` on Rust transpile, and nested
+//! `.entity(id)` queries must never alias an outer mutable borrow (`E0201`). Optional `?&T` /
+//! `?&mut T` columns lower to [`MirExpr::QueryOptIsSome`] guards so backends can hoist per-chunk
+//! null checks outside inner row loops, avoiding per-row branch mispredictions.
+//!
+//! 1. Pairwise-checks top-level non-message, non-`.entity(...)` queries with Bevy-style
+//!    `With`/`Without` archetype disjointness; overlapping queries get `needs_param_set = true`
+//!    and `parallel = false`.
+//! 2. Verifies nested queries do not alias any enclosing `Write`/`OptWrite` component (`E0201`).
+//!
+//! ```text
+//! BEFORE Pass 3:
+//!   query(p: &mut Pos).update(...); query(p: &Pos).count();  // conflicts on Pos
+//! AFTER Pass 3:
+//!   both queries tagged `needs_param_set = true, parallel = false`
+//! ```
+//!
+//! ## Pass 4 — `SpawnBatch` Coalescing & 1-Based `TempSlot` Assignment
+//!
+//! **Why:** A child-free `for i in a..b { spawn { ... }; }` loop lowers into a single 16 B-aligned
+//! `CmdOpcode::SpawnBatch` record (JIT) or `commands.spawn_batch(...)` (Rust). Nested
+//! `spawn { ... children [...] }` trees need monotonic 1-based `TempSlot` IDs so `CmdBuf` replay
+//! attaches `ChildOf(parent)` in one pass with zero round-trips.
+//!
+//! ```text
+//! BEFORE Pass 4:
+//!   for i in 0..4 { spawn { Pos { v: vec3::UP } }; }
+//!   spawn { Root, children [ spawn { Child } ] }       // temp_slot = None
+//! AFTER Pass 4:
+//!   spawn_batch(0..4, |i| { Pos { v: vec3::UP } })
+//!   spawn { Root, children [ spawn { Child } ] }       // Root.temp_slot = Some(1)
+//! ```
+//!
+//! # Visitor Framework
+//!
+//! Both `MirVisit` (read-only) and `MirVisitMut` (in-place mutable) are generated from a single
+//! exhaustive `define_mir_visitor!` macro so adding any new MIR variant produces a compile error
+//! until handled, and each pass implements only its domain-specific hooks.
 
 use std::collections::{HashMap, HashSet};
 
 use super::types::{
     BinOp, BuildProfile, MirConst, MirExpr, MirLValue, MirModule, MirQueryAccess, MirQueryChain,
-    MirSink, MirSpawn, MirStmt,
+    MirResParam, MirSink, MirSpawn, MirStmt,
 };
 use crate::diagnostic::{Diagnostic, Severity};
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
 
 /// Executes the 4 zero-magic ECS MIR optimization passes under [`BuildProfile::Dev`].
 pub fn run_passes(module: &mut MirModule) -> Result<(), Vec<Diagnostic>> {
@@ -14,6 +129,9 @@ pub fn run_passes(module: &mut MirModule) -> Result<(), Vec<Diagnostic>> {
 }
 
 /// Executes the 4 zero-magic ECS MIR optimization passes under the specified [`BuildProfile`].
+///
+/// Keeps `queries[q.query_idx]` synchronized with every embedded [`MirStmt::QueryChain`] and
+/// [`MirExpr::QueryExpr`] on every [`super::MirSystem`] and [`super::MirObserver`].
 pub fn run_passes_with_profile(
     module: &mut MirModule,
     profile: BuildProfile,
@@ -27,30 +145,14 @@ pub fn run_passes_with_profile(
 
     for sys in &mut module.systems {
         let explicit_par = sys.is_par;
-        let has_mut_res = sys.params.iter().any(|p| p.mutable);
-        let ro_flags: Vec<bool> = sys
-            .params
-            .iter()
-            .map(|p| !p.mutable || res_ro.get(&p.res_name).copied().unwrap_or(false))
-            .collect();
-
-        let mut hoist_counter = 0u32;
-        pass1_body(
+        run_body_passes(
             &mut sys.body,
-            &ro_flags,
+            &mut sys.queries,
+            &sys.params,
+            &res_ro,
             profile,
-            has_mut_res,
-            &mut hoist_counter,
             &mut diags,
         );
-        sync_queries(&sys.body, &mut sys.queries);
-        pass2_body(&mut sys.body);
-        sync_queries(&sys.body, &mut sys.queries);
-        pass3_queries(&mut sys.body, &mut sys.queries, &mut diags);
-        sync_queries(&sys.body, &mut sys.queries);
-        pass4_body(&mut sys.body);
-        sync_queries(&sys.body, &mut sys.queries);
-
         sys.is_par = (explicit_par || sys.queries.iter().any(|q| q.parallel))
             && sys
                 .queries
@@ -59,37 +161,62 @@ pub fn run_passes_with_profile(
     }
 
     for obs in &mut module.observers {
-        let has_mut_res = obs.params.iter().any(|p| p.mutable);
-        let ro_flags: Vec<bool> = obs
-            .params
-            .iter()
-            .map(|p| !p.mutable || res_ro.get(&p.res_name).copied().unwrap_or(false))
-            .collect();
-        let mut hoist_counter = 0u32;
-        pass1_body(
+        run_body_passes(
             &mut obs.body,
-            &ro_flags,
+            &mut obs.queries,
+            &obs.params,
+            &res_ro,
             profile,
-            has_mut_res,
-            &mut hoist_counter,
             &mut diags,
         );
-        sync_queries(&obs.body, &mut obs.queries);
-        pass2_body(&mut obs.body);
-        sync_queries(&obs.body, &mut obs.queries);
-        pass3_queries(&mut obs.body, &mut obs.queries, &mut diags);
-        sync_queries(&obs.body, &mut obs.queries);
-        pass4_body(&mut obs.body);
-        sync_queries(&obs.body, &mut obs.queries);
     }
 
-    for hf in &mut module.helper_fns {
-        if profile == BuildProfile::Release {
-            strip_release_stmts(&mut hf.body);
+    if profile == BuildProfile::Release {
+        for hf in &mut module.helper_fns {
+            ReleaseStripper.visit_stmts(&mut hf.body);
         }
     }
 
     if diags.is_empty() { Ok(()) } else { Err(diags) }
+}
+
+/// Executes Passes 1–4 on a single system or observer body, syncing `queries` after each pass.
+fn run_body_passes(
+    body: &mut Vec<MirStmt>,
+    queries: &mut [MirQueryChain],
+    params: &[MirResParam],
+    res_ro: &HashMap<String, bool>,
+    profile: BuildProfile,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let has_mut_res = params.iter().any(|p| p.mutable);
+    let ro_flags: Vec<bool> = params
+        .iter()
+        .map(|p| !p.mutable || res_ro.get(&p.res_name).copied().unwrap_or(false))
+        .collect();
+
+    if profile == BuildProfile::Release {
+        ReleaseStripper.visit_stmts(body);
+    }
+
+    Pass1 {
+        ro_res: &ro_flags,
+        has_mut_res,
+        hoist_counter: 0,
+        pre_hoist: Vec::new(),
+        diags,
+    }
+    .visit_stmts(body);
+    sync_queries(body, queries);
+
+    Pass2.visit_stmts(body);
+    sync_queries(body, queries);
+
+    pass3_queries(body, queries, diags);
+    sync_queries(body, queries);
+
+    Pass4 { next_slot: 1 }.visit_stmts(body);
+    sync_queries(body, queries);
 }
 
 fn err(code: &'static str, msg: impl Into<String>, label: impl Into<String>) -> Diagnostic {
@@ -104,2534 +231,863 @@ fn err(code: &'static str, msg: impl Into<String>, label: impl Into<String>) -> 
     }
 }
 
-// --- Synchronization helper: keeps `queries[q.query_idx]` identical to embedded `QueryChain`/`QueryExpr` ---
+// ============================================================================
+// Single-Source Exhaustive MIR Visitor Traits (`MirVisit` & `MirVisitMut`)
+// ============================================================================
 
-fn sync_queries(stmts: &[MirStmt], queries: &mut [MirQueryChain]) {
-    for s in stmts {
-        match s {
-            MirStmt::QueryChain(q) => {
-                if let Some(slot) = queries.get_mut(q.query_idx as usize) {
-                    *slot = (**q).clone();
+/// Generates paired immutable (`MirVisit`) and mutable (`MirVisitMut`) visitor traits plus
+/// exhaustive `walk_*` helpers from one single source of truth.
+macro_rules! define_mir_visitor {
+    (
+        trait $trait:ident,
+        stmts_ty = $stmts_ty:ty,
+        ref_mod = [$($m:tt)?],
+        walk_stmts = $walk_stmts:ident,
+        walk_stmt = $walk_stmt:ident,
+        walk_lvalue = $walk_lvalue:ident,
+        walk_spawn = $walk_spawn:ident,
+        walk_query = $walk_query:ident,
+        walk_sink = $walk_sink:ident,
+        walk_expr = $walk_expr:ident,
+    ) => {
+        trait $trait: Sized {
+            fn visit_stmts(&mut self, stmts: $stmts_ty) { $walk_stmts(self, stmts); }
+            fn visit_stmt(&mut self, stmt: &$($m)? MirStmt) { $walk_stmt(self, stmt); }
+            fn visit_expr(&mut self, expr: &$($m)? MirExpr) { $walk_expr(self, expr); }
+            fn visit_lvalue(&mut self, lv: &$($m)? MirLValue) { $walk_lvalue(self, lv); }
+            fn visit_spawn(&mut self, sp: &$($m)? MirSpawn) { $walk_spawn(self, sp); }
+            fn visit_query(&mut self, q: &$($m)? MirQueryChain) { $walk_query(self, q); }
+        }
+
+        fn $walk_stmts<V: $trait>(v: &mut V, stmts: $stmts_ty) {
+            for stmt in stmts {
+                v.visit_stmt(stmt);
+            }
+        }
+
+        fn $walk_stmt<V: $trait>(v: &mut V, stmt: &$($m)? MirStmt) {
+            match stmt {
+                MirStmt::QueryChain(q) => v.visit_query(q),
+                MirStmt::Let { expr, .. }
+                | MirStmt::SendMsg { payload: expr, .. }
+                | MirStmt::Despawn { entity: expr }
+                | MirStmt::Remove { entity: expr, .. }
+                | MirStmt::Return(Some(expr))
+                | MirStmt::Assert { cond: expr, .. } => v.visit_expr(expr),
+                MirStmt::Assign { target, expr, .. } => {
+                    v.visit_lvalue(target);
+                    v.visit_expr(expr);
                 }
-                sync_query_nested(q, queries);
-            }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                sync_expr(cond, queries);
-                sync_queries(then_body, queries);
-                sync_queries(else_body, queries);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                sync_expr(scrutinee, queries);
-                for (_, b) in arms {
-                    sync_queries(b, queries);
+                MirStmt::AddRelation { src, dst, .. }
+                | MirStmt::RemoveRelation { src, dst, .. } => {
+                    v.visit_expr(src);
+                    v.visit_expr(dst);
                 }
-            }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                sync_expr(start, queries);
-                sync_expr(end, queries);
-                sync_queries(body, queries);
-            }
-            MirStmt::Spawn(sp) => sync_spawn(sp, queries),
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                sync_expr(start, queries);
-                sync_expr(end, queries);
-                sync_spawn(item, queries);
-            }
-            MirStmt::Insert { entity, comps } => {
-                sync_expr(entity, queries);
-                for c in comps {
-                    for (_, fw) in &c.field_writes {
-                        sync_expr(fw, queries);
+                MirStmt::Trigger { target, payload, .. } => {
+                    if let Some(t) = target {
+                        v.visit_expr(t);
+                    }
+                    v.visit_expr(payload);
+                }
+                MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+                    for a in args {
+                        v.visit_expr(a);
                     }
                 }
-            }
-            MirStmt::Assign { target, expr, .. } => {
-                sync_lvalue(target, queries);
-                sync_expr(expr, queries);
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                sync_expr(src, queries);
-                sync_expr(dst, queries);
-            }
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => sync_expr(expr, queries),
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    sync_expr(t, queries);
+                MirStmt::Spawn(sp) => v.visit_spawn(sp),
+                MirStmt::SpawnBatch { start, end, item, .. } => {
+                    v.visit_expr(start);
+                    v.visit_expr(end);
+                    v.visit_spawn(item);
                 }
-                sync_expr(payload, queries);
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    sync_expr(a, queries);
-                }
-            }
-            MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
-        }
-    }
-}
-
-fn sync_spawn(sp: &MirSpawn, queries: &mut [MirQueryChain]) {
-    for c in &sp.comps {
-        for (_, fw) in &c.field_writes {
-            sync_expr(fw, queries);
-        }
-    }
-    for ch in &sp.children {
-        sync_spawn(ch, queries);
-    }
-}
-
-fn sync_lvalue(lv: &MirLValue, queries: &mut [MirQueryChain]) {
-    match lv {
-        MirLValue::Field { base, .. } => sync_lvalue(base, queries),
-        MirLValue::Index { base, index, .. } => {
-            sync_lvalue(base, queries);
-            sync_expr(index, queries);
-        }
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
-    }
-}
-
-fn sync_query_nested(q: &MirQueryChain, queries: &mut [MirQueryChain]) {
-    if let Some(ref nt) = q.named_target {
-        sync_expr(nt, queries);
-    }
-    if let Some(ref et) = q.entity_target {
-        sync_expr(et, queries);
-    }
-    if let Some(ref f) = q.filter {
-        sync_expr(f, queries);
-    }
-    match &q.sink {
-        MirSink::Update { body, .. } | MirSink::ForEach { body } => sync_queries(body, queries),
-        MirSink::SpawnBatch { item, .. } => sync_spawn(item, queries),
-        MirSink::Trigger {
-            payload, target, ..
-        } => {
-            if let Some(t) = target {
-                sync_expr(t, queries);
-            }
-            sync_expr(payload, queries);
-        }
-        MirSink::SendMsg { payload, .. } => sync_expr(payload, queries),
-        MirSink::Reduce { init, expr, .. } => {
-            sync_expr(init, queries);
-            sync_expr(expr, queries);
-        }
-        MirSink::Any { expr } => sync_expr(expr, queries),
-        MirSink::Despawn | MirSink::Count => {}
-    }
-}
-
-fn sync_expr(expr: &MirExpr, queries: &mut [MirQueryChain]) {
-    match expr {
-        MirExpr::QueryExpr(q) => {
-            if let Some(slot) = queries.get_mut(q.query_idx as usize) {
-                *slot = (**q).clone();
-            }
-            sync_query_nested(q, queries);
-        }
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            sync_expr(cond, queries);
-            sync_queries(then_body, queries);
-            if let Some(v) = then_val {
-                sync_expr(v, queries);
-            }
-            sync_queries(else_body, queries);
-            if let Some(v) = else_val {
-                sync_expr(v, queries);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            sync_expr(scrutinee, queries);
-            for (_, b, v) in arms {
-                sync_queries(b, queries);
-                if let Some(tv) = v {
-                    sync_expr(tv, queries);
-                }
-            }
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => sync_expr(base, queries),
-        MirExpr::OptionMethod { expr, default, .. } => {
-            sync_expr(expr, queries);
-            if let Some(d) = default {
-                sync_expr(d, queries);
-            }
-        }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            sync_expr(lhs, queries);
-            sync_expr(rhs, queries);
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                sync_expr(fw, queries);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                sync_expr(e, queries);
-            }
-        }
-        MirExpr::Literal(_)
-        | MirExpr::Local { .. }
-        | MirExpr::StateHandle(_)
-        | MirExpr::QueryEntity(_)
-        | MirExpr::QueryColRead { .. }
-        | MirExpr::QueryOptIsSome { .. }
-        | MirExpr::ResRead { .. }
-        | MirExpr::EventPayload(_)
-        | MirExpr::EventTarget
-        | MirExpr::InState { .. }
-        | MirExpr::OptionNone { .. }
-        | MirExpr::InputMethod { .. } => {}
-    }
-}
-
-// --- Pass 1: Chunk-Loop Fusion, Invariant Hoisting, PAR/SEQ, CHUNK_STOP, Release-Strip ---
-
-fn pass1_body(
-    stmts: &mut Vec<MirStmt>,
-    ro_res: &[bool],
-    profile: BuildProfile,
-    has_mut_res: bool,
-    hoist_counter: &mut u32,
-    diags: &mut Vec<Diagnostic>,
-) {
-    if profile == BuildProfile::Release {
-        strip_release_stmts(stmts);
-    }
-    let mut i = 0;
-    while i < stmts.len() {
-        let mut pre_hoist = Vec::new();
-        match &mut stmts[i] {
-            MirStmt::QueryChain(q) => {
-                pass1_query(
-                    q,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-            }
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => {
-                pass1_expr(
-                    expr,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-            }
-            MirStmt::Assign { target, expr, .. } => {
-                pass1_lvalue(
-                    target,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                pass1_expr(
-                    expr,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                pass1_expr(
-                    src,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                pass1_expr(
-                    dst,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    pass1_expr(
-                        t,
-                        ro_res,
-                        profile,
-                        has_mut_res,
-                        hoist_counter,
-                        &mut pre_hoist,
-                        diags,
-                    );
-                }
-                pass1_expr(
-                    payload,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    pass1_expr(
-                        a,
-                        ro_res,
-                        profile,
-                        has_mut_res,
-                        hoist_counter,
-                        &mut pre_hoist,
-                        diags,
-                    );
-                }
-            }
-            MirStmt::Spawn(sp) => {
-                pass1_spawn(
-                    sp,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-            }
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                pass1_expr(
-                    start,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                pass1_expr(
-                    end,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                pass1_spawn_scoped(item, ro_res, profile, has_mut_res, hoist_counter, diags);
-            }
-            MirStmt::Insert { entity, comps } => {
-                pass1_expr(
-                    entity,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                for c in comps {
-                    for (_, fw) in &mut c.field_writes {
-                        pass1_expr(
-                            fw,
-                            ro_res,
-                            profile,
-                            has_mut_res,
-                            hoist_counter,
-                            &mut pre_hoist,
-                            diags,
-                        );
+                MirStmt::Insert { entity, comps } => {
+                    v.visit_expr(entity);
+                    for c in comps {
+                        for (_, fw) in &$($m)? c.field_writes {
+                            v.visit_expr(fw);
+                        }
                     }
                 }
+                MirStmt::If { cond, then_body, else_body } => {
+                    v.visit_expr(cond);
+                    v.visit_stmts(then_body);
+                    v.visit_stmts(else_body);
+                }
+                MirStmt::Match { scrutinee, arms, .. } => {
+                    v.visit_expr(scrutinee);
+                    for (_, body) in arms {
+                        v.visit_stmts(body);
+                    }
+                }
+                MirStmt::ForRange { start, end, body, .. } => {
+                    v.visit_expr(start);
+                    v.visit_expr(end);
+                    v.visit_stmts(body);
+                }
+                MirStmt::SetState { .. }
+                | MirStmt::Break
+                | MirStmt::Continue
+                | MirStmt::Return(None) => {}
             }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                pass1_expr(
+        }
+
+        fn $walk_lvalue<V: $trait>(v: &mut V, lv: &$($m)? MirLValue) {
+            match lv {
+                MirLValue::Field { base, .. } => v.visit_lvalue(base),
+                MirLValue::Index { base, index, .. } => {
+                    v.visit_lvalue(base);
+                    v.visit_expr(index);
+                }
+                MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
+            }
+        }
+
+        fn $walk_spawn<V: $trait>(v: &mut V, sp: &$($m)? MirSpawn) {
+            for c in &$($m)? sp.comps {
+                for (_, fw) in &$($m)? c.field_writes {
+                    v.visit_expr(fw);
+                }
+            }
+            for ch in &$($m)? sp.children {
+                v.visit_spawn(ch);
+            }
+        }
+
+        fn $walk_query<V: $trait>(v: &mut V, q: &$($m)? MirQueryChain) {
+            if let Some(nt) = &$($m)? q.named_target {
+                v.visit_expr(nt);
+            }
+            if let Some(et) = &$($m)? q.entity_target {
+                v.visit_expr(et);
+            }
+            if let Some(f) = &$($m)? q.filter {
+                v.visit_expr(f);
+            }
+            $walk_sink(v, &$($m)? q.sink);
+        }
+
+        fn $walk_sink<V: $trait>(v: &mut V, sink: &$($m)? MirSink) {
+            match sink {
+                MirSink::Update { body, .. } | MirSink::ForEach { body } => v.visit_stmts(body),
+                MirSink::SpawnBatch { item, .. } => v.visit_spawn(item),
+                MirSink::Trigger { payload, target, .. } => {
+                    if let Some(t) = target {
+                        v.visit_expr(t);
+                    }
+                    v.visit_expr(payload);
+                }
+                MirSink::SendMsg { payload, .. } => v.visit_expr(payload),
+                MirSink::Reduce { init, expr, .. } => {
+                    v.visit_expr(init);
+                    v.visit_expr(expr);
+                }
+                MirSink::Any { expr } => v.visit_expr(expr),
+                MirSink::Despawn | MirSink::Count => {}
+            }
+        }
+
+        fn $walk_expr<V: $trait>(v: &mut V, expr: &$($m)? MirExpr) {
+            match expr {
+                MirExpr::QueryExpr(q) => v.visit_query(q),
+                MirExpr::IfExpr {
                     cond,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                pass1_body(
                     then_body,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    diags,
-                );
-                pass1_body(
+                    then_val,
                     else_body,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    diags,
-                );
+                    else_val,
+                    ..
+                } => {
+                    v.visit_expr(cond);
+                    v.visit_stmts(then_body);
+                    if let Some(tv) = then_val {
+                        v.visit_expr(tv);
+                    }
+                    v.visit_stmts(else_body);
+                    if let Some(ev) = else_val {
+                        v.visit_expr(ev);
+                    }
+                }
+                MirExpr::MatchExpr { scrutinee, arms, .. } => {
+                    v.visit_expr(scrutinee);
+                    for (_, body, tail) in arms {
+                        v.visit_stmts(body);
+                        if let Some(tv) = tail {
+                            v.visit_expr(tv);
+                        }
+                    }
+                }
+                MirExpr::Field { base, .. }
+                | MirExpr::Swizzle { base, .. }
+                | MirExpr::Unary { expr: base, .. }
+                | MirExpr::Cast { expr: base, .. }
+                | MirExpr::OptionSome { expr: base, .. }
+                | MirExpr::InlineStrMethod { expr: base, .. }
+                | MirExpr::GlobalTransformMethod { expr: base, .. } => v.visit_expr(base),
+                MirExpr::OptionMethod { expr, default, .. } => {
+                    v.visit_expr(expr);
+                    if let Some(d) = default {
+                        v.visit_expr(d);
+                    }
+                }
+                MirExpr::Binary { lhs, rhs, .. }
+                | MirExpr::Index { base: lhs, index: rhs, .. } => {
+                    v.visit_expr(lhs);
+                    v.visit_expr(rhs);
+                }
+                MirExpr::ConstructStruct { field_writes, .. } => {
+                    for (_, fw) in field_writes {
+                        v.visit_expr(fw);
+                    }
+                }
+                MirExpr::ConstructVec { elems, .. }
+                | MirExpr::ConstructMat { elems }
+                | MirExpr::ConstructArray { elems, .. }
+                | MirExpr::MathIntrinsic { args: elems, .. }
+                | MirExpr::ExternFnCall { args: elems, .. }
+                | MirExpr::HelperFnCall { args: elems, .. } => {
+                    for e in elems {
+                        v.visit_expr(e);
+                    }
+                }
+                MirExpr::Literal(_)
+                | MirExpr::Local { .. }
+                | MirExpr::StateHandle(_)
+                | MirExpr::QueryEntity(_)
+                | MirExpr::QueryColRead { .. }
+                | MirExpr::QueryOptIsSome { .. }
+                | MirExpr::ResRead { .. }
+                | MirExpr::EventPayload(_)
+                | MirExpr::EventTarget
+                | MirExpr::InState { .. }
+                | MirExpr::OptionNone { .. }
+                | MirExpr::InputMethod { .. } => {}
             }
-            MirStmt::Match {
+        }
+    };
+}
+
+define_mir_visitor! {
+    trait MirVisit,
+    stmts_ty = &[MirStmt],
+    ref_mod = [],
+    walk_stmts = walk_stmts,
+    walk_stmt = walk_stmt,
+    walk_lvalue = walk_lvalue,
+    walk_spawn = walk_spawn,
+    walk_query = walk_query,
+    walk_sink = walk_sink,
+    walk_expr = walk_expr,
+}
+
+define_mir_visitor! {
+    trait MirVisitMut,
+    stmts_ty = &mut Vec<MirStmt>,
+    ref_mod = [mut],
+    walk_stmts = walk_stmts_mut,
+    walk_stmt = walk_stmt_mut,
+    walk_lvalue = walk_lvalue_mut,
+    walk_spawn = walk_spawn_mut,
+    walk_query = walk_query_mut,
+    walk_sink = walk_sink_mut,
+    walk_expr = walk_expr_mut,
+}
+
+// ============================================================================
+// Query Table Sync & Release Stripping
+// ============================================================================
+
+/// Mirrors every embedded [`MirQueryChain`] in `stmts` back into `queries[q.query_idx]`.
+fn sync_queries(stmts: &[MirStmt], queries: &mut [MirQueryChain]) {
+    struct QuerySyncer<'a>(&'a mut [MirQueryChain]);
+    impl MirVisit for QuerySyncer<'_> {
+        fn visit_query(&mut self, q: &MirQueryChain) {
+            if let Some(slot) = self.0.get_mut(q.query_idx as usize) {
+                *slot = q.clone();
+            }
+            walk_query(self, q);
+        }
+    }
+    QuerySyncer(queries).visit_stmts(stmts);
+}
+
+/// Strips dev-only [`MirStmt::DebugGizmo`] statements and `.probe(...)` labels in Release builds.
+struct ReleaseStripper;
+
+impl MirVisitMut for ReleaseStripper {
+    fn visit_stmts(&mut self, stmts: &mut Vec<MirStmt>) {
+        stmts.retain(|s| !matches!(s, MirStmt::DebugGizmo { .. }));
+        walk_stmts_mut(self, stmts);
+    }
+
+    fn visit_query(&mut self, q: &mut MirQueryChain) {
+        q.probe_label = None;
+        walk_query_mut(self, q);
+    }
+}
+
+// ============================================================================
+// Pass 1: Chunk-Loop Fusion, Invariant Hoisting & Auto-@par
+// ============================================================================
+
+/// Pass 1 rewriter: validates column limits, hoists loop-invariant immutable resource reads
+/// before queries, and computes `FOR_EACH_PAR` eligibility.
+struct Pass1<'a> {
+    ro_res: &'a [bool],
+    has_mut_res: bool,
+    hoist_counter: u32,
+    /// Hoisted `let __kratu_hoist_N` bindings queued ahead of the current statement.
+    pre_hoist: Vec<MirStmt>,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+impl Pass1<'_> {
+    /// Redirects `self.pre_hoist` to `buf` for the duration of `f`.
+    fn with_hoist_buf<R>(&mut self, buf: &mut Vec<MirStmt>, f: impl FnOnce(&mut Self) -> R) -> R {
+        std::mem::swap(&mut self.pre_hoist, buf);
+        let res = f(self);
+        std::mem::swap(&mut self.pre_hoist, buf);
+        res
+    }
+
+    /// Visits `expr`, wrapping any emitted hoists in `if true { hoists; expr }` so they do not
+    /// leak across short-circuit (`&&`/`||`) or per-row/loop boundaries.
+    fn visit_expr_scoped(&mut self, expr: &mut MirExpr) {
+        let mut local_hoist = Vec::new();
+        self.with_hoist_buf(&mut local_hoist, |this| this.visit_expr(expr));
+        if !local_hoist.is_empty() {
+            let ty = expr.ty();
+            let inner = std::mem::replace(expr, MirExpr::Literal(MirConst::Unit));
+            *expr = MirExpr::IfExpr {
+                cond: Box::new(MirExpr::Literal(MirConst::Bool(true))),
+                then_body: local_hoist,
+                then_val: Some(Box::new(inner)),
+                else_body: Vec::new(),
+                else_val: None,
+                ty,
+            };
+        }
+    }
+
+    /// Visits a `SpawnBatch` bundle template with per-field scoped hoisting.
+    fn visit_spawn_scoped(&mut self, sp: &mut MirSpawn) {
+        for c in &mut sp.comps {
+            for (_, fw) in &mut c.field_writes {
+                self.visit_expr_scoped(fw);
+            }
+        }
+        for ch in &mut sp.children {
+            self.visit_spawn_scoped(ch);
+        }
+    }
+}
+
+impl MirVisitMut for Pass1<'_> {
+    fn visit_stmts(&mut self, stmts: &mut Vec<MirStmt>) {
+        let mut i = 0;
+        while i < stmts.len() {
+            let mut stmt_hoist = Vec::new();
+            self.with_hoist_buf(&mut stmt_hoist, |this| this.visit_stmt(&mut stmts[i]));
+            let n = stmt_hoist.len();
+            if n > 0 {
+                stmts.splice(i..i, stmt_hoist);
+            }
+            i += n + 1;
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &mut MirStmt) {
+        if let MirStmt::SpawnBatch {
+            start, end, item, ..
+        } = stmt
+        {
+            self.visit_expr(start);
+            self.visit_expr(end);
+            self.visit_spawn_scoped(item);
+            return;
+        }
+        walk_stmt_mut(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &mut MirExpr) {
+        match expr {
+            MirExpr::IfExpr {
+                cond,
+                then_body,
+                then_val,
+                else_body,
+                else_val,
+                ..
+            } => {
+                self.visit_expr(cond);
+                self.visit_stmts(then_body);
+                if let Some(tv) = then_val {
+                    self.with_hoist_buf(then_body, |this| this.visit_expr(tv));
+                }
+                self.visit_stmts(else_body);
+                if let Some(ev) = else_val {
+                    self.with_hoist_buf(else_body, |this| this.visit_expr(ev));
+                }
+            }
+            MirExpr::MatchExpr {
                 scrutinee, arms, ..
             } => {
-                pass1_expr(
-                    scrutinee,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                for (_, b) in arms {
-                    pass1_body(b, ro_res, profile, has_mut_res, hoist_counter, diags);
+                self.visit_expr(scrutinee);
+                for (_, body, tail) in arms {
+                    self.visit_stmts(body);
+                    if let Some(tv) = tail {
+                        self.with_hoist_buf(body, |this| this.visit_expr(tv));
+                    }
                 }
             }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                pass1_expr(
-                    start,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                pass1_expr(
-                    end,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    &mut pre_hoist,
-                    diags,
-                );
-                pass1_body(body, ro_res, profile, has_mut_res, hoist_counter, diags);
-            }
-            MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
-        }
-        if !pre_hoist.is_empty() {
-            let n = pre_hoist.len();
-            stmts.splice(i..i, pre_hoist);
-            i += n + 1;
-        } else {
-            i += 1;
-        }
-    }
-}
-
-fn pass1_lvalue(
-    lv: &mut MirLValue,
-    ro_res: &[bool],
-    profile: BuildProfile,
-    has_mut_res: bool,
-    hoist_counter: &mut u32,
-    pre_hoist: &mut Vec<MirStmt>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    match lv {
-        MirLValue::Field { base, .. } => {
-            pass1_lvalue(
-                base,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-        }
-        MirLValue::Index { base, index, .. } => {
-            pass1_lvalue(
-                base,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-            pass1_expr(
-                index,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-        }
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
-    }
-}
-
-fn pass1_spawn(
-    sp: &mut MirSpawn,
-    ro_res: &[bool],
-    profile: BuildProfile,
-    has_mut_res: bool,
-    hoist_counter: &mut u32,
-    pre_hoist: &mut Vec<MirStmt>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    for c in &mut sp.comps {
-        for (_, fw) in &mut c.field_writes {
-            pass1_expr(
-                fw,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-        }
-    }
-    for ch in &mut sp.children {
-        pass1_spawn(
-            ch,
-            ro_res,
-            profile,
-            has_mut_res,
-            hoist_counter,
-            pre_hoist,
-            diags,
-        );
-    }
-}
-
-fn pass1_spawn_scoped(
-    sp: &mut MirSpawn,
-    ro_res: &[bool],
-    profile: BuildProfile,
-    has_mut_res: bool,
-    hoist_counter: &mut u32,
-    diags: &mut Vec<Diagnostic>,
-) {
-    for c in &mut sp.comps {
-        for (_, fw) in &mut c.field_writes {
-            pass1_expr_scoped(fw, ro_res, profile, has_mut_res, hoist_counter, diags);
-        }
-    }
-    for ch in &mut sp.children {
-        pass1_spawn_scoped(ch, ro_res, profile, has_mut_res, hoist_counter, diags);
-    }
-}
-
-fn pass1_expr_scoped(
-    expr: &mut MirExpr,
-    ro_res: &[bool],
-    profile: BuildProfile,
-    has_mut_res: bool,
-    hoist_counter: &mut u32,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let mut local_hoist = Vec::new();
-    pass1_expr(
-        expr,
-        ro_res,
-        profile,
-        has_mut_res,
-        hoist_counter,
-        &mut local_hoist,
-        diags,
-    );
-    if !local_hoist.is_empty() {
-        let ty = expr.ty();
-        let inner = std::mem::replace(expr, MirExpr::Literal(MirConst::Unit));
-        *expr = MirExpr::IfExpr {
-            cond: Box::new(MirExpr::Literal(MirConst::Bool(true))),
-            then_body: local_hoist,
-            then_val: Some(Box::new(inner)),
-            else_body: Vec::new(),
-            else_val: None,
-            ty,
-        };
-    }
-}
-
-fn pass1_expr(
-    expr: &mut MirExpr,
-    ro_res: &[bool],
-    profile: BuildProfile,
-    has_mut_res: bool,
-    hoist_counter: &mut u32,
-    pre_hoist: &mut Vec<MirStmt>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    match expr {
-        MirExpr::QueryExpr(q) => {
-            pass1_query(
-                q,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-        }
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            pass1_expr(
-                cond,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-            pass1_body(
-                then_body,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                diags,
-            );
-            if let Some(v) = then_val {
-                pass1_expr(
-                    v,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    then_body,
-                    diags,
-                );
-            }
-            pass1_body(
-                else_body,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                diags,
-            );
-            if let Some(v) = else_val {
-                pass1_expr(
-                    v,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    else_body,
-                    diags,
-                );
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            pass1_expr(
-                scrutinee,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-            for (_, b, tv) in arms {
-                pass1_body(b, ro_res, profile, has_mut_res, hoist_counter, diags);
-                if let Some(v) = tv {
-                    pass1_expr(v, ro_res, profile, has_mut_res, hoist_counter, b, diags);
-                }
-            }
-        }
-        MirExpr::Binary { op, lhs, rhs, .. } => {
-            pass1_expr(
+            MirExpr::Binary {
+                op: BinOp::And | BinOp::Or,
                 lhs,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-            if matches!(op, BinOp::And | BinOp::Or) {
-                pass1_expr_scoped(rhs, ro_res, profile, has_mut_res, hoist_counter, diags);
-            } else {
-                pass1_expr(
-                    rhs,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    pre_hoist,
-                    diags,
-                );
+                rhs,
+                ..
+            } => {
+                self.visit_expr(lhs);
+                self.visit_expr_scoped(rhs);
             }
+            _ => walk_expr_mut(self, expr),
         }
-        MirExpr::Index { base, index, .. } => {
-            pass1_expr(
-                base,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-            pass1_expr(
-                index,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => {
-            pass1_expr(
-                base,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-        }
-        MirExpr::OptionMethod { expr, default, .. } => {
-            pass1_expr(
-                expr,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                pre_hoist,
-                diags,
-            );
-            if let Some(d) = default {
-                pass1_expr(
-                    d,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    pre_hoist,
-                    diags,
-                );
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                pass1_expr(
-                    fw,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    pre_hoist,
-                    diags,
-                );
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                pass1_expr(
-                    e,
-                    ro_res,
-                    profile,
-                    has_mut_res,
-                    hoist_counter,
-                    pre_hoist,
-                    diags,
-                );
-            }
-        }
-        MirExpr::Literal(_)
-        | MirExpr::Local { .. }
-        | MirExpr::StateHandle(_)
-        | MirExpr::QueryEntity(_)
-        | MirExpr::QueryColRead { .. }
-        | MirExpr::QueryOptIsSome { .. }
-        | MirExpr::ResRead { .. }
-        | MirExpr::EventPayload(_)
-        | MirExpr::EventTarget
-        | MirExpr::InState { .. }
-        | MirExpr::OptionNone { .. }
-        | MirExpr::InputMethod { .. } => {}
-    }
-}
-
-fn pass1_query(
-    q: &mut MirQueryChain,
-    ro_res: &[bool],
-    profile: BuildProfile,
-    has_mut_res: bool,
-    hoist_counter: &mut u32,
-    hoisted: &mut Vec<MirStmt>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    if profile == BuildProfile::Release {
-        q.probe_label = None;
     }
 
-    // Re-index term_idx & col_idx and enforce <= 63 data columns
-    let mut t_idx = 0u32;
-    let mut c_idx = 0u32;
-    for t in &mut q.terms {
-        match t.access {
-            MirQueryAccess::Entity => {
-                t.term_idx = None;
-                t.col_idx = None;
-            }
-            MirQueryAccess::With | MirQueryAccess::Without => {
-                t.term_idx = Some(t_idx);
-                t.col_idx = None;
-                t_idx += 1;
-            }
-            _ => {
-                t.term_idx = Some(t_idx);
-                t.col_idx = Some(c_idx);
-                t_idx += 1;
-                c_idx += 1;
+    fn visit_query(&mut self, q: &mut MirQueryChain) {
+        // 1. Re-index `term_idx` / `col_idx` and enforce the 63-column ChunkView ABI limit.
+        let (mut t_idx, mut c_idx) = (0u32, 0u32);
+        for t in &mut q.terms {
+            match t.access {
+                MirQueryAccess::Entity => {
+                    t.term_idx = None;
+                    t.col_idx = None;
+                }
+                MirQueryAccess::With | MirQueryAccess::Without => {
+                    t.term_idx = Some(t_idx);
+                    t.col_idx = None;
+                    t_idx += 1;
+                }
+                _ => {
+                    t.term_idx = Some(t_idx);
+                    t.col_idx = Some(c_idx);
+                    t_idx += 1;
+                    c_idx += 1;
+                }
             }
         }
-    }
-    if c_idx > 63 {
-        diags.push(err(
-            "E0203",
-            format!("query accesses {c_idx} columns (> 63 ABI limit)"),
-            "exceeds 63-column limit",
-        ));
-    }
-
-    if let Some(ref mut nt) = q.named_target {
-        pass1_expr(
-            nt,
-            ro_res,
-            profile,
-            has_mut_res,
-            hoist_counter,
-            hoisted,
-            diags,
-        );
-    }
-    if let Some(ref mut et) = q.entity_target {
-        pass1_expr(
-            et,
-            ro_res,
-            profile,
-            has_mut_res,
-            hoist_counter,
-            hoisted,
-            diags,
-        );
-    }
-    if let Some(ref mut f) = q.filter {
-        pass1_expr_scoped(f, ro_res, profile, has_mut_res, hoist_counter, diags);
-    }
-
-    // Hoist loop-invariant immutable ResRead / Field(ResRead) out of query closures
-    if !ro_res.is_empty() {
-        let mut map: Vec<(MirExpr, String)> = Vec::new();
-        if let Some(ref mut f) = q.filter {
-            hoist_res_in_expr(f, ro_res, hoist_counter, hoisted, &mut map);
+        if c_idx > 63 {
+            self.diags.push(err(
+                "E0203",
+                format!("query accesses {c_idx} columns (> 63 ABI limit)"),
+                "exceeds 63-column limit",
+            ));
         }
+
+        // 2. Process outer query expressions (`filter` runs per row -> scoped hoisting).
+        if let Some(nt) = &mut q.named_target {
+            self.visit_expr(nt);
+        }
+        if let Some(et) = &mut q.entity_target {
+            self.visit_expr(et);
+        }
+        if let Some(f) = &mut q.filter {
+            self.visit_expr_scoped(f);
+        }
+
+        // 3. Hoist loop-invariant read-only `ResRead` / `Field(ResRead)` (<= 16 B) before `q`.
+        if !self.ro_res.is_empty() {
+            let mut hoister = ResHoister {
+                ro_res: self.ro_res,
+                counter: &mut self.hoist_counter,
+                hoisted: &mut self.pre_hoist,
+                cache: Vec::new(),
+            };
+            if let Some(f) = &mut q.filter {
+                hoister.visit_expr(f);
+            }
+            walk_sink_mut(&mut hoister, &mut q.sink);
+        }
+
+        // 4. Recurse into the sink with per-row hoist boundaries.
         match &mut q.sink {
-            MirSink::Update { body, .. } | MirSink::ForEach { body } => {
-                hoist_res_in_stmts(body, ro_res, hoist_counter, hoisted, &mut map);
-            }
-            MirSink::SpawnBatch { item, .. } => {
-                hoist_res_in_spawn(item, ro_res, hoist_counter, hoisted, &mut map);
-            }
+            MirSink::Update { body, .. } | MirSink::ForEach { body } => self.visit_stmts(body),
+            MirSink::SpawnBatch { item, .. } => self.visit_spawn_scoped(item),
             MirSink::Trigger {
                 payload, target, ..
             } => {
                 if let Some(t) = target {
-                    hoist_res_in_expr(t, ro_res, hoist_counter, hoisted, &mut map);
+                    self.visit_expr_scoped(t);
                 }
-                hoist_res_in_expr(payload, ro_res, hoist_counter, hoisted, &mut map);
+                self.visit_expr_scoped(payload);
             }
-            MirSink::SendMsg { payload, .. } => {
-                hoist_res_in_expr(payload, ro_res, hoist_counter, hoisted, &mut map);
-            }
+            MirSink::SendMsg { payload, .. } => self.visit_expr_scoped(payload),
             MirSink::Reduce { init, expr, .. } => {
-                hoist_res_in_expr(init, ro_res, hoist_counter, hoisted, &mut map);
-                hoist_res_in_expr(expr, ro_res, hoist_counter, hoisted, &mut map);
+                self.visit_expr(init);
+                self.visit_expr_scoped(expr);
             }
-            MirSink::Any { expr } => {
-                hoist_res_in_expr(expr, ro_res, hoist_counter, hoisted, &mut map);
-            }
+            MirSink::Any { expr } => self.visit_expr_scoped(expr),
             MirSink::Despawn | MirSink::Count => {}
         }
-    }
 
-    // Recurse into sink nested statements/expressions
-    match &mut q.sink {
-        MirSink::Update { body, .. } | MirSink::ForEach { body } => {
-            pass1_body(body, ro_res, profile, has_mut_res, hoist_counter, diags);
-        }
-        MirSink::SpawnBatch { item, .. } => {
-            pass1_spawn_scoped(item, ro_res, profile, has_mut_res, hoist_counter, diags);
-        }
-        MirSink::Trigger {
-            payload, target, ..
-        } => {
-            if let Some(t) = target {
-                pass1_expr_scoped(t, ro_res, profile, has_mut_res, hoist_counter, diags);
-            }
-            pass1_expr_scoped(payload, ro_res, profile, has_mut_res, hoist_counter, diags);
-        }
-        MirSink::SendMsg { payload, .. } => {
-            pass1_expr_scoped(payload, ro_res, profile, has_mut_res, hoist_counter, diags);
-        }
-        MirSink::Reduce { init, expr, .. } => {
-            pass1_expr(
-                init,
-                ro_res,
-                profile,
-                has_mut_res,
-                hoist_counter,
-                hoisted,
-                diags,
-            );
-            pass1_expr_scoped(expr, ro_res, profile, has_mut_res, hoist_counter, diags);
-        }
-        MirSink::Any { expr } => {
-            pass1_expr_scoped(expr, ro_res, profile, has_mut_res, hoist_counter, diags);
-        }
-        MirSink::Despawn | MirSink::Count => {}
+        // 5. Compute `FOR_EACH_PAR` vs `FOR_EACH_SEQ` eligibility.
+        q.parallel = !q.is_message
+            && q.entity_target.is_none()
+            && !self.has_mut_res
+            && q.named_target.as_ref().is_none_or(|e| !expr_blocks_par(e))
+            && q.filter.as_ref().is_none_or(|f| !expr_blocks_par(f))
+            && match &q.sink {
+                MirSink::Count => true,
+                MirSink::Any { expr } => !expr_blocks_par(expr),
+                MirSink::Update { body, .. } => !stmts_block_par(body),
+                _ => false,
+            };
     }
+}
 
-    // Determine parallel eligibility (FOR_EACH_PAR vs FOR_EACH_SEQ)
-    q.parallel = !q.is_message
-        && q.entity_target.is_none()
-        && !has_mut_res
-        && q.named_target.as_ref().is_none_or(|e| !expr_has_queries(e))
-        && match &q.sink {
-            MirSink::Count => q.filter.as_ref().is_none_or(|f| !expr_has_queries(f)),
-            MirSink::Any { expr } => {
-                !expr_has_queries(expr) && q.filter.as_ref().is_none_or(|f| !expr_has_queries(f))
+/// Replaces read-only `ResRead` / `Field(ResRead)` expressions (`<= 16 B`) with deduplicated
+/// `__kratu_hoist_N` locals bound before the enclosing query (stopping at nested queries).
+struct ResHoister<'a> {
+    ro_res: &'a [bool],
+    counter: &'a mut u32,
+    hoisted: &'a mut Vec<MirStmt>,
+    cache: Vec<(MirExpr, String)>,
+}
+
+impl MirVisitMut for ResHoister<'_> {
+    fn visit_query(&mut self, _q: &mut MirQueryChain) {}
+
+    fn visit_expr(&mut self, expr: &mut MirExpr) {
+        let is_ro = |idx: u32| self.ro_res.get(idx as usize).copied().unwrap_or(false);
+        let hoistable = match expr {
+            MirExpr::Field { base, .. } => {
+                matches!(base.as_ref(), MirExpr::ResRead { res_idx, .. } if is_ro(*res_idx))
             }
-            MirSink::Update { body, .. } => {
-                !body_has_commands_or_mut_res(body)
-                    && q.filter.as_ref().is_none_or(|f| !expr_has_queries(f))
-            }
+            MirExpr::ResRead { res_idx, .. } => is_ro(*res_idx),
             _ => false,
         };
-}
-
-fn hoist_res_in_stmts(
-    stmts: &mut [MirStmt],
-    ro_res: &[bool],
-    counter: &mut u32,
-    hoisted: &mut Vec<MirStmt>,
-    map: &mut Vec<(MirExpr, String)>,
-) {
-    for s in stmts {
-        match s {
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => {
-                hoist_res_in_expr(expr, ro_res, counter, hoisted, map);
-            }
-            MirStmt::Assign { target, expr, .. } => {
-                hoist_res_in_lvalue(target, ro_res, counter, hoisted, map);
-                hoist_res_in_expr(expr, ro_res, counter, hoisted, map);
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                hoist_res_in_expr(src, ro_res, counter, hoisted, map);
-                hoist_res_in_expr(dst, ro_res, counter, hoisted, map);
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    hoist_res_in_expr(t, ro_res, counter, hoisted, map);
-                }
-                hoist_res_in_expr(payload, ro_res, counter, hoisted, map);
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    hoist_res_in_expr(a, ro_res, counter, hoisted, map);
-                }
-            }
-            MirStmt::Spawn(sp) => hoist_res_in_spawn(sp, ro_res, counter, hoisted, map),
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                hoist_res_in_expr(start, ro_res, counter, hoisted, map);
-                hoist_res_in_expr(end, ro_res, counter, hoisted, map);
-                hoist_res_in_spawn(item, ro_res, counter, hoisted, map);
-            }
-            MirStmt::Insert { entity, comps } => {
-                hoist_res_in_expr(entity, ro_res, counter, hoisted, map);
-                for c in comps {
-                    for (_, fw) in &mut c.field_writes {
-                        hoist_res_in_expr(fw, ro_res, counter, hoisted, map);
-                    }
-                }
-            }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                hoist_res_in_expr(cond, ro_res, counter, hoisted, map);
-                hoist_res_in_stmts(then_body, ro_res, counter, hoisted, map);
-                hoist_res_in_stmts(else_body, ro_res, counter, hoisted, map);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                hoist_res_in_expr(scrutinee, ro_res, counter, hoisted, map);
-                for (_, b) in arms {
-                    hoist_res_in_stmts(b, ro_res, counter, hoisted, map);
-                }
-            }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                hoist_res_in_expr(start, ro_res, counter, hoisted, map);
-                hoist_res_in_expr(end, ro_res, counter, hoisted, map);
-                hoist_res_in_stmts(body, ro_res, counter, hoisted, map);
-            }
-            MirStmt::QueryChain(_)
-            | MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
-        }
-    }
-}
-
-fn hoist_res_in_lvalue(
-    lv: &mut MirLValue,
-    ro_res: &[bool],
-    counter: &mut u32,
-    hoisted: &mut Vec<MirStmt>,
-    map: &mut Vec<(MirExpr, String)>,
-) {
-    match lv {
-        MirLValue::Field { base, .. } => hoist_res_in_lvalue(base, ro_res, counter, hoisted, map),
-        MirLValue::Index { base, index, .. } => {
-            hoist_res_in_lvalue(base, ro_res, counter, hoisted, map);
-            hoist_res_in_expr(index, ro_res, counter, hoisted, map);
-        }
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
-    }
-}
-
-fn hoist_res_in_spawn(
-    sp: &mut MirSpawn,
-    ro_res: &[bool],
-    counter: &mut u32,
-    hoisted: &mut Vec<MirStmt>,
-    map: &mut Vec<(MirExpr, String)>,
-) {
-    for c in &mut sp.comps {
-        for (_, fw) in &mut c.field_writes {
-            hoist_res_in_expr(fw, ro_res, counter, hoisted, map);
-        }
-    }
-    for ch in &mut sp.children {
-        hoist_res_in_spawn(ch, ro_res, counter, hoisted, map);
-    }
-}
-
-fn hoist_res_in_expr(
-    expr: &mut MirExpr,
-    ro_res: &[bool],
-    counter: &mut u32,
-    hoisted: &mut Vec<MirStmt>,
-    map: &mut Vec<(MirExpr, String)>,
-) {
-    let is_ro_res_field = match expr {
-        MirExpr::Field { base, .. } => {
-            matches!(base.as_ref(), MirExpr::ResRead { res_idx, .. } if ro_res.get(*res_idx as usize).copied().unwrap_or(false))
-        }
-        MirExpr::ResRead { res_idx, .. } => ro_res.get(*res_idx as usize).copied().unwrap_or(false),
-        _ => false,
-    };
-    if is_ro_res_field && expr.ty().size() <= 16 {
-        let name = if let Some((_, existing)) = map.iter().find(|(e, _)| e == expr) {
-            existing.clone()
-        } else {
-            *counter += 1;
-            let n = format!("__kratu_hoist_{counter}");
-            hoisted.push(MirStmt::Let {
-                name: n.clone(),
+        if hoistable && expr.ty().size() <= 16 {
+            let name = if let Some((_, existing)) = self.cache.iter().find(|(e, _)| e == expr) {
+                existing.clone()
+            } else {
+                *self.counter += 1;
+                let n = format!("__kratu_hoist_{}", *self.counter);
+                self.hoisted.push(MirStmt::Let {
+                    name: n.clone(),
+                    ty: expr.ty(),
+                    mutable: false,
+                    expr: expr.clone(),
+                });
+                self.cache.push((expr.clone(), n.clone()));
+                n
+            };
+            *expr = MirExpr::Local {
+                name,
                 ty: expr.ty(),
-                mutable: false,
-                expr: expr.clone(),
-            });
-            map.push((expr.clone(), n.clone()));
-            n
-        };
-        *expr = MirExpr::Local {
-            name,
-            ty: expr.ty(),
-        };
-        return;
-    }
-    match expr {
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            hoist_res_in_expr(lhs, ro_res, counter, hoisted, map);
-            hoist_res_in_expr(rhs, ro_res, counter, hoisted, map);
+            };
+            return;
         }
-        MirExpr::Unary { expr: e, .. }
-        | MirExpr::Cast { expr: e, .. }
-        | MirExpr::Field { base: e, .. }
-        | MirExpr::Swizzle { base: e, .. }
-        | MirExpr::OptionSome { expr: e, .. }
-        | MirExpr::InlineStrMethod { expr: e, .. }
-        | MirExpr::GlobalTransformMethod { expr: e, .. } => {
-            hoist_res_in_expr(e, ro_res, counter, hoisted, map);
-        }
-        MirExpr::OptionMethod {
-            expr: e, default, ..
-        } => {
-            hoist_res_in_expr(e, ro_res, counter, hoisted, map);
-            if let Some(d) = default {
-                hoist_res_in_expr(d, ro_res, counter, hoisted, map);
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                hoist_res_in_expr(fw, ro_res, counter, hoisted, map);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                hoist_res_in_expr(e, ro_res, counter, hoisted, map);
-            }
-        }
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            hoist_res_in_expr(cond, ro_res, counter, hoisted, map);
-            hoist_res_in_stmts(then_body, ro_res, counter, hoisted, map);
-            if let Some(v) = then_val {
-                hoist_res_in_expr(v, ro_res, counter, hoisted, map);
-            }
-            hoist_res_in_stmts(else_body, ro_res, counter, hoisted, map);
-            if let Some(v) = else_val {
-                hoist_res_in_expr(v, ro_res, counter, hoisted, map);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            hoist_res_in_expr(scrutinee, ro_res, counter, hoisted, map);
-            for (_, b, tv) in arms {
-                hoist_res_in_stmts(b, ro_res, counter, hoisted, map);
-                if let Some(v) = tv {
-                    hoist_res_in_expr(v, ro_res, counter, hoisted, map);
-                }
-            }
-        }
-        _ => {}
+        walk_expr_mut(self, expr);
     }
 }
 
-fn body_has_commands_or_mut_res(stmts: &[MirStmt]) -> bool {
-    stmts.iter().any(|s| match s {
-        MirStmt::Spawn(_)
-        | MirStmt::SpawnBatch { .. }
-        | MirStmt::Insert { .. }
-        | MirStmt::Remove { .. }
-        | MirStmt::Despawn { .. }
-        | MirStmt::SetState { .. }
-        | MirStmt::AddRelation { .. }
-        | MirStmt::RemoveRelation { .. }
-        | MirStmt::Trigger { .. }
-        | MirStmt::SendMsg { .. }
-        | MirStmt::QueryChain(_) => true,
-        MirStmt::Assign { target, expr, .. } => {
-            lvalue_touches_res(target) || expr_has_queries(expr)
-        }
-        MirStmt::Let { expr, .. }
-        | MirStmt::Return(Some(expr))
-        | MirStmt::Assert { cond: expr, .. } => expr_has_queries(expr),
-        MirStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            expr_has_queries(cond)
-                || body_has_commands_or_mut_res(then_body)
-                || body_has_commands_or_mut_res(else_body)
-        }
-        MirStmt::Match {
-            scrutinee, arms, ..
-        } => {
-            expr_has_queries(scrutinee) || arms.iter().any(|(_, b)| body_has_commands_or_mut_res(b))
-        }
-        MirStmt::ForRange {
-            start, end, body, ..
-        } => expr_has_queries(start) || expr_has_queries(end) || body_has_commands_or_mut_res(body),
-        MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-            args.iter().any(expr_has_queries)
-        }
-        MirStmt::Break | MirStmt::Continue | MirStmt::Return(None) => false,
-    })
-}
+/// Detects deferred ECS commands, mutable resource writes, and nested queries that prevent
+/// parallel `FOR_EACH_PAR` execution.
+#[derive(Default)]
+struct ParBlockerFinder(bool);
 
-fn lvalue_touches_res(lv: &MirLValue) -> bool {
-    match lv {
-        MirLValue::Res { .. } => true,
-        MirLValue::Field { base, .. } => lvalue_touches_res(base),
-        MirLValue::Index { base, index, .. } => lvalue_touches_res(base) || expr_has_queries(index),
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } => false,
+impl MirVisit for ParBlockerFinder {
+    fn visit_stmt(&mut self, stmt: &MirStmt) {
+        if self.0 {
+            return;
+        }
+        if matches!(
+            stmt,
+            MirStmt::Spawn(_)
+                | MirStmt::SpawnBatch { .. }
+                | MirStmt::Insert { .. }
+                | MirStmt::Remove { .. }
+                | MirStmt::Despawn { .. }
+                | MirStmt::SetState { .. }
+                | MirStmt::AddRelation { .. }
+                | MirStmt::RemoveRelation { .. }
+                | MirStmt::Trigger { .. }
+                | MirStmt::SendMsg { .. }
+                | MirStmt::QueryChain(_)
+        ) {
+            self.0 = true;
+            return;
+        }
+        walk_stmt(self, stmt);
     }
-}
 
-fn expr_has_queries(expr: &MirExpr) -> bool {
-    match expr {
-        MirExpr::QueryExpr(_) => true,
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            expr_has_queries(cond)
-                || body_has_commands_or_mut_res(then_body)
-                || then_val.as_deref().is_some_and(expr_has_queries)
-                || body_has_commands_or_mut_res(else_body)
-                || else_val.as_deref().is_some_and(expr_has_queries)
+    fn visit_lvalue(&mut self, lv: &MirLValue) {
+        if !self.0 {
+            if matches!(lv, MirLValue::Res { .. }) {
+                self.0 = true;
+            } else {
+                walk_lvalue(self, lv);
+            }
         }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            expr_has_queries(scrutinee)
-                || arms.iter().any(|(_, b, tv)| {
-                    body_has_commands_or_mut_res(b) || tv.as_deref().is_some_and(expr_has_queries)
-                })
-        }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => expr_has_queries(lhs) || expr_has_queries(rhs),
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => expr_has_queries(base),
-        MirExpr::OptionMethod { expr, default, .. } => {
-            expr_has_queries(expr) || default.as_deref().is_some_and(expr_has_queries)
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            field_writes.iter().any(|(_, fw)| expr_has_queries(fw))
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => elems.iter().any(expr_has_queries),
-        _ => false,
     }
-}
 
-fn strip_release_stmts(stmts: &mut Vec<MirStmt>) {
-    stmts.retain(|s| !matches!(s, MirStmt::DebugGizmo { .. }));
-    for s in stmts {
-        match s {
-            MirStmt::QueryChain(q) => strip_release_query(q),
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                strip_release_expr(cond);
-                strip_release_stmts(then_body);
-                strip_release_stmts(else_body);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                strip_release_expr(scrutinee);
-                for (_, b) in arms {
-                    strip_release_stmts(b);
-                }
-            }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                strip_release_expr(start);
-                strip_release_expr(end);
-                strip_release_stmts(body);
-            }
-            MirStmt::Spawn(sp) => strip_release_spawn(sp),
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                strip_release_expr(start);
-                strip_release_expr(end);
-                strip_release_spawn(item);
-            }
-            MirStmt::Insert { entity, comps } => {
-                strip_release_expr(entity);
-                for c in comps {
-                    for (_, fw) in &mut c.field_writes {
-                        strip_release_expr(fw);
-                    }
-                }
-            }
-            MirStmt::Assign { target, expr, .. } => {
-                if let MirLValue::Index { index, .. } = target {
-                    strip_release_expr(index);
-                }
-                strip_release_expr(expr);
-            }
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => strip_release_expr(expr),
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                strip_release_expr(src);
-                strip_release_expr(dst);
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    strip_release_expr(t);
-                }
-                strip_release_expr(payload);
-            }
-            MirStmt::Log { args, .. } => {
-                for a in args {
-                    strip_release_expr(a);
-                }
-            }
-            _ => {}
+    fn visit_query(&mut self, _q: &MirQueryChain) {
+        self.0 = true;
+    }
+
+    fn visit_expr(&mut self, expr: &MirExpr) {
+        if !self.0 {
+            walk_expr(self, expr);
         }
     }
 }
 
-fn strip_release_query(q: &mut MirQueryChain) {
-    q.probe_label = None;
-    if let Some(ref mut nt) = q.named_target {
-        strip_release_expr(nt);
-    }
-    if let Some(ref mut et) = q.entity_target {
-        strip_release_expr(et);
-    }
-    if let Some(ref mut f) = q.filter {
-        strip_release_expr(f);
-    }
-    match &mut q.sink {
-        MirSink::Update { body, .. } | MirSink::ForEach { body } => strip_release_stmts(body),
-        MirSink::SpawnBatch { item, .. } => strip_release_spawn(item),
-        MirSink::Trigger {
-            payload, target, ..
-        } => {
-            if let Some(t) = target {
-                strip_release_expr(t);
-            }
-            strip_release_expr(payload);
-        }
-        MirSink::SendMsg { payload, .. } => strip_release_expr(payload),
-        MirSink::Reduce { init, expr, .. } => {
-            strip_release_expr(init);
-            strip_release_expr(expr);
-        }
-        MirSink::Any { expr } => strip_release_expr(expr),
-        MirSink::Despawn | MirSink::Count => {}
-    }
+fn stmts_block_par(stmts: &[MirStmt]) -> bool {
+    let mut f = ParBlockerFinder::default();
+    f.visit_stmts(stmts);
+    f.0
 }
 
-fn strip_release_spawn(sp: &mut MirSpawn) {
-    for c in &mut sp.comps {
-        for (_, fw) in &mut c.field_writes {
-            strip_release_expr(fw);
-        }
-    }
-    for ch in &mut sp.children {
-        strip_release_spawn(ch);
-    }
+fn expr_blocks_par(expr: &MirExpr) -> bool {
+    let mut f = ParBlockerFinder::default();
+    f.visit_expr(expr);
+    f.0
 }
 
-fn strip_release_expr(expr: &mut MirExpr) {
-    match expr {
-        MirExpr::QueryExpr(q) => strip_release_query(q),
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            strip_release_expr(cond);
-            strip_release_stmts(then_body);
-            if let Some(v) = then_val {
-                strip_release_expr(v);
-            }
-            strip_release_stmts(else_body);
-            if let Some(v) = else_val {
-                strip_release_expr(v);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            strip_release_expr(scrutinee);
-            for (_, b, tv) in arms {
-                strip_release_stmts(b);
-                if let Some(v) = tv {
-                    strip_release_expr(v);
-                }
-            }
-        }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            strip_release_expr(lhs);
-            strip_release_expr(rhs);
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => strip_release_expr(base),
-        MirExpr::OptionMethod { expr, default, .. } => {
-            strip_release_expr(expr);
-            if let Some(d) = default {
-                strip_release_expr(d);
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                strip_release_expr(fw);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                strip_release_expr(e);
-            }
-        }
-        _ => {}
-    }
-}
+// ============================================================================
+// Pass 2: Selective Changed<T> Marking & Lazy entity_get
+// ============================================================================
 
-// --- Pass 2: Selective Changed<T> & Lazy entity_get(is_mut = 1) ---
+/// Pass 2 analyzer: populates `selective_dirty_cols` on `.update` sinks and sets `lazy_mut` on
+/// written `.entity(target)` columns.
+struct Pass2;
 
-fn pass2_body(stmts: &mut [MirStmt]) {
-    for s in stmts {
-        match s {
-            MirStmt::QueryChain(q) => pass2_query(q),
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => pass2_expr(expr),
-            MirStmt::Assign { target, expr, .. } => {
-                pass2_lvalue(target);
-                pass2_expr(expr);
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                pass2_expr(src);
-                pass2_expr(dst);
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    pass2_expr(t);
-                }
-                pass2_expr(payload);
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    pass2_expr(a);
-                }
-            }
-            MirStmt::Spawn(sp) => pass2_spawn(sp),
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                pass2_expr(start);
-                pass2_expr(end);
-                pass2_spawn(item);
-            }
-            MirStmt::Insert { entity, comps } => {
-                pass2_expr(entity);
-                for c in comps {
-                    for (_, fw) in &mut c.field_writes {
-                        pass2_expr(fw);
-                    }
-                }
-            }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                pass2_expr(cond);
-                pass2_body(then_body);
-                pass2_body(else_body);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                pass2_expr(scrutinee);
-                for (_, b) in arms {
-                    pass2_body(b);
-                }
-            }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                pass2_expr(start);
-                pass2_expr(end);
-                pass2_body(body);
-            }
-            MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
+impl MirVisitMut for Pass2 {
+    fn visit_query(&mut self, q: &mut MirQueryChain) {
+        if let Some(nt) = &mut q.named_target {
+            self.visit_expr(nt);
         }
-    }
-}
-
-fn pass2_lvalue(lv: &mut MirLValue) {
-    match lv {
-        MirLValue::Field { base, .. } => pass2_lvalue(base),
-        MirLValue::Index { base, index, .. } => {
-            pass2_lvalue(base);
-            pass2_expr(index);
+        if let Some(et) = &mut q.entity_target {
+            self.visit_expr(et);
         }
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
-    }
-}
-
-fn pass2_spawn(sp: &mut MirSpawn) {
-    for c in &mut sp.comps {
-        for (_, fw) in &mut c.field_writes {
-            pass2_expr(fw);
+        if let Some(f) = &mut q.filter {
+            self.visit_expr(f);
         }
-    }
-    for ch in &mut sp.children {
-        pass2_spawn(ch);
-    }
-}
-
-fn pass2_expr(expr: &mut MirExpr) {
-    match expr {
-        MirExpr::QueryExpr(q) => pass2_query(q),
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            pass2_expr(cond);
-            pass2_body(then_body);
-            if let Some(v) = then_val {
-                pass2_expr(v);
-            }
-            pass2_body(else_body);
-            if let Some(v) = else_val {
-                pass2_expr(v);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            pass2_expr(scrutinee);
-            for (_, b, tv) in arms {
-                pass2_body(b);
-                if let Some(v) = tv {
-                    pass2_expr(v);
-                }
-            }
-        }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            pass2_expr(lhs);
-            pass2_expr(rhs);
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => pass2_expr(base),
-        MirExpr::OptionMethod { expr, default, .. } => {
-            pass2_expr(expr);
-            if let Some(d) = default {
-                pass2_expr(d);
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                pass2_expr(fw);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                pass2_expr(e);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn pass2_query(q: &mut MirQueryChain) {
-    let qidx = q.query_idx;
-    if let Some(ref mut nt) = q.named_target {
-        pass2_expr(nt);
-    }
-    if let Some(ref mut et) = q.entity_target {
-        pass2_expr(et);
-    }
-    if let Some(ref mut f) = q.filter {
-        pass2_expr(f);
-    }
-    match &mut q.sink {
-        MirSink::Update {
+        if let MirSink::Update {
             body,
             selective_dirty_cols,
-        } => {
-            let mut dirty = HashSet::new();
-            collect_written_cols(body, qidx, &mut dirty);
-            let mut sorted: Vec<u32> = dirty.into_iter().collect();
+        } = &mut q.sink
+        {
+            let mut collector = WrittenColsCollector {
+                qidx: q.query_idx,
+                written: HashSet::new(),
+            };
+            collector.visit_stmts(body);
+
+            let mut sorted: Vec<u32> = collector.written.into_iter().collect();
             sorted.sort_unstable();
-            *selective_dirty_cols = sorted.clone();
+            *selective_dirty_cols = sorted;
 
             if q.entity_target.is_some() {
                 for term in &mut q.terms {
-                    term.lazy_mut = matches!(
-                        term.access,
-                        MirQueryAccess::Write | MirQueryAccess::OptWrite
-                    ) && term.col_idx.is_some_and(|c| sorted.contains(&c));
+                    term.lazy_mut = is_write_access(term.access)
+                        && term
+                            .col_idx
+                            .is_some_and(|c| selective_dirty_cols.contains(&c));
                 }
             }
-            pass2_body(body);
         }
-        MirSink::ForEach { body } => pass2_body(body),
-        MirSink::SpawnBatch { item, .. } => pass2_spawn(item),
-        MirSink::Trigger {
-            payload, target, ..
-        } => {
-            if let Some(t) = target {
-                pass2_expr(t);
-            }
-            pass2_expr(payload);
-        }
-        MirSink::SendMsg { payload, .. } => pass2_expr(payload),
-        MirSink::Reduce { init, expr, .. } => {
-            pass2_expr(init);
-            pass2_expr(expr);
-        }
-        MirSink::Any { expr } => pass2_expr(expr),
-        MirSink::Despawn | MirSink::Count => {}
+        walk_sink_mut(self, &mut q.sink);
     }
 }
 
-fn collect_written_cols(stmts: &[MirStmt], qidx: u32, out: &mut HashSet<u32>) {
-    for s in stmts {
-        match s {
-            MirStmt::Assign { target, expr, .. } => {
-                collect_lvalue_cols(target, qidx, out);
-                collect_written_cols_expr(expr, qidx, out);
-            }
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => {
-                collect_written_cols_expr(expr, qidx, out);
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                collect_written_cols_expr(src, qidx, out);
-                collect_written_cols_expr(dst, qidx, out);
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    collect_written_cols_expr(t, qidx, out);
-                }
-                collect_written_cols_expr(payload, qidx, out);
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    collect_written_cols_expr(a, qidx, out);
-                }
-            }
-            MirStmt::Spawn(sp) => collect_written_cols_spawn(sp, qidx, out),
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                collect_written_cols_expr(start, qidx, out);
-                collect_written_cols_expr(end, qidx, out);
-                collect_written_cols_spawn(item, qidx, out);
-            }
-            MirStmt::Insert { entity, comps } => {
-                collect_written_cols_expr(entity, qidx, out);
-                for c in comps {
-                    for (_, fw) in &c.field_writes {
-                        collect_written_cols_expr(fw, qidx, out);
-                    }
-                }
-            }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                collect_written_cols_expr(cond, qidx, out);
-                collect_written_cols(then_body, qidx, out);
-                collect_written_cols(else_body, qidx, out);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                collect_written_cols_expr(scrutinee, qidx, out);
-                for (_, b) in arms {
-                    collect_written_cols(b, qidx, out);
-                }
-            }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                collect_written_cols_expr(start, qidx, out);
-                collect_written_cols_expr(end, qidx, out);
-                collect_written_cols(body, qidx, out);
-            }
-            MirStmt::QueryChain(_)
-            | MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
-        }
-    }
+/// Collects `col_idx` columns targeted by [`MirLValue::QueryCol`] writes for `qidx`.
+struct WrittenColsCollector {
+    qidx: u32,
+    written: HashSet<u32>,
 }
 
-fn collect_written_cols_spawn(sp: &MirSpawn, qidx: u32, out: &mut HashSet<u32>) {
-    for c in &sp.comps {
-        for (_, fw) in &c.field_writes {
-            collect_written_cols_expr(fw, qidx, out);
-        }
-    }
-    for ch in &sp.children {
-        collect_written_cols_spawn(ch, qidx, out);
-    }
-}
+impl MirVisit for WrittenColsCollector {
+    fn visit_query(&mut self, _q: &MirQueryChain) {}
 
-fn collect_written_cols_expr(expr: &MirExpr, qidx: u32, out: &mut HashSet<u32>) {
-    match expr {
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            collect_written_cols_expr(cond, qidx, out);
-            collect_written_cols(then_body, qidx, out);
-            if let Some(v) = then_val {
-                collect_written_cols_expr(v, qidx, out);
-            }
-            collect_written_cols(else_body, qidx, out);
-            if let Some(v) = else_val {
-                collect_written_cols_expr(v, qidx, out);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            collect_written_cols_expr(scrutinee, qidx, out);
-            for (_, b, tv) in arms {
-                collect_written_cols(b, qidx, out);
-                if let Some(v) = tv {
-                    collect_written_cols_expr(v, qidx, out);
-                }
-            }
-        }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            collect_written_cols_expr(lhs, qidx, out);
-            collect_written_cols_expr(rhs, qidx, out);
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => {
-            collect_written_cols_expr(base, qidx, out);
-        }
-        MirExpr::OptionMethod { expr, default, .. } => {
-            collect_written_cols_expr(expr, qidx, out);
-            if let Some(d) = default {
-                collect_written_cols_expr(d, qidx, out);
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                collect_written_cols_expr(fw, qidx, out);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                collect_written_cols_expr(e, qidx, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_lvalue_cols(lv: &MirLValue, qidx: u32, out: &mut HashSet<u32>) {
-    match lv {
-        MirLValue::QueryCol {
+    fn visit_lvalue(&mut self, lv: &MirLValue) {
+        if let MirLValue::QueryCol {
             query_idx, col_idx, ..
-        } if *query_idx == qidx => {
-            out.insert(*col_idx);
+        } = lv
+            && *query_idx == self.qidx
+        {
+            self.written.insert(*col_idx);
         }
-        MirLValue::Field { base, .. } => {
-            collect_lvalue_cols(base, qidx, out);
-        }
-        MirLValue::Index { base, index, .. } => {
-            collect_lvalue_cols(base, qidx, out);
-            collect_written_cols_expr(index, qidx, out);
-        }
-        _ => {}
+        walk_lvalue(self, lv);
     }
 }
 
-// --- Pass 3: FilteredAccessSet / ParamSet Inference & Nested Disjointness + ?&T Hoisting ---
+// ============================================================================
+// Pass 3: Static FilteredAccessSet / ParamSet & Nested Disjointness
+// ============================================================================
 
+/// Tags overlapping top-level queries for Bevy `ParamSet` lowering and enforces `E0201`
+/// borrow disjointness on nested `.entity(...)` queries.
 fn pass3_queries(
-    stmts: &mut [MirStmt],
+    stmts: &mut Vec<MirStmt>,
     queries: &mut [MirQueryChain],
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut top_indices = Vec::new();
-    for (i, q) in queries.iter().enumerate() {
-        if !q.is_message && q.entity_target.is_none() {
-            top_indices.push(i);
-        }
-    }
+    let top_indices: Vec<usize> = queries
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| !q.is_message && q.entity_target.is_none())
+        .map(|(i, _)| i)
+        .collect();
+
     let mut param_set_ids = HashSet::new();
-    for a in 0..top_indices.len() {
-        for b in (a + 1)..top_indices.len() {
-            let qa = &queries[top_indices[a]];
-            let qb = &queries[top_indices[b]];
-            if queries_overlap(qa, qb) {
-                param_set_ids.insert(qa.query_idx);
-                param_set_ids.insert(qb.query_idx);
+    for (pos, &a) in top_indices.iter().enumerate() {
+        for &b in &top_indices[(pos + 1)..] {
+            if queries_overlap(&queries[a], &queries[b]) {
+                param_set_ids.insert(queries[a].query_idx);
+                param_set_ids.insert(queries[b].query_idx);
             }
         }
     }
     if !param_set_ids.is_empty() {
-        apply_param_set(stmts, &param_set_ids);
+        ParamSetApplier(&param_set_ids).visit_stmts(stmts);
     }
-    // Check nested `.entity(id)` disjointness
-    check_nested_disjointness(stmts, &HashSet::new(), diags);
+
+    NestedDisjointnessChecker {
+        outer_muts: HashSet::new(),
+        diags,
+    }
+    .visit_stmts(stmts);
 }
 
-fn queries_overlap(a: &MirQueryChain, b: &MirQueryChain) -> bool {
-    let a_with: HashSet<&str> = a
-        .terms
+fn term_names(q: &MirQueryChain, pred: impl Fn(MirQueryAccess) -> bool) -> HashSet<&str> {
+    q.terms
         .iter()
-        .filter(|t| {
-            matches!(
-                t.access,
-                MirQueryAccess::With | MirQueryAccess::Read | MirQueryAccess::Write
-            )
-        })
+        .filter(|t| pred(t.access))
         .map(|t| t.comp_name.as_str())
-        .collect();
-    let b_with: HashSet<&str> = b
-        .terms
-        .iter()
-        .filter(|t| {
-            matches!(
-                t.access,
-                MirQueryAccess::With | MirQueryAccess::Read | MirQueryAccess::Write
-            )
-        })
-        .map(|t| t.comp_name.as_str())
-        .collect();
-    let a_without: HashSet<&str> = a
-        .terms
-        .iter()
-        .filter(|t| t.access == MirQueryAccess::Without)
-        .map(|t| t.comp_name.as_str())
-        .collect();
-    let b_without: HashSet<&str> = b
-        .terms
-        .iter()
-        .filter(|t| t.access == MirQueryAccess::Without)
-        .map(|t| t.comp_name.as_str())
-        .collect();
+        .collect()
+}
 
+/// Returns `true` if two top-level queries can match the same archetype and at least one writes
+/// a shared component.
+fn queries_overlap(a: &MirQueryChain, b: &MirQueryChain) -> bool {
+    let is_req = |acc| {
+        matches!(
+            acc,
+            MirQueryAccess::With | MirQueryAccess::Read | MirQueryAccess::Write
+        )
+    };
+    let is_excl = |acc| acc == MirQueryAccess::Without;
+
+    let (a_with, b_with) = (term_names(a, is_req), term_names(b, is_req));
+    let (a_without, b_without) = (term_names(a, is_excl), term_names(b, is_excl));
     if a_with.intersection(&b_without).next().is_some()
         || b_with.intersection(&a_without).next().is_some()
     {
         return false;
     }
 
-    for ta in &a.terms {
-        for tb in &b.terms {
-            if ta.comp_name == tb.comp_name
-                && ta.access != MirQueryAccess::Entity
-                && tb.access != MirQueryAccess::Entity
-            {
-                let a_mut = matches!(ta.access, MirQueryAccess::Write | MirQueryAccess::OptWrite);
-                let b_mut = matches!(tb.access, MirQueryAccess::Write | MirQueryAccess::OptWrite);
-                if a_mut || b_mut {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    a.terms.iter().any(|ta| {
+        ta.access != MirQueryAccess::Entity
+            && b.terms.iter().any(|tb| {
+                tb.access != MirQueryAccess::Entity
+                    && ta.comp_name == tb.comp_name
+                    && (is_write_access(ta.access) || is_write_access(tb.access))
+            })
+    })
 }
 
-fn apply_param_set(stmts: &mut [MirStmt], ids: &HashSet<u32>) {
-    for s in stmts {
-        match s {
-            MirStmt::QueryChain(q) => apply_param_set_query(q, ids),
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => apply_param_set_expr(expr, ids),
-            MirStmt::Assign { target, expr, .. } => {
-                apply_param_set_lvalue(target, ids);
-                apply_param_set_expr(expr, ids);
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                apply_param_set_expr(src, ids);
-                apply_param_set_expr(dst, ids);
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    apply_param_set_expr(t, ids);
-                }
-                apply_param_set_expr(payload, ids);
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    apply_param_set_expr(a, ids);
-                }
-            }
-            MirStmt::Spawn(sp) => apply_param_set_spawn(sp, ids),
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                apply_param_set_expr(start, ids);
-                apply_param_set_expr(end, ids);
-                apply_param_set_spawn(item, ids);
-            }
-            MirStmt::Insert { entity, comps } => {
-                apply_param_set_expr(entity, ids);
-                for c in comps {
-                    for (_, fw) in &mut c.field_writes {
-                        apply_param_set_expr(fw, ids);
-                    }
-                }
-            }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                apply_param_set_expr(cond, ids);
-                apply_param_set(then_body, ids);
-                apply_param_set(else_body, ids);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                apply_param_set_expr(scrutinee, ids);
-                for (_, b) in arms {
-                    apply_param_set(b, ids);
-                }
-            }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                apply_param_set_expr(start, ids);
-                apply_param_set_expr(end, ids);
-                apply_param_set(body, ids);
-            }
-            MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
+fn is_write_access(access: MirQueryAccess) -> bool {
+    matches!(access, MirQueryAccess::Write | MirQueryAccess::OptWrite)
+}
+
+struct ParamSetApplier<'a>(&'a HashSet<u32>);
+
+impl MirVisitMut for ParamSetApplier<'_> {
+    fn visit_query(&mut self, q: &mut MirQueryChain) {
+        if self.0.contains(&q.query_idx) {
+            q.needs_param_set = true;
+            q.parallel = false;
         }
+        walk_query_mut(self, q);
     }
 }
 
-fn apply_param_set_lvalue(lv: &mut MirLValue, ids: &HashSet<u32>) {
-    match lv {
-        MirLValue::Field { base, .. } => apply_param_set_lvalue(base, ids),
-        MirLValue::Index { base, index, .. } => {
-            apply_param_set_lvalue(base, ids);
-            apply_param_set_expr(index, ids);
-        }
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
-    }
+struct NestedDisjointnessChecker<'a> {
+    outer_muts: HashSet<String>,
+    diags: &'a mut Vec<Diagnostic>,
 }
 
-fn apply_param_set_spawn(sp: &mut MirSpawn, ids: &HashSet<u32>) {
-    for c in &mut sp.comps {
-        for (_, fw) in &mut c.field_writes {
-            apply_param_set_expr(fw, ids);
+impl MirVisit for NestedDisjointnessChecker<'_> {
+    fn visit_query(&mut self, q: &MirQueryChain) {
+        if let Some(nt) = &q.named_target {
+            self.visit_expr(nt);
         }
-    }
-    for ch in &mut sp.children {
-        apply_param_set_spawn(ch, ids);
-    }
-}
-
-fn apply_param_set_query(q: &mut MirQueryChain, ids: &HashSet<u32>) {
-    if ids.contains(&q.query_idx) {
-        q.needs_param_set = true;
-        q.parallel = false;
-    }
-    if let Some(ref mut nt) = q.named_target {
-        apply_param_set_expr(nt, ids);
-    }
-    if let Some(ref mut et) = q.entity_target {
-        apply_param_set_expr(et, ids);
-    }
-    if let Some(ref mut f) = q.filter {
-        apply_param_set_expr(f, ids);
-    }
-    match &mut q.sink {
-        MirSink::Update { body, .. } | MirSink::ForEach { body } => apply_param_set(body, ids),
-        MirSink::SpawnBatch { item, .. } => apply_param_set_spawn(item, ids),
-        MirSink::Trigger {
-            payload, target, ..
-        } => {
-            if let Some(t) = target {
-                apply_param_set_expr(t, ids);
-            }
-            apply_param_set_expr(payload, ids);
+        if let Some(et) = &q.entity_target {
+            self.visit_expr(et);
         }
-        MirSink::SendMsg { payload, .. } => apply_param_set_expr(payload, ids),
-        MirSink::Reduce { init, expr, .. } => {
-            apply_param_set_expr(init, ids);
-            apply_param_set_expr(expr, ids);
-        }
-        MirSink::Any { expr } => apply_param_set_expr(expr, ids),
-        MirSink::Despawn | MirSink::Count => {}
-    }
-}
-
-fn apply_param_set_expr(expr: &mut MirExpr, ids: &HashSet<u32>) {
-    match expr {
-        MirExpr::QueryExpr(q) => apply_param_set_query(q, ids),
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            apply_param_set_expr(cond, ids);
-            apply_param_set(then_body, ids);
-            if let Some(v) = then_val {
-                apply_param_set_expr(v, ids);
-            }
-            apply_param_set(else_body, ids);
-            if let Some(v) = else_val {
-                apply_param_set_expr(v, ids);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            apply_param_set_expr(scrutinee, ids);
-            for (_, b, tv) in arms {
-                apply_param_set(b, ids);
-                if let Some(v) = tv {
-                    apply_param_set_expr(v, ids);
+        if !self.outer_muts.is_empty() {
+            for t in &q.terms {
+                if t.access != MirQueryAccess::Entity
+                    && (is_write_access(t.access) || self.outer_muts.contains(&t.comp_name))
+                {
+                    self.diags.push(err(
+                        "E0201",
+                        format!(
+                            "nested `.entity(...)` borrow conflicts on `{}`",
+                            t.comp_name
+                        ),
+                        "borrow conflict with enclosing query",
+                    ));
                 }
             }
         }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            apply_param_set_expr(lhs, ids);
-            apply_param_set_expr(rhs, ids);
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => apply_param_set_expr(base, ids),
-        MirExpr::OptionMethod { expr, default, .. } => {
-            apply_param_set_expr(expr, ids);
-            if let Some(d) = default {
-                apply_param_set_expr(d, ids);
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                apply_param_set_expr(fw, ids);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                apply_param_set_expr(e, ids);
-            }
-        }
-        _ => {}
-    }
-}
 
-fn check_nested_disjointness(
-    stmts: &[MirStmt],
-    outer_muts: &HashSet<String>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    for s in stmts {
-        match s {
-            MirStmt::QueryChain(q) => check_nested_disjointness_query(q, outer_muts, diags),
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => {
-                check_nested_disjointness_expr(expr, outer_muts, diags);
-            }
-            MirStmt::Assign { target, expr, .. } => {
-                check_nested_disjointness_lvalue(target, outer_muts, diags);
-                check_nested_disjointness_expr(expr, outer_muts, diags);
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                check_nested_disjointness_expr(src, outer_muts, diags);
-                check_nested_disjointness_expr(dst, outer_muts, diags);
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    check_nested_disjointness_expr(t, outer_muts, diags);
-                }
-                check_nested_disjointness_expr(payload, outer_muts, diags);
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    check_nested_disjointness_expr(a, outer_muts, diags);
-                }
-            }
-            MirStmt::Spawn(sp) => check_nested_disjointness_spawn(sp, outer_muts, diags),
-            MirStmt::SpawnBatch {
-                start, end, item, ..
-            } => {
-                check_nested_disjointness_expr(start, outer_muts, diags);
-                check_nested_disjointness_expr(end, outer_muts, diags);
-                check_nested_disjointness_spawn(item, outer_muts, diags);
-            }
-            MirStmt::Insert { entity, comps } => {
-                check_nested_disjointness_expr(entity, outer_muts, diags);
-                for c in comps {
-                    for (_, fw) in &c.field_writes {
-                        check_nested_disjointness_expr(fw, outer_muts, diags);
-                    }
-                }
-            }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                check_nested_disjointness_expr(cond, outer_muts, diags);
-                check_nested_disjointness(then_body, outer_muts, diags);
-                check_nested_disjointness(else_body, outer_muts, diags);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                check_nested_disjointness_expr(scrutinee, outer_muts, diags);
-                for (_, b) in arms {
-                    check_nested_disjointness(b, outer_muts, diags);
-                }
-            }
-            MirStmt::ForRange {
-                start, end, body, ..
-            } => {
-                check_nested_disjointness_expr(start, outer_muts, diags);
-                check_nested_disjointness_expr(end, outer_muts, diags);
-                check_nested_disjointness(body, outer_muts, diags);
-            }
-            MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
+        // `Reduce::init` evaluates before entering the query loop.
+        if let MirSink::Reduce { init, .. } = &q.sink {
+            self.visit_expr(init);
         }
-    }
-}
 
-fn check_nested_disjointness_lvalue(
-    lv: &MirLValue,
-    outer_muts: &HashSet<String>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    match lv {
-        MirLValue::Field { base, .. } => check_nested_disjointness_lvalue(base, outer_muts, diags),
-        MirLValue::Index { base, index, .. } => {
-            check_nested_disjointness_lvalue(base, outer_muts, diags);
-            check_nested_disjointness_expr(index, outer_muts, diags);
-        }
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
-    }
-}
-
-fn check_nested_disjointness_spawn(
-    sp: &MirSpawn,
-    outer_muts: &HashSet<String>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    for c in &sp.comps {
-        for (_, fw) in &c.field_writes {
-            check_nested_disjointness_expr(fw, outer_muts, diags);
-        }
-    }
-    for ch in &sp.children {
-        check_nested_disjointness_spawn(ch, outer_muts, diags);
-    }
-}
-
-fn check_nested_disjointness_query(
-    q: &MirQueryChain,
-    outer_muts: &HashSet<String>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    if let Some(ref nt) = q.named_target {
-        check_nested_disjointness_expr(nt, outer_muts, diags);
-    }
-    if let Some(ref et) = q.entity_target {
-        check_nested_disjointness_expr(et, outer_muts, diags);
-    }
-    if !outer_muts.is_empty() {
+        let mut next_muts = self.outer_muts.clone();
         for t in &q.terms {
-            if t.access != MirQueryAccess::Entity
-                && (matches!(t.access, MirQueryAccess::Write | MirQueryAccess::OptWrite)
-                    || outer_muts.contains(&t.comp_name))
-            {
-                diags.push(err(
-                    "E0201",
-                    format!(
-                        "nested `.entity(...)` borrow conflicts on `{}`",
-                        t.comp_name
-                    ),
-                    "borrow conflict with enclosing query",
-                ));
+            if is_write_access(t.access) {
+                next_muts.insert(t.comp_name.clone());
             }
         }
-    }
-    let mut next_muts = outer_muts.clone();
-    for t in &q.terms {
-        if matches!(t.access, MirQueryAccess::Write | MirQueryAccess::OptWrite) {
-            next_muts.insert(t.comp_name.clone());
+        std::mem::swap(&mut self.outer_muts, &mut next_muts);
+        if let Some(f) = &q.filter {
+            self.visit_expr(f);
         }
-    }
-    if let Some(ref f) = q.filter {
-        check_nested_disjointness_expr(f, &next_muts, diags);
-    }
-    match &q.sink {
-        MirSink::Update { body, .. } | MirSink::ForEach { body } => {
-            check_nested_disjointness(body, &next_muts, diags);
+        match &q.sink {
+            MirSink::Reduce { expr, .. } => self.visit_expr(expr),
+            other => walk_sink(self, other),
         }
-        MirSink::SpawnBatch { item, .. } => {
-            check_nested_disjointness_spawn(item, &next_muts, diags);
-        }
-        MirSink::Trigger {
-            payload, target, ..
-        } => {
-            if let Some(t) = target {
-                check_nested_disjointness_expr(t, &next_muts, diags);
-            }
-            check_nested_disjointness_expr(payload, &next_muts, diags);
-        }
-        MirSink::SendMsg { payload, .. } => {
-            check_nested_disjointness_expr(payload, &next_muts, diags);
-        }
-        MirSink::Reduce { init, expr, .. } => {
-            check_nested_disjointness_expr(init, outer_muts, diags);
-            check_nested_disjointness_expr(expr, &next_muts, diags);
-        }
-        MirSink::Any { expr } => check_nested_disjointness_expr(expr, &next_muts, diags),
-        MirSink::Despawn | MirSink::Count => {}
+        std::mem::swap(&mut self.outer_muts, &mut next_muts);
     }
 }
 
-fn check_nested_disjointness_expr(
-    expr: &MirExpr,
-    outer_muts: &HashSet<String>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    match expr {
-        MirExpr::QueryExpr(q) => check_nested_disjointness_query(q, outer_muts, diags),
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            check_nested_disjointness_expr(cond, outer_muts, diags);
-            check_nested_disjointness(then_body, outer_muts, diags);
-            if let Some(v) = then_val {
-                check_nested_disjointness_expr(v, outer_muts, diags);
-            }
-            check_nested_disjointness(else_body, outer_muts, diags);
-            if let Some(v) = else_val {
-                check_nested_disjointness_expr(v, outer_muts, diags);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            check_nested_disjointness_expr(scrutinee, outer_muts, diags);
-            for (_, b, tv) in arms {
-                check_nested_disjointness(b, outer_muts, diags);
-                if let Some(v) = tv {
-                    check_nested_disjointness_expr(v, outer_muts, diags);
-                }
-            }
-        }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            check_nested_disjointness_expr(lhs, outer_muts, diags);
-            check_nested_disjointness_expr(rhs, outer_muts, diags);
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => {
-            check_nested_disjointness_expr(base, outer_muts, diags);
-        }
-        MirExpr::OptionMethod { expr, default, .. } => {
-            check_nested_disjointness_expr(expr, outer_muts, diags);
-            if let Some(d) = default {
-                check_nested_disjointness_expr(d, outer_muts, diags);
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                check_nested_disjointness_expr(fw, outer_muts, diags);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                check_nested_disjointness_expr(e, outer_muts, diags);
-            }
-        }
-        _ => {}
-    }
+// ============================================================================
+// Pass 4: SpawnBatch Coalescing & 1-Based TempSlot Assignment
+// ============================================================================
+
+/// Coalesces child-free `for` spawn loops into [`MirStmt::SpawnBatch`] and assigns monotonic
+/// 1-based `TempSlot` IDs to parent [`MirSpawn`] nodes with children.
+struct Pass4 {
+    next_slot: u32,
 }
 
-// --- Pass 4: SpawnBatch Coalescing & 1-Based TempSlot Assignment ---
-
-fn pass4_body(stmts: &mut [MirStmt]) {
-    let mut slot = 1u32;
-    pass4_stmts(stmts, &mut slot);
-}
-
-fn pass4_stmts(stmts: &mut [MirStmt], slot: &mut u32) {
-    for s in stmts {
-        match s {
+impl MirVisitMut for Pass4 {
+    fn visit_stmt(&mut self, stmt: &mut MirStmt) {
+        match stmt {
             MirStmt::Spawn(sp) => {
-                pass4_spawn_exprs(sp, slot);
-                assign_temp_slots(sp, slot);
+                self.visit_spawn(sp);
+                assign_temp_slots(sp, &mut self.next_slot);
             }
             MirStmt::SpawnBatch {
                 start, end, item, ..
             } => {
-                pass4_expr(start, slot);
-                pass4_expr(end, slot);
-                pass4_spawn_exprs(item, slot);
-                assign_temp_slots(item, slot);
+                self.visit_expr(start);
+                self.visit_expr(end);
+                self.visit_spawn(item);
+                assign_temp_slots(item, &mut self.next_slot);
             }
             MirStmt::ForRange {
                 var,
@@ -2640,14 +1096,14 @@ fn pass4_stmts(stmts: &mut [MirStmt], slot: &mut u32) {
                 inclusive,
                 body,
             } => {
-                pass4_expr(start, slot);
-                pass4_expr(end, slot);
-                pass4_stmts(body, slot);
+                self.visit_expr(start);
+                self.visit_expr(end);
+                self.visit_stmts(body);
                 if body.len() == 1
                     && let MirStmt::Spawn(item) = &body[0]
                     && item.children.is_empty()
                 {
-                    *s = MirStmt::SpawnBatch {
+                    *stmt = MirStmt::SpawnBatch {
                         var: var.clone(),
                         start: start.clone(),
                         end: end.clone(),
@@ -2656,196 +1112,19 @@ fn pass4_stmts(stmts: &mut [MirStmt], slot: &mut u32) {
                     };
                 }
             }
-            MirStmt::QueryChain(q) => pass4_query(q, slot),
-            MirStmt::Let { expr, .. }
-            | MirStmt::SendMsg { payload: expr, .. }
-            | MirStmt::Despawn { entity: expr }
-            | MirStmt::Remove { entity: expr, .. }
-            | MirStmt::Return(Some(expr))
-            | MirStmt::Assert { cond: expr, .. } => pass4_expr(expr, slot),
-            MirStmt::Assign { target, expr, .. } => {
-                pass4_lvalue(target, slot);
-                pass4_expr(expr, slot);
-            }
-            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
-                pass4_expr(src, slot);
-                pass4_expr(dst, slot);
-            }
-            MirStmt::Trigger {
-                target, payload, ..
-            } => {
-                if let Some(t) = target {
-                    pass4_expr(t, slot);
-                }
-                pass4_expr(payload, slot);
-            }
-            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
-                for a in args {
-                    pass4_expr(a, slot);
-                }
-            }
-            MirStmt::Insert { entity, comps } => {
-                pass4_expr(entity, slot);
-                for c in comps {
-                    for (_, fw) in &mut c.field_writes {
-                        pass4_expr(fw, slot);
-                    }
-                }
-            }
-            MirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                pass4_expr(cond, slot);
-                pass4_stmts(then_body, slot);
-                pass4_stmts(else_body, slot);
-            }
-            MirStmt::Match {
-                scrutinee, arms, ..
-            } => {
-                pass4_expr(scrutinee, slot);
-                for (_, b) in arms {
-                    pass4_stmts(b, slot);
-                }
-            }
-            MirStmt::SetState { .. }
-            | MirStmt::Break
-            | MirStmt::Continue
-            | MirStmt::Return(None) => {}
+            _ => walk_stmt_mut(self, stmt),
+        }
+    }
+
+    fn visit_query(&mut self, q: &mut MirQueryChain) {
+        walk_query_mut(self, q);
+        if let MirSink::SpawnBatch { item, .. } = &mut q.sink {
+            assign_temp_slots(item, &mut self.next_slot);
         }
     }
 }
 
-fn pass4_spawn_exprs(sp: &mut MirSpawn, slot: &mut u32) {
-    for c in &mut sp.comps {
-        for (_, fw) in &mut c.field_writes {
-            pass4_expr(fw, slot);
-        }
-    }
-    for ch in &mut sp.children {
-        pass4_spawn_exprs(ch, slot);
-    }
-}
-
-fn pass4_lvalue(lv: &mut MirLValue, slot: &mut u32) {
-    match lv {
-        MirLValue::Field { base, .. } => pass4_lvalue(base, slot),
-        MirLValue::Index { base, index, .. } => {
-            pass4_lvalue(base, slot);
-            pass4_expr(index, slot);
-        }
-        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
-    }
-}
-
-fn pass4_query(q: &mut MirQueryChain, slot: &mut u32) {
-    if let Some(ref mut nt) = q.named_target {
-        pass4_expr(nt, slot);
-    }
-    if let Some(ref mut et) = q.entity_target {
-        pass4_expr(et, slot);
-    }
-    if let Some(ref mut f) = q.filter {
-        pass4_expr(f, slot);
-    }
-    match &mut q.sink {
-        MirSink::Update { body, .. } | MirSink::ForEach { body } => pass4_stmts(body, slot),
-        MirSink::SpawnBatch { item, .. } => {
-            pass4_spawn_exprs(item, slot);
-            assign_temp_slots(item, slot);
-        }
-        MirSink::Trigger {
-            payload, target, ..
-        } => {
-            if let Some(t) = target {
-                pass4_expr(t, slot);
-            }
-            pass4_expr(payload, slot);
-        }
-        MirSink::SendMsg { payload, .. } => pass4_expr(payload, slot),
-        MirSink::Reduce { init, expr, .. } => {
-            pass4_expr(init, slot);
-            pass4_expr(expr, slot);
-        }
-        MirSink::Any { expr } => pass4_expr(expr, slot),
-        MirSink::Despawn | MirSink::Count => {}
-    }
-}
-
-fn pass4_expr(expr: &mut MirExpr, slot: &mut u32) {
-    match expr {
-        MirExpr::QueryExpr(q) => pass4_query(q, slot),
-        MirExpr::IfExpr {
-            cond,
-            then_body,
-            then_val,
-            else_body,
-            else_val,
-            ..
-        } => {
-            pass4_expr(cond, slot);
-            pass4_stmts(then_body, slot);
-            if let Some(v) = then_val {
-                pass4_expr(v, slot);
-            }
-            pass4_stmts(else_body, slot);
-            if let Some(v) = else_val {
-                pass4_expr(v, slot);
-            }
-        }
-        MirExpr::MatchExpr {
-            scrutinee, arms, ..
-        } => {
-            pass4_expr(scrutinee, slot);
-            for (_, b, tv) in arms {
-                pass4_stmts(b, slot);
-                if let Some(v) = tv {
-                    pass4_expr(v, slot);
-                }
-            }
-        }
-        MirExpr::Binary { lhs, rhs, .. }
-        | MirExpr::Index {
-            base: lhs,
-            index: rhs,
-            ..
-        } => {
-            pass4_expr(lhs, slot);
-            pass4_expr(rhs, slot);
-        }
-        MirExpr::Field { base, .. }
-        | MirExpr::Swizzle { base, .. }
-        | MirExpr::Unary { expr: base, .. }
-        | MirExpr::Cast { expr: base, .. }
-        | MirExpr::OptionSome { expr: base, .. }
-        | MirExpr::InlineStrMethod { expr: base, .. }
-        | MirExpr::GlobalTransformMethod { expr: base, .. } => pass4_expr(base, slot),
-        MirExpr::OptionMethod { expr, default, .. } => {
-            pass4_expr(expr, slot);
-            if let Some(d) = default {
-                pass4_expr(d, slot);
-            }
-        }
-        MirExpr::ConstructStruct { field_writes, .. } => {
-            for (_, fw) in field_writes {
-                pass4_expr(fw, slot);
-            }
-        }
-        MirExpr::ConstructVec { elems, .. }
-        | MirExpr::ConstructMat { elems }
-        | MirExpr::ConstructArray { elems, .. }
-        | MirExpr::MathIntrinsic { args: elems, .. }
-        | MirExpr::ExternFnCall { args: elems, .. }
-        | MirExpr::HelperFnCall { args: elems, .. } => {
-            for e in elems {
-                pass4_expr(e, slot);
-            }
-        }
-        _ => {}
-    }
-}
-
+/// Assigns 1-based `TempSlot` IDs in pre-order to [`MirSpawn`] nodes that have children.
 fn assign_temp_slots(sp: &mut MirSpawn, next_slot: &mut u32) {
     if !sp.children.is_empty() {
         sp.temp_slot = Some(*next_slot);
@@ -2855,5 +1134,171 @@ fn assign_temp_slots(sp: &mut MirSpawn, next_slot: &mut u32) {
         }
     } else {
         sp.temp_slot = None;
+    }
+}
+
+// ============================================================================
+// Focused Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::types::{AssignOp, MirQueryTerm, MirSystem, MirType};
+
+    fn term(comp: &str, access: MirQueryAccess, col_idx: Option<u32>) -> MirQueryTerm {
+        MirQueryTerm {
+            binding: None,
+            comp_name: comp.into(),
+            is_extern: false,
+            is_relation: false,
+            access,
+            ty: MirType::F32,
+            sparse: false,
+            term_idx: col_idx,
+            col_idx,
+            lazy_mut: false,
+        }
+    }
+
+    fn query(idx: u32, terms: Vec<MirQueryTerm>, sink: MirSink) -> MirQueryChain {
+        MirQueryChain {
+            query_idx: idx,
+            is_message: false,
+            terms,
+            named_target: None,
+            entity_target: None,
+            filter: None,
+            probe_label: None,
+            parallel: false,
+            needs_param_set: false,
+            sink,
+            bind_result: None,
+        }
+    }
+
+    #[test]
+    fn pass2_computes_selective_dirty_cols_and_lazy_mut() {
+        let mut q = query(
+            0,
+            vec![
+                term("Health", MirQueryAccess::Write, Some(0)),
+                term("Shield", MirQueryAccess::OptWrite, Some(1)),
+            ],
+            MirSink::Update {
+                body: vec![MirStmt::Assign {
+                    target: MirLValue::QueryCol {
+                        query_idx: 0,
+                        term_idx: 0,
+                        col_idx: 0,
+                        is_opt: false,
+                        sparse: false,
+                        ty: MirType::F32,
+                    },
+                    op: AssignOp::Assign,
+                    expr: MirExpr::Literal(MirConst::F32(50.0)),
+                }],
+                selective_dirty_cols: Vec::new(),
+            },
+        );
+        q.entity_target = Some(MirExpr::EventTarget);
+        let mut module = MirModule {
+            systems: vec![MirSystem {
+                name: "hit".into(),
+                is_par: false,
+                params: Vec::new(),
+                queries: vec![q.clone()],
+                body: vec![MirStmt::QueryChain(Box::new(q))],
+            }],
+            ..MirModule::default()
+        };
+
+        run_passes(&mut module).unwrap();
+        let out_q = &module.systems[0].queries[0];
+        assert!(out_q.terms[0].lazy_mut);
+        assert!(!out_q.terms[1].lazy_mut);
+        assert!(matches!(
+            &out_q.sink,
+            MirSink::Update { selective_dirty_cols, .. } if selective_dirty_cols == &[0]
+        ));
+    }
+
+    #[test]
+    fn pass3_queries_overlap_respects_with_without_disjointness() {
+        let mut_pos_with_a = query(
+            0,
+            vec![
+                term("Pos", MirQueryAccess::Write, Some(0)),
+                term("A", MirQueryAccess::With, None),
+            ],
+            MirSink::Count,
+        );
+        let read_pos_without_a = query(
+            1,
+            vec![
+                term("Pos", MirQueryAccess::Read, Some(0)),
+                term("A", MirQueryAccess::Without, None),
+            ],
+            MirSink::Count,
+        );
+        let read_pos_unfiltered = query(
+            2,
+            vec![term("Pos", MirQueryAccess::Read, Some(0))],
+            MirSink::Count,
+        );
+
+        assert!(!queries_overlap(&mut_pos_with_a, &read_pos_without_a));
+        assert!(queries_overlap(&mut_pos_with_a, &read_pos_unfiltered));
+        assert!(!queries_overlap(&read_pos_without_a, &read_pos_unfiltered));
+    }
+
+    #[test]
+    fn pass4_assigns_1_based_temp_slots_only_to_parents() {
+        let leaf = MirSpawn {
+            comps: Vec::new(),
+            children: Vec::new(),
+            temp_slot: None,
+        };
+        let mut tree = MirSpawn {
+            comps: Vec::new(),
+            children: vec![
+                leaf.clone(),
+                MirSpawn {
+                    comps: Vec::new(),
+                    children: vec![leaf],
+                    temp_slot: None,
+                },
+            ],
+            temp_slot: None,
+        };
+
+        let mut next = 1u32;
+        assign_temp_slots(&mut tree, &mut next);
+        assert_eq!(tree.temp_slot, Some(1));
+        assert_eq!(tree.children[0].temp_slot, None);
+        assert_eq!(tree.children[1].temp_slot, Some(2));
+        assert_eq!(tree.children[1].children[0].temp_slot, None);
+        assert_eq!(next, 3);
+    }
+
+    #[test]
+    fn pass1_rejects_queries_exceeding_63_data_columns() {
+        let terms = (0..64)
+            .map(|i| term(&format!("C{i}"), MirQueryAccess::Read, Some(i)))
+            .collect();
+        let q = query(0, terms, MirSink::Count);
+        let mut module = MirModule {
+            systems: vec![MirSystem {
+                name: "too_wide".into(),
+                is_par: false,
+                params: Vec::new(),
+                queries: vec![q.clone()],
+                body: vec![MirStmt::QueryChain(Box::new(q))],
+            }],
+            ..MirModule::default()
+        };
+
+        let errs = run_passes(&mut module).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E0203"));
     }
 }
