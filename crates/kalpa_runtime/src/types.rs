@@ -234,6 +234,24 @@ pub enum ModLoadError {
     ScheduleLeased,
 }
 
+/// Default per-module `ModHeap` limit (`16 MiB`).
+pub const DEFAULT_MOD_HEAP_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Errors returned by [`KalpaWorldExt::reload_kratu_source`] and live `.kratu` asset reloads.
+#[cfg(feature = "kratu-jit")]
+#[derive(thiserror::Error, Debug)]
+pub enum KratuLoadError {
+    /// Parse or semantic analysis produced one or more compiler diagnostics.
+    #[error("Kratu compile failed with {} diagnostic(s)", .0.len())]
+    Diagnostics(Vec<kratu::Diagnostic>),
+    /// Cranelift JIT compilation failed.
+    #[error("Kratu JIT error: {0}")]
+    Jit(#[from] kratu::KratuError),
+    /// Runtime module initialization or swap failed.
+    #[error("Kratu module load error: {0}")]
+    Load(#[from] ModLoadError),
+}
+
 /// Host-side `World` extension trait for loading/unloading modules and queuing `once` functions.
 pub trait KalpaWorldExt {
     /// Loads a native `.cdylib` helper module with an isolated `ModHeap` capped at `heap_limit_bytes`.
@@ -251,11 +269,23 @@ pub trait KalpaWorldExt {
         heap_limit_bytes: usize,
     ) -> Result<ModId, ModLoadError>;
 
+    /// Parses, analyzes, JIT-compiles, and loads a Kratu source string in one step.
+    #[cfg(feature = "kratu-jit")]
+    fn reload_kratu_source(
+        &mut self,
+        source: &str,
+        file_name: &str,
+        heap_limit_bytes: usize,
+    ) -> Result<ModId, KratuLoadError>;
+
     /// Schedules a loaded module for unload at [`ModLifecycleFlush`].
     fn unload_mod(&mut self, id: ModId) -> Result<(), ModLoadError>;
 
     /// Enqueues a one-shot function on the permanent `OncePre`/`OncePost` anchor for `schedule`.
     fn enqueue_once_fn(&mut self, schedule: &str, phase: OncePhase, entry: SystemEntryFn);
+
+    /// Re-enqueues all `once` systems declared by currently loaded modules onto `OncePre`/`OncePost`.
+    fn trigger_once_systems(&mut self) -> usize;
 }
 
 /// Maps `(schedule_name, set_name)` pairs to registered Bevy [`InternedSystemSet`]s for ordering.

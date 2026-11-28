@@ -3,6 +3,8 @@
 mod chunk_push;
 mod cmd_replay;
 mod host_api;
+#[cfg(feature = "kratu-jit")]
+mod jit_loader;
 mod lifecycle_ffi;
 pub mod mod_heap;
 mod registry;
@@ -10,11 +12,21 @@ mod registry;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "kratu-jit")]
+pub use jit_loader::{build_host_schema, host_api_syms};
+
+#[cfg(feature = "kratu-jit")]
+pub(crate) use jit_loader::discard_compiled_kratu;
+#[cfg(feature = "kratu-jit")]
+pub(crate) use lifecycle_ffi::{begin_startup_batch, commit_startup_batch, discard_startup_batch};
+
 use std::path::Path;
 
 use bevy::prelude::{App, World};
 use kalpa_abi::{HandleId, HostCtx, KalpaHostApi, KalpaResult, LoadCtx, ModCtx, SystemEntryFn};
 
+#[cfg(feature = "kratu-jit")]
+use crate::types::KratuLoadError;
 use crate::types::{KalpaWorldExt, ModId, ModLoadError, OncePhase};
 
 /// C ABI initialization symbol resolved on native `.cdylib` helper modules.
@@ -40,10 +52,20 @@ impl KalpaWorldExt for World {
     #[cfg(feature = "kratu-jit")]
     fn load_compiled_kratu(
         &mut self,
-        _module: kratu::CompiledKratuModule,
-        _heap_limit_bytes: usize,
+        module: kratu::CompiledKratuModule,
+        heap_limit_bytes: usize,
     ) -> Result<ModId, ModLoadError> {
-        Err(ModLoadError::InitFailed(KalpaResult::ERR_UNSUPPORTED))
+        jit_loader::load_compiled_kratu_impl(self, module, heap_limit_bytes)
+    }
+
+    #[cfg(feature = "kratu-jit")]
+    fn reload_kratu_source(
+        &mut self,
+        source: &str,
+        file_name: &str,
+        heap_limit_bytes: usize,
+    ) -> Result<ModId, KratuLoadError> {
+        jit_loader::reload_kratu_source_impl(self, source, file_name, heap_limit_bytes)
     }
 
     fn unload_mod(&mut self, id: ModId) -> Result<(), ModLoadError> {
@@ -52,6 +74,10 @@ impl KalpaWorldExt for World {
 
     fn enqueue_once_fn(&mut self, schedule: &str, phase: OncePhase, entry: SystemEntryFn) {
         lifecycle_ffi::enqueue_once_fn_impl(self, schedule, phase, entry);
+    }
+
+    fn trigger_once_systems(&mut self) -> usize {
+        lifecycle_ffi::trigger_once_systems_impl(self)
     }
 }
 

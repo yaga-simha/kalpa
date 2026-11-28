@@ -17,32 +17,53 @@ use kalpa_runtime::{
     CameraParams, EntityName, KalpaPlugin, LightParams, MeshSource, ShaderUniforms, SimTransport,
     SurfaceAssets, SurfaceParams, sim_should_run,
 };
+#[cfg(feature = "kratu-jit")]
+use kalpa_runtime::{KalpaModuleAsset, KalpaWorldExt};
 
 const HOLOGRAM_SHADER: &str = "shaders/hologram.wesl";
+#[cfg(not(feature = "kratu-jit"))]
 const CUBE_RADIUS: f32 = 1.6;
+#[cfg(not(feature = "kratu-jit"))]
 const CUBE_HEIGHT: f32 = 1.0;
 const INITIAL_ROUGHNESS: f32 = 0.25;
 
 #[derive(Component, Default)]
-struct OrbitCube(f32);
+struct OrbitCube(#[cfg_attr(feature = "kratu-jit", allow(dead_code))] f32);
+
+#[cfg(feature = "kratu-jit")]
+#[derive(Resource)]
+struct ActiveKratuScript {
+    _handle: Handle<KalpaModuleAsset>,
+}
 
 fn main() {
-    App::new()
-        .add_plugins((DefaultPlugins, KalpaPlugin::default(), FeathersPlugins))
+    let mut app = App::new();
+    app.add_plugins((DefaultPlugins, KalpaPlugin::default(), FeathersPlugins))
         .insert_resource(UiTheme(create_dark_theme()))
         .add_systems(Startup, (setup_scene, setup_hud))
-        .add_systems(Update, keyboard_shortcuts)
-        .add_systems(
-            FixedUpdate,
-            (orbit_cube, update_shader_uniforms).run_if(sim_should_run),
-        )
-        .run();
+        .add_systems(Update, keyboard_shortcuts);
+
+    #[cfg(not(feature = "kratu-jit"))]
+    app.add_systems(
+        FixedUpdate,
+        (orbit_cube, update_shader_uniforms).run_if(sim_should_run),
+    );
+
+    #[cfg(feature = "kratu-jit")]
+    app.add_systems(FixedUpdate, update_shader_uniforms.run_if(sim_should_run));
+
+    app.run();
 }
 
 fn name(s: &str) -> EntityName {
     EntityName(InlineStr::from_str_trunc(s))
 }
 
+fn is_target_cube(entity_name: Option<&EntityName>, orbit: Option<&OrbitCube>) -> bool {
+    orbit.is_some() || entity_name.is_some_and(|n| n.0.as_str() == "hero_cube")
+}
+
+#[cfg(not(feature = "kratu-jit"))]
 fn cube_bundle() -> impl Bundle {
     (
         OrbitCube::default(),
@@ -79,7 +100,10 @@ fn cube_bundle() -> impl Bundle {
     )
 }
 
-fn setup_scene(mut commands: Commands) {
+fn setup_scene(
+    mut commands: Commands,
+    #[cfg(feature = "kratu-jit")] asset_server: Res<AssetServer>,
+) {
     commands.spawn((
         name("Floor"),
         MeshSource {
@@ -121,7 +145,16 @@ fn setup_scene(mut commands: Commands) {
         CameraParams::default(),
         Transform::from_xyz(0.0, 3.4, 6.5).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+
+    #[cfg(not(feature = "kratu-jit"))]
     commands.spawn(cube_bundle());
+
+    #[cfg(feature = "kratu-jit")]
+    {
+        let handle = asset_server.load::<KalpaModuleAsset>("scripts/cube.kratu");
+        commands.insert_resource(ActiveKratuScript { _handle: handle });
+        bevy::log::info!("sandbox watching scripts/cube.kratu via KalpaModuleAsset");
+    }
 }
 
 fn setup_hud(mut commands: Commands) {
@@ -153,16 +186,24 @@ fn setup_hud(mut commands: Commands) {
             @FeathersSlider { @min: 0.05, @max: 1.0 }
             SliderValue(INITIAL_ROUGHNESS)
             on(slider_self_update)
-            on(|ev: On<ValueChange<f32>>, mut q: Query<&mut SurfaceParams, With<OrbitCube>>| {
-                for mut surf in &mut q { surf.roughness = ev.value; }
+            on(|ev: On<ValueChange<f32>>, mut q: Query<(&mut SurfaceParams, Option<&EntityName>, Option<&OrbitCube>)>| {
+                for (mut surf, en, ob) in &mut q {
+                    if is_target_cube(en, ob) {
+                        surf.roughness = ev.value;
+                    }
+                }
             })
             --
             @FeathersButton {
                 @caption: bsn! { @caption("Toggle Hologram") },
                 @corners: RoundedCorners::All,
             }
-            on(|_ev: On<Activate>, mut q: Query<(&mut SurfaceParams, &mut SurfaceAssets), With<OrbitCube>>| {
-                for (mut s, mut a) in &mut q { toggle_hologram(&mut s, &mut a); }
+            on(|_ev: On<Activate>, mut q: Query<(&mut SurfaceParams, &mut SurfaceAssets, Option<&EntityName>, Option<&OrbitCube>)>| {
+                for (mut s, mut a, en, ob) in &mut q {
+                    if is_target_cube(en, ob) {
+                        toggle_hologram(&mut s, &mut a);
+                    }
+                }
             })
         ]
     });
@@ -190,11 +231,18 @@ fn toggle_hologram(surf: &mut SurfaceParams, assets: &mut SurfaceAssets) {
     bevy::log::info!(hologram_enabled = enable, "sandbox toggled hologram shader");
 }
 
+#[allow(clippy::type_complexity)]
 fn keyboard_shortcuts(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut transport: ResMut<SimTransport>,
-    mut cubes: Query<(Entity, &mut SurfaceParams, &mut SurfaceAssets), With<OrbitCube>>,
+    mut cubes: Query<(
+        Entity,
+        &mut SurfaceParams,
+        &mut SurfaceAssets,
+        Option<&EntityName>,
+        Option<&OrbitCube>,
+    )>,
     sliders: Query<Entity, With<SliderValue>>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
@@ -204,21 +252,51 @@ fn keyboard_shortcuts(
         trigger_step(&mut transport);
     }
     if keys.just_pressed(KeyCode::KeyH) {
-        for (_, mut surf, mut assets) in &mut cubes {
-            toggle_hologram(&mut surf, &mut assets);
+        for (_, mut surf, mut assets, en, ob) in &mut cubes {
+            if is_target_cube(en, ob) {
+                toggle_hologram(&mut surf, &mut assets);
+            }
         }
     }
+    #[cfg(feature = "kratu-jit")]
+    if keys.just_pressed(KeyCode::KeyO) {
+        commands.queue(|world: &mut World| {
+            let triggered = world.trigger_once_systems();
+            bevy::log::info!(count = triggered, "sandbox triggered Kratu once systems");
+        });
+    }
     if keys.just_pressed(KeyCode::KeyR) {
-        for (entity, _, _) in &cubes {
-            commands.entity(entity).insert(cube_bundle());
+        #[cfg(not(feature = "kratu-jit"))]
+        for (entity, _, _, _, ob) in &cubes {
+            if ob.is_some() {
+                commands.entity(entity).insert(cube_bundle());
+            }
+        }
+        #[cfg(feature = "kratu-jit")]
+        {
+            let mut found_hero = false;
+            for (_, mut surf, mut assets, en, ob) in &mut cubes {
+                if is_target_cube(en, ob) {
+                    found_hero = true;
+                    surf.roughness = INITIAL_ROUGHNESS;
+                    surf.alpha_mode = 2;
+                    assets.frag_shader = InlineStr::from_str_trunc(HOLOGRAM_SHADER);
+                }
+            }
+            if !found_hero {
+                commands.queue(|world: &mut World| {
+                    kalpa_runtime::reload_kratu_assets(world);
+                });
+            }
         }
         for e in &sliders {
             commands.entity(e).insert(SliderValue(INITIAL_ROUGHNESS));
         }
-        bevy::log::info!("sandbox reset OrbitCube transform and material");
+        bevy::log::info!("sandbox reset cube state and material");
     }
 }
 
+#[cfg(not(feature = "kratu-jit"))]
 fn orbit_cube(time: Res<Time>, mut query: Query<(&mut OrbitCube, &mut Transform)>) {
     let dt = time.delta_secs();
     for (mut cube, mut tf) in &mut query {
@@ -233,9 +311,15 @@ fn orbit_cube(time: Res<Time>, mut query: Query<(&mut OrbitCube, &mut Transform)
     }
 }
 
-fn update_shader_uniforms(time: Res<Time>, mut query: Query<&mut ShaderUniforms, With<OrbitCube>>) {
+#[allow(clippy::type_complexity)]
+fn update_shader_uniforms(
+    time: Res<Time>,
+    mut query: Query<(&mut ShaderUniforms, Option<&EntityName>, Option<&OrbitCube>)>,
+) {
     let dt = time.delta_secs();
-    for mut uniforms in &mut query {
-        uniforms.params[0][0] += dt;
+    for (mut uniforms, en, ob) in &mut query {
+        if is_target_cube(en, ob) {
+            uniforms.params[0][0] += dt;
+        }
     }
 }

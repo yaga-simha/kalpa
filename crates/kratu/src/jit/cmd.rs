@@ -165,7 +165,11 @@ impl FnEmitCtx<'_, '_> {
             .iter()
             .chain(self.mir.messages.iter())
             .find(|c| c.name == comp_name)
-            .and_then(|c| c.fields.iter().find(|f| f.offset == offset))
+            .and_then(|c| {
+                c.fields
+                    .iter()
+                    .find(|f| !f.is_padding && f.offset == offset)
+            })
             .map(|f| f.ty.clone())
     }
 

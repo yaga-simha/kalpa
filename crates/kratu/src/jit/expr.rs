@@ -440,21 +440,58 @@ impl FnEmitCtx<'_, '_> {
                 if let Some(rep) = repeat {
                     if let Some(first) = elems.first() {
                         let v = self.eval_expr_for_type(first, elem_ty)?;
-                        for i in 0..*rep {
-                            let p = self
-                                .builder
-                                .ins()
-                                .iadd_imm_s(dst, i64::from(i.saturating_mul(esz)));
-                            store_val_to_mem(&mut self.builder, self.ptr_ty, p, elem_ty, v);
+                        if esz > 0 && *rep > 0 {
+                            if *rep <= 8 {
+                                for i in 0..*rep {
+                                    let p = self
+                                        .builder
+                                        .ins()
+                                        .iadd_imm_s(dst, i64::from(i.saturating_mul(esz)));
+                                    store_val_to_mem(&mut self.builder, self.ptr_ty, p, elem_ty, v);
+                                }
+                            } else {
+                                let idx_var = self.builder.declare_var(self.ptr_ty);
+                                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                                self.builder.def_var(idx_var, zero);
+                                let hdr = self.builder.create_block();
+                                let body = self.builder.create_block();
+                                let done = self.builder.create_block();
+                                self.builder.ins().jump(hdr, &[]);
+                                self.builder.switch_to_block(hdr);
+                                let cur = self.builder.use_var(idx_var);
+                                let cond = self.builder.ins().icmp_imm_u(
+                                    IntCC::UnsignedLessThan,
+                                    cur,
+                                    i64::from(*rep),
+                                );
+                                self.builder.ins().brif(cond, body, &[], done, &[]);
+                                self.builder.switch_to_block(body);
+                                self.builder.seal_block(body);
+                                let byte_off = self.builder.ins().imul_imm_s(cur, i64::from(esz));
+                                let p = self.builder.ins().iadd(dst, byte_off);
+                                store_val_to_mem(&mut self.builder, self.ptr_ty, p, elem_ty, v);
+                                let next = self.builder.ins().iadd_imm_s(cur, 1);
+                                self.builder.def_var(idx_var, next);
+                                self.builder.ins().jump(hdr, &[]);
+                                self.builder.seal_block(hdr);
+                                self.builder.switch_to_block(done);
+                                self.builder.seal_block(done);
+                            }
                         }
+                    } else if total > 0 {
+                        emit_mem_zero(&mut self.builder, self.ptr_ty, dst, total);
                     }
                 } else {
                     for (i, e) in elems.iter().enumerate() {
-                        let p = self
-                            .builder
-                            .ins()
-                            .iadd_imm_s(dst, i64::from((i as u32).saturating_mul(esz)));
-                        self.eval_into_mem(e, p, Some(elem_ty))?;
+                        if esz == 0 {
+                            let _ = self.eval_expr_for_type(e, elem_ty)?;
+                        } else {
+                            let p = self
+                                .builder
+                                .ins()
+                                .iadd_imm_s(dst, i64::from((i as u32).saturating_mul(esz)));
+                            self.eval_into_mem(e, p, Some(elem_ty))?;
+                        }
                     }
                 }
                 Ok(dst)
@@ -2449,7 +2486,7 @@ pub(crate) fn field_type_at_offset(ty: &MirType, offset: u32) -> Option<MirType>
     match ty {
         MirType::Struct { fields, .. } => fields
             .iter()
-            .find(|f| f.offset == offset)
+            .find(|f| !f.is_padding && f.offset == offset)
             .map(|f| f.ty.clone()),
         _ => None,
     }

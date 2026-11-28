@@ -926,11 +926,64 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &[Option<Entit
     let Some(dst) = resolve_target(dst_kind, dst_ref, temp_slots) else {
         return;
     };
+    let rel_h = HandleId(rel_raw);
     if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
         if add {
-            edges.add(src, HandleId(rel_raw), dst);
+            edges.add(src, rel_h, dst);
         } else {
-            edges.remove(src, HandleId(rel_raw), dst);
+            edges.remove(src, rel_h, dst);
+        }
+    }
+
+    let rel_meta = world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
+        if rel_h == reg.child_of_handle {
+            return Some((true, None));
+        }
+        reg.get(rel_h)
+            .filter(|e| e.kind == HandleKind::Relation)
+            .and_then(|e| e.comp_id)
+            .map(|cid| (false, Some(cid)))
+    });
+    let Some((is_child_of, comp_id_opt)) = rel_meta else {
+        return;
+    };
+    if !world.entities().contains(src) {
+        return;
+    }
+    if is_child_of {
+        if add {
+            if world.entities().contains(dst)
+                && let Ok(mut em) = world.get_entity_mut(src)
+            {
+                em.insert(ChildOf(dst));
+            }
+        } else if let Ok(mut em) = world.get_entity_mut(src)
+            && em.get::<ChildOf>().is_some_and(|c| c.parent() == dst)
+        {
+            em.remove::<ChildOf>();
+        }
+    } else if let Some(comp_id) = comp_id_opt {
+        if add {
+            let bits = EntityBits(dst.to_bits());
+            let bytes = bits.0.to_ne_bytes();
+            if let Ok(mut buf) = AlignedPodBuf::from_slice(&bytes, 8)
+                && let Ok(mut em) = world.get_entity_mut(src)
+            {
+                let ptr = buf.owning_ptr();
+                // SAFETY: `ptr` owns an initialized 8 B / align 8 `EntityBits` matching `comp_id`'s layout.
+                unsafe {
+                    em.insert_by_ids(&[comp_id], core::iter::once(ptr));
+                }
+            }
+        } else if let Ok(mut em) = world.get_entity_mut(src) {
+            let matches_dst = em.get_by_id(comp_id).is_ok_and(|ptr| {
+                // SAFETY: `ptr` points to 8 readable bytes of the relation `EntityBits`.
+                let bits = unsafe { ptr::read_unaligned(ptr.as_ptr().cast::<u64>()) };
+                bits == dst.to_bits()
+            });
+            if matches_dst {
+                em.remove_by_id(comp_id);
+            }
         }
     }
 }

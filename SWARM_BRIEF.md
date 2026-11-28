@@ -56,6 +56,8 @@
 
 ## Slice 2 — Lean Kratu Compiler + Scalar `cranelift-jit` + 4 Zero-Magic ECS Passes
 
+**Status: COMPLETE** — Verified on `main` (uncommitted M4 working tree): 76/76 tests passing across workspace + `kratu-jit` (`kratu` 36 [10 unit, 9 `frontend_blueprints`, 14 `jit_codegen`, 3 `e2e_pipeline`], `kalpa_runtime --features kratu-jit` 34 [16 unit, 5 `helper_dll_e2e`, 13 `kratu_e2e`], `kalpa_runtime` default 21, `kalpa_abi` 3, `kalpa_sync` 3), `cargo fmt --all -- --check` + `clippy --workspace --all-targets` + `clippy -p kalpa_runtime --features kratu-jit --lib --tests` (`-D warnings`) + `RUSTDOCFLAGS="-D warnings" cargo doc -p kalpa_runtime --features kratu-jit --no-deps` + `sandbox` check (with & without `kratu-jit`) clean, crate isolation verified (0 `bevy*` in `kratu`, 0 `cranelift*` in default `kalpa_runtime`, 0 UI crates in `kalpa_runtime --features kratu-jit`, 0 `egui` workspace-wide), Blueprints 1–3 live E2E compile+load `<15 ms` (`9.99 ms` / `13.44 ms` / `10.21 ms`; hot-swap `1.87 ms`), `unsafe` block LOC = `185` (`<1,000`), `target/` = `9.7G`.
+
 ### Wave 0 (Sequential IR/API Stub Freeze — 1 Worker, `workspace: "inherit"`)
 - **`kratu-contracts`** (`crates/kratu/src/{lib,diagnostic,mir/types,jit/types}.rs`, target `<280 LOC`)
   - **Read ONLY:** `crates/kratu/GEMINI.md`, `CONTRACTS.md §3`.

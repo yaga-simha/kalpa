@@ -195,7 +195,12 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
     }
 
     pub(crate) fn grow_cmd_buf(&mut self, incoming: &mut CmdBuf, min_bytes: usize) -> KalpaResult {
-        self.sync_cmd_cursor(incoming);
+        if !incoming.ptr.is_null() && incoming.cap > 0 {
+            self.sync_cmd_cursor(incoming);
+        } else {
+            self.cmd_slab.cursor = self.cmd_buf.cursor.min(self.cmd_slab.cap);
+            self.cmd_buf.cursor = self.cmd_slab.cursor;
+        }
         if let Err(err) = self.cmd_slab.grow(min_bytes) {
             return err;
         }
@@ -276,6 +281,7 @@ pub(crate) fn for_each_chunk_impl(
                 break;
             }
         }
+        worker.cmd_slab.cursor = worker.cmd_buf.cursor.min(worker.cmd_slab.cap);
         return KalpaResult::OK;
     }
 
@@ -565,7 +571,7 @@ fn push_table_chunk(
                 continue;
             }
             let term = &query.terms[term_idx];
-            if term.is_sparse || (term.flags & COL_FLAG_UNTRACKED) != 0 {
+            if term.is_sparse {
                 continue;
             }
             if let Some(comp_id) = term.comp_id
@@ -619,7 +625,9 @@ fn invoke_chunk_cb(
     };
     // SAFETY: `chunk` points to valid host-initialized `ChunkView` for the duration of the call;
     // `user_data` validity is upheld by the caller of `for_each_chunk`.
-    unsafe { cb(&chunk, user_data) }
+    let mask = unsafe { cb(&chunk, user_data) };
+    worker.cmd_slab.cursor = worker.cmd_buf.cursor.min(worker.cmd_slab.cap);
+    mask
 }
 
 /// Slot 5 `entity_get` implementation (`is_mut == 1` stamps entity `changed_tick` and column `summary_tick`).

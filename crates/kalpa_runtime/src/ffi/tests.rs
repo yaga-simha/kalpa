@@ -265,8 +265,8 @@ fn cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth() {
             fields: ptr::null(),
             default_bytes: ptr::null(),
             required_comps: ptr::null(),
-            size: 0,
-            align: 1,
+            size: 8,
+            align: 8,
             flags: kalpa_abi::COMP_FLAG_RELATION,
             field_count: 0,
             required_count: 0,
@@ -1201,4 +1201,139 @@ fn system_desc_smoke_compile_checks() {
     let _ = size_of::<QueryDesc>();
     let _ = size_of::<QueryTermDesc>();
     let _ = size_of::<ResourceAccessDesc>();
+}
+
+#[test]
+fn topology_changing_commit_preserves_reexported_handles_and_clears_removed() {
+    let mut app = App::new();
+    super::init_ffi_resources(&mut app);
+    let world = app.world_mut();
+
+    unsafe extern "C" fn fn_v1(
+        _sys: *mut SysCtx,
+        _args_ptr: *const u8,
+        _args_len: usize,
+        _ret_ptr: *mut u8,
+        _ret_cap: usize,
+        _out_ret_len: *mut usize,
+    ) -> KalpaResult {
+        KalpaResult::OK
+    }
+
+    unsafe extern "C" fn fn_v2(
+        _sys: *mut SysCtx,
+        _args_ptr: *const u8,
+        _args_len: usize,
+        _ret_ptr: *mut u8,
+        _ret_cap: usize,
+        _out_ret_len: *mut usize,
+    ) -> KalpaResult {
+        KalpaResult::ERR_UNSUPPORTED
+    }
+
+    unsafe extern "C" fn sys_stub(_sys: *mut SysCtx) {}
+
+    // Commit v1 with two exports: `kept_fn` and `dropped_fn`.
+    let (h_kept, h_dropped) = {
+        let mut reg = world.resource_mut::<KalpaHostRegistry>();
+        let h1 = reg.register_exported_fn("kept_fn", 1, fn_v1);
+        let h2 = reg.register_exported_fn("dropped_fn", 2, fn_v1);
+        reg.refresh_exported_snapshot();
+        (h1, h2)
+    };
+
+    let staged_v1 = super::host_api::StagedModule {
+        name: "exp_reload_mod".to_owned(),
+        systems: Vec::new(),
+        observers: Vec::new(),
+        exported_handles: vec![h_kept, h_dropped],
+    };
+    let faulted_v1 = Arc::new(AtomicBool::new(false));
+    let mod_ctx_v1 = Box::new(super::host_api::ModCtxData {
+        heap: super::mod_heap::ModHeap::new(4096),
+    });
+    let host_ctx_v1 = Box::new(HostCtxData {
+        faulted: Arc::clone(&faulted_v1),
+        registry_during_init: AtomicPtr::new(ptr::null_mut()),
+    });
+    let id1 = super::lifecycle_ffi::commit_staged_module(
+        world,
+        staged_v1,
+        faulted_v1,
+        mod_ctx_v1,
+        host_ctx_v1,
+        super::lifecycle_ffi::ModuleBackend::Dummy,
+    )
+    .expect("commit v1");
+
+    // Simulate v2 `slot_register_module`: re-registers `kept_fn` with `fn_v2`, drops `dropped_fn`,
+    // and changes system topology by adding a `sys_stub` system.
+    let h_kept_v2 = {
+        let mut reg = world.resource_mut::<KalpaHostRegistry>();
+        let h = reg.register_exported_fn("kept_fn", 1, fn_v2);
+        reg.refresh_exported_snapshot();
+        h
+    };
+    assert_eq!(h_kept_v2, h_kept);
+
+    let staged_v2 = super::host_api::StagedModule {
+        name: "exp_reload_mod".to_owned(),
+        systems: vec![super::host_api::StagedSystem {
+            name: "s1".to_owned(),
+            schedule_name: "Update".to_owned(),
+            set_name: String::new(),
+            before_set: String::new(),
+            after_set: String::new(),
+            entry_fn: sys_stub,
+            queries: Vec::new(),
+            resources: Vec::new(),
+            schedule_state_handle: HandleId::INVALID,
+            schedule_state_variant: 0,
+            when_state_handle: HandleId::INVALID,
+            when_state_variant: 0,
+            flags: 0,
+        }],
+        observers: Vec::new(),
+        exported_handles: vec![h_kept_v2],
+    };
+    let faulted_v2 = Arc::new(AtomicBool::new(false));
+    let mod_ctx_v2 = Box::new(super::host_api::ModCtxData {
+        heap: super::mod_heap::ModHeap::new(4096),
+    });
+    let host_ctx_v2 = Box::new(HostCtxData {
+        faulted: Arc::clone(&faulted_v2),
+        registry_during_init: AtomicPtr::new(ptr::null_mut()),
+    });
+    let id2 = super::lifecycle_ffi::commit_staged_module(
+        world,
+        staged_v2,
+        faulted_v2,
+        mod_ctx_v2,
+        host_ctx_v2,
+        super::lifecycle_ffi::ModuleBackend::Dummy,
+    )
+    .expect("commit v2");
+    assert_ne!(id1, id2);
+
+    let snap = world.resource::<KalpaHostRegistry>().exported_snapshot();
+    let kept_fn = snap
+        .get(h_kept.0 as usize)
+        .and_then(|x| *x)
+        .expect("re-exported kept_fn must NOT be cleared on topology-changing reload");
+    // SAFETY: `fn_v2` ignores pointers and returns `KalpaResult::ERR_UNSUPPORTED`.
+    let rc = unsafe {
+        kept_fn(
+            ptr::null_mut(),
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, KalpaResult::ERR_UNSUPPORTED);
+    assert!(
+        snap.get(h_dropped.0 as usize).copied().flatten().is_none(),
+        "dropped_fn must be cleared when omitted from v2"
+    );
 }

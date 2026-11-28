@@ -104,6 +104,11 @@ pub(crate) static HOST_API: KalpaHostApi = KalpaHostApi {
     log_or_fault: Some(slot_log_or_fault),
 };
 
+/// Converts a raw `(ptr, count)` pair from a guest descriptor into a shared slice.
+///
+/// # Safety
+/// - When `count > 0`, `ptr` MUST be non-null, properly aligned for `T`, and valid for `count`
+///   contiguous initialized elements of `T` for the lifetime `'a`.
 unsafe fn slice_from_raw<'a, T>(ptr: *const T, count: usize) -> Result<&'a [T], KalpaResult> {
     if count == 0 {
         return Ok(&[]);
@@ -138,7 +143,7 @@ fn compile_queries(
                 if idx == 0 {
                     schema_hash = entry.schema_hash;
                 }
-            } else if entry.kind != HandleKind::Component {
+            } else if !matches!(entry.kind, HandleKind::Component | HandleKind::Relation) {
                 return Err(KalpaResult::ERR_INVALID_ARG);
             }
             if (t.flags & (TERM_FILTER_WITH | TERM_FILTER_WITHOUT)) == 0 {

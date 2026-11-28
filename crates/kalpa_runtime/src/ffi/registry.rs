@@ -89,6 +89,7 @@ pub(crate) struct KalpaHostRegistry {
     exported_snapshot: Arc<Vec<Option<ExportedEntryFn>>>,
     pub(crate) app_exit_handle: HandleId,
     pub(crate) entity_name_handle: HandleId,
+    pub(crate) child_of_handle: HandleId,
 }
 
 impl KalpaHostRegistry {
@@ -138,11 +139,21 @@ impl KalpaHostRegistry {
             "EntityName",
             default_bytes_of::<EntityName>,
         );
-        self.register_builtin_comp::<KalpaDespawnOnExit>(
+        let despawn_h = self.register_builtin_comp::<KalpaDespawnOnExit>(
             world,
             "KalpaDespawnOnExit",
             zero_despawn_on_exit,
         );
+        self.by_name.insert(
+            (HandleKind::Component, "DespawnOnExit".to_owned()),
+            despawn_h,
+        );
+
+        let child_of_h =
+            self.register_builtin_comp::<bevy::prelude::ChildOf>(world, "ChildOf", zero_child_of);
+        self.child_of_handle = child_of_h;
+        self.by_name
+            .insert((HandleKind::Relation, "ChildOf".to_owned()), child_of_h);
 
         self.register_builtin_res::<FrameTime>(world, "FrameTime");
         self.register_builtin_res::<InputSnapshot>(world, "InputSnapshot");
@@ -358,8 +369,11 @@ impl KalpaHostRegistry {
                 return Err((KalpaResult::ERR_INVALID_ARG, name.to_owned()));
             }
             let kind = classify_comp_kind(desc.flags);
-            if kind == HandleKind::Component
-                && let Some(existing) = self.lookup_by_name(HandleKind::Component, name)
+            if kind == HandleKind::Relation && (size != 8 || align != 8) {
+                return Err((KalpaResult::ERR_INVALID_ARG, name.to_owned()));
+            }
+            if (kind == HandleKind::Component || kind == HandleKind::Relation)
+                && let Some(existing) = self.lookup_by_name(kind, name)
                 && let Some(entry) = self.get(existing)
                 && (entry.schema_hash != desc.schema_hash
                     || entry.size != size
@@ -455,7 +469,52 @@ impl KalpaHostRegistry {
                         })
                     }
                 }
-                HandleKind::Event | HandleKind::Message | HandleKind::Relation => {
+                HandleKind::Relation => {
+                    if let Some(existing) = self.lookup_by_name(HandleKind::Relation, &name) {
+                        if let Some(entry) = self.get(existing)
+                            && (entry.schema_hash != desc.schema_hash
+                                || entry.size != size
+                                || entry.align != align)
+                        {
+                            return Err((KalpaResult::ERR_SCHEMA_MISMATCH, name));
+                        }
+                        existing
+                    } else {
+                        let layout = Layout::from_size_align(8, 8)
+                            .map_err(|_| (KalpaResult::ERR_INVALID_ARG, name.clone()))?;
+                        // SAFETY: Relation storage holds an 8 B `EntityBits` POD value (`drop = None`), Send+Sync,
+                        // and `layout` is verified 8 B / align 8.
+                        let descriptor = unsafe {
+                            ComponentDescriptor::new_with_layout(
+                                name.clone(),
+                                StorageType::Table,
+                                layout,
+                                None,
+                                true,
+                                true,
+                                ComponentCloneBehavior::Default,
+                                None,
+                            )
+                        };
+                        let comp_id = world.register_component_with_descriptor(descriptor);
+                        self.alloc_entry(RegisteredEntry {
+                            handle: HandleId::INVALID,
+                            name,
+                            kind: HandleKind::Relation,
+                            schema_hash: desc.schema_hash,
+                            size: 8,
+                            align: 8,
+                            storage_type: StorageType::Table,
+                            comp_flags: desc.flags,
+                            comp_id: Some(comp_id),
+                            default_bytes,
+                            fields,
+                            required_comps: Vec::new(),
+                            builtin_default_fn: None,
+                        })
+                    }
+                }
+                HandleKind::Event | HandleKind::Message => {
                     if let Some(existing) = self.lookup_by_name(kind, &name) {
                         if let Some(entry) = self.get(existing)
                             && (entry.schema_hash != desc.schema_hash
@@ -824,6 +883,10 @@ fn default_bytes_of<T: Default>() -> Vec<u8> {
 
 fn zero_despawn_on_exit() -> Vec<u8> {
     vec![0u8; size_of::<KalpaDespawnOnExit>()]
+}
+
+fn zero_child_of() -> Vec<u8> {
+    vec![0u8; size_of::<bevy::prelude::ChildOf>()]
 }
 
 fn classify_comp_kind(flags: u32) -> HandleKind {

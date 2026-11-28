@@ -62,6 +62,7 @@ impl Plugin for KalpaPlugin {
             .init_resource::<ExternalSetRegistry>();
 
         init_ffi_resources(app);
+        crate::assets::register_kalpa_assets(app);
 
         if let Some(mut order) = app.world_mut().get_resource_mut::<MainScheduleOrder>() {
             order.insert_after(Last, ModLifecycleFlush);
