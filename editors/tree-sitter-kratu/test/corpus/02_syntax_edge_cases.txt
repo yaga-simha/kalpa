@@ -234,6 +234,15 @@ sys check_chains {
     query(e: Entity).for_each(|c| {
         remove_relation<Link>(c.e, c.e);
     });
+
+    match count_n {
+        0 => {
+            info!("zero");
+        }
+        _ => {
+            info!("nonzero");
+        }
+    }
 }
 
 --------------------------------------------------------------------------------
@@ -346,4 +355,18 @@ sys check_chains {
                   (field_expression
                     (path
                       (identifier))
-                    (identifier)))))))))))
+                    (identifier))))))))
+      (match_expression
+        (path
+          (identifier))
+        (match_arm
+          (pattern
+            (int_literal))
+          (block
+            (log_statement
+              (string_literal))))
+        (match_arm
+          (pattern)
+          (block
+            (log_statement
+              (string_literal))))))))

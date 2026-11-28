@@ -6,6 +6,10 @@ authors = ["kalpa authors"]
 description = "Kratu (.kratu) syntax highlighting and intellisense (kratu-lsp) for Kalpa in Zed"
 repository = "https://github.com/yaga-simha/kalpa"
 
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
 [grammars.kratu]
 repository = "../tree-sitter-kratu"
 rev = "HEAD"

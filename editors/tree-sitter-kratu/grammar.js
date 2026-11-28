@@ -994,7 +994,7 @@ module.exports = grammar({
       'match',
       field('value', $._expr_no_struct),
       '{',
-      optional(commaSep1($.match_arm)),
+      repeat(seq($.match_arm, optional(','))),
       '}',
     ),
 

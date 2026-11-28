@@ -104,7 +104,8 @@ else
         fi
     done
     if [[ ${#TARGET_CRATES[@]} -eq 0 ]]; then
-        TARGET_CRATES=("${ALL_CRATES[@]}")
+        echo "[bench-report] No workspace crates changed in ${COMMIT_REV} — skipping benchmarks."
+        exit 0
     fi
 fi
 

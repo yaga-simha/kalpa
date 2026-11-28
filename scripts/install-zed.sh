@@ -3,12 +3,13 @@
 # Kalpa / Kratu Common Installer for Zed (macOS & Linux)
 # =============================================================================
 # Installs:
-#   1. Kratu CLI tools onto $CARGO_HOME/bin (default ~/.cargo/bin):
+#   1. Kalpa & Kratu CLI tools onto $CARGO_HOME/bin (default ~/.cargo/bin):
+#        - kalpa           (Kalpa project bootstrap & workflow CLI)
 #        - kratu-fmt       (Kratu formatter)
 #        - kratu-lint      (Kratu Clippy-style linter)
 #        - kratu-transpile (Kratu -> Bevy 0.20.1 Rust transpiler)
 #        - kratu-lsp       (Kratu Language Server for Zed)
-#   2. Zed extension (`kratu`: Wasm extension, Tree-sitter grammar, queries)
+#   2. Zed extension (`kratu`: wasm32-wasip2 Wasm component, Tree-sitter grammar, queries)
 #   3. Zed `settings.json` configuration for Kratu (`kratu-fmt` formatter +
 #      `kratu-lsp` binary path), preserving existing settings and comments.
 #
@@ -29,7 +30,7 @@ usage() {
     cat <<'EOF'
 Usage: ./scripts/install-zed.sh [OPTIONS]
 
-Installs kratu-fmt, kratu-lint, kratu-transpile, kratu-lsp, the Kratu Zed
+Installs kalpa, kratu-fmt, kratu-lint, kratu-transpile, kratu-lsp, the Kratu Zed
 extension, and Zed settings.json configuration.
 
 OPTIONS:
@@ -75,13 +76,14 @@ ZED_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/zed"
 ZED_SETTINGS="${ZED_CONFIG_DIR}/settings.json"
 
 # -----------------------------------------------------------------------------
-# 1. Install Kratu CLI binaries (kratu-fmt, kratu-lint, kratu-transpile, kratu-lsp)
+# 1. Install Kalpa & Kratu CLI binaries (kalpa, kratu-fmt, kratu-lint, kratu-transpile, kratu-lsp)
 # -----------------------------------------------------------------------------
 if [[ "$SKIP_BINARIES" -eq 0 ]]; then
-    echo "==> Installing Kratu binaries into ${CARGO_BIN_DIR}..."
+    echo "==> Installing Kalpa & Kratu binaries into ${CARGO_BIN_DIR}..."
+    cargo install --path "${REPO_ROOT}/crates/kalpa_cli" --bin kalpa --force --locked
     cargo install --path "${REPO_ROOT}/crates/kratu" --bin kratu-fmt --bin kratu-lint --bin kratu-transpile --force --locked
     cargo install --path "${REPO_ROOT}/crates/kratu_lsp" --bin kratu-lsp --force --locked
-    echo "    Installed: kratu-fmt, kratu-lint, kratu-transpile, kratu-lsp"
+    echo "    Installed: kalpa, kratu-fmt, kratu-lint, kratu-transpile, kratu-lsp"
 fi
 
 # -----------------------------------------------------------------------------
@@ -91,17 +93,24 @@ if [[ "$SKIP_EXTENSION" -eq 0 ]]; then
     echo "==> Installing Kratu Zed extension into ${ZED_EXT_DIR}..."
     mkdir -p "${ZED_EXT_DIR}/grammars" "${ZED_EXT_DIR}/languages/kratu"
 
-    WASM_OUT="${REPO_ROOT}/editors/zed/target/wasm32-wasip1/release/zed_kratu.wasm"
-    if rustup target list --installed 2>/dev/null | grep -q '^wasm32-wasip1$'; then
-        echo "    Building editors/zed (wasm32-wasip1)..."
-        cargo build --release --target wasm32-wasip1 --manifest-path "${REPO_ROOT}/editors/zed/Cargo.toml"
+    WASM_OUT="${REPO_ROOT}/editors/zed/target/wasm32-wasip2/release/zed_kratu.wasm"
+    if rustup target list --installed 2>/dev/null | grep -q '^wasm32-wasip2$'; then
+        echo "    Building editors/zed (wasm32-wasip2 component)..."
+        cargo build --release --target wasm32-wasip2 --manifest-path "${REPO_ROOT}/editors/zed/Cargo.toml"
         cp "${WASM_OUT}" "${ZED_EXT_DIR}/extension.wasm"
     elif [[ -f "${WASM_OUT}" ]]; then
-        echo "    Using existing ${WASM_OUT} (wasm32-wasip1 target not installed)"
+        echo "    Using existing ${WASM_OUT} (wasm32-wasip2 target not installed)"
         cp "${WASM_OUT}" "${ZED_EXT_DIR}/extension.wasm"
     else
-        echo "warning: wasm32-wasip1 target not installed and no prebuilt zed_kratu.wasm found." >&2
-        echo "         Run: rustup target add wasm32-wasip1 && ./scripts/install-zed.sh --skip-binaries" >&2
+        echo "error: wasm32-wasip2 target not installed and no prebuilt component zed_kratu.wasm found." >&2
+        echo "       Run: rustup target add wasm32-wasip2 && ./scripts/install-zed.sh --skip-binaries" >&2
+        exit 1
+    fi
+
+    WASM_MAGIC="$(od -An -tx1 -N8 "${ZED_EXT_DIR}/extension.wasm" | tr -d ' \n')"
+    if [[ "${WASM_MAGIC}" != "0061736d0d000100" ]]; then
+        echo "error: ${ZED_EXT_DIR}/extension.wasm is not a valid WebAssembly Component (magic=${WASM_MAGIC}, expected 0061736d0d000100)" >&2
+        exit 1
     fi
 
     cp "${REPO_ROOT}/editors/zed/extension.toml" "${ZED_EXT_DIR}/extension.toml"
@@ -236,6 +245,7 @@ fi
 
 echo ""
 echo "==> Done! Verify your installation:"
+echo "    kalpa --version"
 echo "    kratu-fmt --version"
 echo "    kratu-lint --version"
 echo "    kratu-transpile --version"
