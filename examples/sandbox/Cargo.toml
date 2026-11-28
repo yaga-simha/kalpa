@@ -41,3 +41,11 @@ kratu.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "sandbox"
+path = "src/main.rs"
+
+[[bin]]
+name = "kalpa-arcade"
+path = "src/bin/arcade.rs"
