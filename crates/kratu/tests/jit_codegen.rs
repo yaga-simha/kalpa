@@ -1,2653 +1,1511 @@
 #![forbid(unsafe_code)]
-//! MIR-fixture codegen, zero-trap CLIF audit, and `<15 ms` compile-latency tests for `kratu::jit`.
+//! Cranelift JIT codegen tests: MIR fixtures, zero-trap & zero-libc CLIF audits,
+//! `<15 ms` compile-latency budgets, and `kalpa_abi` `CmdBuf` framing parity.
+//!
+//! # Compiler Layer Verified Here
+//!
+//! ```text
+//!  MirModule (fluent builders) ──▶ kratu::jit::compile_jit_with_clif ──▶ Verified CLIF + Machine Code
+//!                                          │
+//!                                          ├─ zero `trap`/`trapz`/`trapnz` (zero-trap guarantee)
+//!                                          ├─ zero `libc` libcalls (explicit leaf symbols only)
+//!                                          ├─ < 15 ms per-blueprint compile latency
+//!                                          └─ safe `CmdBuf` 16 B framing & 512 B log cap parity
+//! ```
+//!
+//! # How the Harness Works
+//!
+//! Tests construct minimal `MirModule` fixtures via [`common`]'s fluent builders
+//! (`MirModuleBuilder`, `SystemBuilder`, `ObserverBuilder`, `QueryBuilder`,
+//! `SpawnBuilder`, `ScheduleBuilder`) and type-inferred expression constructors
+//! (`let_val`, `let_mut`, `cast`, `bin`, `arr_repeat`, `opt_some`), then compile
+//! and audit the verified Cranelift CLIF via `compile_clean_clif` and `clif_fn_section`.
+//!
+//! # How to Add a New JIT Test
+//!
+//! Build a `MirModule` with `MirModuleBuilder::new("test::...")`, run
+//! `let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);`, and check
+//! specific CLIF instructions inside `clif_fn_section(&clif, "fn_name")`.
+
+mod common;
 
 use std::ptr;
-use std::time::Instant;
 
-use kalpa_abi::{COMP_FLAG_DENSE, COMP_FLAG_SPARSE, LOG_LEVEL_INFO, LOG_LEVEL_WARN};
+use common::{
+    CmdBufCapture, DecodedCmdRecord, HOST_API_BYTE_SIZE, HOST_API_SLOT_COUNT, HostSymTable,
+    LogCapture, MirModuleBuilder, ObserverBuilder, QueryBuilder, ScheduleBuilder, SpawnBuilder,
+    SystemBuilder, arr_repeat, arr_ty, assert_clif_clean, assert_clif_has, assign, bin, cast,
+    clif_fn_section, compile_clean_clif, enum_ty, field_get, gt_method, intrinsic, let_mut,
+    let_typed, let_val, lit, local, log_stmt, lv_local, mir_field, opt_some, opt_ty, query_col_lv,
+    query_col_read, spawn_tag, struct_ty,
+};
+use kalpa_abi::{
+    CmdBatchComp, CmdComp, CmdOpcode, ENTITY_REF_EXISTING, ENTITY_REF_ROOT, ENTITY_REF_TEMP,
+    EntityBits, EntityTarget, GIZMO_KIND_SPHERE, HandleId, KalpaCmd, LOG_LEVEL_ERROR,
+    LOG_LEVEL_INFO, LOG_LEVEL_WARN,
+};
 use kratu::jit::{
     HOST_COSF_SYM, HOST_QUAT_FROM_EULER_SYM, HOST_SINF_SYM, JIT_LOOP_FUEL, JIT_STACK_LOG_CAP,
     KratuError, compile_jit, compile_jit_with_clif,
 };
 use kratu::mir::{
-    AssignOp, BinOp, GlobalTransformMethodKind, HostFnSig, InlineStrMethodKind, InputMethodKind,
-    IntrinsicKind, MirComponent, MirConst, MirEvent, MirExpr, MirField, MirHelperFn, MirLValue,
-    MirModule, MirObserver, MirObserverKind, MirOncePhase, MirPattern, MirQueryAccess,
-    MirQueryChain, MirQueryTerm, MirResParam, MirResource, MirScheduleEntry, MirSink, MirSpawn,
-    MirSpawnComp, MirState, MirStmt, MirSystem, MirType, UnaryOp, compute_schema_hash,
+    AssignOp, BinOp, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind,
+    IntrinsicKind, MirConst, MirExpr, MirLValue, MirObserverKind, MirOncePhase, MirPattern,
+    MirQueryAccess, MirSink, MirStmt, MirType, UnaryOp,
 };
 
-extern "C" fn dummy_sinf(x: f32) -> f32 {
-    x.sin()
-}
+// ============================================================================
+// Section 1: Module Initialization & Host Symbol Validation
+// ============================================================================
 
-extern "C" fn dummy_cosf(x: f32) -> f32 {
-    x.cos()
-}
+mod module_init {
+    use super::*;
 
-extern "C" fn dummy_quat_from_euler(_x: f32, _y: f32, _z: f32, _out: *mut [f32; 4]) {}
+    /// **What:** An empty `MirModule` compiles cleanly, exports `kalpa_module_init`,
+    /// copies the frozen `112 B` `KalpaHostApi` table, and emits zero traps/libcalls.
+    ///
+    /// **Why:** Every Kratu module—even a minimal stub—must initialize its local
+    /// copy of the frozen 13-slot (`112 B`) `KalpaHostApi` before invoking host
+    /// registration Slot 0.
+    ///
+    /// **How:** Builds an empty `test::empty` module, compiles via
+    /// `compile_clean_clif`, and checks `system_funcs`, `kalpa_module_init`, and
+    /// `HOST_API_BYTE_SIZE` (`112`).
+    #[test]
+    fn compiles_empty_module_with_abi_copy_and_init_func() {
+        let mir = MirModuleBuilder::new("test::empty").build();
+        let (compiled, clif, _) = compile_clean_clif(&mir);
 
-extern "C" fn dummy_fbm3(_px: f32, _py: f32, _pz: f32, _octaves: u32) -> f32 {
-    0.5
-}
-
-fn default_host_syms() -> Vec<(&'static str, *const u8)> {
-    vec![
-        (HOST_SINF_SYM, dummy_sinf as *const u8),
-        (HOST_COSF_SYM, dummy_cosf as *const u8),
-        (HOST_QUAT_FROM_EULER_SYM, dummy_quat_from_euler as *const u8),
-        ("noise_fbm3", dummy_fbm3 as *const u8),
-    ]
-}
-
-fn make_field(name: &str, ty: MirType, offset: u32) -> MirField {
-    let (size, align) = ty.layout();
-    MirField {
-        name: name.to_owned(),
-        type_hash: ty.type_hash(),
-        type_tag: ty.abi_field_tag().unwrap_or(0),
-        ty,
-        offset,
-        size,
-        align,
-        is_padding: false,
-    }
-}
-
-fn assert_clif_clean(clif: &str) {
-    for line in clif.lines() {
-        let trimmed = line.trim();
-        assert!(
-            !trimmed.contains(" trap ")
-                && !trimmed.starts_with("trap ")
-                && !trimmed.contains("trapz")
-                && !trimmed.contains("trapnz"),
-            "forbidden trap instruction in CLIF:\n{trimmed}"
+        assert_eq!(compiled.metadata.name, "test::empty");
+        assert!(compiled.system_funcs.is_empty());
+        assert_clif_has!(&clif, "kalpa_module_init", "expected init function export");
+        assert_clif_has!(
+            &clif,
+            &HOST_API_BYTE_SIZE.to_string(),
+            "expected 112 B KalpaHostApi table copy in init"
         );
-        for libcall in [
-            "memcpy", "memset", "memmove", "fmaf", "ceilf", "floorf", "truncf", "nearestf", "fmodf",
-        ] {
-            assert!(
-                !trimmed.contains(libcall),
-                "forbidden libc/libcall `{libcall}` in CLIF:\n{trimmed}"
-            );
-        }
+    }
+
+    /// **What:** `compile_jit` returns `Err(KratuError::MissingHostSymbol)` when
+    /// a required direct-linked leaf (`host_sinf`) is omitted or bound to `null`.
+    ///
+    /// **Why:** Direct-linked host leaf calls bypass dynamic symbol lookup and
+    /// `libc`; failing at compile time prevents jumping to address `0` at runtime.
+    ///
+    /// **How:** Builds a 1-statement system calling `IntrinsicKind::Sin`, then
+    /// compiles with `&[]` and `[(HOST_SINF_SYM, ptr::null())]`, asserting both
+    /// fail with `MissingHostSymbol(HOST_SINF_SYM)`.
+    #[test]
+    fn missing_or_null_host_symbol_returns_error() {
+        let mir = MirModuleBuilder::new("test::missing_sym")
+            .system(SystemBuilder::new("s").stmt(let_val(
+                "x",
+                intrinsic(
+                    IntrinsicKind::Sin,
+                    vec![lit(MirConst::F32(1.0))],
+                    MirType::F32,
+                ),
+            )))
+            .build();
+
+        let err = compile_jit(&mir, &[])
+            .err()
+            .expect("expected MissingHostSymbol");
+        assert!(matches!(err, KratuError::MissingHostSymbol(s) if s == HOST_SINF_SYM));
+
+        let err2 = compile_jit(&mir, &[(HOST_SINF_SYM, ptr::null())])
+            .err()
+            .expect("expected MissingHostSymbol for null pointer");
+        assert!(matches!(err2, KratuError::MissingHostSymbol(s) if s == HOST_SINF_SYM));
     }
 }
 
-#[test]
-fn compiles_empty_module_with_init_func() {
-    let mir = MirModule {
-        name: "test::empty".into(),
-        ..MirModule::default()
-    };
-    let (compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    assert_eq!(compiled.metadata.name, "test::empty");
-    assert!(compiled.system_funcs.is_empty());
-    assert!(clif.contains("kalpa_module_init"));
-    assert!(clif.contains("112"));
-    assert_clif_clean(&clif);
-}
+// ============================================================================
+// Section 2: Zero-Trap, Bounds, Loop-Fuel & Null-Pointer Safety Guards
+// ============================================================================
 
-#[test]
-fn missing_or_null_host_symbol_returns_error() {
-    let mir = MirModule {
-        name: "test::missing_sym".into(),
-        systems: vec![MirSystem {
-            name: "s".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![],
-            body: vec![MirStmt::Let {
-                name: "x".into(),
-                ty: MirType::F32,
-                mutable: false,
-                expr: MirExpr::MathIntrinsic {
-                    kind: IntrinsicKind::Sin,
-                    args: vec![MirExpr::Literal(MirConst::F32(1.0))],
-                    ty: MirType::F32,
-                },
-            }],
-        }],
-        ..MirModule::default()
-    };
+mod safety_guards {
+    use super::*;
 
-    let err = match compile_jit(&mir, &[]) {
-        Ok(_) => panic!("expected MissingHostSymbol"),
-        Err(e) => e,
-    };
-    assert!(matches!(err, KratuError::MissingHostSymbol(s) if s == HOST_SINF_SYM));
-
-    let null_syms = [(HOST_SINF_SYM, ptr::null())];
-    let err2 = match compile_jit(&mir, &null_syms) {
-        Ok(_) => panic!("expected MissingHostSymbol for null pointer"),
-        Err(e) => e,
-    };
-    assert!(matches!(err2, KratuError::MissingHostSymbol(s) if s == HOST_SINF_SYM));
-}
-
-#[test]
-fn zero_trap_guards_div_rem_casts_bounds_and_nested_loop_fuel() {
-    let mir = MirModule {
-        name: "test::zero_trap".into(),
-        systems: vec![MirSystem {
-            name: "guarded_ops".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![],
-            body: vec![
-                // Signed div and rem by 0 (and MIN / -1)
-                MirStmt::Let {
-                    name: "a".into(),
-                    ty: MirType::I32,
-                    mutable: true,
-                    expr: MirExpr::Binary {
-                        op: BinOp::Div,
-                        lhs: Box::new(MirExpr::Literal(MirConst::I32(i32::MIN))),
-                        rhs: Box::new(MirExpr::Literal(MirConst::I32(-1))),
-                        ty: MirType::I32,
-                    },
-                },
-                MirStmt::Let {
-                    name: "b".into(),
-                    ty: MirType::U32,
-                    mutable: false,
-                    expr: MirExpr::Binary {
-                        op: BinOp::Rem,
-                        lhs: Box::new(MirExpr::Literal(MirConst::U32(42))),
-                        rhs: Box::new(MirExpr::Literal(MirConst::U32(0))),
-                        ty: MirType::U32,
-                    },
-                },
-                // Saturating float-to-int casts (including i8 & u8 clamp)
-                MirStmt::Let {
-                    name: "c8".into(),
-                    ty: MirType::U8,
-                    mutable: false,
-                    expr: MirExpr::Cast {
-                        expr: Box::new(MirExpr::Literal(MirConst::F32(999.0))),
-                        from: MirType::F32,
-                        to: MirType::U8,
-                    },
-                },
-                MirStmt::Let {
-                    name: "ci16".into(),
-                    ty: MirType::I16,
-                    mutable: false,
-                    expr: MirExpr::Cast {
-                        expr: Box::new(MirExpr::Literal(MirConst::F64(-99999.0))),
-                        from: MirType::F64,
-                        to: MirType::I16,
-                    },
-                },
-                // Array bounds guard on read & write
-                MirStmt::Let {
-                    name: "arr".into(),
-                    ty: MirType::Array(Box::new(MirType::F32), 4),
-                    mutable: true,
-                    expr: MirExpr::ConstructArray {
-                        elem_ty: MirType::F32,
-                        elems: vec![MirExpr::Literal(MirConst::F32(1.0))],
-                        repeat: Some(4),
-                    },
-                },
-                MirStmt::Assign {
-                    target: MirLValue::Index {
-                        base: Box::new(MirLValue::Local {
-                            name: "arr".into(),
-                            ty: MirType::Array(Box::new(MirType::F32), 4),
-                        }),
-                        index: Box::new(MirExpr::Literal(MirConst::U32(999))),
+    /// **What:** Verifies Kratu JIT's 100% zero-trap & zero-heap IR invariants
+    /// across integer division/remainder (`i32::MIN / -1`, `x / 0`, `x % 0`),
+    /// saturating float-to-int casts, out-of-bounds array reads/writes (`arr[999]`,
+    /// `arr[-3]`), nested `ForRange` loops sharing one `65_536` `loop_fuel`,
+    /// `512 B` stack-only logging (`umulhi` integer formatting, zero `udiv`),
+    /// and non-crashing `assert!`.
+    ///
+    /// **Why:** Guest scripts run in-process inside the host Bevy app—any CPU
+    /// `SIGFPE`/`SIGILL` trap or stack overflow would crash the entire editor.
+    ///
+    /// **How:** Compiles `guarded_ops` exercising every hazardous op and inspects
+    /// the verified CLIF for zero traps/libcalls, `fcvt_to_uint_sat`,
+    /// `fcvt_to_sint_sat`, `JIT_LOOP_FUEL`, `explicit_slot 512`, and `umulhi`.
+    #[test]
+    fn zero_trap_guards_div_rem_casts_bounds_and_loop_fuel() {
+        let arr_f32_4 = arr_ty(MirType::F32, 4);
+        let mir = MirModuleBuilder::new("test::zero_trap")
+            .system(SystemBuilder::new("guarded_ops").stmts([
+                let_mut(
+                    "a",
+                    bin(
+                        BinOp::Div,
+                        lit(MirConst::I32(i32::MIN)),
+                        lit(MirConst::I32(-1)),
+                        MirType::I32,
+                    ),
+                ),
+                let_val(
+                    "div_zero",
+                    bin(
+                        BinOp::Div,
+                        lit(MirConst::I32(17)),
+                        lit(MirConst::I32(0)),
+                        MirType::I32,
+                    ),
+                ),
+                let_val(
+                    "b",
+                    bin(
+                        BinOp::Rem,
+                        lit(MirConst::U32(42)),
+                        lit(MirConst::U32(0)),
+                        MirType::U32,
+                    ),
+                ),
+                let_val("c8", cast(lit(MirConst::F32(999.0)), MirType::U8)),
+                let_val("ci16", cast(lit(MirConst::F64(-99999.0)), MirType::I16)),
+                let_mut("arr", arr_repeat(lit(MirConst::F32(1.0)), 4)),
+                assign(
+                    MirLValue::Index {
+                        base: Box::new(lv_local("arr", arr_f32_4.clone())),
+                        index: Box::new(lit(MirConst::U32(999))),
                         elem_size: 4,
                         len: 4,
                         elem_ty: MirType::F32,
                     },
-                    op: AssignOp::Assign,
-                    expr: MirExpr::Literal(MirConst::F32(7.0)),
-                },
-                MirStmt::Let {
-                    name: "elem".into(),
-                    ty: MirType::F32,
-                    mutable: false,
-                    expr: MirExpr::Index {
-                        base: Box::new(MirExpr::Local {
-                            name: "arr".into(),
-                            ty: MirType::Array(Box::new(MirType::F32), 4),
-                        }),
-                        index: Box::new(MirExpr::Literal(MirConst::I32(-3))),
+                    AssignOp::Assign,
+                    lit(MirConst::F32(7.0)),
+                ),
+                let_val(
+                    "elem",
+                    MirExpr::Index {
+                        base: Box::new(local("arr", arr_f32_4)),
+                        index: Box::new(lit(MirConst::I32(-3))),
                         elem_size: 4,
                         len: 4,
                         elem_ty: MirType::F32,
                     },
-                },
-                // Nested ForRange sharing single loop_fuel = 65_536
+                ),
                 MirStmt::ForRange {
                     var: "i".into(),
-                    start: MirExpr::Literal(MirConst::U32(0)),
-                    end: MirExpr::Literal(MirConst::U32(500)),
+                    start: lit(MirConst::U32(0)),
+                    end: lit(MirConst::U32(500)),
                     inclusive: false,
                     body: vec![MirStmt::ForRange {
                         var: "j".into(),
-                        start: MirExpr::Literal(MirConst::U32(0)),
-                        end: MirExpr::Literal(MirConst::U32(500)),
+                        start: lit(MirConst::U32(0)),
+                        end: lit(MirConst::U32(500)),
                         inclusive: true,
-                        body: vec![MirStmt::Assign {
-                            target: MirLValue::Local {
-                                name: "a".into(),
-                                ty: MirType::I32,
-                            },
-                            op: AssignOp::AddAssign,
-                            expr: MirExpr::Literal(MirConst::I32(1)),
-                        }],
-                    }],
-                },
-                // Stack log & non-crashing assert!
-                MirStmt::Log {
-                    level: LOG_LEVEL_INFO as u8,
-                    fmt: "vals={} {} {} {}".into(),
-                    args: vec![
-                        MirExpr::Local {
-                            name: "a".into(),
-                            ty: MirType::I32,
-                        },
-                        MirExpr::Local {
-                            name: "elem".into(),
-                            ty: MirType::F32,
-                        },
-                        MirExpr::Literal(MirConst::Bool(true)),
-                        MirExpr::Literal(MirConst::Str("hello🚀".into())),
-                    ],
-                },
-                MirStmt::Assert {
-                    cond: MirExpr::Binary {
-                        op: BinOp::Gt,
-                        lhs: Box::new(MirExpr::Local {
-                            name: "b".into(),
-                            ty: MirType::U32,
-                        }),
-                        rhs: Box::new(MirExpr::Literal(MirConst::U32(0))),
-                        ty: MirType::Bool,
-                    },
-                    msg: "assertion failed softly".into(),
-                },
-            ],
-        }],
-        ..MirModule::default()
-    };
-
-    let (compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    assert_eq!(compiled.system_funcs.len(), 1);
-    assert_clif_clean(&clif);
-    // Verify saturating float-to-int conversions (never trapping fcvt_to_sint/uint)
-    assert!(clif.contains("fcvt_to_uint_sat"));
-    assert!(clif.contains("fcvt_to_sint_sat"));
-    // Verify loop_fuel = 65_536 (0x0001_0000 in Cranelift CLIF) & stack log 512 B explicit slot
-    assert!(clif.contains(&format!("{JIT_LOOP_FUEL}")) || clif.contains("0x0001_0000"));
-    assert!(clif.contains(&format!("explicit_slot {JIT_STACK_LOG_CAP}")));
-    // Verify zero udiv/urem in stack log u64 formatting (only guarded div/rem in guarded_ops)
-    assert!(clif.contains("umulhi"));
-}
-
-#[test]
-fn blueprint1_cube_fixture_compiles_under_15ms_with_two_phase_init() {
-    let cube_fields = vec![
-        make_field("speed", MirType::F32, 0),
-        make_field("phase", MirType::F32, 4),
-    ];
-    let cube_hash = compute_schema_hash("Cube", 8, 4, COMP_FLAG_DENSE, &cube_fields);
-    let tf_fields = vec![
-        make_field("translation", MirType::Vec3, 0),
-        make_field("rotation", MirType::Quat, 16),
-        make_field("scale", MirType::Vec3, 32),
-    ];
-    let pulse_fields = vec![make_field("rate", MirType::F32, 0)];
-    let pulse_hash = compute_schema_hash("Pulse", 4, 4, COMP_FLAG_DENSE, &pulse_fields);
-
-    let mir = MirModule {
-        name: "sandbox::cube".into(),
-        components: vec![
-            MirComponent {
-                name: "Cube".into(),
-                is_extern: false,
-                size: 8,
-                align: 4,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: cube_hash,
-                fields: cube_fields,
-                default_bytes: vec![0; 8],
-                required_comps: vec!["Transform".into()],
-            },
-            MirComponent {
-                name: "Transform".into(),
-                is_extern: true,
-                size: 48,
-                align: 16,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 0,
-                fields: tf_fields,
-                default_bytes: vec![0; 48],
-                required_comps: vec![],
-            },
-            MirComponent {
-                name: "EntityName".into(),
-                is_extern: true,
-                size: 68,
-                align: 4,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 0,
-                fields: vec![],
-                default_bytes: vec![0; 68],
-                required_comps: vec![],
-            },
-            MirComponent {
-                name: "ChildOf".into(),
-                is_extern: true,
-                size: 8,
-                align: 8,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 0,
-                fields: vec![],
-                default_bytes: vec![0; 8],
-                required_comps: vec![],
-            },
-        ],
-        resources: vec![
-            MirResource {
-                name: "FrameTime".into(),
-                is_extern: true,
-                readonly: true,
-                size: 24,
-                align: 8,
-                schema_hash: 0,
-                fields: vec![],
-                default_bytes: vec![0; 24],
-            },
-            MirResource {
-                name: "Pulse".into(),
-                is_extern: false,
-                readonly: false,
-                size: 4,
-                align: 4,
-                schema_hash: pulse_hash,
-                fields: pulse_fields,
-                default_bytes: 2.0f32.to_le_bytes().to_vec(),
-            },
-        ],
-        extern_fns: vec![HostFnSig {
-            path: "math::quat_from_euler".into(),
-            symbol: HOST_QUAT_FROM_EULER_SYM.into(),
-            params: vec![MirType::Vec3],
-            ret: MirType::Quat,
-        }],
-        systems: vec![
-            MirSystem {
-                name: "setup".into(),
-                is_par: false,
-                params: vec![],
-                queries: vec![],
-                body: vec![
-                    MirStmt::Spawn(MirSpawn {
-                        comps: vec![
-                            MirSpawnComp {
-                                comp_name: "Cube".into(),
-                                is_extern: false,
-                                size: 8,
-                                align: 4,
-                                default_bytes: vec![0; 8],
-                                field_writes: vec![(0, MirExpr::Literal(MirConst::F32(1.5)))],
-                            },
-                            MirSpawnComp {
-                                comp_name: "EntityName".into(),
-                                is_extern: true,
-                                size: 68,
-                                align: 4,
-                                default_bytes: vec![0; 68],
-                                field_writes: vec![(
-                                    0,
-                                    MirExpr::Literal(MirConst::Str("hero_cube".into())),
-                                )],
-                            },
-                        ],
-                        children: vec![MirSpawn {
-                            comps: vec![MirSpawnComp {
-                                comp_name: "Transform".into(),
-                                is_extern: true,
-                                size: 48,
-                                align: 16,
-                                default_bytes: vec![0; 48],
-                                field_writes: vec![],
-                            }],
-                            children: vec![],
-                            temp_slot: None,
-                        }],
-                        temp_slot: Some(1),
-                    }),
-                    MirStmt::SpawnBatch {
-                        var: "i".into(),
-                        start: MirExpr::Literal(MirConst::U32(0)),
-                        end: MirExpr::Literal(MirConst::U32(8)),
-                        inclusive: false,
-                        item: MirSpawn {
-                            comps: vec![MirSpawnComp {
-                                comp_name: "Cube".into(),
-                                is_extern: false,
-                                size: 8,
-                                align: 4,
-                                default_bytes: vec![0; 8],
-                                field_writes: vec![(
-                                    4,
-                                    MirExpr::Cast {
-                                        expr: Box::new(MirExpr::Local {
-                                            name: "i".into(),
-                                            ty: MirType::U32,
-                                        }),
-                                        from: MirType::U32,
-                                        to: MirType::F32,
-                                    },
-                                )],
-                            }],
-                            children: vec![],
-                            temp_slot: None,
-                        },
-                    },
-                    MirStmt::DebugGizmo {
-                        kind: 1,
-                        args: vec![
-                            MirExpr::Literal(MirConst::Vec3([0.0, 1.0, 0.0])),
-                            MirExpr::Literal(MirConst::F32(0.5)),
-                            MirExpr::Literal(MirConst::Vec4([1.0, 0.5, 0.0, 1.0])),
-                        ],
-                    },
-                ],
-            },
-            MirSystem {
-                name: "spin".into(),
-                is_par: true,
-                params: vec![MirResParam {
-                    name: "time".into(),
-                    res_name: "FrameTime".into(),
-                    mutable: false,
-                    is_extern: true,
-                    size: 24,
-                    align: 8,
-                    fields: vec![],
-                }],
-                queries: vec![MirQueryChain {
-                    query_idx: 0,
-                    is_message: false,
-                    terms: vec![
-                        MirQueryTerm {
-                            binding: Some("tf".into()),
-                            comp_name: "Transform".into(),
-                            is_extern: true,
-                            is_relation: false,
-                            access: MirQueryAccess::Write,
-                            ty: MirType::Struct {
-                                name: "Transform".into(),
-                                size: 48,
-                                align: 16,
-                                fields: vec![],
-                            },
-                            sparse: false,
-                            term_idx: Some(0),
-                            col_idx: Some(0),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: Some("c".into()),
-                            comp_name: "Cube".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::Read,
-                            ty: MirType::Struct {
-                                name: "Cube".into(),
-                                size: 8,
-                                align: 4,
-                                fields: vec![],
-                            },
-                            sparse: false,
-                            term_idx: Some(1),
-                            col_idx: Some(1),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: None,
-                            comp_name: "EntityName".into(),
-                            is_extern: true,
-                            is_relation: false,
-                            access: MirQueryAccess::Read,
-                            ty: MirType::InlineStr(64),
-                            sparse: false,
-                            term_idx: Some(2),
-                            col_idx: Some(2),
-                            lazy_mut: false,
-                        },
-                    ],
-                    named_target: Some(MirExpr::Literal(MirConst::Str("hero_cube".into()))),
-                    entity_target: None,
-                    filter: None,
-                    probe_label: Some("active_cubes".into()),
-                    parallel: true,
-                    needs_param_set: false,
-                    sink: MirSink::Update {
-                        body: vec![MirStmt::Assign {
-                            target: MirLValue::Field {
-                                base: Box::new(MirLValue::QueryCol {
-                                    query_idx: 0,
-                                    term_idx: 0,
-                                    col_idx: 0,
-                                    is_opt: false,
-                                    sparse: false,
-                                    ty: MirType::Struct {
-                                        name: "Transform".into(),
-                                        size: 48,
-                                        align: 16,
-                                        fields: vec![],
-                                    },
-                                }),
-                                offset: 16,
-                                ty: MirType::Quat,
-                            },
-                            op: AssignOp::Assign,
-                            expr: MirExpr::ExternFnCall {
-                                path: "math::quat_from_euler".into(),
-                                symbol: HOST_QUAT_FROM_EULER_SYM.into(),
-                                params: vec![MirType::Vec3],
-                                ret: MirType::Quat,
-                                args: vec![MirExpr::ConstructVec {
-                                    ty: MirType::Vec3,
-                                    elems: vec![
-                                        MirExpr::Literal(MirConst::F32(0.0)),
-                                        MirExpr::MathIntrinsic {
-                                            kind: IntrinsicKind::Sin,
-                                            args: vec![MirExpr::Field {
-                                                base: Box::new(MirExpr::ResRead {
-                                                    res_idx: 0,
-                                                    ty: MirType::Struct {
-                                                        name: "FrameTime".into(),
-                                                        size: 24,
-                                                        align: 8,
-                                                        fields: vec![],
-                                                    },
-                                                }),
-                                                offset: 0,
-                                                ty: MirType::F32,
-                                            }],
-                                            ty: MirType::F32,
-                                        },
-                                        MirExpr::Literal(MirConst::F32(0.0)),
-                                    ],
-                                }],
-                            },
-                        }],
-                        selective_dirty_cols: vec![0],
-                    },
-                    bind_result: None,
-                }],
-                body: vec![MirStmt::QueryChain(Box::new(MirQueryChain {
-                    query_idx: 0,
-                    is_message: false,
-                    terms: vec![
-                        MirQueryTerm {
-                            binding: Some("tf".into()),
-                            comp_name: "Transform".into(),
-                            is_extern: true,
-                            is_relation: false,
-                            access: MirQueryAccess::Write,
-                            ty: MirType::Struct {
-                                name: "Transform".into(),
-                                size: 48,
-                                align: 16,
-                                fields: vec![],
-                            },
-                            sparse: false,
-                            term_idx: Some(0),
-                            col_idx: Some(0),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: Some("c".into()),
-                            comp_name: "Cube".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::Read,
-                            ty: MirType::Struct {
-                                name: "Cube".into(),
-                                size: 8,
-                                align: 4,
-                                fields: vec![],
-                            },
-                            sparse: false,
-                            term_idx: Some(1),
-                            col_idx: Some(1),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: None,
-                            comp_name: "EntityName".into(),
-                            is_extern: true,
-                            is_relation: false,
-                            access: MirQueryAccess::Read,
-                            ty: MirType::InlineStr(64),
-                            sparse: false,
-                            term_idx: Some(2),
-                            col_idx: Some(2),
-                            lazy_mut: false,
-                        },
-                    ],
-                    named_target: Some(MirExpr::Literal(MirConst::Str("hero_cube".into()))),
-                    entity_target: None,
-                    filter: None,
-                    probe_label: Some("active_cubes".into()),
-                    parallel: true,
-                    needs_param_set: false,
-                    sink: MirSink::Update {
-                        body: vec![MirStmt::Assign {
-                            target: MirLValue::Field {
-                                base: Box::new(MirLValue::QueryCol {
-                                    query_idx: 0,
-                                    term_idx: 0,
-                                    col_idx: 0,
-                                    is_opt: false,
-                                    sparse: false,
-                                    ty: MirType::Struct {
-                                        name: "Transform".into(),
-                                        size: 48,
-                                        align: 16,
-                                        fields: vec![],
-                                    },
-                                }),
-                                offset: 16,
-                                ty: MirType::Quat,
-                            },
-                            op: AssignOp::Assign,
-                            expr: MirExpr::ExternFnCall {
-                                path: "math::quat_from_euler".into(),
-                                symbol: HOST_QUAT_FROM_EULER_SYM.into(),
-                                params: vec![MirType::Vec3],
-                                ret: MirType::Quat,
-                                args: vec![MirExpr::ConstructVec {
-                                    ty: MirType::Vec3,
-                                    elems: vec![
-                                        MirExpr::Literal(MirConst::F32(0.0)),
-                                        MirExpr::MathIntrinsic {
-                                            kind: IntrinsicKind::Sin,
-                                            args: vec![MirExpr::Field {
-                                                base: Box::new(MirExpr::ResRead {
-                                                    res_idx: 0,
-                                                    ty: MirType::Struct {
-                                                        name: "FrameTime".into(),
-                                                        size: 24,
-                                                        align: 8,
-                                                        fields: vec![],
-                                                    },
-                                                }),
-                                                offset: 0,
-                                                ty: MirType::F32,
-                                            }],
-                                            ty: MirType::F32,
-                                        },
-                                        MirExpr::Literal(MirConst::F32(0.0)),
-                                    ],
-                                }],
-                            },
-                        }],
-                        selective_dirty_cols: vec![0],
-                    },
-                    bind_result: None,
-                }))],
-            },
-        ],
-        schedules: vec![
-            MirScheduleEntry {
-                system: "setup".into(),
-                is_extern_sys: false,
-                schedule: "Startup".into(),
-                set_name: None,
-                before_set: None,
-                after_set: None,
-                schedule_state: None,
-                when_state: None,
-                once_phase: None,
-            },
-            MirScheduleEntry {
-                system: "spin".into(),
-                is_extern_sys: false,
-                schedule: "Update".into(),
-                set_name: Some("SpinChain".into()),
-                before_set: None,
-                after_set: Some("setup".into()),
-                schedule_state: None,
-                when_state: None,
-                once_phase: None,
-            },
-            MirScheduleEntry {
-                system: "host::sync_bounds".into(),
-                is_extern_sys: true,
-                schedule: "PostUpdate".into(),
-                set_name: None,
-                before_set: None,
-                after_set: None,
-                schedule_state: None,
-                when_state: None,
-                once_phase: None,
-            },
-        ],
-        ..MirModule::default()
-    };
-
-    let t0 = Instant::now();
-    let (compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("Blueprint 1 JIT compile latency: {elapsed_ms:.3} ms");
-    assert!(
-        elapsed_ms < 15.0,
-        "Blueprint 1 JIT compile took {elapsed_ms:.2} ms (budget < 15 ms)"
-    );
-    assert_eq!(compiled.system_funcs.len(), 2);
-    assert!(clif.contains(HOST_SINF_SYM));
-    assert!(clif.contains(HOST_QUAT_FROM_EULER_SYM));
-    assert_clif_clean(&clif);
-}
-
-#[test]
-fn blueprint2_arena_fsm_observer_relations_and_lazy_entity_get() {
-    let fsm_enum = MirType::Enum {
-        name: "EnemyFsm".into(),
-        variants: vec![("Patrol".into(), 0), ("Chase".into(), 1)],
-    };
-    let hp_fields = vec![make_field("hp", MirType::F32, 0)];
-    let hit_fields = vec![make_field("dmg", MirType::F32, 0)];
-    let hit_ty = MirType::Struct {
-        name: "Hit".into(),
-        size: 4,
-        align: 4,
-        fields: hit_fields.clone(),
-    };
-    let score_ty = MirType::Struct {
-        name: "ScoreDelta".into(),
-        size: 4,
-        align: 4,
-        fields: hit_fields.clone(),
-    };
-
-    let mir = MirModule {
-        name: "demo::arena".into(),
-        components: vec![
-            MirComponent {
-                name: "Health".into(),
-                is_extern: false,
-                size: 4,
-                align: 4,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: compute_schema_hash("Health", 4, 4, COMP_FLAG_DENSE, &hp_fields),
-                fields: hp_fields,
-                default_bytes: 100.0f32.to_le_bytes().to_vec(),
-                required_comps: vec![],
-            },
-            MirComponent {
-                name: "EnemyFsm".into(),
-                is_extern: false,
-                size: 1,
-                align: 1,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 0x1234,
-                fields: vec![make_field("state", fsm_enum.clone(), 0)],
-                default_bytes: vec![0],
-                required_comps: vec![],
-            },
-            MirComponent {
-                name: "Shield".into(),
-                is_extern: false,
-                size: 4,
-                align: 4,
-                flags: COMP_FLAG_SPARSE,
-                schema_hash: 0x5678,
-                fields: vec![make_field("val", MirType::F32, 0)],
-                default_bytes: vec![0; 4],
-                required_comps: vec![],
-            },
-        ],
-        states: vec![
-            MirState {
-                name: "GameState".into(),
-                parent: None,
-                variants: vec!["Menu".into(), "Playing".into()],
-                default_variant: 0,
-            },
-            MirState {
-                name: "PlayPhase".into(),
-                parent: Some(("GameState".into(), 1)),
-                variants: vec!["Combat".into(), "Paused".into()],
-                default_variant: 0,
-            },
-        ],
-        relations: vec!["Targeting".into()],
-        events: vec![MirEvent {
-            name: "Hit".into(),
-            is_extern: false,
-            is_entity_event: true,
-            size: 4,
-            align: 4,
-            schema_hash: 0x9999,
-            fields: hit_fields.clone(),
-            default_bytes: vec![0; 4],
-        }],
-        messages: vec![MirComponent {
-            name: "ScoreDelta".into(),
-            is_extern: false,
-            size: 4,
-            align: 4,
-            flags: 0,
-            schema_hash: 0xAAAA,
-            fields: hit_fields,
-            default_bytes: vec![0; 4],
-            required_comps: vec![],
-        }],
-        helper_fns: vec![MirHelperFn {
-            name: "clamp_hp".into(),
-            params: vec![("v".into(), MirType::F32)],
-            ret: MirType::F32,
-            body: vec![MirStmt::Return(Some(MirExpr::MathIntrinsic {
-                kind: IntrinsicKind::Clamp,
-                args: vec![
-                    MirExpr::Local {
-                        name: "v".into(),
-                        ty: MirType::F32,
-                    },
-                    MirExpr::Literal(MirConst::F32(0.0)),
-                    MirExpr::Literal(MirConst::F32(100.0)),
-                ],
-                ty: MirType::F32,
-            }))],
-        }],
-        systems: vec![MirSystem {
-            name: "combat_tick".into(),
-            is_par: false,
-            params: vec![MirResParam {
-                name: "input".into(),
-                res_name: "InputSnapshot".into(),
-                mutable: false,
-                is_extern: true,
-                size: 96,
-                align: 8,
-                fields: vec![],
-            }],
-            queries: vec![
-                MirQueryChain {
-                    query_idx: 0,
-                    is_message: true,
-                    terms: vec![MirQueryTerm {
-                        binding: Some("m".into()),
-                        comp_name: "ScoreDelta".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::Read,
-                        ty: score_ty.clone(),
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: Some(0),
-                        lazy_mut: false,
-                    }],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Count,
-                    bind_result: Some("msg_cnt".into()),
-                },
-                MirQueryChain {
-                    query_idx: 1,
-                    is_message: false,
-                    terms: vec![
-                        MirQueryTerm {
-                            binding: Some("hp".into()),
-                            comp_name: "Health".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::Write,
-                            ty: MirType::F32,
-                            sparse: false,
-                            term_idx: Some(0),
-                            col_idx: Some(0),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: Some("sh".into()),
-                            comp_name: "Shield".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::OptRead,
-                            ty: MirType::F32,
-                            sparse: true,
-                            term_idx: Some(1),
-                            col_idx: Some(1),
-                            lazy_mut: false,
-                        },
-                    ],
-                    named_target: None,
-                    entity_target: None,
-                    filter: Some(MirExpr::InState {
-                        state: "PlayPhase".into(),
-                        variant: 0,
-                    }),
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Any {
-                        expr: MirExpr::InputMethod {
-                            res_idx: 0,
-                            kind: InputMethodKind::IsPressed,
-                            code: 40,
-                        },
-                    },
-                    bind_result: Some("has_hit".into()),
-                },
-            ],
-            body: vec![
-                MirStmt::QueryChain(Box::new(MirQueryChain {
-                    query_idx: 0,
-                    is_message: true,
-                    terms: vec![MirQueryTerm {
-                        binding: Some("m".into()),
-                        comp_name: "ScoreDelta".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::Read,
-                        ty: score_ty,
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: Some(0),
-                        lazy_mut: false,
-                    }],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Count,
-                    bind_result: Some("msg_cnt".into()),
-                })),
-                MirStmt::If {
-                    cond: MirExpr::QueryExpr(Box::new(MirQueryChain {
-                        query_idx: 1,
-                        is_message: false,
-                        terms: vec![
-                            MirQueryTerm {
-                                binding: Some("hp".into()),
-                                comp_name: "Health".into(),
-                                is_extern: false,
-                                is_relation: false,
-                                access: MirQueryAccess::Write,
-                                ty: MirType::F32,
-                                sparse: false,
-                                term_idx: Some(0),
-                                col_idx: Some(0),
-                                lazy_mut: false,
-                            },
-                            MirQueryTerm {
-                                binding: Some("sh".into()),
-                                comp_name: "Shield".into(),
-                                is_extern: false,
-                                is_relation: false,
-                                access: MirQueryAccess::OptRead,
-                                ty: MirType::F32,
-                                sparse: true,
-                                term_idx: Some(1),
-                                col_idx: Some(1),
-                                lazy_mut: false,
-                            },
-                        ],
-                        named_target: None,
-                        entity_target: None,
-                        filter: Some(MirExpr::InState {
-                            state: "PlayPhase".into(),
-                            variant: 0,
-                        }),
-                        probe_label: None,
-                        parallel: false,
-                        needs_param_set: false,
-                        sink: MirSink::Any {
-                            expr: MirExpr::InputMethod {
-                                res_idx: 0,
-                                kind: InputMethodKind::IsPressed,
-                                code: 40,
-                            },
-                        },
-                        bind_result: None,
-                    })),
-                    then_body: vec![MirStmt::SetState {
-                        state: "PlayPhase".into(),
-                        variant: 1,
-                    }],
-                    else_body: vec![],
-                },
-                MirStmt::Spawn(MirSpawn {
-                    comps: vec![MirSpawnComp {
-                        comp_name: "EnemyFsm".into(),
-                        is_extern: false,
-                        size: 1,
-                        align: 1,
-                        default_bytes: vec![0],
-                        field_writes: vec![(
-                            0,
-                            MirExpr::Literal(MirConst::EnumVariant {
-                                enum_name: "EnemyFsm".into(),
-                                discriminant: 1,
-                                ty: fsm_enum,
-                            }),
+                        body: vec![assign(
+                            lv_local("a", MirType::I32),
+                            AssignOp::AddAssign,
+                            lit(MirConst::I32(1)),
                         )],
                     }],
-                    children: vec![],
-                    temp_slot: None,
-                }),
-            ],
-        }],
-        schedules: vec![MirScheduleEntry {
-            system: "combat_tick".into(),
-            is_extern_sys: false,
-            schedule: "Update".into(),
-            set_name: None,
-            before_set: None,
-            after_set: None,
-            schedule_state: None,
-            when_state: Some(("GameState".into(), 1)),
-            once_phase: Some(MirOncePhase::Post),
-        }],
-        observers: vec![MirObserver {
-            name: "on_hit".into(),
-            kind: MirObserverKind::Entity,
-            target_name: "Hit".into(),
-            target_is_extern: false,
-            event_binding: Some("ev".into()),
-            target_binding: Some("target".into()),
-            event_ty: hit_ty,
-            params: vec![],
-            queries: vec![MirQueryChain {
-                query_idx: 0,
-                is_message: false,
-                terms: vec![MirQueryTerm {
-                    binding: Some("hp".into()),
-                    comp_name: "Health".into(),
-                    is_extern: false,
-                    is_relation: false,
-                    access: MirQueryAccess::Write,
-                    ty: MirType::F32,
-                    sparse: false,
-                    term_idx: Some(0),
-                    col_idx: Some(0),
-                    lazy_mut: true,
-                }],
-                named_target: None,
-                entity_target: Some(MirExpr::EventTarget),
-                filter: None,
-                probe_label: None,
-                parallel: false,
-                needs_param_set: false,
-                sink: MirSink::Update {
-                    body: vec![MirStmt::Assign {
-                        target: MirLValue::QueryCol {
-                            query_idx: 0,
-                            term_idx: 0,
-                            col_idx: 0,
-                            is_opt: false,
-                            sparse: false,
-                            ty: MirType::F32,
-                        },
-                        op: AssignOp::Assign,
-                        expr: MirExpr::HelperFnCall {
-                            name: "clamp_hp".into(),
-                            args: vec![MirExpr::Binary {
-                                op: BinOp::Sub,
-                                lhs: Box::new(MirExpr::QueryColRead {
-                                    query_idx: 0,
-                                    term_idx: 0,
-                                    col_idx: 0,
-                                    is_opt: false,
-                                    sparse: false,
-                                    ty: MirType::F32,
-                                }),
-                                rhs: Box::new(MirExpr::Field {
-                                    base: Box::new(MirExpr::EventPayload(MirType::Struct {
-                                        name: "Hit".into(),
-                                        size: 4,
-                                        align: 4,
-                                        fields: vec![],
-                                    })),
-                                    offset: 0,
-                                    ty: MirType::F32,
-                                }),
-                                ty: MirType::F32,
-                            }],
-                            ret: MirType::F32,
-                        },
-                    }],
-                    selective_dirty_cols: vec![0],
                 },
-                bind_result: None,
-            }],
-            body: vec![
-                MirStmt::QueryChain(Box::new(MirQueryChain {
-                    query_idx: 0,
-                    is_message: false,
-                    terms: vec![MirQueryTerm {
-                        binding: Some("hp".into()),
-                        comp_name: "Health".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::Write,
-                        ty: MirType::F32,
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: Some(0),
-                        lazy_mut: true,
-                    }],
-                    named_target: None,
-                    entity_target: Some(MirExpr::EventTarget),
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Update {
-                        body: vec![MirStmt::Assign {
-                            target: MirLValue::QueryCol {
-                                query_idx: 0,
-                                term_idx: 0,
-                                col_idx: 0,
-                                is_opt: false,
-                                sparse: false,
-                                ty: MirType::F32,
-                            },
-                            op: AssignOp::Assign,
-                            expr: MirExpr::HelperFnCall {
-                                name: "clamp_hp".into(),
-                                args: vec![MirExpr::Binary {
-                                    op: BinOp::Sub,
-                                    lhs: Box::new(MirExpr::QueryColRead {
-                                        query_idx: 0,
-                                        term_idx: 0,
-                                        col_idx: 0,
-                                        is_opt: false,
-                                        sparse: false,
-                                        ty: MirType::F32,
-                                    }),
-                                    rhs: Box::new(MirExpr::Field {
-                                        base: Box::new(MirExpr::EventPayload(MirType::Struct {
-                                            name: "Hit".into(),
-                                            size: 4,
-                                            align: 4,
-                                            fields: vec![],
-                                        })),
-                                        offset: 0,
-                                        ty: MirType::F32,
-                                    }),
-                                    ty: MirType::F32,
-                                }],
-                                ret: MirType::F32,
-                            },
-                        }],
-                        selective_dirty_cols: vec![0],
-                    },
-                    bind_result: None,
-                })),
-                MirStmt::AddRelation {
-                    rel: "Targeting".into(),
-                    src: MirExpr::EventTarget,
-                    dst: MirExpr::EventTarget,
+                log_stmt(
+                    LOG_LEVEL_INFO,
+                    "vals={} {} {} {}",
+                    vec![
+                        local("a", MirType::I32),
+                        local("elem", MirType::F32),
+                        lit(MirConst::Bool(true)),
+                        lit(MirConst::Str("hello🚀".into())),
+                    ],
+                ),
+                MirStmt::Assert {
+                    cond: bin(
+                        BinOp::Gt,
+                        local("b", MirType::U32),
+                        lit(MirConst::U32(0)),
+                        MirType::Bool,
+                    ),
+                    msg: "assertion failed softly".into(),
                 },
-                MirStmt::Remove {
-                    entity: MirExpr::EventTarget,
-                    comps: vec!["Shield".into()],
-                },
-            ],
-        }],
-        ..MirModule::default()
-    };
+            ]))
+            .build();
 
-    let t0 = Instant::now();
-    let (compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("Blueprint 2 JIT compile latency: {elapsed_ms:.3} ms");
-    assert!(
-        elapsed_ms < 15.0,
-        "Blueprint 2 JIT compile took {elapsed_ms:.2} ms (budget < 15 ms)"
-    );
-    assert_eq!(compiled.system_funcs.len(), 2);
-    // CHUNK_STOP (1 << 63 as i64 = -9223372036854775808) present in `.any()` callback
-    assert!(clif.contains("-9223372036854775808") || clif.contains("0x8000"));
-    assert_clif_clean(&clif);
+        let (compiled, clif, _) = compile_clean_clif(&mir);
+        assert_eq!(compiled.system_funcs.len(), 1);
+        assert_clif_has!(&clif, "fcvt_to_uint_sat", "must use saturating float->uint");
+        assert_clif_has!(&clif, "fcvt_to_sint_sat", "must use saturating float->sint");
+        assert!(
+            clif.contains(&format!("{JIT_LOOP_FUEL}")) || clif.contains("0x0001_0000"),
+            "expected loop_fuel = {JIT_LOOP_FUEL} in CLIF"
+        );
+        assert_clif_has!(
+            &clif,
+            &format!("explicit_slot {JIT_STACK_LOG_CAP}"),
+            "expected 512 B stack log scratch slot"
+        );
+        assert_clif_has!(&clif, "umulhi", "expected division-free umulhi formatting");
+    }
+
+    /// **What:** Observer entry points (`on Event(ev)`) branch on `event_ptr == null`
+    /// (`v2`) before dereferencing scalar or aggregate event payloads.
+    ///
+    /// **Why:** Host lifecycle or zero-sized event dispatches may pass a null
+    /// `event_ptr`; guarding `v2` prevents null-deref crashes in JIT code.
+    ///
+    /// **How:** Compiles scalar (`i32`) and aggregate (`16 B` `BigHit`) observers
+    /// and asserts `icmp eq v2,` + `brif` precede the scalar `load.i32`.
+    #[test]
+    fn observer_event_binding_checks_event_ptr_null_before_load() {
+        let hit_fields = vec![mir_field("dmg", MirType::F32, 0)];
+        let hit_ty = struct_ty("BigHit", 16, 4, hit_fields.clone());
+
+        let mir = MirModuleBuilder::new("test::obs_null_check")
+            .event("ScalarEvt", false, 4, 4, vec![])
+            .event("BigHit", true, 16, 4, hit_fields)
+            .observer(
+                ObserverBuilder::new("on_scalar", MirObserverKind::Global, "ScalarEvt")
+                    .event("ev", MirType::I32)
+                    .stmt(log_stmt(
+                        LOG_LEVEL_INFO,
+                        "ev={}",
+                        vec![local("ev", MirType::I32)],
+                    )),
+            )
+            .observer(
+                ObserverBuilder::new("on_agg", MirObserverKind::Entity, "BigHit")
+                    .event("ev", hit_ty.clone())
+                    .stmt(let_val(
+                        "d",
+                        field_get(local("ev", hit_ty), 0, MirType::F32),
+                    )),
+            )
+            .build();
+
+        let (_, clif, _) = compile_clean_clif(&mir);
+        for fn_name in ["on_scalar", "on_agg"] {
+            let fn_sec = clif_fn_section(&clif, fn_name);
+            let icmp_pos = fn_sec
+                .find("icmp eq v2,")
+                .expect("expected event_ptr (v2) null check");
+            let brif_pos = fn_sec[icmp_pos..]
+                .find("brif")
+                .expect("expected null-check branch");
+            if fn_name == "on_scalar" {
+                let load_pos = fn_sec.find("load.i32").expect("expected scalar load");
+                assert!(
+                    icmp_pos + brif_pos < load_pos,
+                    "load.i32 must occur after event_ptr null branch:\n{fn_sec}"
+                );
+            }
+        }
+    }
+
+    /// **What:** `.named("hero")` filtering over an optional (`OptRead`)
+    /// `EntityName` column emits a non-null pointer check (`icmp ne`) before
+    /// reading the `InlineStr<64>` length header.
+    ///
+    /// **Why:** Archetypes lacking `EntityName` supply a null column pointer in
+    /// `ColView.ptr`; reading `len` unchecked would segfault.
+    ///
+    /// **How:** Compiles a `Count` query with `OptRead` `EntityName` +
+    /// `.named("hero")` and asserts `icmp ne` inside `chunk_cb_0`.
+    #[test]
+    fn named_filter_with_opt_read_entity_name_checks_null_pointer() {
+        let mir = MirModuleBuilder::new("test::named_opt")
+            .extern_comp("EntityName", 68, 4, vec![])
+            .system(
+                SystemBuilder::new("find_hero").query_stmt(
+                    QueryBuilder::new()
+                        .extern_term(
+                            None,
+                            "EntityName",
+                            MirQueryAccess::OptRead,
+                            MirType::InlineStr(64),
+                        )
+                        .named(lit(MirConst::Str("hero".into())))
+                        .bind("hits")
+                        .sink(MirSink::Count),
+                ),
+            )
+            .build();
+
+        let (_, clif, _) = compile_clean_clif(&mir);
+        assert_clif_has!(
+            clif_fn_section(&clif, "chunk_cb_0"),
+            "icmp ne",
+            "expected en_ptr != 0 check in .named OptRead"
+        );
+    }
 }
 
-#[test]
-fn blueprint3_hologram_field_and_all_expr_variants() {
-    let opt_ent_ty = MirType::Option(Box::new(MirType::Entity));
-    let opt_vec3_ty = MirType::Option(Box::new(MirType::Vec3));
-    let mir = MirModule {
-        name: "demo::hologram_field".into(),
-        extern_fns: vec![HostFnSig {
-            path: "noise::fbm3".into(),
-            symbol: "noise_fbm3".into(),
-            params: vec![MirType::Vec3, MirType::U32],
-            ret: MirType::F32,
-        }],
-        systems: vec![MirSystem {
-            name: "field_step".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![],
-            body: vec![
-                // Extern leaf call with flattened vec3
-                MirStmt::Let {
-                    name: "n".into(),
-                    ty: MirType::F32,
-                    mutable: false,
-                    expr: MirExpr::ExternFnCall {
+// ============================================================================
+// Section 3: Blueprints 1–3 MIR Fixtures & `<15 ms` Compile-Latency Budget
+// ============================================================================
+
+mod blueprints {
+    use super::*;
+
+    /// **What:** Blueprint 1 MIR fixture (`setup` with nested `TempSlot` spawn,
+    /// `SpawnBatch`, `DebugGizmo` + `@par spin` with `.named`, `.probe`, `sin`,
+    /// `quat_from_euler`, and `extern sys` schedule) compiles in `< 15 ms`.
+    ///
+    /// **Why:** Enforces Kalpa's live-reload interactivity SLA (`< 15 ms`) and
+    /// verifies two-phase init + direct-linked math leaves.
+    ///
+    /// **How:** Builds the `sandbox::cube` MIR module, compiles via
+    /// `compile_clean_clif`, and asserts `< 15 ms`, 2 exported systems, and leaf calls.
+    #[test]
+    fn blueprint_1_cube_compiles_under_15ms_with_two_phase_init() {
+        let tf_ty = struct_ty("Transform", 48, 16, vec![]);
+        let cube_ty = struct_ty("Cube", 8, 4, vec![]);
+        let ft_ty = struct_ty("FrameTime", 24, 8, vec![]);
+
+        let mir = MirModuleBuilder::new("sandbox::cube")
+            .dense_comp(
+                "Cube",
+                8,
+                4,
+                vec![
+                    mir_field("speed", MirType::F32, 0),
+                    mir_field("phase", MirType::F32, 4),
+                ],
+                vec![0; 8],
+                &["Transform"],
+            )
+            .extern_comp(
+                "Transform",
+                48,
+                16,
+                vec![
+                    mir_field("translation", MirType::Vec3, 0),
+                    mir_field("rotation", MirType::Quat, 16),
+                    mir_field("scale", MirType::Vec3, 32),
+                ],
+            )
+            .extern_comp("EntityName", 68, 4, vec![])
+            .extern_comp("ChildOf", 8, 8, vec![])
+            .extern_res("FrameTime", 24, 8, true)
+            .local_res(
+                "Pulse",
+                4,
+                4,
+                vec![mir_field("rate", MirType::F32, 0)],
+                2.0f32.to_le_bytes().to_vec(),
+            )
+            .extern_fn(
+                "math::quat_from_euler",
+                HOST_QUAT_FROM_EULER_SYM,
+                vec![MirType::Vec3],
+                MirType::Quat,
+            )
+            .system(
+                SystemBuilder::new("setup").stmts([
+                    MirStmt::Spawn(
+                        SpawnBuilder::new()
+                            .temp_slot(1)
+                            .comp("Cube", false, 8, 4, vec![(0, lit(MirConst::F32(1.5)))])
+                            .comp(
+                                "EntityName",
+                                true,
+                                68,
+                                4,
+                                vec![(0, lit(MirConst::Str("hero_cube".into())))],
+                            )
+                            .child(SpawnBuilder::new().comp("Transform", true, 48, 16, vec![]))
+                            .build(),
+                    ),
+                    MirStmt::SpawnBatch {
+                        var: "i".into(),
+                        start: lit(MirConst::U32(0)),
+                        end: lit(MirConst::U32(8)),
+                        inclusive: false,
+                        item: SpawnBuilder::new()
+                            .comp(
+                                "Cube",
+                                false,
+                                8,
+                                4,
+                                vec![(4, cast(local("i", MirType::U32), MirType::F32))],
+                            )
+                            .build(),
+                    },
+                    MirStmt::DebugGizmo {
+                        kind: GIZMO_KIND_SPHERE,
+                        args: vec![
+                            lit(MirConst::Vec3([0.0, 1.0, 0.0])),
+                            lit(MirConst::F32(0.5)),
+                            lit(MirConst::Vec4([1.0, 0.5, 0.0, 1.0])),
+                        ],
+                    },
+                ]),
+            )
+            .system(
+                SystemBuilder::new("spin")
+                    .par()
+                    .res_param("time", "FrameTime", false, true, 24, 8)
+                    .query_stmt(
+                        QueryBuilder::new()
+                            .extern_term(
+                                Some("tf"),
+                                "Transform",
+                                MirQueryAccess::Write,
+                                tf_ty.clone(),
+                            )
+                            .term(Some("c"), "Cube", MirQueryAccess::Read, cube_ty)
+                            .extern_term(
+                                None,
+                                "EntityName",
+                                MirQueryAccess::Read,
+                                MirType::InlineStr(64),
+                            )
+                            .named(lit(MirConst::Str("hero_cube".into())))
+                            .probe("active_cubes")
+                            .par()
+                            .sink(MirSink::Update {
+                                body: vec![assign(
+                                    MirLValue::Field {
+                                        base: Box::new(query_col_lv(0, 0, 0, false, false, tf_ty)),
+                                        offset: 16,
+                                        ty: MirType::Quat,
+                                    },
+                                    AssignOp::Assign,
+                                    MirExpr::ExternFnCall {
+                                        path: "math::quat_from_euler".into(),
+                                        symbol: HOST_QUAT_FROM_EULER_SYM.into(),
+                                        params: vec![MirType::Vec3],
+                                        ret: MirType::Quat,
+                                        args: vec![MirExpr::ConstructVec {
+                                            ty: MirType::Vec3,
+                                            elems: vec![
+                                                lit(MirConst::F32(0.0)),
+                                                intrinsic(
+                                                    IntrinsicKind::Sin,
+                                                    vec![field_get(
+                                                        MirExpr::ResRead {
+                                                            res_idx: 0,
+                                                            ty: ft_ty,
+                                                        },
+                                                        0,
+                                                        MirType::F32,
+                                                    )],
+                                                    MirType::F32,
+                                                ),
+                                                lit(MirConst::F32(0.0)),
+                                            ],
+                                        }],
+                                    },
+                                )],
+                                selective_dirty_cols: vec![0],
+                            }),
+                    ),
+            )
+            .schedule(ScheduleBuilder::new("setup", "Startup"))
+            .schedule(
+                ScheduleBuilder::new("spin", "Update")
+                    .set("SpinChain")
+                    .after("setup"),
+            )
+            .schedule(ScheduleBuilder::new("host::sync_bounds", "PostUpdate").extern_sys())
+            .build();
+
+        let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);
+        println!("Blueprint 1 JIT compile latency: {elapsed_ms:.3} ms");
+        assert!(
+            elapsed_ms < 15.0,
+            "Blueprint 1 took {elapsed_ms:.2} ms (budget < 15 ms)"
+        );
+        assert_eq!(compiled.system_funcs.len(), 2);
+        assert_clif_has!(&clif, HOST_SINF_SYM, "expected host_sinf leaf call");
+        assert_clif_has!(
+            &clif,
+            HOST_QUAT_FROM_EULER_SYM,
+            "expected host_quat_from_euler leaf call"
+        );
+    }
+
+    /// **What:** Blueprint 2 MIR fixture (states/substates, `@sparse`, `relation`,
+    /// `messages<ScoreDelta>().count()`, `.any()` setting `CHUNK_STOP` bit `63`,
+    /// `HelperFnCall`, entity observer with lazy `.entity(EventTarget)` write,
+    /// `AddRelation`, and `Remove`) compiles cleanly in `< 15 ms`.
+    ///
+    /// **Why:** Verifies Slot 2 `CHUNK_STOP` early exit, Slot 5 lazy mutable
+    /// entity fetch, and state/observer descriptor planning under the 15 ms SLA.
+    ///
+    /// **How:** Builds the `demo::arena` MIR module, compiles with timing, and
+    /// checks `< 15 ms`, 2 exported funcs, and `CHUNK_STOP` (`1 << 63`).
+    #[test]
+    fn blueprint_2_arena_fsm_observer_relations_and_lazy_entity_get() {
+        let fsm_enum = enum_ty("EnemyFsm", &[("Patrol", 0), ("Chase", 1)]);
+        let hit_fields = vec![mir_field("dmg", MirType::F32, 0)];
+        let hit_ty = struct_ty("Hit", 4, 4, hit_fields.clone());
+        let score_ty = struct_ty("ScoreDelta", 4, 4, hit_fields.clone());
+
+        let mut combat_sys = SystemBuilder::new("combat_tick")
+            .res_param("input", "InputSnapshot", false, true, 96, 8)
+            .query_stmt(QueryBuilder::message("ScoreDelta", "m", score_ty).bind("msg_cnt"));
+        let mut any_q = combat_sys.register_query(
+            QueryBuilder::new()
+                .term(Some("hp"), "Health", MirQueryAccess::Write, MirType::F32)
+                .sparse_term(Some("sh"), "Shield", MirQueryAccess::OptRead, MirType::F32)
+                .filter(MirExpr::InState {
+                    state: "PlayPhase".into(),
+                    variant: 0,
+                })
+                .bind("has_hit")
+                .sink(MirSink::Any {
+                    expr: MirExpr::InputMethod {
+                        res_idx: 0,
+                        kind: InputMethodKind::IsPressed,
+                        code: 40,
+                    },
+                }),
+        );
+        any_q.bind_result = None;
+        combat_sys = combat_sys
+            .stmt(MirStmt::If {
+                cond: MirExpr::QueryExpr(Box::new(any_q)),
+                then_body: vec![MirStmt::SetState {
+                    state: "PlayPhase".into(),
+                    variant: 1,
+                }],
+                else_body: vec![],
+            })
+            .stmt(MirStmt::Spawn(
+                SpawnBuilder::new()
+                    .comp(
+                        "EnemyFsm",
+                        false,
+                        1,
+                        1,
+                        vec![(
+                            0,
+                            lit(MirConst::EnumVariant {
+                                enum_name: "EnemyFsm".into(),
+                                discriminant: 1,
+                                ty: fsm_enum.clone(),
+                            }),
+                        )],
+                    )
+                    .build(),
+            ));
+
+        let mir = MirModuleBuilder::new("demo::arena")
+            .dense_comp(
+                "Health",
+                4,
+                4,
+                vec![mir_field("hp", MirType::F32, 0)],
+                100.0f32.to_le_bytes().to_vec(),
+                &[],
+            )
+            .dense_comp(
+                "EnemyFsm",
+                1,
+                1,
+                vec![mir_field("state", fsm_enum, 0)],
+                vec![0],
+                &[],
+            )
+            .sparse_comp(
+                "Shield",
+                4,
+                4,
+                vec![mir_field("val", MirType::F32, 0)],
+                vec![0; 4],
+            )
+            .state("GameState", &["Menu", "Playing"], 0)
+            .substate("PlayPhase", "GameState", 1, &["Combat", "Paused"], 0)
+            .relation("Targeting")
+            .event("Hit", true, 4, 4, hit_fields.clone())
+            .message("ScoreDelta", 4, 4, hit_fields)
+            .helper_fn(
+                "clamp_hp",
+                vec![("v", MirType::F32)],
+                MirType::F32,
+                vec![MirStmt::Return(Some(intrinsic(
+                    IntrinsicKind::Clamp,
+                    vec![
+                        local("v", MirType::F32),
+                        lit(MirConst::F32(0.0)),
+                        lit(MirConst::F32(100.0)),
+                    ],
+                    MirType::F32,
+                )))],
+            )
+            .system(combat_sys)
+            .schedule(
+                ScheduleBuilder::new("combat_tick", "Update")
+                    .when_state("GameState", 1)
+                    .once(MirOncePhase::Post),
+            )
+            .observer(
+                ObserverBuilder::new("on_hit", MirObserverKind::Entity, "Hit")
+                    .event("ev", hit_ty)
+                    .target("target")
+                    .query_stmt(
+                        QueryBuilder::new()
+                            .lazy_mut_term(
+                                Some("hp"),
+                                "Health",
+                                MirQueryAccess::Write,
+                                MirType::F32,
+                            )
+                            .entity(MirExpr::EventTarget)
+                            .sink(MirSink::Update {
+                                body: vec![assign(
+                                    query_col_lv(0, 0, 0, false, false, MirType::F32),
+                                    AssignOp::Assign,
+                                    MirExpr::HelperFnCall {
+                                        name: "clamp_hp".into(),
+                                        args: vec![bin(
+                                            BinOp::Sub,
+                                            query_col_read(0, 0, 0, false, false, MirType::F32),
+                                            field_get(
+                                                MirExpr::EventPayload(struct_ty(
+                                                    "Hit",
+                                                    4,
+                                                    4,
+                                                    vec![],
+                                                )),
+                                                0,
+                                                MirType::F32,
+                                            ),
+                                            MirType::F32,
+                                        )],
+                                        ret: MirType::F32,
+                                    },
+                                )],
+                                selective_dirty_cols: vec![0],
+                            }),
+                    )
+                    .stmt(MirStmt::AddRelation {
+                        rel: "Targeting".into(),
+                        src: MirExpr::EventTarget,
+                        dst: MirExpr::EventTarget,
+                    })
+                    .stmt(MirStmt::Remove {
+                        entity: MirExpr::EventTarget,
+                        comps: vec!["Shield".into()],
+                    }),
+            )
+            .build();
+
+        let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);
+        println!("Blueprint 2 JIT compile latency: {elapsed_ms:.3} ms");
+        assert!(
+            elapsed_ms < 15.0,
+            "Blueprint 2 took {elapsed_ms:.2} ms (budget < 15 ms)"
+        );
+        assert_eq!(compiled.system_funcs.len(), 2);
+        // CHUNK_STOP (1 << 63 as i64 = -9223372036854775808) present in `.any()` callback.
+        assert!(
+            clif.contains("-9223372036854775808") || clif.contains("0x8000"),
+            "expected CHUNK_STOP bit 63 in CLIF"
+        );
+    }
+
+    /// **What:** Blueprint 3 MIR fixture exercising flattened `vec3` `extern fn`
+    /// calls (`noise_fbm3`), `Quat * Vec3`, `Normalize`, `Swizzle`, `Mat4 * Vec4`,
+    /// `GlobalTransform::forward()`, `Option<Entity>` niche, `Option<Vec3>` POD
+    /// tag, `MatchExpr` with `UnaryOp::Neg`, and `InlineStr::is_empty()` compiles
+    /// cleanly in `< 15 ms`.
+    ///
+    /// **Why:** Covers all aggregate expression lowering paths (`vec2`/`vec3`/
+    /// `vec4`/`quat`/`mat4`, `PodOption`, `InlineStr`) in one fast smoke fixture.
+    ///
+    /// **How:** Builds `field_step`, compiles via `compile_clean_clif`, and
+    /// asserts `< 15 ms` and direct `noise_fbm3` linkage.
+    #[test]
+    fn blueprint_3_hologram_field_and_all_expr_variants() {
+        let opt_ent = opt_ty(MirType::Entity);
+        let gt_ty = struct_ty("GlobalTransform", 64, 16, vec![]);
+
+        let mir = MirModuleBuilder::new("demo::hologram_field")
+            .extern_fn(
+                "noise::fbm3",
+                "noise_fbm3",
+                vec![MirType::Vec3, MirType::U32],
+                MirType::F32,
+            )
+            .system(SystemBuilder::new("field_step").stmts([
+                let_val(
+                    "n",
+                    MirExpr::ExternFnCall {
                         path: "noise::fbm3".into(),
                         symbol: "noise_fbm3".into(),
                         params: vec![MirType::Vec3, MirType::U32],
                         ret: MirType::F32,
-                        args: vec![
-                            MirExpr::Literal(MirConst::Vec3([1.0, 2.0, 3.0])),
-                            MirExpr::Literal(MirConst::U32(4)),
-                        ],
+                        args: vec![lit(MirConst::Vec3([1.0, 2.0, 3.0])), lit(MirConst::U32(4))],
                     },
-                },
-                // Vector/Quat/Mat4 ops + intrinsics
-                MirStmt::Let {
-                    name: "v".into(),
-                    ty: MirType::Vec3,
-                    mutable: false,
-                    expr: MirExpr::MathIntrinsic {
-                        kind: IntrinsicKind::Normalize,
-                        args: vec![MirExpr::Binary {
-                            op: BinOp::Mul,
-                            lhs: Box::new(MirExpr::Literal(MirConst::Quat([0.0, 0.0, 0.0, 1.0]))),
-                            rhs: Box::new(MirExpr::Literal(MirConst::Vec3([0.0, 1.0, 0.0]))),
-                            ty: MirType::Vec3,
-                        }],
-                        ty: MirType::Vec3,
-                    },
-                },
-                MirStmt::Let {
-                    name: "v2".into(),
-                    ty: MirType::Vec2,
-                    mutable: false,
-                    expr: MirExpr::Swizzle {
-                        base: Box::new(MirExpr::Local {
-                            name: "v".into(),
-                            ty: MirType::Vec3,
-                        }),
+                ),
+                let_val(
+                    "v",
+                    intrinsic(
+                        IntrinsicKind::Normalize,
+                        vec![bin(
+                            BinOp::Mul,
+                            lit(MirConst::Quat([0.0, 0.0, 0.0, 1.0])),
+                            lit(MirConst::Vec3([0.0, 1.0, 0.0])),
+                            MirType::Vec3,
+                        )],
+                        MirType::Vec3,
+                    ),
+                ),
+                let_val(
+                    "v2",
+                    MirExpr::Swizzle {
+                        base: Box::new(local("v", MirType::Vec3)),
                         src_lanes: 3,
                         indices: vec![0, 2],
                         ty: MirType::Vec2,
                     },
-                },
-                MirStmt::Let {
-                    name: "m4".into(),
-                    ty: MirType::Mat4,
-                    mutable: false,
-                    expr: MirExpr::ConstructMat {
-                        elems: (0..16)
-                            .map(|i| MirExpr::Literal(MirConst::F32(i as f32)))
-                            .collect(),
+                ),
+                let_val(
+                    "m4",
+                    MirExpr::ConstructMat {
+                        elems: (0..16).map(|i| lit(MirConst::F32(i as f32))).collect(),
                     },
-                },
-                MirStmt::Let {
-                    name: "mv".into(),
-                    ty: MirType::Vec4,
-                    mutable: false,
-                    expr: MirExpr::Binary {
-                        op: BinOp::Mul,
-                        lhs: Box::new(MirExpr::Local {
-                            name: "m4".into(),
-                            ty: MirType::Mat4,
-                        }),
-                        rhs: Box::new(MirExpr::Literal(MirConst::Vec4([1.0, 0.0, 0.0, 1.0]))),
-                        ty: MirType::Vec4,
-                    },
-                },
-                // GlobalTransform method + Option niche + PodOption + MatchExpr + InlineStrMethod
-                MirStmt::Let {
-                    name: "gt_fwd".into(),
-                    ty: MirType::Vec3,
-                    mutable: false,
-                    expr: MirExpr::GlobalTransformMethod {
-                        expr: Box::new(MirExpr::ConstructStruct {
-                            ty: MirType::Struct {
-                                name: "GlobalTransform".into(),
-                                size: 64,
-                                align: 16,
-                                fields: vec![],
-                            },
+                ),
+                let_val(
+                    "mv",
+                    bin(
+                        BinOp::Mul,
+                        local("m4", MirType::Mat4),
+                        lit(MirConst::Vec4([1.0, 0.0, 0.0, 1.0])),
+                        MirType::Vec4,
+                    ),
+                ),
+                let_val(
+                    "gt_fwd",
+                    gt_method(
+                        MirExpr::ConstructStruct {
+                            ty: gt_ty,
                             default_bytes: vec![0; 64],
                             field_writes: vec![],
-                        }),
-                        kind: GlobalTransformMethodKind::Forward,
-                    },
-                },
-                MirStmt::Let {
-                    name: "oe".into(),
-                    ty: opt_ent_ty.clone(),
-                    mutable: false,
-                    expr: MirExpr::OptionNone {
+                        },
+                        GlobalTransformMethodKind::Forward,
+                    ),
+                ),
+                let_val(
+                    "oe",
+                    MirExpr::OptionNone {
                         inner_ty: MirType::Entity,
                     },
-                },
-                MirStmt::Let {
-                    name: "ov".into(),
-                    ty: opt_vec3_ty,
-                    mutable: false,
-                    expr: MirExpr::OptionSome {
-                        expr: Box::new(MirExpr::Local {
-                            name: "gt_fwd".into(),
-                            ty: MirType::Vec3,
-                        }),
-                        inner_ty: MirType::Vec3,
-                    },
-                },
-                MirStmt::Let {
-                    name: "picked".into(),
-                    ty: MirType::F32,
-                    mutable: false,
-                    expr: MirExpr::MatchExpr {
-                        scrutinee: Box::new(MirExpr::Local {
-                            name: "oe".into(),
-                            ty: opt_ent_ty,
-                        }),
-                        scrutinee_ty: MirType::Option(Box::new(MirType::Entity)),
+                ),
+                let_val("ov", opt_some(local("gt_fwd", MirType::Vec3))),
+                let_val(
+                    "picked",
+                    MirExpr::MatchExpr {
+                        scrutinee: Box::new(local("oe", opt_ent.clone())),
+                        scrutinee_ty: opt_ent,
                         arms: vec![
                             (
                                 MirPattern::None,
                                 vec![],
                                 Some(Box::new(MirExpr::Unary {
                                     op: UnaryOp::Neg,
-                                    expr: Box::new(MirExpr::Local {
-                                        name: "n".into(),
-                                        ty: MirType::F32,
-                                    }),
+                                    expr: Box::new(local("n", MirType::F32)),
                                     ty: MirType::F32,
                                 })),
                             ),
                             (
                                 MirPattern::Wildcard,
                                 vec![],
-                                Some(Box::new(MirExpr::Literal(MirConst::F32(1.0)))),
+                                Some(Box::new(lit(MirConst::F32(1.0)))),
                             ),
                         ],
                         ty: MirType::F32,
                     },
-                },
-                MirStmt::Let {
-                    name: "s".into(),
-                    ty: MirType::InlineStr(32),
-                    mutable: false,
-                    expr: MirExpr::Literal(MirConst::Str("hologram".into())),
-                },
+                ),
+                let_typed(
+                    "s",
+                    MirType::InlineStr(32),
+                    lit(MirConst::Str("hologram".into())),
+                ),
                 MirStmt::If {
                     cond: MirExpr::InlineStrMethod {
                         kind: InlineStrMethodKind::IsEmpty,
-                        expr: Box::new(MirExpr::Local {
-                            name: "s".into(),
-                            ty: MirType::InlineStr(32),
-                        }),
+                        expr: Box::new(local("s", MirType::InlineStr(32))),
                         cap: 32,
                     },
-                    then_body: vec![MirStmt::Log {
-                        level: LOG_LEVEL_WARN as u8,
-                        fmt: "empty".into(),
-                        args: vec![],
-                    }],
+                    then_body: vec![log_stmt(LOG_LEVEL_WARN, "empty", vec![])],
                     else_body: vec![],
                 },
-            ],
-        }],
-        ..MirModule::default()
-    };
+            ]))
+            .build();
 
-    let t0 = Instant::now();
-    let (_compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("Blueprint 3 JIT compile latency: {elapsed_ms:.3} ms");
-    assert!(
-        elapsed_ms < 15.0,
-        "Blueprint 3 JIT compile took {elapsed_ms:.2} ms (budget < 15 ms)"
-    );
-    assert!(clif.contains("noise_fbm3"));
-    assert_clif_clean(&clif);
+        let (_, clif, elapsed_ms) = compile_clean_clif(&mir);
+        println!("Blueprint 3 JIT compile latency: {elapsed_ms:.3} ms");
+        assert!(
+            elapsed_ms < 15.0,
+            "Blueprint 3 took {elapsed_ms:.2} ms (budget < 15 ms)"
+        );
+        assert_clif_has!(
+            &clif,
+            "noise_fbm3",
+            "expected direct-linked noise_fbm3 call"
+        );
+    }
 }
 
-#[test]
-fn covers_all_sinks_access_modes_commands_and_intrinsics() {
-    let tag_ty = MirType::Struct {
-        name: "Marker".into(),
-        size: 0,
-        align: 1,
-        fields: vec![],
-    };
-    let pos_ty = MirType::Vec3;
-    let opt_bool = MirType::Option(Box::new(MirType::Bool));
-    let team_enum = MirType::Enum {
-        name: "Team".into(),
-        variants: vec![("Red".into(), 0), ("Blue".into(), 1)],
-    };
-    let opt_enum = MirType::Option(Box::new(team_enum.clone()));
-    let gt_ty = MirType::Struct {
-        name: "GlobalTransform".into(),
-        size: 64,
-        align: 16,
-        fields: vec![],
-    };
+// ============================================================================
+// Section 4: Comprehensive Codegen Coverage & Edge-Case Regressions
+// ============================================================================
 
-    let mir = MirModule {
-        name: "test::full_coverage".into(),
-        components: vec![
-            MirComponent {
-                name: "Pos".into(),
-                is_extern: false,
-                size: 12,
-                align: 4,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 11,
-                fields: vec![make_field("v", MirType::Vec3, 0)],
-                default_bytes: vec![0; 12],
-                required_comps: vec![],
-            },
-            MirComponent {
-                name: "Marker".into(),
-                is_extern: false,
-                size: 0,
-                align: 1,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 22,
-                fields: vec![],
-                default_bytes: vec![],
-                required_comps: vec![],
-            },
-        ],
-        states: vec![MirState {
-            name: "Mode".into(),
-            parent: None,
-            variants: vec!["A".into(), "B".into()],
-            default_variant: 0,
-        }],
-        relations: vec!["Link".into()],
-        events: vec![MirEvent {
-            name: "Ping".into(),
-            is_extern: false,
-            is_entity_event: false,
-            size: 0,
-            align: 1,
-            schema_hash: 33,
-            fields: vec![],
-            default_bytes: vec![],
-        }],
-        messages: vec![MirComponent {
-            name: "Note".into(),
-            is_extern: false,
-            size: 4,
-            align: 4,
-            flags: 0,
-            schema_hash: 44,
-            fields: vec![make_field("v", MirType::I32, 0)],
-            default_bytes: vec![0; 4],
-            required_comps: vec![],
-        }],
-        systems: vec![MirSystem {
-            name: "exercise_all".into(),
-            is_par: false,
-            params: vec![MirResParam {
-                name: "input".into(),
-                res_name: "InputSnapshot".into(),
-                mutable: false,
-                is_extern: true,
-                size: 96,
-                align: 8,
-                fields: vec![],
-            }],
-            queries: vec![
-                MirQueryChain {
-                    query_idx: 0,
-                    is_message: false,
-                    terms: vec![
-                        MirQueryTerm {
-                            binding: Some("p".into()),
-                            comp_name: "Pos".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::OptWrite,
-                            ty: pos_ty.clone(),
-                            sparse: false,
-                            term_idx: Some(0),
-                            col_idx: Some(0),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: None,
-                            comp_name: "Pos".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::Changed,
-                            ty: pos_ty.clone(),
-                            sparse: false,
-                            term_idx: Some(1),
-                            col_idx: Some(1),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: None,
-                            comp_name: "Pos".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::Added,
-                            ty: pos_ty.clone(),
-                            sparse: false,
-                            term_idx: Some(2),
-                            col_idx: Some(2),
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: None,
-                            comp_name: "Marker".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::With,
-                            ty: tag_ty.clone(),
-                            sparse: false,
-                            term_idx: Some(3),
-                            col_idx: None,
-                            lazy_mut: false,
-                        },
-                        MirQueryTerm {
-                            binding: None,
-                            comp_name: "Marker".into(),
-                            is_extern: false,
-                            is_relation: false,
-                            access: MirQueryAccess::Without,
-                            ty: tag_ty,
-                            sparse: false,
-                            term_idx: Some(4),
-                            col_idx: None,
-                            lazy_mut: false,
-                        },
-                    ],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Reduce {
-                        init: MirExpr::Literal(MirConst::F32(0.0)),
-                        acc_name: "acc".into(),
-                        expr: MirExpr::Binary {
-                            op: BinOp::Add,
-                            lhs: Box::new(MirExpr::Local {
-                                name: "acc".into(),
-                                ty: MirType::F32,
+mod coverage {
+    use super::*;
+
+    /// **What:** Exercises remaining MIR sinks (`Reduce`, `ForEach`, `Despawn`),
+    /// query access modes (`OptWrite`, `Changed`, `Added`, `With`, `Without`),
+    /// commands (`Trigger`, `SendMsg`, `RemoveRelation`, `Insert`, `Despawn`),
+    /// math intrinsics (`Length`, `Cos`, `Mix`, `Cross`, `Sqrt`, `Abs`),
+    /// `GlobalTransform` (`Translation`, `Right`, `Up`), `InputSnapshot`
+    /// (`JustPressed`, `MousePressed`), `StateHandle`, `Option<bool>`,
+    /// `Option<Enum>` nested matching, `OnEnter` + `OncePre`, and `OnAdd` / `OnRemove`.
+    ///
+    /// **Why:** Guarantees every MIR variant has live codegen test coverage so
+    /// refactors cannot break rarely used branches silently.
+    ///
+    /// **How:** Builds `test::full_coverage` with synchronized queries and bodies,
+    /// compiles it via `compile_clean_clif`, and asserts 3 exported funcs + `host_cosf`.
+    #[test]
+    fn all_sinks_access_modes_commands_and_intrinsics() {
+        let tag_ty = struct_ty("Marker", 0, 1, vec![]);
+        let team_enum = enum_ty("Team", &[("Red", 0), ("Blue", 1)]);
+        let opt_enum = opt_ty(team_enum.clone());
+        let gt_ty = struct_ty("GlobalTransform", 64, 16, vec![]);
+
+        let mir = MirModuleBuilder::new("test::full_coverage")
+            .scalar_comp("Pos", "v", MirType::Vec3)
+            .tag("Marker")
+            .state("Mode", &["A", "B"], 0)
+            .relation("Link")
+            .event("Ping", false, 0, 1, vec![])
+            .message("Note", 4, 4, vec![mir_field("v", MirType::I32, 0)])
+            .system(
+                SystemBuilder::new("exercise_all")
+                    .res_param("input", "InputSnapshot", false, true, 96, 8)
+                    .query_stmt(
+                        QueryBuilder::new()
+                            .term(Some("p"), "Pos", MirQueryAccess::OptWrite, MirType::Vec3)
+                            .term(None, "Pos", MirQueryAccess::Changed, MirType::Vec3)
+                            .term(None, "Pos", MirQueryAccess::Added, MirType::Vec3)
+                            .term(None, "Marker", MirQueryAccess::With, tag_ty.clone())
+                            .term(None, "Marker", MirQueryAccess::Without, tag_ty)
+                            .bind("sum_len")
+                            .sink(MirSink::Reduce {
+                                init: lit(MirConst::F32(0.0)),
+                                acc_name: "acc".into(),
+                                expr: bin(
+                                    BinOp::Add,
+                                    intrinsic(
+                                        IntrinsicKind::Cos,
+                                        vec![local("acc", MirType::F32)],
+                                        MirType::F32,
+                                    ),
+                                    intrinsic(
+                                        IntrinsicKind::Length,
+                                        vec![query_col_read(0, 0, 0, true, false, MirType::Vec3)],
+                                        MirType::F32,
+                                    ),
+                                    MirType::F32,
+                                ),
                             }),
-                            rhs: Box::new(MirExpr::MathIntrinsic {
-                                kind: IntrinsicKind::Length,
-                                args: vec![MirExpr::QueryColRead {
-                                    query_idx: 0,
-                                    term_idx: 0,
-                                    col_idx: 0,
-                                    is_opt: true,
-                                    sparse: false,
-                                    ty: pos_ty.clone(),
-                                }],
-                                ty: MirType::F32,
-                            }),
-                            ty: MirType::F32,
-                        },
-                    },
-                    bind_result: Some("sum_len".into()),
-                },
-                MirQueryChain {
-                    query_idx: 1,
-                    is_message: false,
-                    terms: vec![MirQueryTerm {
-                        binding: Some("p".into()),
-                        comp_name: "Pos".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::Read,
-                        ty: pos_ty.clone(),
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: Some(0),
-                        lazy_mut: false,
-                    }],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::ForEach {
-                        body: vec![
-                            MirStmt::Trigger {
-                                target: None,
-                                event: "Ping".into(),
-                                payload: MirExpr::Literal(MirConst::Unit),
-                            },
-                            MirStmt::SendMsg {
-                                message: "Note".into(),
-                                payload: MirExpr::Literal(MirConst::I32(1)),
-                            },
-                            MirStmt::RemoveRelation {
-                                rel: "Link".into(),
-                                src: MirExpr::QueryEntity(1),
-                                dst: MirExpr::QueryEntity(1),
-                            },
-                            MirStmt::Insert {
-                                entity: MirExpr::QueryEntity(1),
-                                comps: vec![MirSpawnComp {
-                                    comp_name: "Marker".into(),
-                                    is_extern: false,
-                                    size: 0,
-                                    align: 1,
-                                    default_bytes: vec![],
-                                    field_writes: vec![],
-                                }],
-                            },
-                        ],
-                    },
-                    bind_result: None,
-                },
-                MirQueryChain {
-                    query_idx: 2,
-                    is_message: false,
-                    terms: vec![MirQueryTerm {
-                        binding: None,
-                        comp_name: "Marker".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::With,
-                        ty: MirType::Unit,
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: None,
-                        lazy_mut: false,
-                    }],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Despawn,
-                    bind_result: None,
-                },
-            ],
-            body: vec![
-                MirStmt::QueryChain(Box::new(MirQueryChain {
-                    query_idx: 0,
-                    is_message: false,
-                    terms: vec![MirQueryTerm {
-                        binding: Some("p".into()),
-                        comp_name: "Pos".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::OptWrite,
-                        ty: pos_ty.clone(),
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: Some(0),
-                        lazy_mut: false,
-                    }],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Reduce {
-                        init: MirExpr::Literal(MirConst::F32(0.0)),
-                        acc_name: "acc".into(),
-                        expr: MirExpr::MathIntrinsic {
-                            kind: IntrinsicKind::Cos,
-                            args: vec![MirExpr::Local {
-                                name: "acc".into(),
-                                ty: MirType::F32,
-                            }],
-                            ty: MirType::F32,
-                        },
-                    },
-                    bind_result: Some("sum_len".into()),
-                })),
-                MirStmt::QueryChain(Box::new(MirQueryChain {
-                    query_idx: 1,
-                    is_message: false,
-                    terms: vec![MirQueryTerm {
-                        binding: Some("p".into()),
-                        comp_name: "Pos".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::Read,
-                        ty: pos_ty,
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: Some(0),
-                        lazy_mut: false,
-                    }],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::ForEach {
-                        body: vec![MirStmt::Despawn {
-                            entity: MirExpr::QueryEntity(1),
-                        }],
-                    },
-                    bind_result: None,
-                })),
-                MirStmt::QueryChain(Box::new(MirQueryChain {
-                    query_idx: 2,
-                    is_message: false,
-                    terms: vec![MirQueryTerm {
-                        binding: None,
-                        comp_name: "Marker".into(),
-                        is_extern: false,
-                        is_relation: false,
-                        access: MirQueryAccess::With,
-                        ty: MirType::Unit,
-                        sparse: false,
-                        term_idx: Some(0),
-                        col_idx: None,
-                        lazy_mut: false,
-                    }],
-                    named_target: None,
-                    entity_target: None,
-                    filter: None,
-                    probe_label: None,
-                    parallel: false,
-                    needs_param_set: false,
-                    sink: MirSink::Despawn,
-                    bind_result: None,
-                })),
-                MirStmt::Let {
-                    name: "sh".into(),
-                    ty: MirType::U32,
-                    mutable: false,
-                    expr: MirExpr::StateHandle("Mode".into()),
-                },
-                MirStmt::Let {
-                    name: "ob".into(),
-                    ty: opt_bool,
-                    mutable: false,
-                    expr: MirExpr::OptionSome {
-                        expr: Box::new(MirExpr::Literal(MirConst::Bool(true))),
-                        inner_ty: MirType::Bool,
-                    },
-                },
-                MirStmt::Let {
-                    name: "oenum".into(),
-                    ty: opt_enum.clone(),
-                    mutable: false,
-                    expr: MirExpr::OptionNone {
-                        inner_ty: team_enum.clone(),
-                    },
-                },
-                MirStmt::Match {
-                    scrutinee: MirExpr::Local {
-                        name: "oenum".into(),
-                        ty: opt_enum,
-                    },
-                    scrutinee_ty: MirType::Option(Box::new(team_enum.clone())),
-                    arms: vec![
-                        (
-                            MirPattern::Some {
-                                binding: Some("t".into()),
-                                inner: Box::new(MirPattern::EnumVariant(0)),
-                            },
-                            vec![MirStmt::Log {
-                                level: LOG_LEVEL_INFO as u8,
-                                fmt: "team={}".into(),
-                                args: vec![MirExpr::Local {
-                                    name: "t".into(),
-                                    ty: team_enum,
-                                }],
-                            }],
-                        ),
-                        (MirPattern::Wildcard, vec![]),
-                    ],
-                },
-                MirStmt::Let {
-                    name: "gt".into(),
-                    ty: gt_ty,
-                    mutable: false,
-                    expr: MirExpr::ConstructStruct {
-                        ty: MirType::Struct {
-                            name: "GlobalTransform".into(),
-                            size: 64,
-                            align: 16,
-                            fields: vec![],
-                        },
-                        default_bytes: vec![0; 64],
-                        field_writes: vec![],
-                    },
-                },
-                MirStmt::Let {
-                    name: "tpos".into(),
-                    ty: MirType::Vec3,
-                    mutable: false,
-                    expr: MirExpr::MathIntrinsic {
-                        kind: IntrinsicKind::Mix,
-                        args: vec![
-                            MirExpr::GlobalTransformMethod {
-                                expr: Box::new(MirExpr::Local {
-                                    name: "gt".into(),
-                                    ty: MirType::Struct {
-                                        name: "GlobalTransform".into(),
-                                        size: 64,
-                                        align: 16,
-                                        fields: vec![],
+                    )
+                    .query_stmt(
+                        QueryBuilder::new()
+                            .term(Some("p"), "Pos", MirQueryAccess::Read, MirType::Vec3)
+                            .sink(MirSink::ForEach {
+                                body: vec![
+                                    MirStmt::Trigger {
+                                        target: None,
+                                        event: "Ping".into(),
+                                        payload: lit(MirConst::Unit),
                                     },
-                                }),
-                                kind: GlobalTransformMethodKind::Translation,
-                            },
-                            MirExpr::MathIntrinsic {
-                                kind: IntrinsicKind::Cross,
-                                args: vec![
-                                    MirExpr::GlobalTransformMethod {
-                                        expr: Box::new(MirExpr::Local {
-                                            name: "gt".into(),
-                                            ty: MirType::Struct {
-                                                name: "GlobalTransform".into(),
-                                                size: 64,
-                                                align: 16,
-                                                fields: vec![],
-                                            },
-                                        }),
-                                        kind: GlobalTransformMethodKind::Right,
+                                    MirStmt::SendMsg {
+                                        message: "Note".into(),
+                                        payload: lit(MirConst::I32(1)),
                                     },
-                                    MirExpr::GlobalTransformMethod {
-                                        expr: Box::new(MirExpr::Local {
-                                            name: "gt".into(),
-                                            ty: MirType::Struct {
-                                                name: "GlobalTransform".into(),
-                                                size: 64,
-                                                align: 16,
-                                                fields: vec![],
-                                            },
-                                        }),
-                                        kind: GlobalTransformMethodKind::Up,
+                                    MirStmt::RemoveRelation {
+                                        rel: "Link".into(),
+                                        src: MirExpr::QueryEntity(1),
+                                        dst: MirExpr::QueryEntity(1),
+                                    },
+                                    MirStmt::Insert {
+                                        entity: MirExpr::QueryEntity(1),
+                                        comps: vec![spawn_tag("Marker")],
+                                    },
+                                    MirStmt::Despawn {
+                                        entity: MirExpr::QueryEntity(1),
                                     },
                                 ],
-                                ty: MirType::Vec3,
+                            }),
+                    )
+                    .query_stmt(
+                        QueryBuilder::new()
+                            .term(None, "Marker", MirQueryAccess::With, MirType::Unit)
+                            .sink(MirSink::Despawn),
+                    )
+                    .stmts([
+                        let_val("sh", MirExpr::StateHandle("Mode".into())),
+                        let_val("ob", opt_some(lit(MirConst::Bool(true)))),
+                        let_val(
+                            "oenum",
+                            MirExpr::OptionNone {
+                                inner_ty: team_enum.clone(),
                             },
-                            MirExpr::MathIntrinsic {
-                                kind: IntrinsicKind::Sqrt,
-                                args: vec![MirExpr::MathIntrinsic {
-                                    kind: IntrinsicKind::Abs,
-                                    args: vec![MirExpr::Literal(MirConst::F32(0.25))],
-                                    ty: MirType::F32,
-                                }],
-                                ty: MirType::F32,
+                        ),
+                        MirStmt::Match {
+                            scrutinee: local("oenum", opt_enum.clone()),
+                            scrutinee_ty: opt_enum,
+                            arms: vec![
+                                (
+                                    MirPattern::Some {
+                                        binding: Some("t".into()),
+                                        inner: Box::new(MirPattern::EnumVariant(0)),
+                                    },
+                                    vec![log_stmt(
+                                        LOG_LEVEL_INFO,
+                                        "team={}",
+                                        vec![local("t", team_enum)],
+                                    )],
+                                ),
+                                (MirPattern::Wildcard, vec![]),
+                            ],
+                        },
+                        let_val(
+                            "gt",
+                            MirExpr::ConstructStruct {
+                                ty: gt_ty.clone(),
+                                default_bytes: vec![0; 64],
+                                field_writes: vec![],
                             },
-                        ],
-                        ty: MirType::Vec3,
-                    },
-                },
-                MirStmt::If {
-                    cond: MirExpr::InputMethod {
-                        res_idx: 0,
-                        kind: InputMethodKind::JustPressed,
-                        code: 1,
-                    },
-                    then_body: vec![],
-                    else_body: vec![],
-                },
-                MirStmt::If {
-                    cond: MirExpr::InputMethod {
-                        res_idx: 0,
-                        kind: InputMethodKind::MousePressed,
-                        code: 0,
-                    },
-                    then_body: vec![],
-                    else_body: vec![],
-                },
-            ],
-        }],
-        schedules: vec![MirScheduleEntry {
-            system: "exercise_all".into(),
-            is_extern_sys: false,
-            schedule: "OnEnter".into(),
-            set_name: None,
-            before_set: None,
-            after_set: None,
-            schedule_state: Some(("Mode".into(), 0)),
-            when_state: None,
-            once_phase: Some(MirOncePhase::Pre),
-        }],
-        observers: vec![
-            MirObserver {
-                name: "on_add_pos".into(),
-                kind: MirObserverKind::OnAdd,
-                target_name: "Pos".into(),
-                target_is_extern: false,
-                event_binding: None,
-                target_binding: Some("e".into()),
-                event_ty: MirType::Unit,
-                params: vec![],
-                queries: vec![],
+                        ),
+                        let_val(
+                            "tpos",
+                            intrinsic(
+                                IntrinsicKind::Mix,
+                                vec![
+                                    gt_method(
+                                        local("gt", gt_ty.clone()),
+                                        GlobalTransformMethodKind::Translation,
+                                    ),
+                                    intrinsic(
+                                        IntrinsicKind::Cross,
+                                        vec![
+                                            gt_method(
+                                                local("gt", gt_ty.clone()),
+                                                GlobalTransformMethodKind::Right,
+                                            ),
+                                            gt_method(
+                                                local("gt", gt_ty),
+                                                GlobalTransformMethodKind::Up,
+                                            ),
+                                        ],
+                                        MirType::Vec3,
+                                    ),
+                                    intrinsic(
+                                        IntrinsicKind::Sqrt,
+                                        vec![intrinsic(
+                                            IntrinsicKind::Abs,
+                                            vec![lit(MirConst::F32(0.25))],
+                                            MirType::F32,
+                                        )],
+                                        MirType::F32,
+                                    ),
+                                ],
+                                MirType::Vec3,
+                            ),
+                        ),
+                        MirStmt::If {
+                            cond: MirExpr::InputMethod {
+                                res_idx: 0,
+                                kind: InputMethodKind::JustPressed,
+                                code: 1,
+                            },
+                            then_body: vec![],
+                            else_body: vec![],
+                        },
+                        MirStmt::If {
+                            cond: MirExpr::InputMethod {
+                                res_idx: 0,
+                                kind: InputMethodKind::MousePressed,
+                                code: 0,
+                            },
+                            then_body: vec![],
+                            else_body: vec![],
+                        },
+                    ]),
+            )
+            .schedule(
+                ScheduleBuilder::new("exercise_all", "OnEnter")
+                    .schedule_state("Mode", 0)
+                    .once(MirOncePhase::Pre),
+            )
+            .observer(ObserverBuilder::new("on_add_pos", MirObserverKind::OnAdd, "Pos").target("e"))
+            .observer(
+                ObserverBuilder::new("on_rem_pos", MirObserverKind::OnRemove, "Pos").target("e"),
+            )
+            .build();
+
+        let (compiled, clif, _) = compile_clean_clif(&mir);
+        assert_eq!(compiled.system_funcs.len(), 3);
+        assert_clif_has!(&clif, HOST_COSF_SYM, "expected host_cosf leaf call");
+    }
+
+    /// **What:** Under `@par`, a bound `.update(...)` emits `atomic_rmw` to sum
+    /// matched counts across workers; an unbound `.update(...)` skips the atomic
+    /// and `user_data` store; and `@par` `.reduce(...)` returns `KratuError::Codegen`.
+    ///
+    /// **Why:** Prevents race conditions on parallel counters, avoids pointless
+    /// atomic traffic when unbound, and rejects non-associative parallel folds.
+    ///
+    /// **How:** Compiles three `@par` module variants and audits `chunk_cb_0`
+    /// CLIF (or expected `KratuError::Codegen`).
+    #[test]
+    fn par_update_atomic_rmw_bound_vs_unbound_and_par_reduce_error() {
+        let make_module = |bind: Option<&str>, sink: MirSink| {
+            let mut qb = QueryBuilder::new()
+                .term(Some("p"), "Pos", MirQueryAccess::Write, MirType::F32)
+                .par()
+                .sink(sink);
+            if let Some(b) = bind {
+                qb = qb.bind(b);
+            }
+            MirModuleBuilder::new("test::par_sinks")
+                .scalar_comp("Pos", "x", MirType::F32)
+                .system(SystemBuilder::new("par_sys").par().query_stmt(qb))
+                .build()
+        };
+
+        let (_, clif_bound, _) = compile_clean_clif(&make_module(
+            Some("cnt"),
+            MirSink::Update {
                 body: vec![],
+                selective_dirty_cols: vec![],
             },
-            MirObserver {
-                name: "on_rem_pos".into(),
-                kind: MirObserverKind::OnRemove,
-                target_name: "Pos".into(),
-                target_is_extern: false,
-                event_binding: None,
-                target_binding: Some("e".into()),
-                event_ty: MirType::Unit,
-                params: vec![],
-                queries: vec![],
+        ));
+        assert_clif_has!(
+            &clif_bound,
+            "atomic_rmw",
+            "expected atomic_rmw in bound @par Update"
+        );
+
+        let (_, clif_unbound, _) = compile_clean_clif(&make_module(
+            None,
+            MirSink::Update {
                 body: vec![],
+                selective_dirty_cols: vec![],
             },
-        ],
-        ..MirModule::default()
-    };
+        ));
+        let cb_sec = clif_fn_section(&clif_unbound, "chunk_cb_0");
+        assert!(
+            !cb_sec.contains("atomic_rmw"),
+            "unexpected atomic_rmw:\n{cb_sec}"
+        );
+        assert!(
+            !cb_sec.contains("store.i64") || !cb_sec.contains(", v1"),
+            "unexpected ud_ptr store in unbound @par Update:\n{cb_sec}"
+        );
 
-    let (compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    assert_eq!(compiled.system_funcs.len(), 3);
-    assert!(clif.contains(HOST_COSF_SYM));
-    assert_clif_clean(&clif);
-}
-
-#[test]
-fn par_update_uses_atomic_rmw_when_bound_skips_when_unbound_and_rejects_par_reduce() {
-    let pos_term = MirQueryTerm {
-        binding: Some("p".into()),
-        comp_name: "Pos".into(),
-        is_extern: false,
-        is_relation: false,
-        access: MirQueryAccess::Write,
-        ty: MirType::F32,
-        sparse: false,
-        term_idx: Some(0),
-        col_idx: Some(0),
-        lazy_mut: false,
-    };
-    let make_module = |bind_result: Option<String>, sink: MirSink| MirModule {
-        name: "test::par_sinks".into(),
-        components: vec![MirComponent {
-            name: "Pos".into(),
-            is_extern: false,
-            size: 4,
-            align: 4,
-            flags: COMP_FLAG_DENSE,
-            schema_hash: 1,
-            fields: vec![make_field("x", MirType::F32, 0)],
-            default_bytes: vec![0; 4],
-            required_comps: vec![],
-        }],
-        systems: vec![MirSystem {
-            name: "par_sys".into(),
-            is_par: true,
-            params: vec![],
-            queries: vec![MirQueryChain {
-                query_idx: 0,
-                is_message: false,
-                terms: vec![pos_term.clone()],
-                named_target: None,
-                entity_target: None,
-                filter: None,
-                probe_label: None,
-                parallel: true,
-                needs_param_set: false,
-                sink: sink.clone(),
-                bind_result: bind_result.clone(),
-            }],
-            body: vec![MirStmt::QueryChain(Box::new(MirQueryChain {
-                query_idx: 0,
-                is_message: false,
-                terms: vec![pos_term.clone()],
-                named_target: None,
-                entity_target: None,
-                filter: None,
-                probe_label: None,
-                parallel: true,
-                needs_param_set: false,
-                sink,
-                bind_result,
-            }))],
-        }],
-        ..MirModule::default()
-    };
-
-    // 1. `@par` Update with `bind_result: Some(...)` emits `atomic_rmw`
-    let bound_mir = make_module(
-        Some("cnt".into()),
-        MirSink::Update {
-            body: vec![],
-            selective_dirty_cols: vec![],
-        },
-    );
-    let (_c1, clif_bound) = compile_jit_with_clif(&bound_mir, &default_host_syms()).expect("bound");
-    assert!(
-        clif_bound.contains("atomic_rmw"),
-        "expected atomic_rmw in bound @par Update CLIF:\n{clif_bound}"
-    );
-    assert_clif_clean(&clif_bound);
-
-    // 2. `@par` Update with `bind_result: None` emits NO `ud_ptr` store or `atomic_rmw`
-    let unbound_mir = make_module(
-        None,
-        MirSink::Update {
-            body: vec![],
-            selective_dirty_cols: vec![],
-        },
-    );
-    let (_c2, clif_unbound) =
-        compile_jit_with_clif(&unbound_mir, &default_host_syms()).expect("unbound");
-    let cb_section = clif_unbound
-        .split("; fn chunk_cb_0")
-        .nth(1)
-        .expect("chunk_cb_0 CLIF section");
-    assert!(
-        !cb_section.contains("atomic_rmw"),
-        "unexpected atomic_rmw in unbound @par Update:\n{cb_section}"
-    );
-    // `v1` is `user_data` (`ud_ptr`); with `sink_offset = None`, `cb_section` must not store to `v1`.
-    assert!(
-        !cb_section.contains("store.i64") || !cb_section.contains(", v1"),
-        "unexpected ud_ptr store in unbound @par Update:\n{cb_section}"
-    );
-    assert_clif_clean(&clif_unbound);
-
-    // 3. `@par` Reduce returns `Err(KratuError::Codegen(..))`
-    let par_reduce_mir = make_module(
-        Some("sum".into()),
-        MirSink::Reduce {
-            init: MirExpr::Literal(MirConst::F32(0.0)),
-            acc_name: "acc".into(),
-            expr: MirExpr::Local {
-                name: "acc".into(),
-                ty: MirType::F32,
+        let par_reduce = make_module(
+            Some("sum"),
+            MirSink::Reduce {
+                init: lit(MirConst::F32(0.0)),
+                acc_name: "acc".into(),
+                expr: local("acc", MirType::F32),
             },
-        },
-    );
-    let err = match compile_jit(&par_reduce_mir, &default_host_syms()) {
-        Ok(_) => panic!("expected Err for @par Reduce"),
-        Err(e) => e,
-    };
-    assert!(matches!(err, KratuError::Codegen(_)));
-}
+        );
+        let syms = HostSymTable::standard();
+        let err = compile_jit(&par_reduce, syms.as_slice())
+            .err()
+            .expect("expected Err for @par Reduce");
+        assert!(matches!(err, KratuError::Codegen(_)));
+    }
 
-#[test]
-fn observer_event_binding_checks_event_ptr_null_before_load() {
-    let hit_ty = MirType::Struct {
-        name: "BigHit".into(),
-        size: 16,
-        align: 4,
-        fields: vec![make_field("dmg", MirType::F32, 0)],
-    };
-    let mir = MirModule {
-        name: "test::obs_null_check".into(),
-        events: vec![
-            MirEvent {
-                name: "ScalarEvt".into(),
-                is_extern: false,
-                is_entity_event: false,
-                size: 4,
-                align: 4,
-                schema_hash: 101,
-                fields: vec![],
-                default_bytes: vec![0; 4],
-            },
-            MirEvent {
-                name: "BigHit".into(),
-                is_extern: false,
-                is_entity_event: true,
-                size: 16,
-                align: 4,
-                schema_hash: 102,
-                fields: vec![make_field("dmg", MirType::F32, 0)],
-                default_bytes: vec![0; 16],
-            },
-        ],
-        observers: vec![
-            MirObserver {
-                name: "on_scalar".into(),
-                kind: MirObserverKind::Global,
-                target_name: "ScalarEvt".into(),
-                target_is_extern: false,
-                event_binding: Some("ev".into()),
-                target_binding: None,
-                event_ty: MirType::I32,
-                params: vec![],
-                queries: vec![],
-                body: vec![MirStmt::Log {
-                    level: LOG_LEVEL_INFO as u8,
-                    fmt: "ev={}".into(),
-                    args: vec![MirExpr::Local {
-                        name: "ev".into(),
-                        ty: MirType::I32,
-                    }],
-                }],
-            },
-            MirObserver {
-                name: "on_agg".into(),
-                kind: MirObserverKind::Entity,
-                target_name: "BigHit".into(),
-                target_is_extern: false,
-                event_binding: Some("ev".into()),
-                target_binding: None,
-                event_ty: hit_ty.clone(),
-                params: vec![],
-                queries: vec![],
-                body: vec![MirStmt::Let {
-                    name: "d".into(),
-                    ty: MirType::F32,
-                    mutable: false,
-                    expr: MirExpr::Field {
-                        base: Box::new(MirExpr::Local {
-                            name: "ev".into(),
-                            ty: hit_ty,
+    /// **What:** A nested `QueryChain` inside an outer `ForEach` generates
+    /// distinct chunk callback symbols (`chunk_cb_0` and `chunk_cb_1`).
+    ///
+    /// **Why:** Prevents Cranelift duplicate-symbol errors when callback
+    /// emission queues an inner query while lowering an outer callback.
+    ///
+    /// **How:** Registers outer + inner queries on one system and verifies both
+    /// `; fn chunk_cb_0` and `; fn chunk_cb_1` exist in clean CLIF.
+    #[test]
+    fn nested_query_chain_inside_for_each_avoids_symbol_collision() {
+        let mut sys = SystemBuilder::new("nested");
+        let inner_qb = || {
+            QueryBuilder::new()
+                .term(Some("b"), "TagB", MirQueryAccess::Read, MirType::F32)
+                .bind("inner_cnt")
+                .sink(MirSink::Count)
+        };
+        let outer = sys.register_query(
+            QueryBuilder::new()
+                .term(Some("a"), "TagA", MirQueryAccess::Read, MirType::F32)
+                .sink(MirSink::ForEach {
+                    body: vec![MirStmt::QueryChain(Box::new(inner_qb().build(1)))],
+                }),
+        );
+        let _ = sys.register_query(inner_qb());
+        sys = sys.stmt(MirStmt::QueryChain(Box::new(outer)));
+
+        let mir = MirModuleBuilder::new("test::nested_query")
+            .scalar_comp("TagA", "v", MirType::F32)
+            .scalar_comp("TagB", "v", MirType::F32)
+            .system(sys)
+            .build();
+
+        let (_, clif, _) = compile_clean_clif(&mir);
+        assert_clif_has!(&clif, "; fn chunk_cb_0", "missing outer chunk callback");
+        assert_clif_has!(&clif, "; fn chunk_cb_1", "missing inner chunk callback");
+    }
+
+    /// **What:** Zero-sized struct components (`Marker`, `size == 0`) flowing
+    /// through `.entity(1)` `OptRead`, `IfExpr`, and `MatchExpr` pass Cranelift
+    /// IR verification cleanly.
+    ///
+    /// **Why:** Zero-sized stack slots or 0-byte loads fail Cranelift IR
+    /// verification; ZSTs must lower as no-op values.
+    ///
+    /// **How:** Compiles `zst_sys` piping `Marker` through `QueryColRead` ->
+    /// `IfExpr` -> `MatchExpr` via `compile_clean_clif`.
+    #[test]
+    fn zst_struct_in_if_match_and_entity_query_verifies_cleanly() {
+        let zst_ty = struct_ty("Marker", 0, 1, vec![]);
+        let mir = MirModuleBuilder::new("test::zst_clif")
+            .tag("Marker")
+            .system(
+                SystemBuilder::new("zst_sys").query_stmt(
+                    QueryBuilder::new()
+                        .term(Some("m"), "Marker", MirQueryAccess::OptRead, zst_ty.clone())
+                        .entity(lit(MirConst::U64(1)))
+                        .sink(MirSink::ForEach {
+                            body: vec![
+                                let_val(
+                                    "from_if",
+                                    MirExpr::IfExpr {
+                                        cond: Box::new(lit(MirConst::Bool(true))),
+                                        then_body: vec![],
+                                        then_val: Some(Box::new(query_col_read(
+                                            0,
+                                            0,
+                                            0,
+                                            true,
+                                            false,
+                                            zst_ty.clone(),
+                                        ))),
+                                        else_body: vec![],
+                                        else_val: None,
+                                        ty: zst_ty.clone(),
+                                    },
+                                ),
+                                let_val(
+                                    "from_match",
+                                    MirExpr::MatchExpr {
+                                        scrutinee: Box::new(lit(MirConst::I32(1))),
+                                        scrutinee_ty: MirType::I32,
+                                        arms: vec![(
+                                            MirPattern::Int(1),
+                                            vec![],
+                                            Some(Box::new(local("from_if", zst_ty.clone()))),
+                                        )],
+                                        ty: zst_ty,
+                                    },
+                                ),
+                            ],
                         }),
-                        offset: 0,
-                        ty: MirType::F32,
-                    },
-                }],
-            },
-        ],
-        ..MirModule::default()
-    };
+                ),
+            )
+            .build();
 
-    let (_compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    for fn_name in ["on_scalar", "on_agg"] {
-        let fn_sec = clif
-            .split(&format!("; fn {fn_name}"))
-            .nth(1)
-            .expect("observer section")
-            .split("; fn ")
-            .next()
-            .expect("single fn");
-        let icmp_pos = fn_sec
-            .find("icmp eq v2,")
-            .expect("expected event_ptr (v2) null check");
-        let brif_pos = fn_sec[icmp_pos..]
-            .find("brif")
-            .expect("expected branch on event_ptr null check");
-        if fn_name == "on_scalar" {
-            let load_pos = fn_sec
-                .find("load.i32")
-                .expect("expected scalar load in non-null branch");
-            assert!(
-                icmp_pos + brif_pos < load_pos,
-                "load.i32 must occur after event_ptr null branch:\n{fn_sec}"
-            );
+        let _ = compile_clean_clif(&mir);
+    }
+
+    /// **What:** Short string literals (`"hi"`) materialize into a full
+    /// destination `InlineStr<64>` (`68 B` zero-padded) stack slot across helper
+    /// calls (including leading `Unit` params), extern leaf calls, repeat arrays,
+    /// and `Option<InlineStr<64>>`.
+    ///
+    /// **Why:** If `"hi"` allocated only `8 B`, a callee expecting
+    /// `*const InlineStr<64>` would read 60 bytes out of bounds.
+    ///
+    /// **How:** Compiles `caller` passing `"hi"` in all four contexts and
+    /// checks `explicit_slot 68` inside `caller`'s CLIF section.
+    #[test]
+    fn short_str_literal_materializes_to_dst_cap_and_unit_helper_param() {
+        extern "C" fn dummy_take_str(_s: *const u8) -> u32 {
+            0
         }
-    }
-    assert_clif_clean(&clif);
-}
+        let syms = HostSymTable::standard().with("host_take_str", dummy_take_str as *const u8);
+        let str64 = MirType::InlineStr(64);
 
-#[test]
-fn named_filter_with_opt_read_entity_name_checks_null_pointer() {
-    let q = MirQueryChain {
-        query_idx: 0,
-        is_message: false,
-        terms: vec![MirQueryTerm {
-            binding: None,
-            comp_name: "EntityName".into(),
-            is_extern: true,
-            is_relation: false,
-            access: MirQueryAccess::OptRead,
-            ty: MirType::InlineStr(64),
-            sparse: false,
-            term_idx: Some(0),
-            col_idx: Some(0),
-            lazy_mut: false,
-        }],
-        named_target: Some(MirExpr::Literal(MirConst::Str("hero".into()))),
-        entity_target: None,
-        filter: None,
-        probe_label: None,
-        parallel: false,
-        needs_param_set: false,
-        sink: MirSink::Count,
-        bind_result: Some("hits".into()),
-    };
-    let mir = MirModule {
-        name: "test::named_opt".into(),
-        components: vec![MirComponent {
-            name: "EntityName".into(),
-            is_extern: true,
-            size: 68,
-            align: 4,
-            flags: COMP_FLAG_DENSE,
-            schema_hash: 0,
-            fields: vec![],
-            default_bytes: vec![0; 68],
-            required_comps: vec![],
-        }],
-        systems: vec![MirSystem {
-            name: "find_hero".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![q.clone()],
-            body: vec![MirStmt::QueryChain(Box::new(q))],
-        }],
-        ..MirModule::default()
-    };
-
-    let (_compiled, clif) = compile_jit_with_clif(&mir, &default_host_syms()).expect("compile");
-    let cb_sec = clif
-        .split("; fn chunk_cb_0")
-        .nth(1)
-        .expect("chunk_cb_0 CLIF");
-    // Verify `en_ptr != 0` guard (`icmp ne ..., 0`) precedes `load.i32` length read in `emit_inline_str_eq`.
-    assert!(
-        cb_sec.contains("icmp ne"),
-        "expected en_ptr != 0 check in .named OptRead callback:\n{cb_sec}"
-    );
-    assert_clif_clean(&clif);
-}
-
-#[test]
-fn nested_query_chain_inside_for_each_avoids_symbol_collision() {
-    let inner_q = MirQueryChain {
-        query_idx: 1,
-        is_message: false,
-        terms: vec![MirQueryTerm {
-            binding: Some("b".into()),
-            comp_name: "TagB".into(),
-            is_extern: false,
-            is_relation: false,
-            access: MirQueryAccess::Read,
-            ty: MirType::F32,
-            sparse: false,
-            term_idx: Some(0),
-            col_idx: Some(0),
-            lazy_mut: false,
-        }],
-        named_target: None,
-        entity_target: None,
-        filter: None,
-        probe_label: None,
-        parallel: false,
-        needs_param_set: false,
-        sink: MirSink::Count,
-        bind_result: Some("inner_cnt".into()),
-    };
-    let outer_q = MirQueryChain {
-        query_idx: 0,
-        is_message: false,
-        terms: vec![MirQueryTerm {
-            binding: Some("a".into()),
-            comp_name: "TagA".into(),
-            is_extern: false,
-            is_relation: false,
-            access: MirQueryAccess::Read,
-            ty: MirType::F32,
-            sparse: false,
-            term_idx: Some(0),
-            col_idx: Some(0),
-            lazy_mut: false,
-        }],
-        named_target: None,
-        entity_target: None,
-        filter: None,
-        probe_label: None,
-        parallel: false,
-        needs_param_set: false,
-        sink: MirSink::ForEach {
-            body: vec![MirStmt::QueryChain(Box::new(inner_q.clone()))],
-        },
-        bind_result: None,
-    };
-    let mir = MirModule {
-        name: "test::nested_query".into(),
-        components: vec![
-            MirComponent {
-                name: "TagA".into(),
-                is_extern: false,
-                size: 4,
-                align: 4,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 1,
-                fields: vec![make_field("v", MirType::F32, 0)],
-                default_bytes: vec![0; 4],
-                required_comps: vec![],
-            },
-            MirComponent {
-                name: "TagB".into(),
-                is_extern: false,
-                size: 4,
-                align: 4,
-                flags: COMP_FLAG_DENSE,
-                schema_hash: 2,
-                fields: vec![make_field("v", MirType::F32, 0)],
-                default_bytes: vec![0; 4],
-                required_comps: vec![],
-            },
-        ],
-        systems: vec![MirSystem {
-            name: "nested".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![outer_q.clone(), inner_q],
-            body: vec![MirStmt::QueryChain(Box::new(outer_q))],
-        }],
-        ..MirModule::default()
-    };
-
-    let (_compiled, clif) =
-        compile_jit_with_clif(&mir, &default_host_syms()).expect("nested query should compile");
-    assert!(clif.contains("; fn chunk_cb_0"));
-    assert!(clif.contains("; fn chunk_cb_1"));
-    assert_clif_clean(&clif);
-}
-
-#[test]
-fn zst_struct_in_if_match_and_entity_query_passes_clif_verification() {
-    let zst_ty = MirType::Struct {
-        name: "Marker".into(),
-        size: 0,
-        align: 1,
-        fields: vec![],
-    };
-    let q = MirQueryChain {
-        query_idx: 0,
-        is_message: false,
-        terms: vec![MirQueryTerm {
-            binding: Some("m".into()),
-            comp_name: "Marker".into(),
-            is_extern: false,
-            is_relation: false,
-            access: MirQueryAccess::OptRead,
-            ty: zst_ty.clone(),
-            sparse: false,
-            term_idx: Some(0),
-            col_idx: Some(0),
-            lazy_mut: false,
-        }],
-        named_target: None,
-        entity_target: Some(MirExpr::Literal(MirConst::U64(1))),
-        filter: None,
-        probe_label: None,
-        parallel: false,
-        needs_param_set: false,
-        sink: MirSink::ForEach {
-            body: vec![
-                MirStmt::Let {
-                    name: "from_if".into(),
-                    ty: zst_ty.clone(),
-                    mutable: false,
-                    expr: MirExpr::IfExpr {
-                        cond: Box::new(MirExpr::Literal(MirConst::Bool(true))),
-                        then_body: vec![],
-                        then_val: Some(Box::new(MirExpr::QueryColRead {
-                            query_idx: 0,
-                            term_idx: 0,
-                            col_idx: 0,
-                            is_opt: true,
-                            sparse: false,
-                            ty: zst_ty.clone(),
-                        })),
-                        else_body: vec![],
-                        else_val: None,
-                        ty: zst_ty.clone(),
-                    },
-                },
-                MirStmt::Let {
-                    name: "from_match".into(),
-                    ty: zst_ty.clone(),
-                    mutable: false,
-                    expr: MirExpr::MatchExpr {
-                        scrutinee: Box::new(MirExpr::Literal(MirConst::I32(1))),
-                        scrutinee_ty: MirType::I32,
-                        arms: vec![(
-                            MirPattern::Int(1),
-                            vec![],
-                            Some(Box::new(MirExpr::Local {
-                                name: "from_if".into(),
-                                ty: zst_ty.clone(),
-                            })),
-                        )],
-                        ty: zst_ty,
-                    },
-                },
-            ],
-        },
-        bind_result: None,
-    };
-    let mir = MirModule {
-        name: "test::zst_clif".into(),
-        components: vec![MirComponent {
-            name: "Marker".into(),
-            is_extern: false,
-            size: 0,
-            align: 1,
-            flags: COMP_FLAG_DENSE,
-            schema_hash: 10,
-            fields: vec![],
-            default_bytes: vec![],
-            required_comps: vec![],
-        }],
-        systems: vec![MirSystem {
-            name: "zst_sys".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![q.clone()],
-            body: vec![MirStmt::QueryChain(Box::new(q))],
-        }],
-        ..MirModule::default()
-    };
-
-    let (_compiled, clif) =
-        compile_jit_with_clif(&mir, &default_host_syms()).expect("ZST CLIF should verify");
-    assert_clif_clean(&clif);
-}
-
-#[test]
-fn short_str_literal_materializes_to_dst_inline_str_cap_and_unit_helper_param_matches() {
-    extern "C" fn dummy_take_str(_s: *const u8) -> u32 {
-        0
-    }
-    let mut syms = default_host_syms();
-    syms.push(("host_take_str", dummy_take_str as *const u8));
-    let str64 = MirType::InlineStr(64);
-    let mir = MirModule {
-        name: "test::str_cap_and_unit".into(),
-        extern_fns: vec![HostFnSig {
-            path: "host::take_str".into(),
-            symbol: "host_take_str".into(),
-            params: vec![str64.clone()],
-            ret: MirType::U32,
-        }],
-        helper_fns: vec![MirHelperFn {
-            name: "copy_name".into(),
-            params: vec![("u".into(), MirType::Unit), ("s".into(), str64.clone())],
-            ret: str64.clone(),
-            body: vec![MirStmt::Return(Some(MirExpr::Local {
-                name: "s".into(),
-                ty: str64.clone(),
-            }))],
-        }],
-        systems: vec![MirSystem {
-            name: "caller".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![],
-            body: vec![
-                MirStmt::Let {
-                    name: "out".into(),
-                    ty: str64.clone(),
-                    mutable: false,
-                    expr: MirExpr::HelperFnCall {
+        let mir = MirModuleBuilder::new("test::str_cap_and_unit")
+            .extern_fn(
+                "host::take_str",
+                "host_take_str",
+                vec![str64.clone()],
+                MirType::U32,
+            )
+            .helper_fn(
+                "copy_name",
+                vec![("u", MirType::Unit), ("s", str64.clone())],
+                str64.clone(),
+                vec![MirStmt::Return(Some(local("s", str64.clone())))],
+            )
+            .system(SystemBuilder::new("caller").stmts([
+                let_val(
+                    "out",
+                    MirExpr::HelperFnCall {
                         name: "copy_name".into(),
-                        args: vec![
-                            MirExpr::Literal(MirConst::Unit),
-                            MirExpr::Literal(MirConst::Str("hi".into())),
-                        ],
+                        args: vec![lit(MirConst::Unit), lit(MirConst::Str("hi".into()))],
                         ret: str64.clone(),
                     },
-                },
-                MirStmt::Let {
-                    name: "ext_len".into(),
-                    ty: MirType::U32,
-                    mutable: false,
-                    expr: MirExpr::ExternFnCall {
+                ),
+                let_val(
+                    "ext_len",
+                    MirExpr::ExternFnCall {
                         path: "host::take_str".into(),
                         symbol: "host_take_str".into(),
                         params: vec![str64.clone()],
                         ret: MirType::U32,
-                        args: vec![MirExpr::Literal(MirConst::Str("hi".into()))],
+                        args: vec![lit(MirConst::Str("hi".into()))],
                     },
-                },
-                MirStmt::Let {
-                    name: "arr".into(),
-                    ty: MirType::Array(Box::new(str64.clone()), 2),
-                    mutable: false,
-                    expr: MirExpr::ConstructArray {
+                ),
+                let_typed(
+                    "arr",
+                    arr_ty(str64.clone(), 2),
+                    MirExpr::ConstructArray {
                         elem_ty: str64.clone(),
-                        elems: vec![MirExpr::Literal(MirConst::Str("hi".into()))],
+                        elems: vec![lit(MirConst::Str("hi".into()))],
                         repeat: Some(2),
                     },
-                },
-                MirStmt::Let {
-                    name: "opt".into(),
-                    ty: MirType::Option(Box::new(str64)),
-                    mutable: false,
-                    expr: MirExpr::OptionSome {
-                        expr: Box::new(MirExpr::Literal(MirConst::Str("hi".into()))),
-                        inner_ty: MirType::InlineStr(64),
+                ),
+                let_typed(
+                    "opt",
+                    opt_ty(str64.clone()),
+                    MirExpr::OptionSome {
+                        expr: Box::new(lit(MirConst::Str("hi".into()))),
+                        inner_ty: str64,
                     },
-                },
-            ],
-        }],
-        ..MirModule::default()
-    };
+                ),
+            ]))
+            .build();
 
-    let (_compiled, clif) = compile_jit_with_clif(&mir, &syms).expect("str_cap_and_unit");
-    let caller_sec = clif
-        .split("; fn caller")
-        .nth(1)
-        .expect("caller CLIF section")
-        .split("; fn ")
-        .next()
-        .expect("single fn");
-    // Argument `"hi"` passed to `InlineStr(64)` helper/extern must allocate `4 + 64 = 68 B` in caller.
-    assert!(
-        caller_sec.contains("explicit_slot 68"),
-        "expected >=68 B stack slot for InlineStr(64) arg in caller:\n{caller_sec}"
-    );
-    assert_clif_clean(&clif);
-}
+        let (_, clif) = compile_jit_with_clif(&mir, syms.as_slice()).expect("str_cap_and_unit");
+        assert_clif_has!(
+            clif_fn_section(&clif, "caller"),
+            "explicit_slot 68",
+            "expected >=68 B stack slot for InlineStr(64) arg in caller"
+        );
+        assert_clif_clean(&clif);
+    }
 
-#[test]
-fn spawn_batch_full_range_log_carry_and_lvalue_index_in_state() {
-    let mir = MirModule {
-        name: "test::minor_fixes".into(),
-        components: vec![MirComponent {
-            name: "Marker".into(),
-            is_extern: false,
-            size: 0,
-            align: 1,
-            flags: COMP_FLAG_DENSE,
-            schema_hash: 77,
-            fields: vec![],
-            default_bytes: vec![],
-            required_comps: vec![],
-        }],
-        states: vec![MirState {
-            name: "Phase".into(),
-            parent: None,
-            variants: vec!["Init".into(), "Run".into()],
-            default_variant: 0,
-        }],
-        systems: vec![MirSystem {
-            name: "edge_cases".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![],
-            body: vec![
-                // Full-width inclusive range `i64::MIN..=i64::MAX` must not wrap `diff + 1` to 0
+    /// **What:** Verifies three edge-case regressions:
+    /// 1. Full-width `SpawnBatch` (`i64::MIN..=i64::MAX`) guards `diff == -1`.
+    /// 2. Float logging (`1.9999`) emits the `>= 1000` fractional rounding carry check.
+    /// 3. `InState` nested inside an `Assign` LHS `MirLValue::Index` registers cleanly.
+    ///
+    /// **Why:** Prevents range-wrap overflow, `1.1000` float-formatting bugs,
+    /// and missing state-resource bindings in `ModuleData`.
+    ///
+    /// **How:** Compiles `edge_cases` and checks `icmp eq` + `-1` and `icmp uge`
+    /// + `1000` in its CLIF section.
+    #[test]
+    fn spawn_batch_full_range_log_carry_and_lvalue_index_in_state() {
+        let flags_ty = arr_ty(MirType::U32, 2);
+        let mir = MirModuleBuilder::new("test::minor_fixes")
+            .tag("Marker")
+            .state("Phase", &["Init", "Run"], 0)
+            .system(SystemBuilder::new("edge_cases").stmts([
                 MirStmt::SpawnBatch {
                     var: "i".into(),
-                    start: MirExpr::Literal(MirConst::I64(i64::MIN)),
-                    end: MirExpr::Literal(MirConst::I64(i64::MAX)),
+                    start: lit(MirConst::I64(i64::MIN)),
+                    end: lit(MirConst::I64(i64::MAX)),
                     inclusive: true,
-                    item: MirSpawn {
-                        comps: vec![MirSpawnComp {
-                            comp_name: "Marker".into(),
-                            is_extern: false,
-                            size: 0,
-                            align: 1,
-                            default_bytes: vec![],
-                            field_writes: vec![],
-                        }],
-                        children: vec![],
-                        temp_slot: None,
-                    },
+                    item: SpawnBuilder::new().tag("Marker").build(),
                 },
-                // Float rounding carry (`1.9999` -> `2.000`)
-                MirStmt::Log {
-                    level: LOG_LEVEL_INFO as u8,
-                    fmt: "f={}".into(),
-                    args: vec![MirExpr::Literal(MirConst::F64(1.9999))],
-                },
-                // `InState` nested inside `MirStmt::Assign` LHS `MirLValue::Index`
-                MirStmt::Let {
-                    name: "flags".into(),
-                    ty: MirType::Array(Box::new(MirType::U32), 2),
-                    mutable: true,
-                    expr: MirExpr::ConstructArray {
-                        elem_ty: MirType::U32,
-                        elems: vec![MirExpr::Literal(MirConst::U32(0))],
-                        repeat: Some(2),
-                    },
-                },
-                MirStmt::Assign {
-                    target: MirLValue::Index {
-                        base: Box::new(MirLValue::Local {
-                            name: "flags".into(),
-                            ty: MirType::Array(Box::new(MirType::U32), 2),
-                        }),
+                log_stmt(LOG_LEVEL_INFO, "f={}", vec![lit(MirConst::F64(1.9999))]),
+                let_mut("flags", arr_repeat(lit(MirConst::U32(0)), 2)),
+                assign(
+                    MirLValue::Index {
+                        base: Box::new(lv_local("flags", flags_ty)),
                         index: Box::new(MirExpr::IfExpr {
                             cond: Box::new(MirExpr::InState {
                                 state: "Phase".into(),
                                 variant: 1,
                             }),
                             then_body: vec![],
-                            then_val: Some(Box::new(MirExpr::Literal(MirConst::U32(1)))),
+                            then_val: Some(Box::new(lit(MirConst::U32(1)))),
                             else_body: vec![],
-                            else_val: Some(Box::new(MirExpr::Literal(MirConst::U32(0)))),
+                            else_val: Some(Box::new(lit(MirConst::U32(0)))),
                             ty: MirType::U32,
                         }),
                         elem_size: 4,
                         len: 2,
                         elem_ty: MirType::U32,
                     },
-                    op: AssignOp::Assign,
-                    expr: MirExpr::Literal(MirConst::U32(42)),
-                },
-            ],
-        }],
-        ..MirModule::default()
-    };
+                    AssignOp::Assign,
+                    lit(MirConst::U32(42)),
+                ),
+            ]))
+            .build();
 
-    let (_compiled, clif) =
-        compile_jit_with_clif(&mir, &default_host_syms()).expect("edge cases should compile");
-    // Verify `icmp eq ..., -1` guard in SpawnBatch and `1000` carry check in `append_log_f64`.
-    let sys_sec = clif
-        .split("; fn edge_cases")
-        .nth(1)
-        .expect("edge_cases CLIF section");
-    assert!(
-        sys_sec.contains("icmp eq") && sys_sec.contains("-1"),
-        "expected diff == -1 guard in SpawnBatch:\n{sys_sec}"
-    );
-    assert!(
-        sys_sec.contains("icmp uge") && sys_sec.contains("1000"),
-        "expected f_int >= 1000 carry check in append_log_f64:\n{sys_sec}"
-    );
-    assert_clif_clean(&clif);
+        let (_, clif, _) = compile_clean_clif(&mir);
+        let sys_sec = clif_fn_section(&clif, "edge_cases");
+        assert!(
+            sys_sec.contains("icmp eq") && sys_sec.contains("-1"),
+            "expected diff == -1 guard in SpawnBatch:\n{sys_sec}"
+        );
+        assert!(
+            sys_sec.contains("icmp uge") && sys_sec.contains("1000"),
+            "expected f_int >= 1000 carry check in append_log_f64:\n{sys_sec}"
+        );
+    }
+}
+
+// ============================================================================
+// Section 5: ABI Framing & Log-Cap Parity (`kalpa_abi` <-> `kratu::jit`)
+// ============================================================================
+
+mod abi_framing {
+    use super::*;
+
+    /// **What:** Verifies frozen `KalpaHostApi` dimensions (`13` slots, `112 B`),
+    /// 16-byte-aligned `CmdBuf` framing across core ECS opcodes via [`CmdBufCapture`],
+    /// and UTF-8-safe `512 B` log truncation via [`LogCapture`].
+    ///
+    /// **Why:** `kratu::jit::cmd` encodes raw bytes matching `kalpa_abi::CmdWriter`
+    /// verbatim; keeping a safe wire-framing check in `jit_codegen` catches ABI
+    /// constant or alignment drift immediately.
+    ///
+    /// **How:** Encodes 8 representative `KalpaCmd` variants into `CmdBufCapture`,
+    /// verifies every decoded 16 B header offset/opcode/flags/payload_len, and
+    /// checks `LogCapture` truncates an 800-byte emoji string cleanly to `512 B`.
+    #[test]
+    fn cmd_buf_16b_alignment_and_log_cap_parity() {
+        assert_eq!(HOST_API_SLOT_COUNT, 13);
+        assert_eq!(HOST_API_BYTE_SIZE, 112);
+
+        let payload_4b = [1u8, 2, 3, 4];
+        let batch_8b = [0u8; 8];
+        let mut capture: CmdBufCapture<1024> = CmdBufCapture::new();
+        capture
+            .record_all(&[
+                KalpaCmd::Spawn {
+                    parent: EntityTarget::Root,
+                    temp_slot: 1,
+                    comps: &[CmdComp {
+                        comp: HandleId(1),
+                        align: 4,
+                        bytes: &payload_4b,
+                    }],
+                },
+                KalpaCmd::Spawn {
+                    parent: EntityTarget::Temp(1),
+                    temp_slot: 0,
+                    comps: &[],
+                },
+                KalpaCmd::SpawnBatch {
+                    count: 2,
+                    comps: &[CmdBatchComp {
+                        comp: HandleId(1),
+                        stride: 4,
+                        align: 4,
+                        bytes: &batch_8b,
+                    }],
+                },
+                KalpaCmd::SetState {
+                    state: HandleId(2),
+                    next_variant: 1,
+                    force: false,
+                },
+                KalpaCmd::SendMsg {
+                    msg: HandleId(3),
+                    bytes: &payload_4b,
+                },
+                KalpaCmd::AddRelation {
+                    source: EntityTarget::Existing(EntityBits(7)),
+                    target: EntityTarget::Temp(1),
+                    rel: HandleId(4),
+                },
+                KalpaCmd::Despawn {
+                    target: EntityTarget::Existing(EntityBits(7)),
+                },
+                KalpaCmd::DebugGizmo {
+                    kind: GIZMO_KIND_SPHERE,
+                    radius: 0.5,
+                    p0: [0.0, 1.0, 0.0],
+                    p1: [0.0; 3],
+                    color: [1.0, 0.5, 0.0, 1.0],
+                },
+            ])
+            .expect("CmdBufCapture encoding must succeed");
+
+        assert!(capture.written_len().is_multiple_of(16));
+        assert_eq!(
+            capture.decode_headers(),
+            vec![
+                DecodedCmdRecord {
+                    offset: 0,
+                    opcode: CmdOpcode::Spawn,
+                    flags: ENTITY_REF_ROOT,
+                    payload_len: 48
+                },
+                DecodedCmdRecord {
+                    offset: 64,
+                    opcode: CmdOpcode::Spawn,
+                    flags: ENTITY_REF_TEMP,
+                    payload_len: 16
+                },
+                DecodedCmdRecord {
+                    offset: 96,
+                    opcode: CmdOpcode::SpawnBatch,
+                    flags: 0,
+                    payload_len: 48
+                },
+                DecodedCmdRecord {
+                    offset: 160,
+                    opcode: CmdOpcode::SetState,
+                    flags: 0,
+                    payload_len: 16
+                },
+                DecodedCmdRecord {
+                    offset: 192,
+                    opcode: CmdOpcode::SendMsg,
+                    flags: 0,
+                    payload_len: 20
+                },
+                DecodedCmdRecord {
+                    offset: 240,
+                    opcode: CmdOpcode::AddRelation,
+                    flags: 0,
+                    payload_len: 32
+                },
+                DecodedCmdRecord {
+                    offset: 288,
+                    opcode: CmdOpcode::Despawn,
+                    flags: ENTITY_REF_EXISTING,
+                    payload_len: 16
+                },
+                DecodedCmdRecord {
+                    offset: 320,
+                    opcode: CmdOpcode::DebugGizmo,
+                    flags: 0,
+                    payload_len: 48
+                },
+            ]
+        );
+
+        let mut logs = LogCapture::new();
+        logs.push(LOG_LEVEL_ERROR as u8, &"🦀".repeat(200));
+        let (lvl, msg) = &logs.entries()[0];
+        assert_eq!(*lvl, LOG_LEVEL_ERROR as u8);
+        assert_eq!(msg.len(), JIT_STACK_LOG_CAP);
+    }
 }
