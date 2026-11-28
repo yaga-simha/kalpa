@@ -37,6 +37,7 @@ OPTIONS:
         --deny-warnings    Treat parse and semantic warnings as fatal errors (exit 1)
     -q, --quiet            Suppress warning output on stderr (errors are still printed)
         --no-std-schema    Use empty HostSchema::default() instead of HostSchema::standard()
+        --no-fmt           Skip running rustfmt on generated Rust output
     -h, --help             Print this help message and exit
     -V, --version          Print version information and exit
 
@@ -62,6 +63,7 @@ struct CliArgs {
     deny_warnings: bool,
     quiet: bool,
     no_std_schema: bool,
+    no_fmt: bool,
 }
 
 /// Result of parsing `std::env::args()`.
@@ -151,6 +153,7 @@ where
     let mut deny_warnings = false;
     let mut quiet = false;
     let mut no_std_schema = false;
+    let mut no_fmt = false;
     let mut positional_only = false;
 
     while let Some(arg) = args.next() {
@@ -169,6 +172,7 @@ where
             "--deny-warnings" => deny_warnings = true,
             "-q" | "--quiet" => quiet = true,
             "--no-std-schema" => no_std_schema = true,
+            "--no-fmt" => no_fmt = true,
             "-o" | "--output" => match args.next() {
                 Some(val) if !val.is_empty() => output = Some(PathBuf::from(val)),
                 _ => {
@@ -237,6 +241,7 @@ where
         deny_warnings,
         quiet,
         no_std_schema,
+        no_fmt,
     })
 }
 
@@ -380,7 +385,12 @@ fn process_input(input: &InputSource, args: &CliArgs, schema: &HostSchema) -> Re
         }
     }
 
-    let generated = match kratu::transpile_rust(&mir) {
+    let res = if args.no_fmt {
+        kratu::transpile::transpile_rust_unformatted(&mir)
+    } else {
+        kratu::transpile_rust(&mir)
+    };
+    let generated = match res {
         Ok(rust_code) => rust_code,
         Err(err) => {
             eprintln!("error: `{label}`: {err}");

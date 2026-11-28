@@ -71,7 +71,7 @@ fn help_and_version_exit_zero() {
 fn transpile_cube_to_stdout_and_output_file() {
     let cube = workspace_root().join("examples/sandbox/assets/scripts/cube.kratu");
 
-    // 1. Stdout mode
+    // 1. Stdout mode (also passes `rustfmt --edition 2024 --check`)
     let out = Command::new(BIN)
         .arg(&cube)
         .output()
@@ -88,6 +88,33 @@ fn transpile_cube_to_stdout_and_output_file() {
     assert!(rust_stdout.contains("kalpa_sync"));
     assert!(!rust_stdout.contains("kalpa_runtime"));
     assert!(!rust_stdout.contains("CmdBuf"));
+    if let Ok(mut fmt_child) = Command::new("rustfmt")
+        .args(["--edition", "2024", "--check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = fmt_child.stdin.take() {
+            let _ = stdin.write_all(rust_stdout.as_bytes());
+        }
+        let fmt_out = fmt_child.wait_with_output().expect("wait rustfmt");
+        assert!(
+            fmt_out.status.success(),
+            "cube CLI output failed rustfmt --check:\n{}",
+            String::from_utf8_lossy(&fmt_out.stdout)
+        );
+    }
+
+    // 1b. `--no-fmt` mode succeeds cleanly without invoking rustfmt
+    let no_fmt_out = Command::new(BIN)
+        .arg("--no-fmt")
+        .arg(&cube)
+        .output()
+        .expect("transpile cube.kratu with --no-fmt");
+    assert_eq!(no_fmt_out.status.code(), Some(0));
+    let no_fmt_rust = String::from_utf8(no_fmt_out.stdout).expect("valid utf-8");
+    assert!(no_fmt_rust.contains("SandboxCubePlugin"));
 
     // 2. `-o <nested/path.rs>` mode (creates parent directories)
     let tmp = make_temp_dir("cube_output");

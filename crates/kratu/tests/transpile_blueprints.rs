@@ -44,9 +44,12 @@ use kratu::mir::{
     kratu_key_bit, kratu_key_bit_to_bevy, kratu_mouse_button_bit, kratu_mouse_button_bit_to_bevy,
 };
 use kratu::{analyze, parse, transpile_rust};
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
 /// Parses, analyzes against `standard_host_schema`, and transpiles `src`, asserting zero
-/// parse/sema errors, `#![forbid(unsafe_code)]`, and absence of JIT/dev-only tokens.
+/// parse/sema errors, `#![forbid(unsafe_code)]`, `rustfmt --edition 2024 --check` compliance,
+/// and absence of JIT/dev-only or synthetic tokens.
 fn transpile_src(src: &str) -> String {
     let parsed = parse(src);
     assert!(
@@ -73,6 +76,24 @@ fn transpile_src(src: &str) -> String {
     }
     assert!(rust.starts_with("#![forbid(unsafe_code)]"));
     assert!(rust.contains("use bevy::prelude::*;"));
+    if let Ok(mut child) = Command::new("rustfmt")
+        .args(["--edition", "2024", "--check", "--color=never"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(rust.as_bytes());
+        }
+        let out = child.wait_with_output().expect("wait rustfmt --check");
+        assert!(
+            out.status.success(),
+            "generated Rust failed `rustfmt --edition 2024 --check`:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     rust
 }
 
@@ -258,8 +279,9 @@ schedule Update {
 }
 "#;
     let rust = transpile_src(src);
+    let flat = rust.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(rust.contains("pub struct TestEdgePlugin;"));
-    assert!(rust.contains("mut queries: ParamSet<(Query<(&mut Health, &GlobalTransform)>, Query<(&Health, Option<&Armor>)>)>"));
+    assert!(flat.contains("mut queries: ParamSet<( Query<(&mut Health, &GlobalTransform)>, Query<(&Health, Option<&Armor>)>, )>") || flat.contains("mut queries: ParamSet<(Query<(&mut Health, &GlobalTransform)>, Query<(&Health, Option<&Armor>)>)>"));
     assert!(rust.contains("forward().as_vec3()"));
     assert!(rust.contains("elapsed_secs_f64()"));
     assert!(rust.contains("FrameCount"));
@@ -371,12 +393,17 @@ sys check_iter4() {
 schedule Update { check_iter4, }
 "#;
     let rust = transpile_src(src);
+    let flat = rust.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(rust.contains("(v.x + 2_i32) as f32"));
     assert!(rust.contains("(v.y % 4_u32) as f32"));
     assert!(rust.contains("if let Some(w) = w"));
     assert!(!rust.contains("if let Some(ref w)"));
-    assert!(rust.contains(
-        "ParamSet<(Query<(Option<&mut OptW>, &Flag)>, Query<(Option<&mut OptW>, &Flag)>)>"
-    ));
+    assert!(
+        flat.contains(
+            "ParamSet<( Query<(Option<&mut OptW>, &Flag)>, Query<(Option<&mut OptW>, &Flag)>, )>"
+        ) || flat.contains(
+            "ParamSet<(Query<(Option<&mut OptW>, &Flag)>, Query<(Option<&mut OptW>, &Flag)>)>"
+        )
+    );
     assert!(rust.contains("acc += v.x;"));
 }

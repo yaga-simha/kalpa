@@ -70,6 +70,7 @@ OPTIONS:
         --deny-warnings    Treat parse and semantic warnings as fatal errors (exit 1)
     -q, --quiet            Suppress warning output on stderr (errors are still printed)
         --no-std-schema    Use empty HostSchema::default() instead of HostSchema::standard()
+        --no-fmt           Skip running rustfmt on generated Rust output
     -h, --help             Print this help message and exit
     -V, --version          Print version information and exit
 
@@ -139,9 +140,7 @@ pub struct SpinSpeed {
 }
 impl Default for SpinSpeed {
     fn default() -> Self {
-        Self {
-            rad_per_sec: 1.5,
-        }
+        Self { rad_per_sec: 1.5 }
     }
 }
 
@@ -216,7 +215,7 @@ For automated compile-time graduation inside `build.rs` using the `kratu` librar
 2. **Gate CI with `--check --deny-warnings`:** Catch script bloat and semantic warnings early in pull requests:
    - `W0101` warns when a `.kratu` script exceeds 300 lines (split large scripts into focused modules).
    - `W0104` warns when a dense component exceeds `64 B` (split cold asset/string fields out of hot components so parallel queries stay cache-friendly).
-3. **Format committed output with `rustfmt`:** `kratu-transpile` emits readable Rust directly from the MIR backend without invoking `rustfmt`. If you commit generated `.rs` files into version control, run `rustfmt --edition 2024 <file.rs>` afterward.
+3. **Formatted with `rustfmt` by default:** `kratu::transpile_rust` and `kratu-transpile` automatically format generated output with `rustfmt --edition 2024` (falling back cleanly if `rustfmt` is not on `$PATH`). Pass `--no-fmt` on the CLI to skip invoking `rustfmt`.
 4. **Use `--no-std-schema` for self-contained scripts:** Pass `--no-std-schema` if your script intentionally defines everything from scratch and you want to verify it has zero reliance on Kalpa's built-in `HostSchema::standard()`.
 5. **Prefer `--out-dir` or `build.rs` for multi-script projects:** Keep generated files isolated in a dedicated directory (e.g., `src/generated/`) or `$OUT_DIR` so hand-written Rust and transpiled `.rs` modules never mix.
 

@@ -86,7 +86,9 @@ use crate::jit::KratuError;
 use crate::mir::types::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::mem;
+use std::process::{Command, Stdio};
 
 macro_rules! w { ($c:expr, $($t:tt)*) => {{ let s = format!($($t)*); $c.out.push_str(&s); $c.out.push('\n'); }}; }
 macro_rules! wi { ($c:expr, $($t:tt)*) => {{ let s = format!($($t)*); for _ in 0..$c.ind { $c.out.push_str("    "); } $c.out.push_str(&s); $c.out.push('\n'); }}; }
@@ -261,7 +263,28 @@ struct TranspileCtx<'a> {
     u: ProcUsage,
 }
 
-/// Transpiles an analyzed [`MirModule`] into standalone idiomatic Bevy `0.20.1` Rust source.
+/// Formats generated Rust source with `rustfmt --edition 2024`, returning `None` if `rustfmt`
+/// is unavailable or exits non-zero so callers can fall back cleanly to the unformatted output.
+pub fn format_rust(code: &str) -> Option<String> {
+    let mut child = Command::new("rustfmt")
+        .args(["--edition", "2024", "--emit", "stdout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(code.as_bytes()).ok()?;
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Transpiles an analyzed [`MirModule`] into standalone idiomatic Bevy `0.20.1` Rust source,
+/// formatted with `rustfmt --edition 2024` when available.
 ///
 /// # Intent
 ///
@@ -271,11 +294,8 @@ struct TranspileCtx<'a> {
 ///
 /// # How It Delivers
 ///
-/// Walks `mir` via `TranspileCtx::emit_all`, resolving clean snake_case system/observer names,
-/// emitting all POD types, states, paired relationships, helpers, systems (with inline `Query`,
-/// `ParamSet`, `par_iter_mut`, and author-named parameters/bindings), observers, and a
-/// `<PascalModuleName>Plugin`, then prepends only the required imports (`bevy::prelude::*`,
-/// and conditionally `kalpa_sync` / `kalpa_abi::InlineStr`).
+/// Runs [`transpile_rust_unformatted`] and formats the result with [`format_rust`], falling back
+/// cleanly to the unformatted output if `rustfmt` is not on `$PATH`.
 ///
 /// # Constraints & Order of Operations
 ///
@@ -285,7 +305,7 @@ struct TranspileCtx<'a> {
 ///
 /// # Outcomes
 ///
-/// Returns `Ok(String)` containing a complete, self-contained Rust source file.
+/// Returns `Ok(String)` containing a complete, `rustfmt`-formatted, self-contained Rust source file.
 ///
 /// # Examples
 ///
@@ -295,6 +315,13 @@ struct TranspileCtx<'a> {
 /// assert!(rust_code.starts_with("#![forbid(unsafe_code)]"));
 /// ```
 pub fn transpile_rust(mir: &MirModule) -> Result<String, KratuError> {
+    let raw = transpile_rust_unformatted(mir)?;
+    Ok(format_rust(&raw).unwrap_or(raw))
+}
+
+/// Transpiles an analyzed [`MirModule`] into standalone Bevy `0.20.1` Rust source without
+/// invoking `rustfmt`.
+pub fn transpile_rust_unformatted(mir: &MirModule) -> Result<String, KratuError> {
     let mut c = TranspileCtx {
         mir,
         out: String::with_capacity(4096),
@@ -314,8 +341,8 @@ pub fn transpile_rust(mir: &MirModule) -> Result<String, KratuError> {
     let mut h = String::from(
         "#![forbid(unsafe_code)]\n#![allow(dead_code, missing_docs)]\nuse bevy::prelude::*;\n",
     );
-    on! {!c.sync.is_empty(), { let _ = writeln!(h, "use kalpa_sync::{{KalpaSyncPlugin, {}}};", j!(c.sync.iter().copied(), |x| x)); }};
     on! {c.istr, h.push_str("use kalpa_abi::InlineStr;\n")};
+    on! {!c.sync.is_empty(), { let _ = writeln!(h, "use kalpa_sync::{{KalpaSyncPlugin, {}}};", j!(c.sync.iter().copied(), |x| x)); }};
     h.push('\n');
     h.push_str(&c.out);
     Ok(h)
@@ -549,7 +576,8 @@ impl<'a> TranspileCtx<'a> {
         on! {!fs.iter().any(|f| !f.is_padding) && !ev_tgt && !hdr.contains("Component"), return w! {self, "{hdr}\n#[derive(Default)]\npub struct {n};\n"}};
         let mut deriv = !ev_tgt;
         each! {fs, f => on! {!f.is_padding && !is_zero_def(&f.ty, bs, f.offset as usize), deriv = false}};
-        w! {self, "{hdr}{}\npub struct {n} {{", iff! {deriv, "\n#[derive(Default)]", ""}};
+        let hdr_fmt = iff! {deriv, merge_derive_default(hdr), hdr.to_owned()};
+        w! {self, "{hdr_fmt}\npub struct {n} {{"};
         on! {ev_tgt, w! {self, "    #[event_target]\n    pub {tgt_f}: Entity,"}};
         each! {fs, f => on! {!f.is_padding, { self.note_ty(&f.ty); w! {self, "    pub {}: {},", ident(&f.name), rust_ty(&f.ty)}; }}};
         on! {deriv, return w! {self, "}}\n"}};
@@ -2073,4 +2101,26 @@ fn find_fields<'a>(mir: &'a MirModule, n: &str) -> &'a [MirField] {
     each! {&mir.messages, m => on! {m.name == n, return &m.fields}};
     each! {&mir.structs, st => on! {let MirType::Struct { name, fields, .. } = st, on! {name == n, return fields}}};
     &[]
+}
+
+/// Merges `Default` into an existing `#[derive(...)]` attribute line when present.
+fn merge_derive_default(hdr: &str) -> String {
+    let mut merged = false;
+    let mut out = Vec::new();
+    for line in hdr.lines() {
+        if !merged
+            && line.starts_with("#[derive(")
+            && let Some(prefix) = line.strip_suffix(")]")
+        {
+            out.push(f! {"{prefix}, Default)]"});
+            merged = true;
+        } else {
+            out.push(line.to_owned());
+        }
+    }
+    if merged {
+        out.join("\n")
+    } else {
+        f! {"{hdr}\n#[derive(Default)]"}
+    }
 }

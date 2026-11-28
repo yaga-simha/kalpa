@@ -78,7 +78,7 @@ pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
     enums.sort_by_key(|(k, _)| *k);
     enums.retain(|(k, _)| !ctx.fsms.contains_key(*k));
     let mut extern_fns: Vec<_> = ctx.extern_fns.values().cloned().collect();
-    extern_fns.sort_by(|a, b| a.name.cmp(&b.name));
+    extern_fns.sort_by(|a, b| a.path.cmp(&b.path));
     let mut mir = MirModule {
         name: ctx.module_name.clone(),
         imports: ctx.imports.clone(),

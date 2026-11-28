@@ -403,6 +403,7 @@ kratu-transpile --check --deny-warnings examples/sandbox/assets/scripts/cube.kra
 | `--deny-warnings` | Treat parse/semantic warnings as fatal errors (exit `1`). |
 | `-q, --quiet` | Suppress warning output on stderr (errors are still printed). |
 | `--no-std-schema` | Use an empty `HostSchema::default()` instead of the built-in Kalpa/Bevy `HostSchema::standard()`. |
+| `--no-fmt` | Skip formatting generated Rust output with `rustfmt --edition 2024`. |
 | `-h, --help` | Print usage, flags, and examples to stdout and exit `0`. |
 | `-V, --version` | Print `kratu-transpile <version>` to stdout and exit `0`. |
 
