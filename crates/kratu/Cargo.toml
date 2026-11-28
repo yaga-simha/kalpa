@@ -46,5 +46,9 @@ path = "src/bin/kratu-lint.rs"
 name = "kratu_pipeline"
 harness = false
 
+[[bench]]
+name = "kratu_subsystems"
+harness = false
+
 [lints]
 workspace = true

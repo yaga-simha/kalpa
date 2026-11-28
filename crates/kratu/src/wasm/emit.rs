@@ -222,6 +222,8 @@ pub(crate) struct FuncEmit<'a> {
     event_target_local: Option<u32>,
     cmd_buf_local: Option<u32>,
     ret_ty: Option<MirType>,
+    pub(crate) helper_ret_out: Option<(u32, MirType)>,
+    chunk_dirty_local: Option<u32>,
     fuel_local: u32,
     stack: StackFrameInfo,
     next_stack_off: u32,
@@ -263,6 +265,8 @@ impl<'a> FuncEmit<'a> {
             event_target_local: None,
             cmd_buf_local: None,
             ret_ty,
+            helper_ret_out: None,
+            chunk_dirty_local: None,
             fuel_local,
             stack: StackFrameInfo {
                 sp_local,
@@ -407,7 +411,7 @@ impl<'a> FuncEmit<'a> {
         self.fb.call_indirect(self.types.ty_slot12);
     }
 
-    fn emit_zero_mem(&mut self, dst_local: u32, size: u32) {
+    pub(crate) fn emit_zero_mem(&mut self, dst_local: u32, size: u32) {
         for off in 0..size {
             self.fb.local_get(dst_local);
             self.fb.i32_const(0);
@@ -909,7 +913,14 @@ impl<'a> FuncEmit<'a> {
                 }
             }
             MirStmt::Return(opt_expr) => {
-                if let Some(e) = opt_expr {
+                if let Some(dirty_loc) = self.chunk_dirty_local {
+                    self.fb.local_get(dirty_loc);
+                } else if let Some((out_ptr, ret_ty)) = self.helper_ret_out.clone() {
+                    if let Some(e) = opt_expr {
+                        let val_loc = self.emit_eval_to_local(e, &ret_ty)?;
+                        self.emit_store_val(out_ptr, 0, &ret_ty, val_loc);
+                    }
+                } else if let Some(e) = opt_expr {
                     self.eval_expr(e)?;
                     if matches!(self.ret_ty, Some(MirType::Unit) | None) {
                         self.fb.drop_();
@@ -1012,7 +1023,7 @@ impl<'a> FuncEmit<'a> {
         self.fb.op(0x6B);
         self.fb.local_tee(self.fuel_local);
         self.fb.i32_const(0);
-        self.fb.op(0x4E);
+        self.fb.op(0x4C);
         self.push_if_void();
         let mod_name = self.mir.name.clone();
         self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "loop fuel exhausted");
@@ -1667,6 +1678,7 @@ impl<'a> FuncEmit<'a> {
         let dirty_loc = self.fb.local(ValType::I64);
         self.fb.i64_const(0);
         self.fb.local_set(dirty_loc);
+        self.chunk_dirty_local = Some(dirty_loc);
 
         let row_loc = self.fb.local(ValType::I32);
         self.fb.i32_const(0);
@@ -2201,6 +2213,19 @@ impl<'a> FuncEmit<'a> {
                     .position(|h| h.name == *name)
                     .ok_or_else(|| KratuError::Codegen(format!("unknown helper `{name}`")))?;
                 let target_fn = self.helper_func_indices[fn_idx];
+                let uses_out_ptr = *ret != MirType::Unit && wasm_scalar_type(ret).is_none();
+                let out_ptr = if uses_out_ptr {
+                    let (sz, al) = ret.layout();
+                    let off = self.alloc_stack(sz.max(4), al);
+                    let p = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(p);
+                    Some(p)
+                } else {
+                    None
+                };
                 let mut arg_locs = Vec::with_capacity(args.len());
                 for a in args {
                     arg_locs.push(self.emit_eval_to_local(a, &a.ty())?);
@@ -2208,8 +2233,13 @@ impl<'a> FuncEmit<'a> {
                 for al in arg_locs {
                     self.fb.local_get(al);
                 }
+                if let Some(p) = out_ptr {
+                    self.fb.local_get(p);
+                }
                 self.fb.call(target_fn);
-                if *ret == MirType::Unit {
+                if let Some(p) = out_ptr {
+                    self.fb.local_get(p);
+                } else if *ret == MirType::Unit {
                     self.fb.i32_const(0);
                 }
             }
@@ -2295,19 +2325,27 @@ impl<'a> FuncEmit<'a> {
         } else if symbol == HOST_COSF_SYM && args.len() == 1 {
             self.eval_expr(&args[0])?;
             self.fb.call(FN_HOST_COSF);
-        } else if symbol == HOST_QUAT_FROM_EULER_SYM && args.len() == 3 {
-            let x = self.emit_eval_to_local(&args[0], &MirType::F32)?;
-            let y = self.emit_eval_to_local(&args[1], &MirType::F32)?;
-            let z = self.emit_eval_to_local(&args[2], &MirType::F32)?;
+        } else if symbol == HOST_QUAT_FROM_EULER_SYM && (args.len() == 1 || args.len() == 3) {
             let off = self.alloc_stack(16, 16);
             let dst = self.fb.local(ValType::I32);
             self.fb.local_get(self.stack.sp_local);
             self.fb.i32_const(off as i32);
             self.fb.op(0x6A);
             self.fb.local_set(dst);
-            self.fb.local_get(x);
-            self.fb.local_get(y);
-            self.fb.local_get(z);
+            if args.len() == 1 {
+                let vp = self.emit_eval_to_local(&args[0], &MirType::Vec3)?;
+                for lane in 0..3u32 {
+                    self.fb.local_get(vp);
+                    self.fb.f32_load(lane * 4);
+                }
+            } else {
+                let x = self.emit_eval_to_local(&args[0], &MirType::F32)?;
+                let y = self.emit_eval_to_local(&args[1], &MirType::F32)?;
+                let z = self.emit_eval_to_local(&args[2], &MirType::F32)?;
+                self.fb.local_get(x);
+                self.fb.local_get(y);
+                self.fb.local_get(z);
+            }
             self.fb.local_get(dst);
             self.fb.call(FN_HOST_QUAT_FROM_EULER);
             self.fb.local_get(dst);
@@ -3725,7 +3763,7 @@ impl<'a> FuncEmit<'a> {
         self.fb.local_get(self.stack.sp_local);
         self.fb.i32_const(off as i32);
         self.fb.op(0x6A);
-        self.fb.local_tee(cb);
+        self.fb.local_set(cb);
         self.emit_zero_mem(cb, 12);
         f(self, cb)?;
         let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
@@ -4675,7 +4713,7 @@ impl<'a> FuncEmit<'a> {
         self.push_loop_void();
         self.fb.local_get(cnt);
         self.fb.i32_const(0);
-        self.fb.op(0x4E);
+        self.fb.op(0x4C);
         self.fb.br_if(1);
         self.fb.local_get(cnt);
         self.fb.i32_const(1);
@@ -4891,24 +4929,18 @@ pub(crate) fn build_module_init_func(data: &WasmModuleData, types: &CommonTypes)
             fb.local_set(status);
         };
 
-    for (idx, (hk, (soff, slen))) in data.handles.iter().enumerate() {
-        if matches!(
-            hk.kind,
-            RESOLVE_KIND_COMP | RESOLVE_KIND_EVENT | RESOLVE_KIND_MSG | RESOLVE_KIND_REL
-        ) {
-            emit_resolve(&mut fb, idx, hk.kind, *soff, *slen, hk.expected_hash);
-            fb.local_get(status);
-            fb.i32_const(0);
-            fb.op(0x47);
-            fb.if_void();
-            fb.local_get(orig_sp);
-            fb.global_set(GLOBAL_STACK_POINTER);
-            fb.local_get(status);
-            fb.ret();
-            fb.end();
-        }
-    }
-    for patch in &data.pre_type_reg_patches {
+    let check_ok = |fb: &mut FuncBody, status_local: u32| {
+        fb.local_get(status_local);
+        fb.i32_const(0);
+        fb.op(0x47);
+        fb.if_void();
+        fb.local_get(orig_sp);
+        fb.global_set(GLOBAL_STACK_POINTER);
+        fb.local_get(status_local);
+        fb.ret();
+        fb.end();
+    };
+    let apply_patch = |fb: &mut FuncBody, patch: &super::data::WasmHandlePatch| {
         if let Some(abs_off) = data.patch_abs_offset(patch) {
             fb.global_get(GLOBAL_MEMORY_BASE);
             if abs_off > 0 {
@@ -4919,6 +4951,14 @@ pub(crate) fn build_module_init_func(data: &WasmModuleData, types: &CommonTypes)
             fb.i32_load(RT_HANDLES_OFFSET + patch.handle_idx * 4);
             fb.i32_store(0);
         }
+    };
+
+    for patch in &data.pre_type_reg_patches {
+        let idx = patch.handle_idx as usize;
+        let (hk, (soff, slen)) = &data.handles[idx];
+        emit_resolve(&mut fb, idx, hk.kind, *soff, *slen, hk.expected_hash);
+        check_ok(&mut fb, status);
+        apply_patch(&mut fb, patch);
     }
 
     if let (true, Some(p1_off)) = (data.has_locals, data.md_p1_off) {
@@ -4932,48 +4972,18 @@ pub(crate) fn build_module_init_func(data: &WasmModuleData, types: &CommonTypes)
         fb.i32_load(8); // Slot 0 (8 + 0 * 4)
         fb.call_indirect(types.ty_slot0);
         fb.local_set(status);
-        fb.local_get(status);
-        fb.i32_const(0);
-        fb.op(0x47);
-        fb.if_void();
-        fb.local_get(orig_sp);
-        fb.global_set(GLOBAL_STACK_POINTER);
-        fb.local_get(status);
-        fb.ret();
-        fb.end();
+        check_ok(&mut fb, status);
     }
 
     for (idx, (hk, (soff, slen))) in data.handles.iter().enumerate() {
-        if !matches!(
-            hk.kind,
-            RESOLVE_KIND_COMP | RESOLVE_KIND_EVENT | RESOLVE_KIND_MSG | RESOLVE_KIND_REL
-        ) {
-            emit_resolve(&mut fb, idx, hk.kind, *soff, *slen, hk.expected_hash);
-            fb.local_get(status);
-            fb.i32_const(0);
-            fb.op(0x47);
-            fb.if_void();
-            fb.local_get(orig_sp);
-            fb.global_set(GLOBAL_STACK_POINTER);
-            fb.local_get(status);
-            fb.ret();
-            fb.end();
-        }
+        emit_resolve(&mut fb, idx, hk.kind, *soff, *slen, hk.expected_hash);
+        check_ok(&mut fb, status);
     }
     for patch in &data.post_type_reg_patches {
-        if let Some(abs_off) = data.patch_abs_offset(patch) {
-            fb.global_get(GLOBAL_MEMORY_BASE);
-            if abs_off > 0 {
-                fb.i32_const(abs_off as i32);
-                fb.op(0x6A);
-            }
-            fb.local_get(rt_ptr);
-            fb.i32_load(RT_HANDLES_OFFSET + patch.handle_idx * 4);
-            fb.i32_store(0);
-        }
+        apply_patch(&mut fb, patch);
     }
 
-    if data.has_runnables {
+    if data.has_runnables || !data.has_locals {
         fb.local_get(1); // load_ctx
         fb.global_get(GLOBAL_MEMORY_BASE);
         if data.md_p2_off > 0 {

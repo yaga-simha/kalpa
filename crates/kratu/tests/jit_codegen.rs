@@ -539,6 +539,10 @@ mod showcase_fixtures {
             .schedule(ScheduleBuilder::new("host::sync_bounds", "PostUpdate").extern_sys())
             .build();
 
+        // Warm up Cranelift ISA/JIT allocator so cold-start contention under parallel `cargo test`
+        // does not skew the live-reload compile latency measurement.
+        let _ = compile_clean_clif(&mir);
+
         let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);
         println!("Cube sandbox JIT compile latency: {elapsed_ms:.3} ms");
         assert!(

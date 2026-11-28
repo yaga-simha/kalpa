@@ -15,7 +15,7 @@ use crate::backend_types::{
     CompiledKratuWasm, HOST_COSF_SYM, HOST_QUAT_FROM_EULER_SYM, HOST_SINF_SYM, KratuError,
     KratuModuleMeta,
 };
-use crate::mir::MirModule;
+use crate::mir::{MirModule, MirType};
 
 use self::data::WasmModuleData;
 use self::emit::{
@@ -93,8 +93,16 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
 
     let mut helper_func_indices = Vec::with_capacity(mir.helper_fns.len());
     for h in &mir.helper_fns {
-        let params: Vec<ValType> = h.params.iter().map(|(_, t)| wasm_val_type(t)).collect();
-        let results: Vec<ValType> = wasm_scalar_type(&h.ret).into_iter().collect();
+        let uses_out_ptr = h.ret != MirType::Unit && wasm_scalar_type(&h.ret).is_none();
+        let mut params: Vec<ValType> = h.params.iter().map(|(_, t)| wasm_val_type(t)).collect();
+        if uses_out_ptr {
+            params.push(ValType::I32);
+        }
+        let results: Vec<ValType> = if uses_out_ptr {
+            Vec::new()
+        } else {
+            wasm_scalar_type(&h.ret).into_iter().collect()
+        };
         let tidx = builder.intern_type(&params, &results);
         let fidx = NUM_IMPORT_FUNCS + builder.func_type_indices.len() as u32;
         builder.func_type_indices.push(tidx);
@@ -127,18 +135,22 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
     let mut data = WasmModuleData::build(mir, &sys_table_indices, &obs_table_indices)?;
 
     for (hi, h) in mir.helper_fns.iter().enumerate() {
+        let uses_out_ptr = h.ret != MirType::Unit && wasm_scalar_type(&h.ret).is_none();
         let mut fe = FuncEmit::new(
             &mut builder,
             &mut data,
             mir,
             &types,
             &helper_func_indices,
-            h.params.len() as u32,
+            h.params.len() as u32 + u32::from(uses_out_ptr),
             -1,
             None,
             HashMap::new(),
             Some(h.ret.clone()),
         );
+        if uses_out_ptr {
+            fe.helper_ret_out = Some((h.params.len() as u32, h.ret.clone()));
+        }
         for (pi, (pname, pty)) in h.params.iter().enumerate() {
             let bind = if wasm_scalar_type(pty).is_some() {
                 LocalBinding::Scalar {
@@ -153,12 +165,17 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
             fe.locals.insert(pname.clone(), bind);
         }
         let term = fe.emit_stmts(&h.body)?;
-        if !term && let Some(vty) = wasm_scalar_type(&h.ret) {
-            match vty {
-                ValType::I32 => fe.fb.i32_const(0),
-                ValType::I64 => fe.fb.i64_const(0),
-                ValType::F32 => fe.fb.f32_const(0.0),
-                ValType::F64 => fe.fb.f64_const(0.0),
+        if !term {
+            if let Some((out_ptr, ref ret_ty)) = fe.helper_ret_out.clone() {
+                let (sz, _) = ret_ty.layout();
+                fe.emit_zero_mem(out_ptr, sz);
+            } else if let Some(vty) = wasm_scalar_type(&h.ret) {
+                match vty {
+                    ValType::I32 => fe.fb.i32_const(0),
+                    ValType::I64 => fe.fb.i64_const(0),
+                    ValType::F32 => fe.fb.f32_const(0.0),
+                    ValType::F64 => fe.fb.f64_const(0.0),
+                }
             }
         }
         let code_idx = (helper_func_indices[hi] - NUM_IMPORT_FUNCS) as usize;
