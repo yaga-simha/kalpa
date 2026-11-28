@@ -1,23 +1,61 @@
-//! Module loading, shadow-copied `.cdylib` lifecycle, custom Bevy `System`, `ModLifecycleFlush`, and `OncePre`/`OncePost`.
+//! Module loading, shadow-copied `.cdylib` lifecycle, custom Bevy `System`, `ModLifecycleFlush`,
+//! and permanent `OncePre`/`OncePost` anchors.
+//!
+//! # Module Lifecycle & Safe-Point Rules
+//!
+//! Loading, hot-swapping, or unloading a module mutates Bevy schedules and releases executable
+//! memory (`libloading::Library` or Cranelift `JITModule`). Doing either while a schedule is
+//! leased or while another thread could still jump into old code pointers would cause UB.
+//! Therefore this module enforces four strict invariants:
+//!
+//! 1. **Leased-schedule guard ([`is_lifecycle_safe_now`]):** Direct loads fail with
+//!    [`ModLoadError::ScheduleLeased`] unless `leased <= {ModLifecycleFlush, Main}` (and never
+//!    while `Main` is running outside `ModLifecycleFlush`). Unloads called while leased are queued
+//!    in [`PendingModLifecycleOps`] and drained at `ModLifecycleFlush` (after `Last`).
+//! 2. **Compile-before-swap + RAII init context ([`run_module_init_and_commit`]):** Both native
+//!    `.cdylib` modules and Cranelift JIT modules run `kalpa_module_init` through the same helper,
+//!    with [`InitRegistryGuard`] ensuring `HostCtxData::registry_during_init` is always cleared on
+//!    scope exit. Any init failure rolls back the new heap/backend cleanly while keeping the
+//!    last-known-good module running.
+//! 3. **Zero-rebuild in-place hot-swap ([`hot_swap_same_topology`]):** If a reloaded module keeps
+//!    the exact same [`SystemTopologyKey`] list (names, schedules, sets, queries, resources, state
+//!    predicates), we atomically swap each `KalpaDynamicSystem`'s `entry_ptr` (`Arc<AtomicPtr<()>>`)
+//!    without rebuilding any Bevy `Schedule`. Pending `OnceQueues` entries referencing the old
+//!    backend are purged BEFORE releasing old code pages.
+//! 4. **Mandatory 3-step eviction order ([`evict_module_with_preserved_exports`]):**
+//!    - Step 1: Disarm systems, observers, state-transition systems, `OnceQueues`, and non-reexported
+//!      Slot 11 functions, and remove `KalpaModSet(mod_id)` from all 6 dynamic schedules.
+//!    - Step 2: Drop `ModCtxData` (`ModHeap` frees all host slabs in O(1)) and `HostCtxData`.
+//!    - Step 3: Free executable pages (`ModuleBackend::free` -> `drop(Library)` + remove shadow file,
+//!      or `unsafe { jit.free_memory() }`).
+//!
+//! # Why `unsafe` Is Needed Here
+//!
+//! - Opening native dynamic libraries and resolving `kalpa_module_init` via `libloading`.
+//! - Invoking guest `ModuleInitFn` and `SystemEntryFn` pointers, and transmuting `SystemEntryFn`
+//!   through `AtomicPtr<()>` for lock-free in-place hot-swap.
+//! - Implementing Bevy's `System::run_unsafe` over `UnsafeWorldCell` (disjointness proved in
+//!   `System::initialize` via `FilteredAccessSet`).
+//! - Calling `cranelift_jit::JITModule::free_memory()` once all code pointers are disarmed.
 
-use core::ffi::c_void;
+use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bevy::app::{App, FixedUpdate, Last, Main, PostUpdate, PreUpdate, Startup};
+use bevy::app::{App, FixedUpdate, Last, Main, PostUpdate, PreUpdate, Startup, Update};
 use bevy::ecs::change_detection::{CheckChangeTicks, Tick};
 use bevy::ecs::component::ComponentId;
 use bevy::ecs::query::{FilteredAccess, FilteredAccessSet};
 use bevy::ecs::schedule::{
-    IntoScheduleConfigs, ScheduleCleanupPolicy, ScheduleLabel, Schedules, SystemSet,
+    InternedScheduleLabel, IntoScheduleConfigs, Schedule, ScheduleCleanupPolicy, ScheduleLabel,
+    Schedules, SystemSet,
 };
 use bevy::ecs::system::{RunSystemError, System, SystemAccess, SystemStateFlags};
 use bevy::ecs::world::DeferredWorld;
 use bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell;
-use bevy::prelude::{Entity, Resource, World};
+use bevy::prelude::{Resource, World};
 use bevy::utils::prelude::DebugName;
 use kalpa_abi::{
     COL_FLAG_WRITE, EntityBits, HandleId, KalpaResult, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE,
@@ -26,11 +64,11 @@ use kalpa_abi::{
 };
 use parking_lot::Mutex;
 
-use super::chunk_push::{
-    CompiledQuery, CompiledResAccess, OwnedCmdSlab, SharedSysData, WorkerSysCtx,
-};
+use super::chunk_push::{CompiledQuery, CompiledResAccess, OwnedCmdSlab, SharedSysData};
 use super::cmd_replay::{PendingDebugGizmos, flush_pending_gizmos_system, replay_cmd_slabs};
-use super::host_api::{HOST_API, HostCtxData, LoadCtxData, ModCtxData, StagedModule, StagedSystem};
+use super::host_api::{
+    HOST_API, HostCtxData, LoadCtxData, ModCtxData, StagedModule, StagedObserver, StagedSystem,
+};
 use super::mod_heap::ModHeap;
 use super::registry::{DynamicMessageQueues, KalpaHostRegistry, RelationEdges};
 use super::{KALPA_MODULE_INIT_SYMBOL, ModuleInitFn};
@@ -42,6 +80,72 @@ use crate::types::{
 
 static NEXT_MOD_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SHADOW_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Canonical list of Bevy schedules that host dynamic Kalpa systems and `OncePre`/`OncePost` anchors.
+const DYNAMIC_SCHEDULES: [&str; 6] = [
+    "Startup",
+    "PreUpdate",
+    "Update",
+    "FixedUpdate",
+    "PostUpdate",
+    "Last",
+];
+
+fn intern_schedule_name(schedule: &str) -> &'static str {
+    match schedule {
+        "Startup" => "Startup",
+        "PreUpdate" => "PreUpdate",
+        "FixedUpdate" => "FixedUpdate",
+        "PostUpdate" => "PostUpdate",
+        "Last" => "Last",
+        _ => "Update",
+    }
+}
+
+fn intern_schedule_label(schedule: &str) -> InternedScheduleLabel {
+    match schedule {
+        "Startup" => Startup.intern(),
+        "PreUpdate" => PreUpdate.intern(),
+        "FixedUpdate" => FixedUpdate.intern(),
+        "PostUpdate" => PostUpdate.intern(),
+        "Last" => Last.intern(),
+        _ => Update.intern(),
+    }
+}
+
+fn is_state_transition(schedule: &str) -> bool {
+    schedule == "OnEnter" || schedule == "OnExit"
+}
+
+fn once_phase_of(flags: u32) -> Option<OncePhase> {
+    if (flags & SYS_FLAG_ONCE_PRE) != 0 {
+        Some(OncePhase::Pre)
+    } else if (flags & SYS_FLAG_ONCE_POST) != 0 {
+        Some(OncePhase::Post)
+    } else {
+        None
+    }
+}
+
+fn is_scheduled_system(sys: &StagedSystem) -> bool {
+    once_phase_of(sys.flags).is_none() && !is_state_transition(&sys.schedule_name)
+}
+
+#[inline]
+fn entry_fn_to_ptr(entry: SystemEntryFn) -> *mut () {
+    (entry as *const ()).cast_mut()
+}
+
+/// Reconstructs a [`SystemEntryFn`] previously stored via [`entry_fn_to_ptr`].
+///
+/// # Safety
+/// - `ptr` MUST be a non-null pointer originally produced by [`entry_fn_to_ptr`] whose backing
+///   module (`Library` or `JITModule`) is still live.
+#[inline]
+unsafe fn ptr_to_entry_fn(ptr: *mut ()) -> SystemEntryFn {
+    // SAFETY: Caller guarantees `ptr` came from `entry_fn_to_ptr` and points to live code.
+    unsafe { core::mem::transmute::<*mut (), SystemEntryFn>(ptr) }
+}
 
 /// Internal `SystemSet` tagging all systems owned by a specific [`ModId`] for clean unload.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,6 +169,28 @@ pub(crate) struct CompiledObserver {
     pub(crate) flags: u32,
     pub(crate) active: bool,
     pub(crate) faulted: Arc<AtomicBool>,
+}
+
+fn compile_observer(
+    mod_id: ModId,
+    mod_name: &str,
+    obs: StagedObserver,
+    faulted: &Arc<AtomicBool>,
+) -> CompiledObserver {
+    CompiledObserver {
+        mod_id,
+        mod_name: mod_name.to_owned(),
+        name: obs.name,
+        event_handle: obs.event_handle,
+        target_entity: obs.target_entity,
+        entry_fn: obs.entry_fn,
+        queries: obs.queries,
+        resources: obs.resources,
+        flags: obs.flags,
+        active: obs.target_entity == EntityBits::INVALID
+            || (obs.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) != 0,
+        faulted: Arc::clone(faulted),
+    }
 }
 
 /// Stored `OnEnter`/`OnExit` system record dispatched during `StateTransition`.
@@ -95,7 +221,11 @@ pub(crate) enum ModuleBackend {
 }
 
 impl ModuleBackend {
-    fn free(self) {
+    /// Releases the module's executable pages and cleans up any shadow-copied DLL on disk.
+    ///
+    /// Must only be called as Step 3 of eviction—strictly after disarming all references and
+    /// dropping `ModHeap`.
+    pub(crate) fn free(self) {
         match self {
             Self::Native { lib, shadow_path } => {
                 drop(lib);
@@ -103,8 +233,8 @@ impl ModuleBackend {
             }
             #[cfg(feature = "kratu-jit")]
             Self::Jit(jit) => {
-                // SAFETY: Caller has disarmed all dynamic systems, observers, state systems, and `OnceQueues`
-                // referencing executable pages or data owned by `jit`, and dropped `ModHeap` first.
+                // SAFETY: Caller has disarmed all dynamic systems, observers, state systems,
+                // exports, and `OnceQueues` referencing `jit`, and dropped `ModHeap` first.
                 unsafe { jit.into_inner().free_memory() };
             }
             #[cfg(test)]
@@ -124,6 +254,25 @@ pub(crate) struct OnceEntry {
     pub(crate) queries: Vec<CompiledQuery>,
     pub(crate) resources: Vec<CompiledResAccess>,
     pub(crate) faulted: Arc<AtomicBool>,
+}
+
+fn build_once_entry(
+    mod_name: &str,
+    sys: &StagedSystem,
+    schedule_name: String,
+    phase: OncePhase,
+    faulted: &Arc<AtomicBool>,
+) -> OnceEntry {
+    OnceEntry {
+        mod_name: mod_name.to_owned(),
+        sys_name: sys.name.clone(),
+        schedule_name,
+        phase,
+        entry_fn: sys.entry_fn,
+        queries: sys.queries.clone(),
+        resources: sys.resources.clone(),
+        faulted: Arc::clone(faulted),
+    }
 }
 
 /// Live loaded native `.cdylib` or Kratu JIT module owned by [`KalpaRuntimeState`].
@@ -175,7 +324,7 @@ impl SystemTopologyKey {
     }
 }
 
-/// Host resource holding active modules, dynamic observers, state-transition systems, and pending ops.
+/// Host resource holding active modules, dynamic observers, state-transition systems, and startup batching.
 #[derive(Resource, Default)]
 pub(crate) struct KalpaRuntimeState {
     modules: Vec<LoadedModule>,
@@ -237,16 +386,7 @@ pub(crate) struct OnceQueues {
 
 impl OnceQueues {
     fn key(schedule: &str, phase: OncePhase) -> (&'static str, OncePhase) {
-        let interned = match schedule {
-            "Startup" => "Startup",
-            "PreUpdate" => "PreUpdate",
-            "Update" => "Update",
-            "FixedUpdate" => "FixedUpdate",
-            "PostUpdate" => "PostUpdate",
-            "Last" => "Last",
-            _ => "Update",
-        };
-        (interned, phase)
+        (intern_schedule_name(schedule), phase)
     }
 
     pub(crate) fn push_entry(&mut self, entry: OnceEntry) {
@@ -274,7 +414,11 @@ impl OnceQueues {
     }
 }
 
-/// Custom Bevy `System` executing a Kratu / native `.cdylib` entry point and replaying `CmdBuf`s.
+// ---------------------------------------------------------------------------
+// Custom Bevy `System` Wrapper for Dynamic Guest Entry Points
+// ---------------------------------------------------------------------------
+
+/// Custom Bevy [`System`] executing a Kratu / native `.cdylib` entry point and replaying `CmdBuf`s.
 struct KalpaDynamicSystem {
     mod_name: String,
     sys_name: String,
@@ -307,7 +451,7 @@ impl System for KalpaDynamicSystem {
             return Ok(());
         }
         if let Some((state_h, variant)) = self.when_state {
-            // SAFETY: `initialize` declared read access on `DynamicStates`.
+            // SAFETY: `initialize` declared shared read access on `DynamicStates`.
             let in_state = unsafe { world.get_resource::<DynamicStates>() }
                 .is_some_and(|s| s.is_in_state(state_h, variant));
             if !in_state {
@@ -319,58 +463,52 @@ impl System for KalpaDynamicSystem {
         if ptr.is_null() {
             return Ok(());
         }
-        // SAFETY: `entry_ptr` stores a valid `SystemEntryFn` pointer transmuted from function pointer.
-        let entry_fn: SystemEntryFn = unsafe { core::mem::transmute(ptr) };
+        // SAFETY: `entry_ptr` stores a `SystemEntryFn` from `entry_fn_to_ptr`; module eviction
+        // removes/disarms this system at `ModLifecycleFlush` before freeing backing code pages.
+        let entry_fn = unsafe { ptr_to_entry_fn(ptr) };
 
-        // SAFETY: `KalpaHostRegistry` is read-only outside `ModLifecycleFlush`.
+        // SAFETY: `initialize` declared shared read access on `KalpaHostRegistry`, which is never
+        // mutated outside `ModLifecycleFlush`.
         let exported = unsafe { world.get_resource::<KalpaHostRegistry>() }
             .map(KalpaHostRegistry::exported_snapshot)
             .unwrap_or_default();
 
         let this_run = world.change_tick();
-        let mut collected = Vec::new();
-        {
-            let shared = SharedSysData {
-                world_cell: world,
-                mod_name: &self.mod_name,
-                sys_name: &self.sys_name,
-                last_run: self.last_run,
-                this_run,
-                queries: &self.queries,
-                resources: &self.resources,
-                exported_fns: &exported,
-                faulted: &self.faulted,
-                worker_cmds: Mutex::new(Vec::new()),
-            };
-            let mut worker = WorkerSysCtx::new(&shared);
-            let sys_ctx_ptr =
-                (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<kalpa_abi::SysCtx>();
-            // SAFETY: `sys_ctx_ptr` points to valid `WorkerSysCtx` for the duration of `entry_fn`.
+        let shared = SharedSysData {
+            world_cell: world,
+            mod_name: &self.mod_name,
+            sys_name: &self.sys_name,
+            last_run: self.last_run,
+            this_run,
+            queries: &self.queries,
+            resources: &self.resources,
+            exported_fns: &exported,
+            faulted: &self.faulted,
+            worker_cmds: Mutex::new(Vec::new()),
+        };
+        let collected = shared.exec_with_worker(|sys_ctx_ptr| {
+            // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation.
             unsafe { entry_fn(sys_ctx_ptr) };
-            worker.finish_into(&mut collected);
-            collected.extend(shared.worker_cmds.into_inner());
-        }
+        });
         self.pending_cmds.extend(collected);
         self.last_run = this_run;
         Ok(())
     }
 
     fn apply_deferred(&mut self, world: &mut World) {
-        if self.pending_cmds.is_empty() {
-            return;
+        if !self.pending_cmds.is_empty() {
+            let slabs = core::mem::take(&mut self.pending_cmds);
+            replay_cmd_slabs(world, slabs, 0);
         }
-        let slabs = core::mem::take(&mut self.pending_cmds);
-        replay_cmd_slabs(world, slabs, 0);
     }
 
     fn queue_deferred(&mut self, mut world: DeferredWorld) {
-        if self.pending_cmds.is_empty() {
-            return;
+        if !self.pending_cmds.is_empty() {
+            let slabs = core::mem::take(&mut self.pending_cmds);
+            world.commands().queue(move |w: &mut World| {
+                replay_cmd_slabs(w, slabs, 0);
+            });
         }
-        let slabs = core::mem::take(&mut self.pending_cmds);
-        world.commands().queue(move |w: &mut World| {
-            replay_cmd_slabs(w, slabs, 0);
-        });
     }
 
     fn initialize(&mut self, world: &mut World) -> SystemAccess {
@@ -449,6 +587,10 @@ impl System for KalpaDynamicSystem {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Safe-Point Guard, Resource Init, and `ModLifecycleFlush`
+// ---------------------------------------------------------------------------
+
 /// Checks whether lifecycle/schedule mutation is safe right now (`leased <= {ModLifecycleFlush, Main}`).
 pub(crate) fn is_lifecycle_safe_now(world: &World) -> bool {
     let Some(schedules) = world.get_resource::<Schedules>() else {
@@ -463,7 +605,7 @@ pub(crate) fn is_lifecycle_safe_now(world: &World) -> bool {
     only_flush_or_main && (flush_leased || !main_leased)
 }
 
-/// Initializes host FFI resources and built-in handles on `app`.
+/// Initializes host FFI resources, built-in handles, and permanent maintenance systems on `app`.
 pub(crate) fn init_ffi_resources(app: &mut App) {
     app.init_resource::<KalpaHostRegistry>()
         .init_resource::<KalpaRuntimeState>()
@@ -509,24 +651,76 @@ pub(crate) fn run_mod_lifecycle_flush(world: &mut World) {
         .map(|mut sc| core::mem::replace(&mut sc.pending_reorder, false))
         .unwrap_or(false);
     if reorder {
-        rebuild_dynamic_schedules(world);
+        for name in DYNAMIC_SCHEDULES {
+            with_schedule_mut(world, name, |w, sched| {
+                let _ = sched.initialize(w);
+            });
+        }
     }
 }
 
-fn rebuild_dynamic_schedules(world: &mut World) {
-    let labels = [
-        "Startup",
-        "PreUpdate",
-        "Update",
-        "FixedUpdate",
-        "PostUpdate",
-        "Last",
-    ];
-    for name in labels {
-        with_schedule_mut(world, name, |w, sched| {
-            let _ = sched.initialize(w);
-        });
+// ---------------------------------------------------------------------------
+// Module Loading, RAII Init Invocation, Hot-Swap, and Eviction
+// ---------------------------------------------------------------------------
+
+/// RAII guard that clears `HostCtxData::registry_during_init` back to null on scope exit so a raw
+/// pointer to `KalpaHostRegistry` can never outlive `kalpa_module_init`.
+struct InitRegistryGuard<'a>(&'a AtomicPtr<KalpaHostRegistry>);
+
+impl Drop for InitRegistryGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(ptr::null_mut(), Ordering::Release);
     }
+}
+
+/// Shared initialization + rollback + commit driver used by both native `.cdylib` and Cranelift JIT loaders.
+///
+/// Keeps `backend` alive throughout `init_fn`, guarantees `registry_during_init` is cleared via
+/// [`InitRegistryGuard`], and enforces the mandatory rollback order (`mod_ctx -> host_ctx -> backend.free`)
+/// if initialization fails or stages no module.
+pub(crate) fn run_module_init_and_commit(
+    world: &mut World,
+    init_fn: ModuleInitFn,
+    heap_limit_bytes: usize,
+    backend: ModuleBackend,
+) -> Result<ModId, ModLoadError> {
+    let faulted = Arc::new(AtomicBool::new(false));
+    let mut mod_ctx = Box::new(ModCtxData {
+        heap: ModHeap::new(heap_limit_bytes),
+    });
+    let reg_ptr = world
+        .get_resource::<KalpaHostRegistry>()
+        .map_or(ptr::null_mut(), |r| ptr::from_ref(r).cast_mut());
+    let host_ctx = Box::new(HostCtxData {
+        faulted: Arc::clone(&faulted),
+        registry_during_init: AtomicPtr::new(reg_ptr),
+    });
+
+    let (init_res, staged, last_err) = {
+        let _reg_guard = InitRegistryGuard(&host_ctx.registry_during_init);
+        let mut load_ctx = LoadCtxData {
+            world,
+            staged: None,
+            last_error: None,
+        };
+        let load_ctx_ptr = ptr::from_mut(&mut load_ctx).cast::<kalpa_abi::LoadCtx>();
+        let host_ctx_ptr = ptr::from_ref(&*host_ctx).cast::<kalpa_abi::HostCtx>();
+        let mod_ctx_ptr = ptr::from_mut(&mut *mod_ctx).cast::<kalpa_abi::ModCtx>();
+        // SAFETY: All 4 pointers satisfy the frozen `ModuleInitFn` contract and `backend` remains
+        // live on the stack for the entire duration of `init_fn`.
+        let res = unsafe { init_fn(&HOST_API, load_ctx_ptr, host_ctx_ptr, mod_ctx_ptr) };
+        (res, load_ctx.staged, load_ctx.last_error)
+    };
+
+    let Some(staged) = staged.filter(|_| init_res == KalpaResult::OK) else {
+        // Compile-before-swap rollback: release new heap/contexts before freeing code pages.
+        drop(mod_ctx);
+        drop(host_ctx);
+        backend.free();
+        return Err(map_init_error(init_res, last_err));
+    };
+
+    commit_staged_module(world, staged, faulted, mod_ctx, host_ctx, backend)
 }
 
 /// Loads a native `.cdylib` helper module from `path` with an isolated `ModHeap`.
@@ -540,7 +734,7 @@ pub(crate) fn load_native_dll_impl(
     }
 
     let shadow_path = shadow_copy_library(path)?;
-    // SAFETY: `shadow_path` is a freshly copied dynamic library owned exclusively by this host process.
+    // SAFETY: `shadow_path` is a freshly copied dynamic library owned exclusively by this process.
     let lib = match unsafe { libloading::Library::new(&shadow_path) } {
         Ok(l) => l,
         Err(e) => {
@@ -549,7 +743,7 @@ pub(crate) fn load_native_dll_impl(
         }
     };
 
-    // SAFETY: Resolving `kalpa_module_init` with the frozen `ModuleInitFn` signature.
+    // SAFETY: Resolving `kalpa_module_init` with the frozen `ModuleInitFn` ABI signature.
     let init_fn: ModuleInitFn = match unsafe { lib.get::<ModuleInitFn>(KALPA_MODULE_INIT_SYMBOL) } {
         Ok(sym) => *sym,
         Err(e) => {
@@ -559,68 +753,15 @@ pub(crate) fn load_native_dll_impl(
         }
     };
 
-    let faulted = Arc::new(AtomicBool::new(false));
-    let mut mod_ctx = Box::new(ModCtxData {
-        heap: ModHeap::new(heap_limit_bytes),
-    });
-
-    let reg_ptr = world
-        .get_resource::<KalpaHostRegistry>()
-        .map_or(core::ptr::null_mut(), |r| {
-            (r as *const KalpaHostRegistry) as *mut KalpaHostRegistry
-        });
-
-    let host_ctx = Box::new(HostCtxData {
-        faulted: Arc::clone(&faulted),
-        registry_during_init: AtomicPtr::new(reg_ptr),
-    });
-
-    let (init_res, staged, last_err) = {
-        let mut load_ctx = LoadCtxData {
-            world,
-            staged: None,
-            last_error: None,
-        };
-        let load_ctx_ptr = (&mut load_ctx as *mut LoadCtxData<'_>).cast::<kalpa_abi::LoadCtx>();
-        let host_ctx_ptr = (&*host_ctx as *const HostCtxData).cast::<kalpa_abi::HostCtx>();
-        let mod_ctx_ptr = (&mut *mod_ctx as *mut ModCtxData).cast::<kalpa_abi::ModCtx>();
-        // SAFETY: All 4 pointers match the frozen `ModuleInitFn` contract for the duration of this call.
-        let res = unsafe { init_fn(&HOST_API, load_ctx_ptr, host_ctx_ptr, mod_ctx_ptr) };
-        (res, load_ctx.staged, load_ctx.last_error)
-    };
-    host_ctx
-        .registry_during_init
-        .store(core::ptr::null_mut(), Ordering::Release);
-
-    if init_res != KalpaResult::OK || staged.is_none() {
-        // Compile-before-swap rollback: tear down newly opened library/heap cleanly, leaving existing modules intact.
-        drop(mod_ctx);
-        drop(lib);
-        let _ = std::fs::remove_file(&shadow_path);
-        return Err(map_init_error(init_res, last_err));
-    }
-
-    let Some(staged) = staged else {
-        drop(mod_ctx);
-        drop(lib);
-        let _ = std::fs::remove_file(&shadow_path);
-        return Err(ModLoadError::InitFailed(KalpaResult::ERR_INVALID_ARG));
-    };
-
-    commit_staged_module(
+    run_module_init_and_commit(
         world,
-        staged,
-        faulted,
-        mod_ctx,
-        host_ctx,
+        init_fn,
+        heap_limit_bytes,
         ModuleBackend::Native { lib, shadow_path },
     )
 }
 
-pub(crate) fn map_init_error(
-    res: KalpaResult,
-    last_err: Option<(KalpaResult, String)>,
-) -> ModLoadError {
+fn map_init_error(res: KalpaResult, last_err: Option<(KalpaResult, String)>) -> ModLoadError {
     if let Some((code, name)) = last_err {
         if code == KalpaResult::ERR_SCHEMA_MISMATCH {
             return if name == "ABI" {
@@ -660,137 +801,137 @@ pub(crate) fn commit_staged_module(
     staged: StagedModule,
     faulted: Arc<AtomicBool>,
     mod_ctx: Box<ModCtxData>,
-    mut host_ctx: Box<HostCtxData>,
+    host_ctx: Box<HostCtxData>,
     backend: ModuleBackend,
 ) -> Result<ModId, ModLoadError> {
     let new_topology: Vec<SystemTopologyKey> = staged
         .systems
         .iter()
-        .filter(|s| {
-            (s.flags & (SYS_FLAG_ONCE_PRE | SYS_FLAG_ONCE_POST)) == 0
-                && s.schedule_name != "OnEnter"
-                && s.schedule_name != "OnExit"
-        })
+        .filter(|s| is_scheduled_system(s))
         .map(SystemTopologyKey::from_staged)
         .collect();
 
-    // Check if an existing module with the same name can do an in-place `SystemEntryFn` hot-swap.
+    // Fast path: if an active module with the same name has identical system topology, swap
+    // `SystemEntryFn` pointers in-place with zero Bevy `Schedule` rebuild.
     let existing_same_topo = world.get_resource::<KalpaRuntimeState>().and_then(|rt| {
         rt.modules
             .iter()
             .position(|m| m.name == staged.name && m.systems_topology == new_topology)
     });
-
     if let Some(idx) = existing_same_topo {
-        let existing_faulted = world.resource::<KalpaRuntimeState>().modules[idx]
-            .faulted
-            .clone();
-        let init_faulted = faulted.load(Ordering::Acquire);
-        existing_faulted.store(init_faulted, Ordering::Release);
-        host_ctx.faulted = Arc::clone(&existing_faulted);
-
-        // Purge any queued `OnceEntry` items referencing the soon-to-be-freed `old_backend`
-        // before enqueuing replacements.
-        if let Some(mut queues) = world.get_resource_mut::<OnceQueues>() {
-            queues.remove_for_mod(&staged.name, &existing_faulted);
-        }
-
-        let mut scheduled_entries = Vec::new();
-        let mut once_systems = Vec::new();
-        for s in &staged.systems {
-            if (s.flags & (SYS_FLAG_ONCE_PRE | SYS_FLAG_ONCE_POST)) != 0 {
-                let phase = if (s.flags & SYS_FLAG_ONCE_PRE) != 0 {
-                    OncePhase::Pre
-                } else {
-                    OncePhase::Post
-                };
-                let entry = OnceEntry {
-                    mod_name: staged.name.clone(),
-                    sys_name: s.name.clone(),
-                    schedule_name: s.schedule_name.clone(),
-                    phase,
-                    entry_fn: s.entry_fn,
-                    queries: s.queries.clone(),
-                    resources: s.resources.clone(),
-                    faulted: Arc::clone(&existing_faulted),
-                };
-                once_systems.push(entry.clone());
-                enqueue_once_entry_impl(world, entry);
-            } else if s.schedule_name != "OnEnter" && s.schedule_name != "OnExit" {
-                scheduled_entries.push(s.entry_fn);
-            }
-        }
-
-        let (mod_id, stale_exports, old_mod_ctx, old_host_ctx, old_backend) = {
-            let mut rt = world.resource_mut::<KalpaRuntimeState>();
-            let m = &mut rt.modules[idx];
-            let mod_id = m.id;
-            for (slot, entry_fn) in m.shared_entries.iter().zip(scheduled_entries.iter()) {
-                slot.store((*entry_fn as *const ()) as *mut (), Ordering::Release);
-            }
-            m.once_systems = once_systems;
-            let stale_exports: Vec<HandleId> = m
-                .exported_handles
-                .iter()
-                .copied()
-                .filter(|h| !staged.exported_handles.contains(h))
-                .collect();
-            m.exported_handles = staged.exported_handles;
-            let old_mod_ctx = m.mod_ctx.replace(mod_ctx);
-            let old_host_ctx = m.host_ctx.replace(host_ctx);
-            let old_backend = m.backend.replace(backend);
-
-            rt.observers.retain(|o| o.mod_id != mod_id);
-            for obs in staged.observers {
-                rt.observers.push(CompiledObserver {
-                    mod_id,
-                    mod_name: staged.name.clone(),
-                    name: obs.name,
-                    event_handle: obs.event_handle,
-                    target_entity: obs.target_entity,
-                    entry_fn: obs.entry_fn,
-                    queries: obs.queries,
-                    resources: obs.resources,
-                    flags: obs.flags,
-                    active: obs.target_entity == EntityBits::INVALID
-                        || (obs.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) != 0,
-                    faulted: Arc::clone(&existing_faulted),
-                });
-            }
-            rt.state_systems.retain(|ss| ss.mod_id != mod_id);
-            (
-                mod_id,
-                stale_exports,
-                old_mod_ctx,
-                old_host_ctx,
-                old_backend,
-            )
-        };
-        if !stale_exports.is_empty()
-            && let Some(mut reg) = world.get_resource_mut::<KalpaHostRegistry>()
-        {
-            for h in stale_exports {
-                reg.clear_exported_fn(h);
-            }
-            reg.refresh_exported_snapshot();
-        }
-        push_state_systems_into(
-            world,
-            mod_id,
-            &staged.name,
-            &staged.systems,
-            &existing_faulted,
-        );
-
-        // Mandatory eviction order for replaced module: ModHeap -> HostCtx -> Library / JITModule.
-        drop(old_mod_ctx);
-        drop(old_host_ctx);
-        if let Some(b) = old_backend {
-            b.free();
-        }
-        return Ok(mod_id);
+        return Ok(hot_swap_same_topology(
+            world, idx, staged, faulted, mod_ctx, host_ctx, backend,
+        ));
     }
 
+    install_fresh_module(
+        world,
+        staged,
+        new_topology,
+        faulted,
+        mod_ctx,
+        host_ctx,
+        backend,
+    )
+}
+
+fn hot_swap_same_topology(
+    world: &mut World,
+    idx: usize,
+    staged: StagedModule,
+    faulted: Arc<AtomicBool>,
+    mod_ctx: Box<ModCtxData>,
+    mut host_ctx: Box<HostCtxData>,
+    backend: ModuleBackend,
+) -> ModId {
+    let existing_faulted = world.resource::<KalpaRuntimeState>().modules[idx]
+        .faulted
+        .clone();
+    existing_faulted.store(faulted.load(Ordering::Acquire), Ordering::Release);
+    host_ctx.faulted = Arc::clone(&existing_faulted);
+
+    // Purge any queued `OnceEntry` referencing the soon-to-be-freed `old_backend` before pushing new ones.
+    if let Some(mut queues) = world.get_resource_mut::<OnceQueues>() {
+        queues.remove_for_mod(&staged.name, &existing_faulted);
+    }
+
+    let mut scheduled_entries = Vec::new();
+    let mut once_systems = Vec::new();
+    for s in &staged.systems {
+        if let Some(phase) = once_phase_of(s.flags) {
+            let entry = build_once_entry(
+                &staged.name,
+                s,
+                s.schedule_name.clone(),
+                phase,
+                &existing_faulted,
+            );
+            once_systems.push(entry.clone());
+            enqueue_once_entry_impl(world, entry);
+        } else if !is_state_transition(&s.schedule_name) {
+            scheduled_entries.push(s.entry_fn);
+        }
+    }
+
+    let (mod_id, stale_exports, old_mod_ctx, old_host_ctx, old_backend) = {
+        let mut rt = world.resource_mut::<KalpaRuntimeState>();
+        let m = &mut rt.modules[idx];
+        let mod_id = m.id;
+        for (slot, &entry_fn) in m.shared_entries.iter().zip(scheduled_entries.iter()) {
+            slot.store(entry_fn_to_ptr(entry_fn), Ordering::Release);
+        }
+        m.once_systems = once_systems;
+        let stale_exports: Vec<HandleId> = m
+            .exported_handles
+            .iter()
+            .copied()
+            .filter(|h| !staged.exported_handles.contains(h))
+            .collect();
+        m.exported_handles = staged.exported_handles;
+        let old_mod_ctx = m.mod_ctx.replace(mod_ctx);
+        let old_host_ctx = m.host_ctx.replace(host_ctx);
+        let old_backend = m.backend.replace(backend);
+
+        rt.observers.retain(|o| o.mod_id != mod_id);
+        for obs in staged.observers {
+            rt.observers.push(compile_observer(
+                mod_id,
+                &staged.name,
+                obs,
+                &existing_faulted,
+            ));
+        }
+        rt.state_systems.retain(|ss| ss.mod_id != mod_id);
+        (
+            mod_id,
+            stale_exports,
+            old_mod_ctx,
+            old_host_ctx,
+            old_backend,
+        )
+    };
+
+    clear_stale_exports(world, &stale_exports);
+    push_state_systems_into(world, mod_id, &staged.systems, &existing_faulted);
+
+    // Mandatory eviction order for replaced module: ModHeap -> HostCtx -> Library / JITModule.
+    drop(old_mod_ctx);
+    drop(old_host_ctx);
+    if let Some(b) = old_backend {
+        b.free();
+    }
+    mod_id
+}
+
+fn install_fresh_module(
+    world: &mut World,
+    staged: StagedModule,
+    new_topology: Vec<SystemTopologyKey>,
+    faulted: Arc<AtomicBool>,
+    mod_ctx: Box<ModCtxData>,
+    host_ctx: Box<HostCtxData>,
+    backend: ModuleBackend,
+) -> Result<ModId, ModLoadError> {
     // Topology changed or fresh load: evict any prior module with the same name first,
     // preserving exported function handles re-registered by `staged`.
     let prior_id = world.get_resource::<KalpaRuntimeState>().and_then(|rt| {
@@ -812,47 +953,36 @@ pub(crate) fn commit_staged_module(
     let mut deferred_startup_runs = Vec::new();
 
     for sys in &staged.systems {
-        if (sys.flags & (SYS_FLAG_ONCE_PRE | SYS_FLAG_ONCE_POST)) != 0 {
-            let phase = if (sys.flags & SYS_FLAG_ONCE_PRE) != 0 {
-                OncePhase::Pre
-            } else {
-                OncePhase::Post
-            };
-            let entry = OnceEntry {
-                mod_name: staged.name.clone(),
-                sys_name: sys.name.clone(),
-                schedule_name: sys.schedule_name.clone(),
+        if let Some(phase) = once_phase_of(sys.flags) {
+            let entry = build_once_entry(
+                &staged.name,
+                sys,
+                sys.schedule_name.clone(),
                 phase,
-                entry_fn: sys.entry_fn,
-                queries: sys.queries.clone(),
-                resources: sys.resources.clone(),
-                faulted: Arc::clone(&faulted),
-            };
+                &faulted,
+            );
             once_systems.push(entry.clone());
             enqueue_once_entry_impl(world, entry);
             continue;
         }
-        if sys.schedule_name == "OnEnter" || sys.schedule_name == "OnExit" {
+        if is_state_transition(&sys.schedule_name) {
             continue;
         }
 
-        let entry_ptr = Arc::new(AtomicPtr::new((sys.entry_fn as *const ()) as *mut ()));
+        let entry_ptr = Arc::new(AtomicPtr::new(entry_fn_to_ptr(sys.entry_fn)));
         shared_entries.push(Arc::clone(&entry_ptr));
 
         if sys.schedule_name == "Startup" && startup_ran {
             // Only execute deferred `Startup` for a fresh module load (`prior_id.is_none()`),
             // never on topology-changing hot-swaps of an already-started module.
             if prior_id.is_none() {
-                deferred_startup_runs.push(OnceEntry {
-                    mod_name: staged.name.clone(),
-                    sys_name: sys.name.clone(),
-                    schedule_name: "PreUpdate".to_owned(),
-                    phase: OncePhase::Pre,
-                    entry_fn: sys.entry_fn,
-                    queries: sys.queries.clone(),
-                    resources: sys.resources.clone(),
-                    faulted: Arc::clone(&faulted),
-                });
+                deferred_startup_runs.push(build_once_entry(
+                    &staged.name,
+                    sys,
+                    "PreUpdate".to_owned(),
+                    OncePhase::Pre,
+                    &faulted,
+                ));
             }
             continue;
         }
@@ -882,26 +1012,13 @@ pub(crate) fn commit_staged_module(
             dyn_states_comp_id: None,
             msg_queues_comp_id: None,
         };
-
         add_dynamic_system_to_schedule(world, mod_id, sys, dyn_sys);
     }
 
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
         for obs in staged.observers {
-            rt.observers.push(CompiledObserver {
-                mod_id,
-                mod_name: staged.name.clone(),
-                name: obs.name,
-                event_handle: obs.event_handle,
-                target_entity: obs.target_entity,
-                entry_fn: obs.entry_fn,
-                queries: obs.queries,
-                resources: obs.resources,
-                flags: obs.flags,
-                active: obs.target_entity == EntityBits::INVALID
-                    || (obs.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) != 0,
-                faulted: Arc::clone(&faulted),
-            });
+            rt.observers
+                .push(compile_observer(mod_id, &staged.name, obs, &faulted));
         }
         rt.modules.push(LoadedModule {
             id: mod_id,
@@ -916,36 +1033,32 @@ pub(crate) fn commit_staged_module(
             backend: Some(backend),
         });
     }
-    push_state_systems_into(world, mod_id, &staged.name, &staged.systems, &faulted);
+    push_state_systems_into(world, mod_id, &staged.systems, &faulted);
 
     #[cfg(feature = "kratu-jit")]
+    if world
+        .get_resource::<KalpaRuntimeState>()
+        .is_some_and(|rt| rt.defer_startup)
     {
-        let defer = world
-            .get_resource::<KalpaRuntimeState>()
-            .is_some_and(|rt| rt.defer_startup);
-        if defer {
-            if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
-                rt.pending_batch_startups.extend(deferred_startup_runs);
-            }
-            return Ok(mod_id);
+        if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
+            rt.pending_batch_startups.extend(deferred_startup_runs);
         }
+        return Ok(mod_id);
     }
 
-    for entry in deferred_startup_runs {
-        if !entry.faulted.load(Ordering::Relaxed) {
-            run_one_shot_entry(
-                world,
-                &entry.mod_name,
-                &entry.sys_name,
-                entry.entry_fn,
-                &entry.queries,
-                &entry.resources,
-                &entry.faulted,
-            );
-        }
-    }
-
+    run_once_entries(world, deferred_startup_runs);
     Ok(mod_id)
+}
+
+fn clear_stale_exports(world: &mut World, stale_exports: &[HandleId]) {
+    if !stale_exports.is_empty()
+        && let Some(mut reg) = world.get_resource_mut::<KalpaHostRegistry>()
+    {
+        for &h in stale_exports {
+            reg.clear_exported_fn(h);
+        }
+        reg.refresh_exported_snapshot();
+    }
 }
 
 #[cfg(feature = "kratu-jit")]
@@ -972,32 +1085,18 @@ pub(crate) fn commit_startup_batch(world: &mut World) {
     } else {
         return;
     };
-
-    for entry in entries {
-        if !entry.faulted.load(Ordering::Relaxed) {
-            run_one_shot_entry(
-                world,
-                &entry.mod_name,
-                &entry.sys_name,
-                entry.entry_fn,
-                &entry.queries,
-                &entry.resources,
-                &entry.faulted,
-            );
-        }
-    }
+    run_once_entries(world, entries);
 }
 
 fn push_state_systems_into(
     world: &mut World,
     mod_id: ModId,
-    mod_name: &str,
     systems: &[StagedSystem],
     faulted: &Arc<AtomicBool>,
 ) {
     let mut new_states = Vec::new();
     for sys in systems {
-        if sys.schedule_name != "OnEnter" && sys.schedule_name != "OnExit" {
+        if !is_state_transition(&sys.schedule_name) {
             continue;
         }
         let enabled = Arc::new(AtomicBool::new(true));
@@ -1025,7 +1124,6 @@ fn push_state_systems_into(
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
         rt.state_systems.extend(new_states);
     }
-    let _ = mod_name;
 }
 
 fn add_dynamic_system_to_schedule(
@@ -1034,16 +1132,15 @@ fn add_dynamic_system_to_schedule(
     sys: &StagedSystem,
     dyn_sys: KalpaDynamicSystem,
 ) {
-    let ext_before = world.get_resource::<ExternalSetRegistry>().and_then(|ext| {
-        (!sys.before_set.is_empty())
-            .then(|| ext.get(&sys.schedule_name, &sys.before_set))
-            .flatten()
-    });
-    let ext_after = world.get_resource::<ExternalSetRegistry>().and_then(|ext| {
-        (!sys.after_set.is_empty())
-            .then(|| ext.get(&sys.schedule_name, &sys.after_set))
-            .flatten()
-    });
+    let lookup_ext = |set_name: &str| {
+        world.get_resource::<ExternalSetRegistry>().and_then(|ext| {
+            (!set_name.is_empty())
+                .then(|| ext.get(&sys.schedule_name, set_name))
+                .flatten()
+        })
+    };
+    let ext_before = lookup_ext(&sys.before_set);
+    let ext_after = lookup_ext(&sys.after_set);
 
     let sys_name = sys.name.clone();
     let set_name = sys.set_name.clone();
@@ -1075,27 +1172,17 @@ fn add_dynamic_system_to_schedule(
 fn with_schedule_mut(
     world: &mut World,
     schedule_name: &str,
-    f: impl FnOnce(&mut World, &mut bevy::prelude::Schedule),
+    f: impl FnOnce(&mut World, &mut Schedule),
 ) {
-    let interned = match schedule_name {
-        "Startup" => Startup.intern(),
-        "PreUpdate" => PreUpdate.intern(),
-        "FixedUpdate" => FixedUpdate.intern(),
-        "PostUpdate" => PostUpdate.intern(),
-        "Last" => Last.intern(),
-        _ => bevy::app::Update.intern(),
-    };
-    let removed = {
-        let Some(mut schedules) = world.get_resource_mut::<Schedules>() else {
-            return;
-        };
-        schedules.remove_temporarily(interned)
-    };
+    let interned = intern_schedule_label(schedule_name);
+    let removed = world
+        .get_resource_mut::<Schedules>()
+        .and_then(|mut schedules| schedules.remove_temporarily(interned));
     if let Some(mut sched) = removed {
         f(world, &mut sched);
         world.resource_mut::<Schedules>().reinsert(sched);
-    } else {
-        let mut sched = bevy::prelude::Schedule::new(interned);
+    } else if world.contains_resource::<Schedules>() {
+        let mut sched = Schedule::new(interned);
         f(world, &mut sched);
         world.resource_mut::<Schedules>().insert(sched);
     }
@@ -1118,7 +1205,7 @@ pub(crate) fn unload_mod_impl(world: &mut World, id: ModId) -> Result<(), ModLoa
     Ok(())
 }
 
-/// Enforces mandatory eviction order: disarm systems/observers -> drop `ModHeap` -> drop `Library`.
+/// Enforces mandatory eviction order: disarm systems/observers -> drop `ModHeap` -> free backend.
 fn evict_module_now(world: &mut World, mod_id: ModId) {
     evict_module_with_preserved_exports(world, mod_id, &[]);
 }
@@ -1146,7 +1233,7 @@ fn evict_module_with_preserved_exports(
         return;
     };
 
-    // 1. Disarm systems, observers, and queued `once` entries, and remove from schedules.
+    // Step 1: Disarm `OnceQueues`, `ScheduleControl`, Slot 11 exports, and all 6 schedules.
     if let Some(mut queues) = world.get_resource_mut::<OnceQueues>() {
         queues.remove_for_mod(&module.name, &module.faulted);
     }
@@ -1156,28 +1243,15 @@ fn evict_module_with_preserved_exports(
         }
         sc.entries.retain(|e| e.mod_id != mod_id);
     }
-    if let Some(mut reg) = world.get_resource_mut::<KalpaHostRegistry>() {
-        let mut cleared_any = false;
-        for &h in &module.exported_handles {
-            if !preserved_exports.contains(&h) {
-                reg.clear_exported_fn(h);
-                cleared_any = true;
-            }
-        }
-        if cleared_any {
-            reg.refresh_exported_snapshot();
-        }
-    }
+    let stale_exports: Vec<HandleId> = module
+        .exported_handles
+        .iter()
+        .copied()
+        .filter(|h| !preserved_exports.contains(h))
+        .collect();
+    clear_stale_exports(world, &stale_exports);
 
-    let labels = [
-        "Startup",
-        "PreUpdate",
-        "Update",
-        "FixedUpdate",
-        "PostUpdate",
-        "Last",
-    ];
-    for name in labels {
+    for name in DYNAMIC_SCHEDULES {
         with_schedule_mut(world, name, |w, sched| {
             let _ = sched.remove_systems_in_set(
                 KalpaModSet(mod_id),
@@ -1187,15 +1261,19 @@ fn evict_module_with_preserved_exports(
         });
     }
 
-    // 2. Drop `ModHeap` in O(1) while surviving POD entities in Bevy remain untouched.
+    // Step 2: Drop `ModHeap` in O(1) while surviving POD entities in Bevy remain untouched.
     drop(module.mod_ctx.take());
     drop(module.host_ctx.take());
 
-    // 3. Drop `libloading::Library` or call `JITModule::free_memory()` safely.
+    // Step 3: Drop `libloading::Library` or call `JITModule::free_memory()` safely.
     if let Some(backend) = module.backend.take() {
         backend.free();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Permanent `OncePre`/`OncePost` Anchors & `OnEnter`/`OnExit` Dispatch
+// ---------------------------------------------------------------------------
 
 pub(crate) fn enqueue_once_entry_impl(world: &mut World, entry: OnceEntry) {
     if let Some(mut queues) = world.get_resource_mut::<OnceQueues>() {
@@ -1261,21 +1339,7 @@ pub(crate) fn run_once_queue_impl(
         .get_resource_mut::<OnceQueues>()
         .map(|mut q| q.drain_for(schedule_name, phase))
         .unwrap_or_default();
-
-    for entry in entries {
-        if entry.faulted.load(Ordering::Relaxed) {
-            continue;
-        }
-        run_one_shot_entry(
-            world,
-            &entry.mod_name,
-            &entry.sys_name,
-            entry.entry_fn,
-            &entry.queries,
-            &entry.resources,
-            &entry.faulted,
-        );
-    }
+    run_once_entries(world, entries);
 }
 
 pub(crate) fn dispatch_state_transition_systems_impl(
@@ -1288,42 +1352,40 @@ pub(crate) fn dispatch_state_transition_systems_impl(
         .map(|rt| rt.state_systems.clone())
         .unwrap_or_default();
 
-    for &(state_h, var) in exited {
-        for sys in candidates.iter().filter(|s| {
-            s.schedule_name == "OnExit"
-                && s.state_handle == state_h
-                && s.state_variant == var
-                && s.enabled.load(Ordering::Relaxed)
-                && !s.faulted.load(Ordering::Relaxed)
-        }) {
-            run_one_shot_entry(
-                world,
-                "state",
-                &sys.name,
-                sys.entry_fn,
-                &sys.queries,
-                &sys.resources,
-                &sys.faulted,
-            );
+    for (sched_name, transitions) in [("OnExit", exited), ("OnEnter", entered)] {
+        for &(state_h, var) in transitions {
+            for sys in candidates.iter().filter(|s| {
+                s.schedule_name == sched_name
+                    && s.state_handle == state_h
+                    && s.state_variant == var
+                    && s.enabled.load(Ordering::Relaxed)
+                    && !s.faulted.load(Ordering::Relaxed)
+            }) {
+                run_one_shot_entry(
+                    world,
+                    "state",
+                    &sys.name,
+                    sys.entry_fn,
+                    &sys.queries,
+                    &sys.resources,
+                    &sys.faulted,
+                );
+            }
         }
     }
+}
 
-    for &(state_h, var) in entered {
-        for sys in candidates.iter().filter(|s| {
-            s.schedule_name == "OnEnter"
-                && s.state_handle == state_h
-                && s.state_variant == var
-                && s.enabled.load(Ordering::Relaxed)
-                && !s.faulted.load(Ordering::Relaxed)
-        }) {
+fn run_once_entries(world: &mut World, entries: Vec<OnceEntry>) {
+    for entry in entries {
+        if !entry.faulted.load(Ordering::Relaxed) {
             run_one_shot_entry(
                 world,
-                "state",
-                &sys.name,
-                sys.entry_fn,
-                &sys.queries,
-                &sys.resources,
-                &sys.faulted,
+                &entry.mod_name,
+                &entry.sys_name,
+                entry.entry_fn,
+                &entry.queries,
+                &entry.resources,
+                &entry.faulted,
             );
         }
     }
@@ -1344,29 +1406,21 @@ fn run_one_shot_entry(
         .unwrap_or_default();
     let this_run = world.change_tick();
     let last_run = world.last_change_tick();
-    let mut slabs = Vec::new();
-    {
-        let shared = SharedSysData {
-            world_cell: world.as_unsafe_world_cell(),
-            mod_name,
-            sys_name,
-            last_run,
-            this_run,
-            queries,
-            resources,
-            exported_fns: &exported,
-            faulted,
-            worker_cmds: Mutex::new(Vec::new()),
-        };
-        let mut worker = WorkerSysCtx::new(&shared);
-        let sys_ctx_ptr = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<kalpa_abi::SysCtx>();
-        // SAFETY: `sys_ctx_ptr` points to a valid `WorkerSysCtx` for this one-shot execution.
+    let shared = SharedSysData {
+        world_cell: world.as_unsafe_world_cell(),
+        mod_name,
+        sys_name,
+        last_run,
+        this_run,
+        queries,
+        resources,
+        exported_fns: &exported,
+        faulted,
+        worker_cmds: Mutex::new(Vec::new()),
+    };
+    let slabs = shared.exec_with_worker(|sys_ctx_ptr| {
+        // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this one-shot execution.
         unsafe { entry_fn(sys_ctx_ptr) };
-        worker.finish_into(&mut slabs);
-        slabs.extend(shared.worker_cmds.into_inner());
-    }
+    });
     replay_cmd_slabs(world, slabs, 0);
 }
-
-#[allow(dead_code)]
-fn _unused_types(_: Cow<'static, str>, _: Entity, _: *mut c_void) {}

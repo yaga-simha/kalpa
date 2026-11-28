@@ -1,4 +1,41 @@
-//! Frozen 13-slot `KalpaHostApi` dispatch table (`0..=12`), strictly `nounwind`.
+//! Frozen 13-slot [`KalpaHostApi`] C-ABI dispatch table (`0..=12`), strictly `nounwind`.
+//!
+//! # The 13 Frozen ABI Slots
+//!
+//! Every guest interaction with the host runtime flows through the static [`HOST_API`] vtable
+//! (or its direct-linked Cranelift symbols exported by [`super::jit_loader::host_api_syms`]):
+//!
+//! | Slot | Function            | Context    | Purpose                                                 |
+//! |------|---------------------|------------|---------------------------------------------------------|
+//! | 0    | `register_module`   | `LoadCtx`  | Atomic 3-phase registration of `ModuleDesc`             |
+//! | 1    | `resolve_handle`    | `HostCtx`  | Init-time `(kind, name, hash) -> HandleId` lookup       |
+//! | 2    | `for_each_chunk`    | `SysCtx`   | Unified sequential, parallel, and message-queue push    |
+//! | 3    | `iter_next_chunk`   | `SysCtx`   | Reserved pull-iterator slot (`ERR_UNSUPPORTED` in Run 1)|
+//! | 4    | `res_ptr`           | `SysCtx`   | Declared singleton POD resource / state slot pointer    |
+//! | 5    | `entity_get`        | `SysCtx`   | O(1) random entity lookup (`is_mut == 1` stamps ticks)  |
+//! | 6    | `cmd_flush_or_grow` | `SysCtx`   | Grows worker-local 16 B-aligned `CmdBuf` slab           |
+//! | 7    | `mem_alloc`         | `ModCtx`   | Per-module `ModHeap` allocation                         |
+//! | 8    | `mem_realloc`       | `ModCtx`   | Per-module `ModHeap` reallocation                       |
+//! | 9    | `mem_dealloc`       | `ModCtx`   | Per-module `ModHeap` deallocation                       |
+//! | 10   | `spawn_task`        | `ModCtx`   | Reserved async task slot (`ERR_UNSUPPORTED` in Run 1)   |
+//! | 11   | `call_exported`     | `SysCtx`   | Zero-atomic synchronous call into registered export     |
+//! | 12   | `log_or_fault`      | `HostCtx`  | Tracing log (`0..=4`) or fault disarm (`0xFF`)          |
+//!
+//! # Soundness Guarantees
+//!
+//! - **`nounwind` panic barrier:** Unwinding a Rust panic across `extern "C"` is UB, so every
+//!   active slot runs inside [`ffi_guard`] (`catch_unwind`).
+//! - **macOS stack-probe safety:** Slot 12 formats logs into stack buffers capped at
+//!   [`STACK_LOG_CAP`] = 512 B (`#[repr(C, align(16))]`) so FFI frames never trip `___chkstk_darwin`.
+//! - **Atomic 3-phase registration:** Slot 0 copies `ModuleDesc` via `MaybeUninit`, runs pure
+//!   Phase-1 validation before touching `World`, commits handles/resources/states/exports in
+//!   Phase 2, and compiles systems/observers into `LoadCtxData::staged` in Phase 3.
+//!
+//! # Why `unsafe` Is Needed Here
+//!
+//! Every slot receives opaque C-ABI pointers (`*mut LoadCtx`, `*const HostCtx`, `*mut SysCtx`,
+//! `*mut ModCtx`) and descriptor pointers from guest code, downcasting them through [`ctx_ref`] /
+//! [`ctx_mut`] and forwarding `extern "C"` callbacks cleanly back into safe host helpers.
 
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
@@ -9,8 +46,8 @@ use std::sync::Arc;
 
 use bevy::prelude::World;
 use kalpa_abi::{
-    ABI_VERSION, ChunkCallbackFn, ChunkView, CmdBuf, ComponentDesc, EntityBits, ExportedFnDesc,
-    HandleId, HostCtx, KalpaHostApi, KalpaResult, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR,
+    ABI_VERSION, COL_FLAG_WRITE, ChunkCallbackFn, ChunkView, CmdBuf, ComponentDesc, EntityBits,
+    ExportedFnDesc, HandleId, HostCtx, KalpaHostApi, KalpaResult, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR,
     LOG_LEVEL_FAULT, LOG_LEVEL_INFO, LOG_LEVEL_TRACE, LOG_LEVEL_WARN, LoadCtx, ModCtx, ModuleDesc,
     ObserverDesc, QUERY_KIND_MESSAGE, QueryDesc, QueryTermDesc, ResourceAccessDesc, StateDesc,
     StrView, SysCtx, SystemDesc, SystemEntryFn, TERM_FILTER_WITH, TERM_FILTER_WITHOUT, TaskFn,
@@ -21,9 +58,12 @@ use super::chunk_push::{
     for_each_chunk_impl, res_ptr_impl,
 };
 use super::mod_heap::ModHeap;
-use super::registry::{DynamicMessageQueues, HandleKind, KalpaHostRegistry, str_from_view};
+use super::registry::{
+    DynamicMessageQueues, HandleKind, KalpaHostRegistry, slice_from_raw, str_from_view,
+};
 use crate::states::DynamicStates;
 
+/// Stack scratch cap (`512 B`) keeping Slot 12 frames below macOS `___chkstk_darwin` probes.
 const STACK_LOG_CAP: usize = 512;
 
 #[repr(C, align(16))]
@@ -31,18 +71,21 @@ struct StackLogBuf {
     bytes: [u8; STACK_LOG_CAP],
 }
 
-/// Host-side per-module context passed as `*mut ModCtx` (Slots 7..=9).
+/// Host-side per-module heap context passed to guests as `*mut ModCtx` (Slots `7..=9`).
 pub(crate) struct ModCtxData {
     pub(crate) heap: ModHeap,
 }
 
-/// Host-side per-module general context passed as `*const HostCtx` (Slots 1 and 12).
+/// Host-side per-module general context passed to guests as `*const HostCtx` (Slots 1 and 12).
+///
+/// `registry_during_init` is populated strictly during `kalpa_module_init` and cleared back to
+/// null via an RAII guard immediately upon return.
 pub(crate) struct HostCtxData {
     pub(crate) faulted: Arc<AtomicBool>,
     pub(crate) registry_during_init: AtomicPtr<KalpaHostRegistry>,
 }
 
-/// Host-side registration context active during `kalpa_module_init` (Slot 0).
+/// Host-side registration context active exclusively during `kalpa_module_init` (Slot 0).
 pub(crate) struct LoadCtxData<'w> {
     pub(crate) world: &'w mut World,
     pub(crate) staged: Option<StagedModule>,
@@ -57,6 +100,7 @@ pub(crate) struct StagedModule {
     pub(crate) exported_handles: Vec<HandleId>,
 }
 
+/// Pre-compiled system registration emitted by Slot 0 and installed by [`super::lifecycle_ffi`].
 #[derive(Clone, Debug)]
 pub(crate) struct StagedSystem {
     pub(crate) name: String,
@@ -74,6 +118,7 @@ pub(crate) struct StagedSystem {
     pub(crate) flags: u32,
 }
 
+/// Pre-compiled observer registration emitted by Slot 0 and installed by [`super::lifecycle_ffi`].
 #[derive(Clone, Debug)]
 pub(crate) struct StagedObserver {
     pub(crate) name: String,
@@ -104,21 +149,66 @@ pub(crate) static HOST_API: KalpaHostApi = KalpaHostApi {
     log_or_fault: Some(slot_log_or_fault),
 };
 
-/// Converts a raw `(ptr, count)` pair from a guest descriptor into a shared slice.
+// ---------------------------------------------------------------------------
+// FFI Boundary Helpers (`nounwind` Guard & Typed Opaque Context Casts)
+// ---------------------------------------------------------------------------
+
+/// Prevents any Rust panic from unwinding across an `extern "C"` boundary, returning `fallback`.
+#[inline]
+fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+/// Downcasts an opaque C-ABI const context pointer to `&T`, returning `None` on null.
 ///
 /// # Safety
-/// - When `count > 0`, `ptr` MUST be non-null, properly aligned for `T`, and valid for `count`
-///   contiguous initialized elements of `T` for the lifetime `'a`.
-unsafe fn slice_from_raw<'a, T>(ptr: *const T, count: usize) -> Result<&'a [T], KalpaResult> {
-    if count == 0 {
-        return Ok(&[]);
-    }
+/// - When non-null, `ptr` MUST point to a live, properly aligned `T` valid for shared access over `'a`.
+#[inline]
+unsafe fn ctx_ref<'a, Opaque, T>(ptr: *const Opaque) -> Option<&'a T> {
     if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees non-null `ptr` points to a live, aligned `T` for `'a`.
+    Some(unsafe { &*ptr.cast::<T>() })
+}
+
+/// Downcasts an opaque C-ABI mutable context pointer to `&mut T`, returning `None` on null.
+///
+/// # Safety
+/// - When non-null, `ptr` MUST point to a live, unaliased, properly aligned `T` valid for `'a`.
+#[inline]
+unsafe fn ctx_mut<'a, Opaque, T>(ptr: *mut Opaque) -> Option<&'a mut T> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees non-null `ptr` points to a live, unaliased, aligned `T` for `'a`.
+    Some(unsafe { &mut *ptr.cast::<T>() })
+}
+
+/// Copies a guest `ModuleDesc` safely through `MaybeUninit<ModuleDesc>` without forming `&ModuleDesc`
+/// over potentially unaligned memory.
+///
+/// # Safety
+/// - When non-null, `desc` MUST be readable for `size_of::<ModuleDesc>()` initialized bytes.
+unsafe fn copy_module_desc(desc: *const ModuleDesc) -> Result<ModuleDesc, KalpaResult> {
+    if desc.is_null() {
         return Err(KalpaResult::ERR_NULL_PTR);
     }
-    // SAFETY: Caller verified `ptr` is non-null and guest `ModuleDesc` guarantees `count` valid elements.
-    Ok(unsafe { core::slice::from_raw_parts(ptr, count) })
+    let mut md = MaybeUninit::<ModuleDesc>::uninit();
+    // SAFETY: `desc` is non-null and readable for `size_of::<ModuleDesc>()` bytes per caller contract.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            desc.cast::<u8>(),
+            md.as_mut_ptr().cast::<u8>(),
+            size_of::<ModuleDesc>(),
+        );
+        Ok(md.assume_init())
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Module Registration Phases (Used by Slot 0)
+// ---------------------------------------------------------------------------
 
 fn compile_queries(
     raw_queries: &[QueryDesc],
@@ -126,7 +216,7 @@ fn compile_queries(
 ) -> Result<Vec<CompiledQuery>, KalpaResult> {
     let mut out = Vec::with_capacity(raw_queries.len());
     for q in raw_queries {
-        // SAFETY: `q.terms` is checked for null when `q.term_count > 0`.
+        // SAFETY: `slice_from_raw` validates non-null when `term_count > 0`; `ModuleDesc` guarantees slice validity.
         let raw_terms = unsafe { slice_from_raw::<QueryTermDesc>(q.terms, q.term_count as usize)? };
         let mut terms = Vec::with_capacity(raw_terms.len());
         let mut data_term_indices = Vec::new();
@@ -161,7 +251,6 @@ fn compile_queries(
         if data_term_indices.len() > 63 {
             return Err(KalpaResult::ERR_INVALID_ARG);
         }
-
         out.push(CompiledQuery {
             kind: q.flags,
             schema_hash,
@@ -180,29 +269,26 @@ fn compile_resources(
     let mut out = Vec::with_capacity(raw_res.len());
     for r in raw_res {
         let entry = registry.get(r.handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
-        let writable = (r.flags & kalpa_abi::COL_FLAG_WRITE) != 0;
+        let writable = (r.flags & COL_FLAG_WRITE) != 0;
         match entry.kind {
-            HandleKind::Resource => {
-                out.push(CompiledResAccess {
-                    handle: r.handle,
-                    comp_id: entry.comp_id,
-                    is_state: false,
-                    state_slot_ptr: None,
-                    writable,
-                });
-            }
+            HandleKind::Resource => out.push(CompiledResAccess {
+                handle: r.handle,
+                comp_id: entry.comp_id,
+                is_state: false,
+                state_slot_ptr: None,
+                writable,
+            }),
             HandleKind::State => {
                 if writable {
                     return Err(KalpaResult::ERR_INVALID_ARG);
                 }
-                let ptr = states
-                    .and_then(|s| s.pod_slot_ptr(r.handle))
-                    .map(|p| p as usize);
                 out.push(CompiledResAccess {
                     handle: r.handle,
                     comp_id: None,
                     is_state: true,
-                    state_slot_ptr: ptr,
+                    state_slot_ptr: states
+                        .and_then(|s| s.pod_slot_ptr(r.handle))
+                        .map(|p| p as usize),
                     writable: false,
                 });
             }
@@ -211,6 +297,262 @@ fn compile_resources(
     }
     Ok(out)
 }
+
+/// Decodes and compiles the `(queries, resources)` slices attached to either a `SystemDesc` or
+/// `ObserverDesc`.
+///
+/// # Safety
+/// - `q_ptr` (when `q_count > 0`) and `r_ptr` (when `r_count > 0`) MUST point to valid guest slices.
+unsafe fn compile_accesses(
+    q_ptr: *const QueryDesc,
+    q_count: usize,
+    r_ptr: *const ResourceAccessDesc,
+    r_count: usize,
+    reg: &KalpaHostRegistry,
+    dyn_states: Option<&DynamicStates>,
+) -> Result<(Vec<CompiledQuery>, Vec<CompiledResAccess>), KalpaResult> {
+    // SAFETY: Caller guarantees descriptor slice validity when counts are non-zero.
+    let raw_q = unsafe { slice_from_raw(q_ptr, q_count)? };
+    // SAFETY: Caller guarantees descriptor slice validity when counts are non-zero.
+    let raw_r = unsafe { slice_from_raw(r_ptr, r_count)? };
+    Ok((
+        compile_queries(raw_q, reg)?,
+        compile_resources(raw_r, reg, dyn_states)?,
+    ))
+}
+
+fn validate_module_descs(
+    world: &World,
+    comps: &[ComponentDesc],
+    states: &[StateDesc],
+    systems: &[SystemDesc],
+    observers: &[ObserverDesc],
+    exports: &[ExportedFnDesc],
+) -> Result<(), (KalpaResult, String)> {
+    if let Some(reg) = world.get_resource::<KalpaHostRegistry>() {
+        reg.validate_components(comps)?;
+    }
+    let bad_arg = || (KalpaResult::ERR_INVALID_ARG, String::new());
+    for s in states {
+        if str_from_view(s.name).is_err() || str_from_view(s.parent_state).is_err() {
+            return Err(bad_arg());
+        }
+    }
+    for sys in systems {
+        if sys.entry_fn.is_none()
+            || str_from_view(sys.name).is_err()
+            || str_from_view(sys.schedule_name).is_err()
+        {
+            return Err(bad_arg());
+        }
+    }
+    for obs in observers {
+        if obs.entry_fn.is_none() || str_from_view(obs.name).is_err() {
+            return Err(bad_arg());
+        }
+    }
+    for ex in exports {
+        if ex.func.is_none() || str_from_view(ex.name).is_err() {
+            return Err(bad_arg());
+        }
+    }
+    Ok(())
+}
+
+fn commit_module_descs(
+    world: &mut World,
+    comps: &[ComponentDesc],
+    states: &[StateDesc],
+    exports: &[ExportedFnDesc],
+) -> Result<Vec<HandleId>, (KalpaResult, String)> {
+    world.resource_scope(|world, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
+        let local_handles = reg.commit_components(world, comps)?;
+        if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
+            for &h in &local_handles {
+                if let Some(entry) = reg.get(h)
+                    && entry.kind == HandleKind::Message
+                {
+                    queues.ensure_channel(h, entry.size, entry.schema_hash);
+                }
+            }
+        }
+        for s in states {
+            let sname = str_from_view(s.name).map_err(|e| (e, String::new()))?;
+            let pname = str_from_view(s.parent_state).map_err(|e| (e, String::new()))?;
+            let parent = if pname.is_empty() {
+                None
+            } else {
+                let ph = reg
+                    .lookup_by_name(HandleKind::State, pname)
+                    .ok_or_else(|| (KalpaResult::ERR_NOT_FOUND, pname.to_owned()))?;
+                Some((ph, s.parent_variant))
+            };
+            let sh = reg.register_or_reuse_state(sname);
+            if let Some(mut dyn_states) = world.get_resource_mut::<DynamicStates>() {
+                dyn_states.register_state(sh, parent, s.variant_count, s.default_variant);
+            }
+        }
+        let mut exported_handles = Vec::with_capacity(exports.len());
+        for ex in exports {
+            let ename = str_from_view(ex.name).map_err(|e| (e, String::new()))?;
+            if let Some(func) = ex.func {
+                exported_handles.push(reg.register_exported_fn(ename, ex.sig_hash, func));
+            }
+        }
+        reg.refresh_exported_snapshot();
+        Ok(exported_handles)
+    })
+}
+
+fn stage_systems(
+    systems: &[SystemDesc],
+    reg: &KalpaHostRegistry,
+    dyn_states: Option<&DynamicStates>,
+) -> Result<Vec<StagedSystem>, KalpaResult> {
+    let mut staged = Vec::with_capacity(systems.len());
+    for sys in systems {
+        let entry_fn = sys.entry_fn.ok_or(KalpaResult::ERR_INVALID_ARG)?;
+        let name = str_from_view(sys.name)
+            .map_err(|_| KalpaResult::ERR_INVALID_ARG)?
+            .to_owned();
+        let schedule_name = str_from_view(sys.schedule_name)
+            .map_err(|_| KalpaResult::ERR_INVALID_ARG)?
+            .to_owned();
+        // SAFETY: `sys.queries` and `sys.resources` come from a validated `ModuleDesc`.
+        let (queries, resources) = unsafe {
+            compile_accesses(
+                sys.queries,
+                sys.query_count as usize,
+                sys.resources,
+                sys.res_count as usize,
+                reg,
+                dyn_states,
+            )?
+        };
+        staged.push(StagedSystem {
+            name,
+            schedule_name,
+            set_name: str_from_view(sys.set_name).unwrap_or("").to_owned(),
+            before_set: str_from_view(sys.before_set).unwrap_or("").to_owned(),
+            after_set: str_from_view(sys.after_set).unwrap_or("").to_owned(),
+            entry_fn,
+            queries,
+            resources,
+            schedule_state_handle: sys.schedule_state_handle,
+            schedule_state_variant: sys.schedule_state_variant,
+            when_state_handle: sys.when_state_handle,
+            when_state_variant: sys.when_state_variant,
+            flags: sys.flags,
+        });
+    }
+    Ok(staged)
+}
+
+fn stage_observers(
+    observers: &[ObserverDesc],
+    reg: &KalpaHostRegistry,
+    dyn_states: Option<&DynamicStates>,
+) -> Result<Vec<StagedObserver>, KalpaResult> {
+    let mut staged = Vec::with_capacity(observers.len());
+    for obs in observers {
+        let entry_fn = obs.entry_fn.ok_or(KalpaResult::ERR_INVALID_ARG)?;
+        let name = str_from_view(obs.name)
+            .map_err(|_| KalpaResult::ERR_INVALID_ARG)?
+            .to_owned();
+        // SAFETY: `obs.queries` and `obs.resources` come from a validated `ModuleDesc`.
+        let (queries, resources) = unsafe {
+            compile_accesses(
+                obs.queries,
+                obs.query_count as usize,
+                obs.resources,
+                obs.res_count as usize,
+                reg,
+                dyn_states,
+            )?
+        };
+        staged.push(StagedObserver {
+            name,
+            event_handle: obs.event_handle,
+            target_entity: obs.target_entity,
+            entry_fn,
+            queries,
+            resources,
+            flags: obs.flags,
+        });
+    }
+    Ok(staged)
+}
+
+fn register_module_inner(ctx: &mut LoadCtxData<'_>, md: &ModuleDesc) -> KalpaResult {
+    if md.struct_size != size_of::<ModuleDesc>() as u32 || md.abi_version != ABI_VERSION {
+        ctx.last_error = Some((KalpaResult::ERR_SCHEMA_MISMATCH, "ABI".to_owned()));
+        return KalpaResult::ERR_SCHEMA_MISMATCH;
+    }
+
+    let mod_name = match str_from_view(md.name) {
+        Ok(s) if !s.is_empty() => s.to_owned(),
+        Ok(_) => return KalpaResult::ERR_INVALID_ARG,
+        Err(e) => return e,
+    };
+
+    // SAFETY: `slice_from_raw` validates non-null when count > 0; `ModuleDesc` guarantees slice validity.
+    let (Ok(comps), Ok(states), Ok(systems), Ok(observers), Ok(exports)) = (unsafe {
+        (
+            slice_from_raw::<ComponentDesc>(md.components, md.component_count as usize),
+            slice_from_raw::<StateDesc>(md.states, md.state_count as usize),
+            slice_from_raw::<SystemDesc>(md.systems, md.system_count as usize),
+            slice_from_raw::<ObserverDesc>(md.observers, md.observer_count as usize),
+            slice_from_raw::<ExportedFnDesc>(md.exports, md.export_count as usize),
+        )
+    }) else {
+        return KalpaResult::ERR_NULL_PTR;
+    };
+
+    // Phase 1: Pure validation before mutating any world or registry state.
+    if let Err((code, name)) =
+        validate_module_descs(ctx.world, comps, states, systems, observers, exports)
+    {
+        if !name.is_empty() || code == KalpaResult::ERR_SCHEMA_MISMATCH {
+            ctx.last_error = Some((code, name));
+        }
+        return code;
+    }
+
+    // Phase 2: Commit components, resources, message channels, states, and exported functions.
+    let exported_handles = match commit_module_descs(ctx.world, comps, states, exports) {
+        Ok(handles) => handles,
+        Err((code, name)) => {
+            ctx.last_error = Some((code, name));
+            return code;
+        }
+    };
+
+    // Phase 3: Compile system and observer descriptors against the updated registry.
+    let Some(reg) = ctx.world.get_resource::<KalpaHostRegistry>() else {
+        return KalpaResult::ERR_NOT_FOUND;
+    };
+    let dyn_states = ctx.world.get_resource::<DynamicStates>();
+    let staged_systems = match stage_systems(systems, reg, dyn_states) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let staged_observers = match stage_observers(observers, reg, dyn_states) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+
+    ctx.staged = Some(StagedModule {
+        name: mod_name,
+        systems: staged_systems,
+        observers: staged_observers,
+        exported_handles,
+    });
+    KalpaResult::OK
+}
+
+// ---------------------------------------------------------------------------
+// Frozen 13-Slot `extern "C"` Entry Points (`0..=12`)
+// ---------------------------------------------------------------------------
 
 /// Slot 0: Validates and registers a `ModuleDesc` atomically (no partial commit on error).
 ///
@@ -221,265 +563,18 @@ unsafe extern "C" fn slot_register_module(
     load_ctx: *mut LoadCtx,
     desc: *const ModuleDesc,
 ) -> KalpaResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if load_ctx.is_null() || desc.is_null() {
+    ffi_guard(KalpaResult::ERR_FAULT, || {
+        // SAFETY: `load_ctx` was created on the host stack exclusively for `kalpa_module_init`.
+        let Some(ctx) = (unsafe { ctx_mut::<LoadCtx, LoadCtxData<'_>>(load_ctx) }) else {
             return KalpaResult::ERR_NULL_PTR;
-        }
-        // SAFETY: Checked non-null; `load_ctx` was created on the host stack for `kalpa_module_init`.
-        let ctx = unsafe { &mut *load_ctx.cast::<LoadCtxData<'_>>() };
-        // SAFETY: `desc` is non-null and caller guarantees valid `ModuleDesc` bytes.
-        let mut md = MaybeUninit::<ModuleDesc>::uninit();
-        // SAFETY: `desc` is readable for `size_of::<ModuleDesc>()` bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                desc.cast::<u8>(),
-                md.as_mut_ptr().cast::<u8>(),
-                size_of::<ModuleDesc>(),
-            );
-        }
-        // SAFETY: Just copied all bytes of `ModuleDesc`.
-        let md = unsafe { md.assume_init() };
-        if md.struct_size != size_of::<ModuleDesc>() as u32 || md.abi_version != ABI_VERSION {
-            ctx.last_error = Some((KalpaResult::ERR_SCHEMA_MISMATCH, "ABI".to_owned()));
-            return KalpaResult::ERR_SCHEMA_MISMATCH;
-        }
-
-        let mod_name = match str_from_view(md.name) {
-            Ok(s) if !s.is_empty() => s.to_owned(),
-            Ok(_) => return KalpaResult::ERR_INVALID_ARG,
+        };
+        // SAFETY: Caller guarantees `desc` points to an initialized `ModuleDesc`.
+        let md = match unsafe { copy_module_desc(desc) } {
+            Ok(md) => md,
             Err(e) => return e,
         };
-
-        // SAFETY: Slice lengths and non-null preconditions are validated by `slice_from_raw`.
-        let Ok(comps) = (unsafe {
-            slice_from_raw::<ComponentDesc>(md.components, md.component_count as usize)
-        }) else {
-            return KalpaResult::ERR_NULL_PTR;
-        };
-        // SAFETY: Validated by `slice_from_raw`.
-        let Ok(states) =
-            (unsafe { slice_from_raw::<StateDesc>(md.states, md.state_count as usize) })
-        else {
-            return KalpaResult::ERR_NULL_PTR;
-        };
-        // SAFETY: Validated by `slice_from_raw`.
-        let Ok(systems) =
-            (unsafe { slice_from_raw::<SystemDesc>(md.systems, md.system_count as usize) })
-        else {
-            return KalpaResult::ERR_NULL_PTR;
-        };
-        // SAFETY: Validated by `slice_from_raw`.
-        let Ok(observers) =
-            (unsafe { slice_from_raw::<ObserverDesc>(md.observers, md.observer_count as usize) })
-        else {
-            return KalpaResult::ERR_NULL_PTR;
-        };
-        // SAFETY: Validated by `slice_from_raw`.
-        let Ok(exports) =
-            (unsafe { slice_from_raw::<ExportedFnDesc>(md.exports, md.export_count as usize) })
-        else {
-            return KalpaResult::ERR_NULL_PTR;
-        };
-
-        // Phase 1: Pure validation before touching any world or registry state.
-        if let Some(reg) = ctx.world.get_resource::<KalpaHostRegistry>()
-            && let Err((code, name)) = reg.validate_components(comps)
-        {
-            ctx.last_error = Some((code, name));
-            return code;
-        }
-        for s in states {
-            if str_from_view(s.name).is_err() || str_from_view(s.parent_state).is_err() {
-                return KalpaResult::ERR_INVALID_ARG;
-            }
-        }
-        for sys in systems {
-            if sys.entry_fn.is_none()
-                || str_from_view(sys.name).is_err()
-                || str_from_view(sys.schedule_name).is_err()
-            {
-                return KalpaResult::ERR_INVALID_ARG;
-            }
-        }
-        for obs in observers {
-            if obs.entry_fn.is_none() || str_from_view(obs.name).is_err() {
-                return KalpaResult::ERR_INVALID_ARG;
-            }
-        }
-        for ex in exports {
-            if ex.func.is_none() || str_from_view(ex.name).is_err() {
-                return KalpaResult::ERR_INVALID_ARG;
-            }
-        }
-
-        // Phase 2: Commit components, resources, message channels, states, and exports.
-        let world_ptr: *mut World = ctx.world;
-        let commit_res =
-            ctx.world
-                .resource_scope(|world, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
-                    let local_handles = reg.commit_components(world, comps)?;
-                    if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
-                        for &h in &local_handles {
-                            if let Some(entry) = reg.get(h)
-                                && entry.kind == HandleKind::Message
-                            {
-                                queues.ensure_channel(h, entry.size, entry.schema_hash);
-                            }
-                        }
-                    }
-                    for s in states {
-                        let sname = str_from_view(s.name).map_err(|e| (e, String::new()))?;
-                        let pname =
-                            str_from_view(s.parent_state).map_err(|e| (e, String::new()))?;
-                        let parent = if pname.is_empty() {
-                            None
-                        } else {
-                            let ph = reg
-                                .lookup_by_name(HandleKind::State, pname)
-                                .ok_or_else(|| (KalpaResult::ERR_NOT_FOUND, pname.to_owned()))?;
-                            Some((ph, s.parent_variant))
-                        };
-                        let sh = reg.register_or_reuse_state(sname);
-                        if let Some(mut dyn_states) = world.get_resource_mut::<DynamicStates>() {
-                            dyn_states.register_state(
-                                sh,
-                                parent,
-                                s.variant_count,
-                                s.default_variant,
-                            );
-                        }
-                    }
-                    let mut exported_handles = Vec::with_capacity(exports.len());
-                    for ex in exports {
-                        let ename = str_from_view(ex.name).map_err(|e| (e, String::new()))?;
-                        if let Some(func) = ex.func {
-                            exported_handles.push(reg.register_exported_fn(
-                                ename,
-                                ex.sig_hash,
-                                func,
-                            ));
-                        }
-                    }
-                    reg.refresh_exported_snapshot();
-                    Ok::<_, (KalpaResult, String)>(exported_handles)
-                });
-
-        let exported_handles = match commit_res {
-            Ok(handles) => handles,
-            Err((code, name)) => {
-                ctx.last_error = Some((code, name));
-                return code;
-            }
-        };
-
-        // Phase 3: Compile system and observer descriptors against updated registry.
-        // SAFETY: `world_ptr` came from `&mut World` and `resource_scope` has returned.
-        let world_ref = unsafe { &*world_ptr };
-        let Some(reg) = world_ref.get_resource::<KalpaHostRegistry>() else {
-            return KalpaResult::ERR_NOT_FOUND;
-        };
-        let dyn_states = world_ref.get_resource::<DynamicStates>();
-
-        let mut staged_systems = Vec::with_capacity(systems.len());
-        for sys in systems {
-            let Some(entry_fn) = sys.entry_fn else {
-                return KalpaResult::ERR_INVALID_ARG;
-            };
-            let Ok(name) = str_from_view(sys.name) else {
-                return KalpaResult::ERR_INVALID_ARG;
-            };
-            let Ok(schedule_name) = str_from_view(sys.schedule_name) else {
-                return KalpaResult::ERR_INVALID_ARG;
-            };
-            let set_name = str_from_view(sys.set_name).unwrap_or("").to_owned();
-            let before_set = str_from_view(sys.before_set).unwrap_or("").to_owned();
-            let after_set = str_from_view(sys.after_set).unwrap_or("").to_owned();
-
-            // SAFETY: Validated by `slice_from_raw`.
-            let Ok(raw_q) =
-                (unsafe { slice_from_raw::<QueryDesc>(sys.queries, sys.query_count as usize) })
-            else {
-                return KalpaResult::ERR_NULL_PTR;
-            };
-            // SAFETY: Validated by `slice_from_raw`.
-            let Ok(raw_r) = (unsafe {
-                slice_from_raw::<ResourceAccessDesc>(sys.resources, sys.res_count as usize)
-            }) else {
-                return KalpaResult::ERR_NULL_PTR;
-            };
-            let queries = match compile_queries(raw_q, reg) {
-                Ok(q) => q,
-                Err(e) => return e,
-            };
-            let resources = match compile_resources(raw_r, reg, dyn_states) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-            staged_systems.push(StagedSystem {
-                name: name.to_owned(),
-                schedule_name: schedule_name.to_owned(),
-                set_name,
-                before_set,
-                after_set,
-                entry_fn,
-                queries,
-                resources,
-                schedule_state_handle: sys.schedule_state_handle,
-                schedule_state_variant: sys.schedule_state_variant,
-                when_state_handle: sys.when_state_handle,
-                when_state_variant: sys.when_state_variant,
-                flags: sys.flags,
-            });
-        }
-
-        let mut staged_observers = Vec::with_capacity(observers.len());
-        for obs in observers {
-            let Some(entry_fn) = obs.entry_fn else {
-                return KalpaResult::ERR_INVALID_ARG;
-            };
-            let Ok(name) = str_from_view(obs.name) else {
-                return KalpaResult::ERR_INVALID_ARG;
-            };
-            // SAFETY: Validated by `slice_from_raw`.
-            let Ok(raw_q) =
-                (unsafe { slice_from_raw::<QueryDesc>(obs.queries, obs.query_count as usize) })
-            else {
-                return KalpaResult::ERR_NULL_PTR;
-            };
-            // SAFETY: Validated by `slice_from_raw`.
-            let Ok(raw_r) = (unsafe {
-                slice_from_raw::<ResourceAccessDesc>(obs.resources, obs.res_count as usize)
-            }) else {
-                return KalpaResult::ERR_NULL_PTR;
-            };
-            let queries = match compile_queries(raw_q, reg) {
-                Ok(q) => q,
-                Err(e) => return e,
-            };
-            let resources = match compile_resources(raw_r, reg, dyn_states) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-            staged_observers.push(StagedObserver {
-                name: name.to_owned(),
-                event_handle: obs.event_handle,
-                target_entity: obs.target_entity,
-                entry_fn,
-                queries,
-                resources,
-                flags: obs.flags,
-            });
-        }
-
-        ctx.staged = Some(StagedModule {
-            name: mod_name,
-            systems: staged_systems,
-            observers: staged_observers,
-            exported_handles,
-        });
-        KalpaResult::OK
-    }))
-    .unwrap_or(KalpaResult::ERR_FAULT)
+        register_module_inner(ctx, &md)
+    })
 }
 
 /// Slot 1: Init-time handle resolution by `(kind, name, expected_hash)`.
@@ -494,34 +589,35 @@ unsafe extern "C" fn slot_resolve_handle(
     expected_hash: u64,
     out_id: *mut HandleId,
 ) -> KalpaResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if host_ctx.is_null() || out_id.is_null() {
+    ffi_guard(KalpaResult::ERR_FAULT, || {
+        if out_id.is_null() {
             return KalpaResult::ERR_NULL_PTR;
         }
+        // SAFETY: `host_ctx` points to a live `HostCtxData` owned by the loading module.
+        let Some(hctx) = (unsafe { ctx_ref::<HostCtx, HostCtxData>(host_ctx) }) else {
+            return KalpaResult::ERR_NULL_PTR;
+        };
         let Some(hkind) = HandleKind::from_resolve_kind(kind) else {
             return KalpaResult::ERR_INVALID_ARG;
         };
         let Ok(name_str) = str_from_view(name) else {
             return KalpaResult::ERR_INVALID_ARG;
         };
-        // SAFETY: `host_ctx` points to a valid `HostCtxData` owned by the loading module.
-        let hctx = unsafe { &*host_ctx.cast::<HostCtxData>() };
         let reg_ptr = hctx.registry_during_init.load(Ordering::Acquire);
-        if reg_ptr.is_null() {
+        // SAFETY: `registry_during_init` is non-null only while `kalpa_module_init` borrows `World`.
+        let Some(reg) = (unsafe { ctx_ref::<KalpaHostRegistry, KalpaHostRegistry>(reg_ptr) })
+        else {
             return KalpaResult::ERR_INVALID_ARG;
-        }
-        // SAFETY: `registry_during_init` is non-null only while `kalpa_module_init` holds `&World` / `&KalpaHostRegistry`.
-        let reg = unsafe { &*reg_ptr };
+        };
         match reg.resolve(hkind, name_str, expected_hash) {
             Ok(id) => {
-                // SAFETY: `out_id` is non-null and writable per caller contract.
+                // SAFETY: `out_id` was checked non-null and is writable for one `HandleId`.
                 unsafe { out_id.write(id) };
                 KalpaResult::OK
             }
             Err(e) => e,
         }
-    }))
-    .unwrap_or(KalpaResult::ERR_FAULT)
+    })
 }
 
 /// Slot 2: Unified sequential and parallel chunk push (`FOR_EACH_SEQ`, `FOR_EACH_PAR`, `QUERY_KIND_MESSAGE`).
@@ -536,15 +632,13 @@ unsafe extern "C" fn slot_for_each_chunk(
     cb: ChunkCallbackFn,
     user_data: *mut c_void,
 ) -> KalpaResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if sys_ctx.is_null() {
-            return KalpaResult::ERR_NULL_PTR;
-        }
+    ffi_guard(KalpaResult::ERR_FAULT, || {
         // SAFETY: `sys_ctx` points to the active stack-resident `WorkerSysCtx`.
-        let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+        let Some(worker) = (unsafe { ctx_mut::<SysCtx, WorkerSysCtx<'_, '_>>(sys_ctx) }) else {
+            return KalpaResult::ERR_NULL_PTR;
+        };
         for_each_chunk_impl(worker, query_idx, flags, cb, user_data)
-    }))
-    .unwrap_or(KalpaResult::ERR_FAULT)
+    })
 }
 
 /// Slot 3: Reserved pull-iterator slot (`ERR_UNSUPPORTED` in Run 1).
@@ -564,15 +658,13 @@ unsafe extern "C" fn slot_iter_next_chunk(
 /// # Safety
 /// - `sys_ctx` MUST be a valid host-owned `*mut SysCtx`.
 unsafe extern "C" fn slot_res_ptr(sys_ctx: *mut SysCtx, res_idx: u32, is_mut: u8) -> *mut u8 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if sys_ctx.is_null() {
+    ffi_guard(ptr::null_mut(), || {
+        // SAFETY: `sys_ctx` points to the active stack-resident `WorkerSysCtx`.
+        let Some(worker) = (unsafe { ctx_ref::<SysCtx, WorkerSysCtx<'_, '_>>(sys_ctx) }) else {
             return ptr::null_mut();
-        }
-        // SAFETY: `sys_ctx` points to the active `WorkerSysCtx`.
-        let worker = unsafe { &*sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+        };
         res_ptr_impl(worker, res_idx, is_mut)
-    }))
-    .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// Slot 5: O(1) random entity component lookup (`is_mut == 1` stamps `changed_tick` + `summary_tick`).
@@ -586,15 +678,13 @@ unsafe extern "C" fn slot_entity_get(
     term_idx: u32,
     is_mut: u8,
 ) -> *mut u8 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if sys_ctx.is_null() {
+    ffi_guard(ptr::null_mut(), || {
+        // SAFETY: `sys_ctx` points to the active stack-resident `WorkerSysCtx`.
+        let Some(worker) = (unsafe { ctx_ref::<SysCtx, WorkerSysCtx<'_, '_>>(sys_ctx) }) else {
             return ptr::null_mut();
-        }
-        // SAFETY: `sys_ctx` points to the active `WorkerSysCtx`.
-        let worker = unsafe { &*sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+        };
         entity_get_impl(worker, query_idx, entity, term_idx, is_mut)
-    }))
-    .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// Slot 6: Grows the thread-local 16-byte-aligned `CmdBuf` slab.
@@ -607,17 +697,18 @@ unsafe extern "C" fn slot_cmd_flush_or_grow(
     cmd_buf: *mut CmdBuf,
     min_bytes: usize,
 ) -> KalpaResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if sys_ctx.is_null() || cmd_buf.is_null() {
+    ffi_guard(KalpaResult::ERR_FAULT, || {
+        // SAFETY: `sys_ctx` and `cmd_buf` are valid, unaliased worker pointers per caller contract.
+        let (Some(worker), Some(buf)) = (unsafe {
+            (
+                ctx_mut::<SysCtx, WorkerSysCtx<'_, '_>>(sys_ctx),
+                ctx_mut::<CmdBuf, CmdBuf>(cmd_buf),
+            )
+        }) else {
             return KalpaResult::ERR_NULL_PTR;
-        }
-        // SAFETY: `sys_ctx` and `cmd_buf` are valid, unaliased worker pointers.
-        let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
-        // SAFETY: `cmd_buf` points to a valid `CmdBuf`.
-        let buf = unsafe { &mut *cmd_buf };
+        };
         worker.grow_cmd_buf(buf, min_bytes)
-    }))
-    .unwrap_or(KalpaResult::ERR_FAULT)
+    })
 }
 
 /// Slot 7: Per-module isolated heap allocation (`ModHeap`).
@@ -625,22 +716,20 @@ unsafe extern "C" fn slot_cmd_flush_or_grow(
 /// # Safety
 /// - `mod_ctx` MUST be a valid host-owned `*mut ModCtx` (or null returns null).
 unsafe extern "C" fn slot_mem_alloc(mod_ctx: *mut ModCtx, size: usize, align: usize) -> *mut u8 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if mod_ctx.is_null() {
+    ffi_guard(ptr::null_mut(), || {
+        // SAFETY: `mod_ctx` points to a live `ModCtxData` owned by the calling module.
+        let Some(ctx) = (unsafe { ctx_ref::<ModCtx, ModCtxData>(mod_ctx) }) else {
             return ptr::null_mut();
-        }
-        // SAFETY: `mod_ctx` points to a live `ModCtxData`.
-        let ctx = unsafe { &*mod_ctx.cast::<ModCtxData>() };
+        };
         ctx.heap.alloc(size, align)
-    }))
-    .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// Slot 8: Per-module isolated heap reallocation (`ModHeap`).
 ///
 /// # Safety
 /// - `mod_ctx` MUST be a valid host-owned `*mut ModCtx`.
-/// - If `ptr` is non-null and `old_size > 0`, `ptr` MUST have been allocated by this module's `ModHeap`.
+/// - If `ptr_in` is non-null and `old_size > 0`, `ptr_in` MUST have been allocated by this module's `ModHeap`.
 unsafe extern "C" fn slot_mem_realloc(
     mod_ctx: *mut ModCtx,
     ptr_in: *mut u8,
@@ -648,38 +737,35 @@ unsafe extern "C" fn slot_mem_realloc(
     align: usize,
     new_size: usize,
 ) -> *mut u8 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if mod_ctx.is_null() {
+    ffi_guard(ptr::null_mut(), || {
+        // SAFETY: `mod_ctx` points to a live `ModCtxData` owned by the calling module.
+        let Some(ctx) = (unsafe { ctx_ref::<ModCtx, ModCtxData>(mod_ctx) }) else {
             return ptr::null_mut();
-        }
-        // SAFETY: `mod_ctx` points to a live `ModCtxData`.
-        let ctx = unsafe { &*mod_ctx.cast::<ModCtxData>() };
-        // SAFETY: Caller upholds allocation ownership preconditions for `ptr_in`.
+        };
+        // SAFETY: Caller upholds allocation provenance preconditions for `ptr_in`.
         unsafe { ctx.heap.realloc(ptr_in, old_size, align, new_size) }
-    }))
-    .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// Slot 9: Per-module isolated heap deallocation (`ModHeap`).
 ///
 /// # Safety
 /// - `mod_ctx` MUST be a valid host-owned `*mut ModCtx`.
-/// - If `ptr` is non-null and `size > 0`, `ptr` MUST have been allocated by this module's `ModHeap`.
+/// - If `ptr_in` is non-null and `size > 0`, `ptr_in` MUST have been allocated by this module's `ModHeap`.
 unsafe extern "C" fn slot_mem_dealloc(
     mod_ctx: *mut ModCtx,
     ptr_in: *mut u8,
     size: usize,
     align: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if mod_ctx.is_null() {
+    ffi_guard((), || {
+        // SAFETY: `mod_ctx` points to a live `ModCtxData` owned by the calling module.
+        let Some(ctx) = (unsafe { ctx_ref::<ModCtx, ModCtxData>(mod_ctx) }) else {
             return;
-        }
-        // SAFETY: `mod_ctx` points to a live `ModCtxData`.
-        let ctx = unsafe { &*mod_ctx.cast::<ModCtxData>() };
-        // SAFETY: Caller upholds allocation ownership preconditions for `ptr_in`.
+        };
+        // SAFETY: Caller upholds allocation provenance preconditions for `ptr_in`.
         unsafe { ctx.heap.dealloc(ptr_in, size, align) };
-    }));
+    });
 }
 
 /// Slot 10: Reserved async task-pool slot (`ERR_UNSUPPORTED` in Run 1).
@@ -696,11 +782,14 @@ unsafe extern "C" fn slot_spawn_task(
     KalpaResult::ERR_UNSUPPORTED
 }
 
-/// Slot 11: Zero-atomic synchronous dispatch to registered [`ExportedEntryFn`].
+/// Slot 11: Zero-atomic synchronous dispatch to registered [`kalpa_abi::ExportedEntryFn`].
+///
+/// Unloads only happen at `ModLifecycleFlush` after `Last`, so reading from the immutable
+/// `exported_fns` snapshot inside `Update`/`FixedUpdate` requires zero per-call atomics.
 ///
 /// # Safety
 /// - `sys_ctx` MUST be a valid host-owned `*mut SysCtx`.
-/// - `args_ptr`, `ret_ptr`, and `out_ret_len` MUST satisfy [`ExportedEntryFn`] preconditions.
+/// - `args_ptr`, `ret_ptr`, and `out_ret_len` MUST satisfy [`kalpa_abi::ExportedEntryFn`] preconditions.
 unsafe extern "C" fn slot_call_exported(
     sys_ctx: *mut SysCtx,
     fn_handle: HandleId,
@@ -710,12 +799,11 @@ unsafe extern "C" fn slot_call_exported(
     ret_cap: usize,
     out_ret_len: *mut usize,
 ) -> KalpaResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if sys_ctx.is_null() {
+    ffi_guard(KalpaResult::ERR_FAULT, || {
+        // SAFETY: `sys_ctx` points to the active stack-resident `WorkerSysCtx`.
+        let Some(worker) = (unsafe { ctx_ref::<SysCtx, WorkerSysCtx<'_, '_>>(sys_ctx) }) else {
             return KalpaResult::ERR_NULL_PTR;
-        }
-        // SAFETY: `sys_ctx` points to the active `WorkerSysCtx`.
-        let worker = unsafe { &*sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+        };
         let Some(Some(func)) = worker
             .shared
             .exported_fns
@@ -726,8 +814,7 @@ unsafe extern "C" fn slot_call_exported(
         };
         // SAFETY: `sys_ctx` and buffer pointers satisfy `ExportedEntryFn` preconditions per caller.
         unsafe { func(sys_ctx, args_ptr, args_len, ret_ptr, ret_cap, out_ret_len) }
-    }))
-    .unwrap_or(KalpaResult::ERR_FAULT)
+    })
 }
 
 /// Slot 12: Structured tracing log (`0..=4`) or non-panicking module fault disarm (`0xFF`).
@@ -741,7 +828,7 @@ unsafe extern "C" fn slot_log_or_fault(
     target: StrView,
     msg: StrView,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    ffi_guard((), || {
         let mut target_buf = StackLogBuf {
             bytes: [0u8; STACK_LOG_CAP],
         };
@@ -759,15 +846,14 @@ unsafe extern "C" fn slot_log_or_fault(
             LOG_LEVEL_ERROR => tracing::error!(target: "kalpa_guest", mod_target = tgt, "{txt}"),
             LOG_LEVEL_FAULT => {
                 tracing::error!(target: "kalpa_guest", mod_target = tgt, "module fault: {txt}");
-                if !host_ctx.is_null() {
-                    // SAFETY: `host_ctx` points to a valid `HostCtxData` owned by the module.
-                    let hctx = unsafe { &*host_ctx.cast::<HostCtxData>() };
+                // SAFETY: `host_ctx` is either null or points to a live `HostCtxData`.
+                if let Some(hctx) = unsafe { ctx_ref::<HostCtx, HostCtxData>(host_ctx) } {
                     hctx.faulted.store(true, Ordering::Release);
                 }
             }
             _ => tracing::info!(target: "kalpa_guest", mod_target = tgt, "{txt}"),
         }
-    }));
+    });
 }
 
 fn copy_str_to_stack<'a>(view: &StrView, buf: &'a mut [u8; STACK_LOG_CAP]) -> &'a str {

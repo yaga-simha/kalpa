@@ -1,9 +1,40 @@
-//! Quarantined Cranelift `JITModule` loader, host leaf symbols, and `HostSchema` builder.
+//! Quarantined Cranelift `JITModule` loader, direct-linked pure leaf symbols, and [`HostSchema`] builder.
+//!
+//! # Role in the `.kratu` Live-Scripting Pipeline
+//!
+//! When the `kratu-jit` feature is enabled, this module bridges the Bevy-free `kratu` compiler
+//! crate into the live Bevy [`World`]:
+//!
+//! ```text
+//!  .kratu source
+//!     ├── kratu::parse(source)
+//!     ├── kratu::analyze(&parsed, &build_host_schema(world))  <-- built-in layouts & defaults
+//!     ├── kratu::compile_jit(&mir, &host_api_syms())          <-- 13 ABI slots + 3 pure math leaves
+//!     └── load_compiled_kratu_impl(world, compiled, limit)    <-- run_module_init_and_commit(...)
+//! ```
+//!
+//! # Key Design Details
+//!
+//! - **Direct-linked pure leaf symbols (`host_sinf`, `host_cosf`, `host_quat_from_euler`):**
+//!   Linked directly into Cranelift's symbol table with zero `libc` dependency and zero Slot 11
+//!   dispatch overhead.
+//! - **Deterministic zero-padded `default_bytes` ([`DefaultBuf`]):** `HostTypeSchema.default_bytes`
+//!   is a `Vec<u8>` embedded into JIT read-only data. Writing each field explicitly into a
+//!   zero-initialized buffer guarantees deterministic padding bytes and never reads uninitialized
+//!   Rust struct padding.
+//! - **Quarantined `JITModule` ownership:** If a compiled module is discarded before entering
+//!   `KalpaRuntimeState`, [`discard_compiled_kratu`] frees its executable pages immediately. Once
+//!   passed to [`run_module_init_and_commit`], [`ModuleBackend::Jit`] owns the `JITModule` and
+//!   frees it strictly after disarming systems and dropping `ModHeap`.
+//!
+//! # Why `unsafe` Is Needed Here
+//!
+//! - `host_quat_from_euler` writes `[f32; 4]` across a raw `extern "C"` out-pointer.
+//! - Transmuting Cranelift's finalized `init_func` code pointer to [`ModuleInitFn`].
+//! - Calling `cranelift_jit::JITModule::free_memory()` on uncommitted JIT modules.
 
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::Arc;
 
 use bevy::math::{EulerRot, Quat};
 use bevy::prelude::{ChildOf, GlobalTransform, Transform, World};
@@ -13,12 +44,8 @@ use kratu::mir::MirType;
 use kratu::{HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema};
 
 use super::ModuleInitFn;
-use super::host_api::{HOST_API, HostCtxData, LoadCtxData, ModCtxData};
-use super::lifecycle_ffi::{
-    ModuleBackend, commit_staged_module, is_lifecycle_safe_now, map_init_error,
-};
-use super::mod_heap::ModHeap;
-use super::registry::KalpaHostRegistry;
+use super::host_api::HOST_API;
+use super::lifecycle_ffi::{ModuleBackend, is_lifecycle_safe_now, run_module_init_and_commit};
 use crate::types::{
     EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, KratuLoadError, ModId, ModLoadError,
     TransformLayoutRes,
@@ -29,6 +56,10 @@ const _: () = {
     assert!(size_of::<ChildOf>() == 8 && align_of::<ChildOf>() == 8);
     assert!(size_of::<TransformLayout>() == 24 && align_of::<TransformLayout>() == 4);
 };
+
+// ---------------------------------------------------------------------------
+// Direct-Linked Pure Host Leaf Functions & Cranelift Symbol Table
+// ---------------------------------------------------------------------------
 
 extern "C" fn host_sinf(x: f32) -> f32 {
     x.sin()
@@ -41,13 +72,13 @@ extern "C" fn host_cosf(x: f32) -> f32 {
 /// Direct-linked pure leaf converting XYZ Euler angles (radians) into an `[x, y, z, w]` quaternion.
 ///
 /// # Safety
-/// - `out_xyzw` MUST be non-null and writable for `[f32; 4]`.
+/// - `out_xyzw` MUST be null (no-op) or writable for `[f32; 4]`.
 unsafe extern "C" fn host_quat_from_euler(x: f32, y: f32, z: f32, out_xyzw: *mut [f32; 4]) {
     if out_xyzw.is_null() {
         return;
     }
     let arr = Quat::from_euler(EulerRot::XYZ, x, y, z).to_array();
-    // SAFETY: Caller guarantees `out_xyzw` is non-null and writable for `[f32; 4]`.
+    // SAFETY: Checked non-null; caller guarantees `out_xyzw` is writable for `[f32; 4]`.
     unsafe { ptr::write_unaligned(out_xyzw, arr) };
 }
 
@@ -59,701 +90,269 @@ pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
         (HOST_QUAT_FROM_EULER_SYM, host_quat_from_euler as *const u8),
     ];
 
-    macro_rules! push_slot {
-        ($name:expr, $opt:expr) => {
-            if let Some(f) = $opt {
-                syms.push(($name, f as *const u8));
-            }
+    macro_rules! push_slots {
+        ($($name:literal => $slot:expr),* $(,)?) => {
+            $(
+                if let Some(f) = $slot {
+                    syms.push(($name, f as *const u8));
+                }
+            )*
         };
     }
 
-    push_slot!("kalpa_slot_register_module", HOST_API.register_module);
-    push_slot!("kalpa_slot_resolve_handle", HOST_API.resolve_handle);
-    push_slot!("kalpa_slot_for_each_chunk", HOST_API.for_each_chunk);
-    push_slot!("kalpa_slot_iter_next_chunk", HOST_API.iter_next_chunk);
-    push_slot!("kalpa_slot_res_ptr", HOST_API.res_ptr);
-    push_slot!("kalpa_slot_entity_get", HOST_API.entity_get);
-    push_slot!("kalpa_slot_cmd_flush_or_grow", HOST_API.cmd_flush_or_grow);
-    push_slot!("kalpa_slot_mem_alloc", HOST_API.mem_alloc);
-    push_slot!("kalpa_slot_mem_realloc", HOST_API.mem_realloc);
-    push_slot!("kalpa_slot_mem_dealloc", HOST_API.mem_dealloc);
-    push_slot!("kalpa_slot_spawn_task", HOST_API.spawn_task);
-    push_slot!("kalpa_slot_call_exported", HOST_API.call_exported);
-    push_slot!("kalpa_slot_log_or_fault", HOST_API.log_or_fault);
+    push_slots!(
+        "kalpa_slot_register_module" => HOST_API.register_module,
+        "kalpa_slot_resolve_handle" => HOST_API.resolve_handle,
+        "kalpa_slot_for_each_chunk" => HOST_API.for_each_chunk,
+        "kalpa_slot_iter_next_chunk" => HOST_API.iter_next_chunk,
+        "kalpa_slot_res_ptr" => HOST_API.res_ptr,
+        "kalpa_slot_entity_get" => HOST_API.entity_get,
+        "kalpa_slot_cmd_flush_or_grow" => HOST_API.cmd_flush_or_grow,
+        "kalpa_slot_mem_alloc" => HOST_API.mem_alloc,
+        "kalpa_slot_mem_realloc" => HOST_API.mem_realloc,
+        "kalpa_slot_mem_dealloc" => HOST_API.mem_dealloc,
+        "kalpa_slot_spawn_task" => HOST_API.spawn_task,
+        "kalpa_slot_call_exported" => HOST_API.call_exported,
+        "kalpa_slot_log_or_fault" => HOST_API.log_or_fault,
+    );
 
     syms
 }
 
-fn write_bytes_at(dst: &mut [u8], offset: usize, src: &[u8]) {
-    if let Some(end) = offset.checked_add(src.len())
-        && end <= dst.len()
-    {
-        dst[offset..end].copy_from_slice(src);
+// ---------------------------------------------------------------------------
+// Deterministic Zero-Padded Default-Byte Builder & HostSchema Table
+// ---------------------------------------------------------------------------
+
+/// Safe builder for deterministic, zero-padded `HostTypeSchema.default_bytes` payloads.
+struct DefaultBuf(Vec<u8>);
+
+impl DefaultBuf {
+    fn zeroed<T>() -> Self {
+        Self(vec![0u8; size_of::<T>()])
+    }
+
+    fn put_bytes(&mut self, offset: usize, src: &[u8]) {
+        if let Some(end) = offset.checked_add(src.len())
+            && end <= self.0.len()
+        {
+            self.0[offset..end].copy_from_slice(src);
+        }
+    }
+
+    fn put_u8(&mut self, offset: usize, v: u8) {
+        self.put_bytes(offset, &[v]);
+    }
+
+    fn put_u32(&mut self, offset: usize, v: u32) {
+        self.put_bytes(offset, &v.to_ne_bytes());
+    }
+
+    fn put_f32(&mut self, offset: usize, v: f32) {
+        self.put_bytes(offset, &v.to_ne_bytes());
+    }
+
+    fn put_f32s(&mut self, offset: usize, vals: &[f32]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put_f32(offset + i * 4, *v);
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0
     }
 }
 
-fn write_f32_slice_at(dst: &mut [u8], offset: usize, vals: &[f32]) {
-    for (i, v) in vals.iter().enumerate() {
-        write_bytes_at(dst, offset + i * 4, &v.to_ne_bytes());
-    }
-}
-
-fn field(
-    name: &str,
-    ty: MirType,
-    offset: usize,
-    size: usize,
-    align: usize,
-    readonly: bool,
-) -> HostFieldSchema {
-    HostFieldSchema {
-        name: name.to_owned(),
-        ty,
-        offset: offset as u32,
-        size: size as u32,
-        align: align as u32,
-        readonly,
-    }
-}
-
-/// Builds the canonical [`kratu::HostSchema`] matching `kalpa_sync` and `KalpaHostRegistry::init_builtins`.
-pub fn build_host_schema(world: &World) -> HostSchema {
-    let mut tf_default = vec![0u8; size_of::<Transform>()];
-    write_f32_slice_at(
-        &mut tf_default,
+fn transform_default_bytes() -> Vec<u8> {
+    let mut b = DefaultBuf::zeroed::<Transform>();
+    b.put_f32s(
         offset_of!(Transform, translation),
         &Transform::IDENTITY.translation.to_array(),
     );
-    write_f32_slice_at(
-        &mut tf_default,
+    b.put_f32s(
         offset_of!(Transform, rotation),
         &Transform::IDENTITY.rotation.to_array(),
     );
-    write_f32_slice_at(
-        &mut tf_default,
+    b.put_f32s(
         offset_of!(Transform, scale),
         &Transform::IDENTITY.scale.to_array(),
     );
+    b.into_bytes()
+}
 
+fn surface_params_default_bytes() -> Vec<u8> {
     let sp = SurfaceParams::default();
-    let mut sp_default = vec![0u8; size_of::<SurfaceParams>()];
-    write_f32_slice_at(
-        &mut sp_default,
-        offset_of!(SurfaceParams, base_color),
-        &sp.base_color,
-    );
-    write_f32_slice_at(
-        &mut sp_default,
-        offset_of!(SurfaceParams, emissive),
-        &sp.emissive,
-    );
-    write_bytes_at(
-        &mut sp_default,
-        offset_of!(SurfaceParams, metallic),
-        &sp.metallic.to_ne_bytes(),
-    );
-    write_bytes_at(
-        &mut sp_default,
-        offset_of!(SurfaceParams, roughness),
-        &sp.roughness.to_ne_bytes(),
-    );
-    sp_default[offset_of!(SurfaceParams, unlit)] = sp.unlit;
-    sp_default[offset_of!(SurfaceParams, alpha_mode)] = sp.alpha_mode;
-    sp_default[offset_of!(SurfaceParams, cull_mode)] = sp.cull_mode;
-    write_bytes_at(
-        &mut sp_default,
-        offset_of!(SurfaceParams, shader_defs),
-        &sp.shader_defs.to_ne_bytes(),
-    );
+    let mut b = DefaultBuf::zeroed::<SurfaceParams>();
+    b.put_f32s(offset_of!(SurfaceParams, base_color), &sp.base_color);
+    b.put_f32s(offset_of!(SurfaceParams, emissive), &sp.emissive);
+    b.put_f32(offset_of!(SurfaceParams, metallic), sp.metallic);
+    b.put_f32(offset_of!(SurfaceParams, roughness), sp.roughness);
+    b.put_u8(offset_of!(SurfaceParams, unlit), sp.unlit);
+    b.put_u8(offset_of!(SurfaceParams, alpha_mode), sp.alpha_mode);
+    b.put_u8(offset_of!(SurfaceParams, cull_mode), sp.cull_mode);
+    b.put_u32(offset_of!(SurfaceParams, shader_defs), sp.shader_defs);
+    b.into_bytes()
+}
 
+fn light_params_default_bytes() -> Vec<u8> {
     let lp = LightParams::default();
-    let mut lp_default = vec![0u8; size_of::<LightParams>()];
-    write_f32_slice_at(&mut lp_default, offset_of!(LightParams, color), &lp.color);
-    write_bytes_at(
-        &mut lp_default,
-        offset_of!(LightParams, intensity),
-        &lp.intensity.to_ne_bytes(),
-    );
-    write_bytes_at(
-        &mut lp_default,
-        offset_of!(LightParams, range),
-        &lp.range.to_ne_bytes(),
-    );
-    lp_default[offset_of!(LightParams, shadows_enabled)] = lp.shadows_enabled;
-    lp_default[offset_of!(LightParams, kind)] = lp.kind;
+    let mut b = DefaultBuf::zeroed::<LightParams>();
+    b.put_f32s(offset_of!(LightParams, color), &lp.color);
+    b.put_f32(offset_of!(LightParams, intensity), lp.intensity);
+    b.put_f32(offset_of!(LightParams, range), lp.range);
+    b.put_u8(offset_of!(LightParams, shadows_enabled), lp.shadows_enabled);
+    b.put_u8(offset_of!(LightParams, kind), lp.kind);
+    b.into_bytes()
+}
 
+fn camera_params_default_bytes() -> Vec<u8> {
     let cp = CameraParams::default();
-    let mut cp_default = vec![0u8; size_of::<CameraParams>()];
-    write_f32_slice_at(
-        &mut cp_default,
-        offset_of!(CameraParams, clear_color),
-        &cp.clear_color,
-    );
-    write_bytes_at(
-        &mut cp_default,
-        offset_of!(CameraParams, fov_deg),
-        &cp.fov_deg.to_ne_bytes(),
-    );
-    write_bytes_at(
-        &mut cp_default,
-        offset_of!(CameraParams, near),
-        &cp.near.to_ne_bytes(),
-    );
-    write_bytes_at(
-        &mut cp_default,
-        offset_of!(CameraParams, far),
-        &cp.far.to_ne_bytes(),
-    );
-    cp_default[offset_of!(CameraParams, active)] = cp.active;
+    let mut b = DefaultBuf::zeroed::<CameraParams>();
+    b.put_f32s(offset_of!(CameraParams, clear_color), &cp.clear_color);
+    b.put_f32(offset_of!(CameraParams, fov_deg), cp.fov_deg);
+    b.put_f32(offset_of!(CameraParams, near), cp.near);
+    b.put_f32(offset_of!(CameraParams, far), cp.far);
+    b.put_u8(offset_of!(CameraParams, active), cp.active);
+    b.into_bytes()
+}
 
+fn transform_layout_default_bytes(world: &World) -> Vec<u8> {
     let tl = world
         .get_resource::<TransformLayoutRes>()
         .copied()
         .unwrap_or_default()
         .0;
-    let mut tl_default = vec![0u8; size_of::<TransformLayout>()];
-    write_bytes_at(
-        &mut tl_default,
-        offset_of!(TransformLayout, size),
-        &tl.size.to_ne_bytes(),
-    );
-    write_bytes_at(
-        &mut tl_default,
-        offset_of!(TransformLayout, align),
-        &tl.align.to_ne_bytes(),
-    );
-    write_bytes_at(
-        &mut tl_default,
+    let mut b = DefaultBuf::zeroed::<TransformLayout>();
+    b.put_u32(offset_of!(TransformLayout, size), tl.size);
+    b.put_u32(offset_of!(TransformLayout, align), tl.align);
+    b.put_u32(
         offset_of!(TransformLayout, translation_offset),
-        &tl.translation_offset.to_ne_bytes(),
+        tl.translation_offset,
     );
-    write_bytes_at(
-        &mut tl_default,
+    b.put_u32(
         offset_of!(TransformLayout, rotation_offset),
-        &tl.rotation_offset.to_ne_bytes(),
+        tl.rotation_offset,
     );
-    write_bytes_at(
-        &mut tl_default,
-        offset_of!(TransformLayout, scale_offset),
-        &tl.scale_offset.to_ne_bytes(),
-    );
-    write_bytes_at(
-        &mut tl_default,
-        offset_of!(TransformLayout, _pad),
-        &tl._pad.to_ne_bytes(),
-    );
+    b.put_u32(offset_of!(TransformLayout, scale_offset), tl.scale_offset);
+    b.put_u32(offset_of!(TransformLayout, _pad), tl._pad);
+    b.into_bytes()
+}
 
+macro_rules! host_type {
+    (
+        $ty:ty, $name:literal, readonly: $ro:expr, default: $def:expr,
+        fields: [ $(($fname:literal, $mty:expr, $offset:expr, $fsize:expr, $falign:expr)),* $(,)? ]
+    ) => {
+        HostTypeSchema {
+            name: $name.to_owned(),
+            schema_hash: 0,
+            size: size_of::<$ty>() as u32,
+            align: align_of::<$ty>() as u32,
+            readonly: $ro,
+            fields: vec![
+                $(
+                    HostFieldSchema {
+                        name: $fname.to_owned(),
+                        ty: $mty,
+                        offset: $offset as u32,
+                        size: $fsize,
+                        align: $falign,
+                        readonly: $ro,
+                    },
+                )*
+            ],
+            default_bytes: $def,
+        }
+    };
+}
+
+/// Builds the canonical [`kratu::HostSchema`] matching `kalpa_sync` and built-in registry handles.
+pub fn build_host_schema(world: &World) -> HostSchema {
     HostSchema {
         components: vec![
-            HostTypeSchema {
-                name: "Transform".to_owned(),
-                schema_hash: 0,
-                size: size_of::<Transform>() as u32,
-                align: align_of::<Transform>() as u32,
-                readonly: false,
-                fields: vec![
-                    field(
-                        "translation",
-                        MirType::Vec3,
-                        offset_of!(Transform, translation),
-                        12,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "rotation",
-                        MirType::Quat,
-                        offset_of!(Transform, rotation),
-                        16,
-                        16,
-                        false,
-                    ),
-                    field(
-                        "scale",
-                        MirType::Vec3,
-                        offset_of!(Transform, scale),
-                        12,
-                        4,
-                        false,
-                    ),
-                ],
-                default_bytes: tf_default,
-            },
-            HostTypeSchema {
-                name: "GlobalTransform".to_owned(),
-                schema_hash: 0,
-                size: size_of::<GlobalTransform>() as u32,
-                align: align_of::<GlobalTransform>() as u32,
-                readonly: true,
-                fields: Vec::new(),
-                default_bytes: vec![0u8; size_of::<GlobalTransform>()],
-            },
-            HostTypeSchema {
-                name: "SurfaceParams".to_owned(),
-                schema_hash: 0,
-                size: size_of::<SurfaceParams>() as u32,
-                align: align_of::<SurfaceParams>() as u32,
-                readonly: false,
-                fields: vec![
-                    field(
-                        "base_color",
-                        MirType::Vec4,
-                        offset_of!(SurfaceParams, base_color),
-                        16,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "emissive",
-                        MirType::Vec4,
-                        offset_of!(SurfaceParams, emissive),
-                        16,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "metallic",
-                        MirType::F32,
-                        offset_of!(SurfaceParams, metallic),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "roughness",
-                        MirType::F32,
-                        offset_of!(SurfaceParams, roughness),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "unlit",
-                        MirType::U8,
-                        offset_of!(SurfaceParams, unlit),
-                        1,
-                        1,
-                        false,
-                    ),
-                    field(
-                        "alpha_mode",
-                        MirType::U8,
-                        offset_of!(SurfaceParams, alpha_mode),
-                        1,
-                        1,
-                        false,
-                    ),
-                    field(
-                        "cull_mode",
-                        MirType::U8,
-                        offset_of!(SurfaceParams, cull_mode),
-                        1,
-                        1,
-                        false,
-                    ),
-                    field(
-                        "shader_defs",
-                        MirType::U32,
-                        offset_of!(SurfaceParams, shader_defs),
-                        4,
-                        4,
-                        false,
-                    ),
-                ],
-                default_bytes: sp_default,
-            },
-            HostTypeSchema {
-                name: "ShaderUniforms".to_owned(),
-                schema_hash: 0,
-                size: size_of::<ShaderUniforms>() as u32,
-                align: align_of::<ShaderUniforms>() as u32,
-                readonly: false,
-                fields: vec![field(
-                    "params",
-                    MirType::Array(Box::new(MirType::Vec4), 8),
-                    offset_of!(ShaderUniforms, params),
-                    128,
-                    4,
-                    false,
-                )],
-                default_bytes: vec![0u8; size_of::<ShaderUniforms>()],
-            },
-            HostTypeSchema {
-                name: "SurfaceAssets".to_owned(),
-                schema_hash: 0,
-                size: size_of::<SurfaceAssets>() as u32,
-                align: align_of::<SurfaceAssets>() as u32,
-                readonly: false,
-                fields: vec![
-                    field(
-                        "vert_shader",
-                        MirType::InlineStr(128),
-                        offset_of!(SurfaceAssets, vert_shader),
-                        132,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "frag_shader",
-                        MirType::InlineStr(128),
-                        offset_of!(SurfaceAssets, frag_shader),
-                        132,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "tex_paths",
-                        MirType::Array(Box::new(MirType::InlineStr(128)), 4),
-                        offset_of!(SurfaceAssets, tex_paths),
-                        528,
-                        4,
-                        false,
-                    ),
-                ],
-                default_bytes: vec![0u8; size_of::<SurfaceAssets>()],
-            },
-            HostTypeSchema {
-                name: "MeshSource".to_owned(),
-                schema_hash: 0,
-                size: size_of::<MeshSource>() as u32,
-                align: align_of::<MeshSource>() as u32,
-                readonly: false,
-                fields: vec![
-                    field(
-                        "kind",
-                        MirType::U8,
-                        offset_of!(MeshSource, kind),
-                        1,
-                        1,
-                        false,
-                    ),
-                    field(
-                        "dims",
-                        MirType::Vec4,
-                        offset_of!(MeshSource, dims),
-                        16,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "path",
-                        MirType::InlineStr(128),
-                        offset_of!(MeshSource, path),
-                        132,
-                        4,
-                        false,
-                    ),
-                ],
-                default_bytes: vec![0u8; size_of::<MeshSource>()],
-            },
-            HostTypeSchema {
-                name: "LightParams".to_owned(),
-                schema_hash: 0,
-                size: size_of::<LightParams>() as u32,
-                align: align_of::<LightParams>() as u32,
-                readonly: false,
-                fields: vec![
-                    field(
-                        "color",
-                        MirType::Vec4,
-                        offset_of!(LightParams, color),
-                        16,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "intensity",
-                        MirType::F32,
-                        offset_of!(LightParams, intensity),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "range",
-                        MirType::F32,
-                        offset_of!(LightParams, range),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "shadows_enabled",
-                        MirType::U8,
-                        offset_of!(LightParams, shadows_enabled),
-                        1,
-                        1,
-                        false,
-                    ),
-                    field(
-                        "kind",
-                        MirType::U8,
-                        offset_of!(LightParams, kind),
-                        1,
-                        1,
-                        false,
-                    ),
-                ],
-                default_bytes: lp_default,
-            },
-            HostTypeSchema {
-                name: "CameraParams".to_owned(),
-                schema_hash: 0,
-                size: size_of::<CameraParams>() as u32,
-                align: align_of::<CameraParams>() as u32,
-                readonly: false,
-                fields: vec![
-                    field(
-                        "clear_color",
-                        MirType::Vec4,
-                        offset_of!(CameraParams, clear_color),
-                        16,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "fov_deg",
-                        MirType::F32,
-                        offset_of!(CameraParams, fov_deg),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "near",
-                        MirType::F32,
-                        offset_of!(CameraParams, near),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "far",
-                        MirType::F32,
-                        offset_of!(CameraParams, far),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "active",
-                        MirType::U8,
-                        offset_of!(CameraParams, active),
-                        1,
-                        1,
-                        false,
-                    ),
-                ],
-                default_bytes: cp_default,
-            },
-            HostTypeSchema {
-                name: "EntityName".to_owned(),
-                schema_hash: 0,
-                size: size_of::<EntityName>() as u32,
-                align: align_of::<EntityName>() as u32,
-                readonly: false,
-                fields: vec![field("value", MirType::InlineStr(64), 0, 68, 4, false)],
-                default_bytes: vec![0u8; size_of::<EntityName>()],
-            },
-            HostTypeSchema {
-                name: "DespawnOnExit".to_owned(),
-                schema_hash: 0,
-                size: size_of::<KalpaDespawnOnExit>() as u32,
-                align: align_of::<KalpaDespawnOnExit>() as u32,
-                readonly: false,
-                fields: vec![
-                    field(
-                        "state",
-                        MirType::U32,
-                        offset_of!(KalpaDespawnOnExit, state),
-                        4,
-                        4,
-                        false,
-                    ),
-                    field(
-                        "variant",
-                        MirType::U32,
-                        offset_of!(KalpaDespawnOnExit, variant),
-                        4,
-                        4,
-                        false,
-                    ),
-                ],
-                default_bytes: vec![0u8; size_of::<KalpaDespawnOnExit>()],
-            },
-            HostTypeSchema {
-                name: "ChildOf".to_owned(),
-                schema_hash: 0,
-                size: size_of::<ChildOf>() as u32,
-                align: align_of::<ChildOf>() as u32,
-                readonly: true,
-                fields: vec![field("parent", MirType::Entity, 0, 8, 8, true)],
-                default_bytes: vec![0u8; size_of::<ChildOf>()],
-            },
+            host_type!(Transform, "Transform", readonly: false, default: transform_default_bytes(), fields: [
+                ("translation", MirType::Vec3, offset_of!(Transform, translation), 12, 4),
+                ("rotation", MirType::Quat, offset_of!(Transform, rotation), 16, 16),
+                ("scale", MirType::Vec3, offset_of!(Transform, scale), 12, 4),
+            ]),
+            host_type!(GlobalTransform, "GlobalTransform", readonly: true, default: vec![0u8; size_of::<GlobalTransform>()], fields: []),
+            host_type!(SurfaceParams, "SurfaceParams", readonly: false, default: surface_params_default_bytes(), fields: [
+                ("base_color", MirType::Vec4, offset_of!(SurfaceParams, base_color), 16, 4),
+                ("emissive", MirType::Vec4, offset_of!(SurfaceParams, emissive), 16, 4),
+                ("metallic", MirType::F32, offset_of!(SurfaceParams, metallic), 4, 4),
+                ("roughness", MirType::F32, offset_of!(SurfaceParams, roughness), 4, 4),
+                ("unlit", MirType::U8, offset_of!(SurfaceParams, unlit), 1, 1),
+                ("alpha_mode", MirType::U8, offset_of!(SurfaceParams, alpha_mode), 1, 1),
+                ("cull_mode", MirType::U8, offset_of!(SurfaceParams, cull_mode), 1, 1),
+                ("shader_defs", MirType::U32, offset_of!(SurfaceParams, shader_defs), 4, 4),
+            ]),
+            host_type!(ShaderUniforms, "ShaderUniforms", readonly: false, default: vec![0u8; size_of::<ShaderUniforms>()], fields: [
+                ("params", MirType::Array(Box::new(MirType::Vec4), 8), offset_of!(ShaderUniforms, params), 128, 4),
+            ]),
+            host_type!(SurfaceAssets, "SurfaceAssets", readonly: false, default: vec![0u8; size_of::<SurfaceAssets>()], fields: [
+                ("vert_shader", MirType::InlineStr(128), offset_of!(SurfaceAssets, vert_shader), 132, 4),
+                ("frag_shader", MirType::InlineStr(128), offset_of!(SurfaceAssets, frag_shader), 132, 4),
+                ("tex_paths", MirType::Array(Box::new(MirType::InlineStr(128)), 4), offset_of!(SurfaceAssets, tex_paths), 528, 4),
+            ]),
+            host_type!(MeshSource, "MeshSource", readonly: false, default: vec![0u8; size_of::<MeshSource>()], fields: [
+                ("kind", MirType::U8, offset_of!(MeshSource, kind), 1, 1),
+                ("dims", MirType::Vec4, offset_of!(MeshSource, dims), 16, 4),
+                ("path", MirType::InlineStr(128), offset_of!(MeshSource, path), 132, 4),
+            ]),
+            host_type!(LightParams, "LightParams", readonly: false, default: light_params_default_bytes(), fields: [
+                ("color", MirType::Vec4, offset_of!(LightParams, color), 16, 4),
+                ("intensity", MirType::F32, offset_of!(LightParams, intensity), 4, 4),
+                ("range", MirType::F32, offset_of!(LightParams, range), 4, 4),
+                ("shadows_enabled", MirType::U8, offset_of!(LightParams, shadows_enabled), 1, 1),
+                ("kind", MirType::U8, offset_of!(LightParams, kind), 1, 1),
+            ]),
+            host_type!(CameraParams, "CameraParams", readonly: false, default: camera_params_default_bytes(), fields: [
+                ("clear_color", MirType::Vec4, offset_of!(CameraParams, clear_color), 16, 4),
+                ("fov_deg", MirType::F32, offset_of!(CameraParams, fov_deg), 4, 4),
+                ("near", MirType::F32, offset_of!(CameraParams, near), 4, 4),
+                ("far", MirType::F32, offset_of!(CameraParams, far), 4, 4),
+                ("active", MirType::U8, offset_of!(CameraParams, active), 1, 1),
+            ]),
+            host_type!(EntityName, "EntityName", readonly: false, default: vec![0u8; size_of::<EntityName>()], fields: [
+                ("value", MirType::InlineStr(64), 0, 68, 4),
+            ]),
+            host_type!(KalpaDespawnOnExit, "DespawnOnExit", readonly: false, default: vec![0u8; size_of::<KalpaDespawnOnExit>()], fields: [
+                ("state", MirType::U32, offset_of!(KalpaDespawnOnExit, state), 4, 4),
+                ("variant", MirType::U32, offset_of!(KalpaDespawnOnExit, variant), 4, 4),
+            ]),
+            host_type!(ChildOf, "ChildOf", readonly: true, default: vec![0u8; size_of::<ChildOf>()], fields: [
+                ("parent", MirType::Entity, 0, 8, 8),
+            ]),
         ],
         resources: vec![
-            HostTypeSchema {
-                name: "FrameTime".to_owned(),
-                schema_hash: 0,
-                size: size_of::<FrameTime>() as u32,
-                align: align_of::<FrameTime>() as u32,
-                readonly: true,
-                fields: vec![
-                    field("dt", MirType::F32, offset_of!(FrameTime, dt), 4, 4, true),
-                    field(
-                        "fixed_dt",
-                        MirType::F32,
-                        offset_of!(FrameTime, fixed_dt),
-                        4,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "elapsed",
-                        MirType::F64,
-                        offset_of!(FrameTime, elapsed),
-                        8,
-                        8,
-                        true,
-                    ),
-                    field(
-                        "frame",
-                        MirType::U64,
-                        offset_of!(FrameTime, frame),
-                        8,
-                        8,
-                        true,
-                    ),
-                ],
-                default_bytes: vec![0u8; size_of::<FrameTime>()],
-            },
-            HostTypeSchema {
-                name: "InputSnapshot".to_owned(),
-                schema_hash: 0,
-                size: size_of::<InputSnapshot>() as u32,
-                align: align_of::<InputSnapshot>() as u32,
-                readonly: true,
-                fields: vec![
-                    field(
-                        "keys_down",
-                        MirType::Array(Box::new(MirType::U64), 4),
-                        offset_of!(InputSnapshot, keys_down),
-                        32,
-                        8,
-                        true,
-                    ),
-                    field(
-                        "keys_just_pressed",
-                        MirType::Array(Box::new(MirType::U64), 4),
-                        offset_of!(InputSnapshot, keys_just_pressed),
-                        32,
-                        8,
-                        true,
-                    ),
-                    field(
-                        "mouse_buttons",
-                        MirType::U32,
-                        offset_of!(InputSnapshot, mouse_buttons),
-                        4,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "cursor_pos",
-                        MirType::Vec2,
-                        offset_of!(InputSnapshot, cursor_pos),
-                        8,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "cursor_delta",
-                        MirType::Vec2,
-                        offset_of!(InputSnapshot, cursor_delta),
-                        8,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "scroll_delta",
-                        MirType::Vec2,
-                        offset_of!(InputSnapshot, scroll_delta),
-                        8,
-                        4,
-                        true,
-                    ),
-                ],
-                default_bytes: vec![0u8; size_of::<InputSnapshot>()],
-            },
-            HostTypeSchema {
-                name: "TransformLayout".to_owned(),
-                schema_hash: 0,
-                size: size_of::<TransformLayout>() as u32,
-                align: align_of::<TransformLayout>() as u32,
-                readonly: true,
-                fields: vec![
-                    field(
-                        "size",
-                        MirType::U32,
-                        offset_of!(TransformLayout, size),
-                        4,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "align",
-                        MirType::U32,
-                        offset_of!(TransformLayout, align),
-                        4,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "translation_offset",
-                        MirType::U32,
-                        offset_of!(TransformLayout, translation_offset),
-                        4,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "rotation_offset",
-                        MirType::U32,
-                        offset_of!(TransformLayout, rotation_offset),
-                        4,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "scale_offset",
-                        MirType::U32,
-                        offset_of!(TransformLayout, scale_offset),
-                        4,
-                        4,
-                        true,
-                    ),
-                    field(
-                        "pad",
-                        MirType::U32,
-                        offset_of!(TransformLayout, _pad),
-                        4,
-                        4,
-                        true,
-                    ),
-                ],
-                default_bytes: tl_default,
-            },
+            host_type!(FrameTime, "FrameTime", readonly: true, default: vec![0u8; size_of::<FrameTime>()], fields: [
+                ("dt", MirType::F32, offset_of!(FrameTime, dt), 4, 4),
+                ("fixed_dt", MirType::F32, offset_of!(FrameTime, fixed_dt), 4, 4),
+                ("elapsed", MirType::F64, offset_of!(FrameTime, elapsed), 8, 8),
+                ("frame", MirType::U64, offset_of!(FrameTime, frame), 8, 8),
+            ]),
+            host_type!(InputSnapshot, "InputSnapshot", readonly: true, default: vec![0u8; size_of::<InputSnapshot>()], fields: [
+                ("keys_down", MirType::Array(Box::new(MirType::U64), 4), offset_of!(InputSnapshot, keys_down), 32, 8),
+                ("keys_just_pressed", MirType::Array(Box::new(MirType::U64), 4), offset_of!(InputSnapshot, keys_just_pressed), 32, 8),
+                ("mouse_buttons", MirType::U32, offset_of!(InputSnapshot, mouse_buttons), 4, 4),
+                ("cursor_pos", MirType::Vec2, offset_of!(InputSnapshot, cursor_pos), 8, 4),
+                ("cursor_delta", MirType::Vec2, offset_of!(InputSnapshot, cursor_delta), 8, 4),
+                ("scroll_delta", MirType::Vec2, offset_of!(InputSnapshot, scroll_delta), 8, 4),
+            ]),
+            host_type!(TransformLayout, "TransformLayout", readonly: true, default: transform_layout_default_bytes(world), fields: [
+                ("size", MirType::U32, offset_of!(TransformLayout, size), 4, 4),
+                ("align", MirType::U32, offset_of!(TransformLayout, align), 4, 4),
+                ("translation_offset", MirType::U32, offset_of!(TransformLayout, translation_offset), 4, 4),
+                ("rotation_offset", MirType::U32, offset_of!(TransformLayout, rotation_offset), 4, 4),
+                ("scale_offset", MirType::U32, offset_of!(TransformLayout, scale_offset), 4, 4),
+                ("pad", MirType::U32, offset_of!(TransformLayout, _pad), 4, 4),
+            ]),
         ],
         events: Vec::new(),
-        messages: vec![HostTypeSchema {
-            name: "AppExit".to_owned(),
-            schema_hash: 0,
-            size: 1,
-            align: 1,
-            readonly: false,
-            fields: vec![field("code", MirType::U8, 0, 1, 1, false)],
-            default_bytes: vec![0u8],
-        }],
+        messages: vec![
+            host_type!(u8, "AppExit", readonly: false, default: vec![0u8], fields: [
+                ("code", MirType::U8, 0, 1, 1),
+            ]),
+        ],
         extern_fns: vec![HostFnSig {
             path: "math::quat_from_euler".to_owned(),
             symbol: HOST_QUAT_FROM_EULER_SYM.to_owned(),
@@ -765,9 +364,14 @@ pub fn build_host_schema(world: &World) -> HostSchema {
     }
 }
 
-/// Releases an uncommitted [`kratu::CompiledKratuModule`] whose ownership never entered [`KalpaRuntimeState`].
+// ---------------------------------------------------------------------------
+// JIT Module Loading & Compilation Entry Points
+// ---------------------------------------------------------------------------
+
+/// Releases an uncommitted [`kratu::CompiledKratuModule`] whose ownership never entered the runtime.
 pub(crate) fn discard_compiled_kratu(module: kratu::CompiledKratuModule) {
-    // SAFETY: `module` was never committed to `KalpaRuntimeState`, so no systems/observers reference its pages.
+    // SAFETY: `module` was never committed to `KalpaRuntimeState`, so no systems, observers,
+    // exports, or `OnceQueues` hold function pointers into its JIT pages.
     unsafe { module.jit_module.free_memory() };
 }
 
@@ -778,78 +382,37 @@ pub(crate) fn load_compiled_kratu_impl(
     heap_limit_bytes: usize,
 ) -> Result<ModId, ModLoadError> {
     if !is_lifecycle_safe_now(world) {
-        // SAFETY: `module` was not registered in `KalpaRuntimeState`; freeing uncommitted pages now.
-        unsafe { module.jit_module.free_memory() };
+        discard_compiled_kratu(module);
         return Err(ModLoadError::ScheduleLeased);
     }
 
     let code_ptr = module.jit_module.get_finalized_function(module.init_func);
     if code_ptr.is_null() {
-        // SAFETY: `module` failed symbol lookup before registration; freeing uncommitted pages now.
-        unsafe { module.jit_module.free_memory() };
+        discard_compiled_kratu(module);
         return Err(ModLoadError::InitFailed(KalpaResult::ERR_NOT_FOUND));
     }
-    // SAFETY: `module.init_func` was compiled by `kratu::compile_jit` with signature `ModuleInitFn`
-    // and finalized via `JITModule::finalize_definitions()`.
-    let init_fn: ModuleInitFn = unsafe { core::mem::transmute(code_ptr) };
+    // SAFETY: `module.init_func` was compiled by `kratu::compile_jit` with signature
+    // `ModuleInitFn` and finalized via `JITModule::finalize_definitions()`.
+    let init_fn: ModuleInitFn =
+        unsafe { core::mem::transmute::<*const u8, ModuleInitFn>(code_ptr) };
 
-    let faulted = Arc::new(AtomicBool::new(false));
-    let mut mod_ctx = Box::new(ModCtxData {
-        heap: ModHeap::new(heap_limit_bytes),
-    });
-
-    let reg_ptr = world
-        .get_resource::<KalpaHostRegistry>()
-        .map_or(core::ptr::null_mut(), |r| {
-            (r as *const KalpaHostRegistry) as *mut KalpaHostRegistry
-        });
-
-    let host_ctx = Box::new(HostCtxData {
-        faulted: Arc::clone(&faulted),
-        registry_during_init: AtomicPtr::new(reg_ptr),
-    });
-
-    let (init_res, staged, last_err) = {
-        let mut load_ctx = LoadCtxData {
-            world,
-            staged: None,
-            last_error: None,
-        };
-        let load_ctx_ptr = (&mut load_ctx as *mut LoadCtxData<'_>).cast::<kalpa_abi::LoadCtx>();
-        let host_ctx_ptr = (&*host_ctx as *const HostCtxData).cast::<kalpa_abi::HostCtx>();
-        let mod_ctx_ptr = (&mut *mod_ctx as *mut ModCtxData).cast::<kalpa_abi::ModCtx>();
-        // SAFETY: All 4 pointers match the frozen `ModuleInitFn` contract for the duration of `init_fn`.
-        let res = unsafe { init_fn(&HOST_API, load_ctx_ptr, host_ctx_ptr, mod_ctx_ptr) };
-        (res, load_ctx.staged, load_ctx.last_error)
-    };
-    host_ctx
-        .registry_during_init
-        .store(core::ptr::null_mut(), Ordering::Release);
-
-    if init_res != KalpaResult::OK || staged.is_none() {
-        drop(mod_ctx);
-        drop(host_ctx);
-        // SAFETY: Initialization failed or yielded no staged module; nothing references `jit_module`.
-        unsafe { module.jit_module.free_memory() };
-        return Err(map_init_error(init_res, last_err));
-    }
-
-    let Some(staged) = staged else {
-        drop(mod_ctx);
-        drop(host_ctx);
-        // SAFETY: Same as above (`staged` is `None`).
-        unsafe { module.jit_module.free_memory() };
-        return Err(ModLoadError::InitFailed(KalpaResult::ERR_INVALID_ARG));
-    };
-
-    commit_staged_module(
+    run_module_init_and_commit(
         world,
-        staged,
-        faulted,
-        mod_ctx,
-        host_ctx,
+        init_fn,
+        heap_limit_bytes,
         ModuleBackend::Jit(Box::new(parking_lot::Mutex::new(module.jit_module))),
     )
+}
+
+fn log_diagnostics(file_name: &str, source: &str, diagnostics: &[kratu::Diagnostic]) {
+    for diag in diagnostics {
+        tracing::error!(
+            target: "kalpa::kratu",
+            file = file_name,
+            "{}",
+            diag.render(file_name, source)
+        );
+    }
 }
 
 /// Parses, analyzes, JIT-compiles, and loads a `.kratu` source string against [`build_host_schema`].
@@ -865,14 +428,7 @@ pub(crate) fn reload_kratu_source_impl(
         .iter()
         .any(|d| d.severity == kratu::Severity::Error)
     {
-        for diag in &parsed.diagnostics {
-            tracing::error!(
-                target: "kalpa::kratu",
-                file = file_name,
-                "{}",
-                diag.render(file_name, source)
-            );
-        }
+        log_diagnostics(file_name, source, &parsed.diagnostics);
         return Err(KratuLoadError::Diagnostics(parsed.diagnostics));
     }
 
@@ -880,14 +436,7 @@ pub(crate) fn reload_kratu_source_impl(
     let mir = match kratu::analyze(&parsed, &schema) {
         Ok(m) => m,
         Err(diags) => {
-            for diag in &diags {
-                tracing::error!(
-                    target: "kalpa::kratu",
-                    file = file_name,
-                    "{}",
-                    diag.render(file_name, source)
-                );
-            }
+            log_diagnostics(file_name, source, &diags);
             return Err(KratuLoadError::Diagnostics(diags));
         }
     };

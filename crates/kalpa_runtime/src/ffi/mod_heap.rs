@@ -1,4 +1,27 @@
-//! Isolated per-module heap allocator backed by `talc` v5 `TalcLock`.
+//! Isolated per-module heap allocator backed by `talc` v5 [`TalcLock`].
+//!
+//! # Why Each Module Gets Its Own Heap
+//!
+//! Guest modules (native `.cdylib` helper libraries or JIT-compiled `.kratu` scripts) may
+//! allocate scratch memory through ABI Slots `7..=9` (`mem_alloc`, `mem_realloc`, `mem_dealloc`).
+//! Rather than letting guest allocations mix into the host's global allocator:
+//!
+//! - **Hard byte quota:** [`HostSlabSource`] refuses new host slabs once `limit_bytes`
+//!   (default [`DEFAULT_MOD_HEAP_LIMIT`] = 16 MiB) would be exceeded, returning `NULL` cleanly
+//!   instead of OOM-killing the host process.
+//! - **O(1) bulk reclamation on unload:** Every host slab claimed from [`std::alloc::alloc`] is
+//!   recorded in `HostSlabSource::slabs`. When a module is evicted at `ModLifecycleFlush`,
+//!   dropping [`ModHeap`] frees every slab in one pass—even if the guest leaked individual
+//!   allocations—while surviving POD entities in Bevy's ECS stay untouched (no `DROP_PAGES`).
+//! - **Geometric slab growth:** Slabs start at 64 KiB and double each time more memory is needed
+//!   (clamped to the remaining quota), minimizing host allocator round-trips.
+//!
+//! # Why `unsafe` Is Needed Here
+//!
+//! Implementing a raw allocator requires calling [`std::alloc::alloc`] / [`std::alloc::dealloc`],
+//! handing raw slab pointers to `talc`'s [`Source`] / [`Talc::claim`] API, and exposing
+//! C-ABI-compatible `realloc`/`dealloc` methods whose pointer-provenance preconditions must be
+//! upheld by callers.
 
 use core::alloc::Layout;
 use core::num::NonZeroUsize;
@@ -6,15 +29,16 @@ use core::ptr::{self, NonNull};
 use std::alloc::{alloc, dealloc};
 
 use parking_lot::RawMutex;
-use talc::{
-    DefaultBinning, TalcLock, base::CHUNK_UNIT, base::Talc, base::binning::Binning, source::Source,
-};
+use talc::{TalcLock, base::CHUNK_UNIT, base::Talc, base::binning::Binning, source::Source};
 
 /// Default per-module heap cap (`16 MiB`).
 pub const DEFAULT_MOD_HEAP_LIMIT: usize = 16 * 1024 * 1024;
 const INITIAL_SLAB_BYTES: usize = 64 * 1024;
 
 /// Host slab source growing geometrically from `64 KiB` up to `limit_bytes` and freeing all slabs on drop.
+///
+/// Implements `talc` v5's [`Source`] trait so [`TalcLock`] can request additional backing slabs
+/// on demand without re-entering the lock.
 #[derive(Debug)]
 pub struct HostSlabSource {
     slabs: Vec<(*mut u8, Layout)>,
@@ -23,7 +47,9 @@ pub struct HostSlabSource {
     limit_bytes: usize,
 }
 
-// SAFETY: `HostSlabSource` exclusively owns the heap-allocated slabs and frees them on drop.
+// SAFETY: `HostSlabSource` exclusively owns every `(ptr, layout)` heap slab recorded in
+// `self.slabs`; no external aliasing exists once the allocator is moved across threads, and
+// `Drop` deallocates every slab via the global allocator (which is thread-safe).
 unsafe impl Send for HostSlabSource {}
 
 impl HostSlabSource {
@@ -40,15 +66,18 @@ impl HostSlabSource {
 impl Drop for HostSlabSource {
     fn drop(&mut self) {
         for (ptr, layout) in self.slabs.drain(..) {
-            // SAFETY: Every `(ptr, layout)` pair in `self.slabs` was allocated via `std::alloc::alloc(layout)`.
+            // SAFETY: Every `(ptr, layout)` pushed in `Source::acquire` was allocated via
+            // `std::alloc::alloc(layout)` with `layout.size() > 0`, and `drain(..)` visits
+            // each entry at most once.
             unsafe { dealloc(ptr, layout) };
         }
         self.total_bytes = 0;
     }
 }
 
-// SAFETY: `acquire` obtains fresh slabs directly via `std::alloc::alloc` (never touching `TalcLock`),
-// validates quota before claiming, and frees slabs cleanly on `Drop`.
+// SAFETY: `acquire` obtains fresh slabs directly via `std::alloc::alloc` (never re-entering
+// `TalcLock`), validates the byte quota before claiming, releases the slab immediately if
+// `talc.claim` rejects it, and frees all retained slabs in `HostSlabSource::drop`.
 unsafe impl Source for HostSlabSource {
     fn acquire<B: Binning>(talc: &mut Talc<Self, B>, layout: Layout) -> Result<(), ()> {
         let mut needed = layout
@@ -70,15 +99,18 @@ unsafe impl Source for HostSlabSource {
         let slab_align = layout.align().max(16);
         let slab_layout = Layout::from_size_align(slab_size, slab_align).map_err(|_| ())?;
 
-        // SAFETY: `slab_size >= needed > 0` and `slab_align` is a non-zero power of two.
+        // SAFETY: `slab_size >= needed > 0` and `slab_align` is a non-zero power of two
+        // validated by `Layout::from_size_align`.
         let ptr = unsafe { alloc(slab_layout) };
         if ptr.is_null() {
             return Err(());
         }
 
-        // SAFETY: `ptr` points to `slab_size` writable, unaliased bytes valid until `HostSlabSource::drop`.
+        // SAFETY: `ptr` points to `slab_size` writable, unaliased bytes owned by `HostSlabSource`
+        // until `HostSlabSource::drop` (after `Talc` stops using them).
         if unsafe { talc.claim(ptr, slab_size) }.is_none() {
-            // SAFETY: Claim failed; `ptr` was just allocated with `slab_layout` and is unused.
+            // SAFETY: `talc.claim` rejected `ptr`, so no allocator metadata references it;
+            // `slab_layout` matches the `alloc` call immediately above.
             unsafe { dealloc(ptr, slab_layout) };
             return Err(());
         }
@@ -91,6 +123,9 @@ unsafe impl Source for HostSlabSource {
 }
 
 /// Thread-safe, quota-enforced per-module heap with O(1) slab reclamation on drop.
+///
+/// Backed by `talc` v5's [`TalcLock`] paired with `parking_lot::RawMutex`. Guest modules access
+/// this allocator indirectly through ABI Slots `7..=9` (`mem_alloc`, `mem_realloc`, `mem_dealloc`).
 pub struct ModHeap {
     inner: TalcLock<RawMutex, HostSlabSource>,
 }
@@ -119,27 +154,33 @@ impl ModHeap {
         }
     }
 
+    /// Returns a well-aligned dangling non-null pointer for zero-sized allocations, or null if
+    /// `align` is not a power of two.
+    fn zero_sized_ptr(align: usize) -> *mut u8 {
+        match NonZeroUsize::new(align) {
+            Some(nz) if align.is_power_of_two() => NonNull::<u8>::without_provenance(nz).as_ptr(),
+            _ => ptr::null_mut(),
+        }
+    }
+
     /// Allocates `size` bytes with `align` from this module's heap, returning null on failure.
     pub fn alloc(&self, size: usize, align: usize) -> *mut u8 {
         let align = align.max(1);
-        let Some(align_nz) = NonZeroUsize::new(align) else {
-            return ptr::null_mut();
-        };
         if size == 0 {
-            return if align.is_power_of_two() {
-                NonNull::<u8>::without_provenance(align_nz).as_ptr()
-            } else {
-                ptr::null_mut()
-            };
+            return Self::zero_sized_ptr(align);
         }
         let Ok(layout) = Layout::from_size_align(size, align) else {
             return ptr::null_mut();
         };
-        // SAFETY: `layout` has non-zero size and valid power-of-two alignment.
+        // SAFETY: `layout` has non-zero size (`size > 0`) and valid power-of-two alignment,
+        // and the `TalcLock` guard provides exclusive mutable access to the allocator.
         unsafe { self.inner.lock().allocate(layout) }.map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
     /// Reallocates `ptr` from `old_size` to `new_size` preserving the minimum of both sizes.
+    ///
+    /// Attempts an in-place resize first via `Talc::try_realloc_in_place` before falling back
+    /// to allocate + copy + deallocate.
     ///
     /// # Safety
     /// - If `ptr` is non-null and `old_size > 0`, `ptr` MUST have been allocated by this `ModHeap`
@@ -158,26 +199,29 @@ impl ModHeap {
         if new_size == 0 {
             // SAFETY: Caller guarantees `ptr` was allocated by this `ModHeap` with `(old_size, align)`.
             unsafe { self.dealloc(ptr, old_size, align) };
-            return self.alloc(0, align);
+            return Self::zero_sized_ptr(align);
         }
-        let Ok(old_layout) = Layout::from_size_align(old_size, align) else {
-            return ptr::null_mut();
-        };
-        let Ok(new_layout) = Layout::from_size_align(new_size, align) else {
+        let (Ok(old_layout), Ok(new_layout)) = (
+            Layout::from_size_align(old_size, align),
+            Layout::from_size_align(new_size, align),
+        ) else {
             return ptr::null_mut();
         };
 
         let mut guard = self.inner.lock();
-        // SAFETY: Caller guarantees `ptr` is a live allocation from this `ModHeap` matching `old_layout`.
+        // SAFETY: Caller guarantees `ptr` is a live, unaliased allocation from this `ModHeap`
+        // matching `old_layout`, and `new_size > 0`.
         if unsafe { guard.try_realloc_in_place(ptr, old_layout, new_size) } {
             return ptr;
         }
-        // SAFETY: `new_layout` is non-zero and valid; `guard` holds exclusive lock on this `Talc`.
+        // SAFETY: `new_layout` is non-zero and valid; `guard` holds exclusive access to `Talc`.
         let Some(new_ptr) = (unsafe { guard.allocate(new_layout) }) else {
             return ptr::null_mut();
         };
         let copy_len = old_size.min(new_size);
-        // SAFETY: `ptr` is readable for `old_size` and `new_ptr` is newly allocated and non-overlapping.
+        // SAFETY: `ptr` is readable for `old_size >= copy_len` bytes, `new_ptr` is a freshly
+        // allocated disjoint block of `new_size >= copy_len` bytes, and `ptr` is freed once
+        // immediately after the copy.
         unsafe {
             ptr::copy_nonoverlapping(ptr, new_ptr.as_ptr(), copy_len);
             guard.deallocate(ptr, old_layout);
@@ -197,7 +241,8 @@ impl ModHeap {
         let Ok(layout) = Layout::from_size_align(size, align.max(1)) else {
             return;
         };
-        // SAFETY: Caller guarantees `ptr` is a live allocation matching `layout` from this `ModHeap`.
+        // SAFETY: Caller guarantees `ptr` is a live allocation matching `layout` from this
+        // `ModHeap` and is not double-freed.
         unsafe { self.inner.lock().deallocate(ptr, layout) };
     }
 
@@ -214,10 +259,5 @@ impl ModHeap {
     /// Returns the number of host slabs backing this heap.
     pub fn slab_count(&self) -> usize {
         self.inner.lock().source.slabs.len()
-    }
-
-    #[allow(dead_code)]
-    fn _binning_check() -> usize {
-        talc::min_first_heap_size::<DefaultBinning>()
     }
 }

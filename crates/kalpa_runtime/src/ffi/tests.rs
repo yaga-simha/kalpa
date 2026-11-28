@@ -1,4 +1,5 @@
-//! Unit tests for the quarantined FFI boundary (`ModHeap`, `CmdBuf`, `ChunkView`, `DynamicMessageQueue`, POD migration).
+//! Unit tests for the quarantined FFI boundary (`ModHeap`, 13-slot `KalpaHostApi`,
+//! `ChunkView` push, `CmdBuf` replay, `DynamicMessageQueues`, POD migration, and lifecycle swaps).
 
 use core::ffi::c_void;
 use core::mem::{align_of, size_of};
@@ -7,23 +8,32 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bevy::app::{App, Update};
+use bevy::ecs::change_detection::Tick;
+use bevy::ecs::component::ComponentId;
 use bevy::ecs::schedule::Schedules;
-use bevy::prelude::Transform;
+use bevy::prelude::{Transform, World};
 use kalpa_abi::{
     ABI_VERSION, CHUNK_STOP, COL_FLAG_READ, COL_FLAG_SPARSE, COL_FLAG_WRITE, ChunkView, CmdBuf,
-    CmdWriter, ComponentDesc, EntityBits, EntityTarget, ExportedFnDesc, FIELD_TYPE_F32,
-    FIELD_TYPE_U32, FOR_EACH_PAR, FOR_EACH_SEQ, FieldDesc, HandleId, KalpaCmd, KalpaResult,
-    LOCAL_COMP_HANDLE_BIT, ModuleDesc, QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QueryDesc,
+    CmdWriter, ComponentDesc, EntityBits, EntityTarget, ExportedEntryFn, ExportedFnDesc,
+    FIELD_TYPE_F32, FIELD_TYPE_U32, FOR_EACH_PAR, FOR_EACH_SEQ, FieldDesc, HandleId, KalpaCmd,
+    KalpaResult, LOCAL_COMP_HANDLE_BIT, ModuleDesc, QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QueryDesc,
     QueryTermDesc, RESOLVE_KIND_COMP, RESOLVE_KIND_FN, RESOLVE_KIND_MSG, RESOLVE_KIND_RES,
     ResourceAccessDesc, StrView, SysCtx, SystemDesc, TransformLayout,
 };
 
-use super::chunk_push::{OwnedCmdSlab, SharedSysData, WorkerSysCtx};
+use super::chunk_push::{
+    CompiledQuery, CompiledQueryTerm, CompiledResAccess, OwnedCmdSlab, SharedSysData, WorkerSysCtx,
+};
 use super::cmd_replay::{MAX_OBSERVER_DEPTH, replay_cmd_slabs};
-use super::host_api::{HOST_API, HostCtxData, LoadCtxData};
-use super::lifecycle_ffi::{CompiledObserver, KalpaRuntimeState};
+use super::host_api::{HOST_API, HostCtxData, LoadCtxData, ModCtxData, StagedModule, StagedSystem};
+use super::lifecycle_ffi::{
+    CompiledObserver, KalpaRuntimeState, ModuleBackend, commit_staged_module,
+};
 use super::mod_heap::ModHeap;
-use super::registry::{DynamicMessageQueues, KalpaHostRegistry, MessageCursorKey, RelationEdges};
+use super::registry::{
+    DynamicMessageQueues, HandleKind, KalpaHostRegistry, MessageCursorKey, PodBytes, RelationEdges,
+    write_live_resource_bytes,
+};
 use crate::types::{
     KalpaWorldExt, ModId, ModLoadError, OncePhase, ScheduleControl, TransformLayoutRes,
 };
@@ -50,6 +60,171 @@ struct NewCfg {
     speed: f32,
 }
 
+// ---------------------------------------------------------------------------
+// Reusable Test Builders (Deduplicating World, ABI Descriptor & SysCtx Setup)
+// ---------------------------------------------------------------------------
+
+fn test_app() -> App {
+    let mut app = App::new();
+    super::init_ffi_resources(&mut app);
+    app.add_systems(Update, || {});
+    app
+}
+
+fn comp_desc(
+    name: &'static str,
+    schema_hash: u64,
+    size: u32,
+    align: u32,
+    flags: u32,
+) -> ComponentDesc {
+    ComponentDesc {
+        name: StrView::from_static(name),
+        schema_hash,
+        fields: ptr::null(),
+        default_bytes: ptr::null(),
+        required_comps: ptr::null(),
+        size,
+        align,
+        flags,
+        field_count: 0,
+        required_count: 0,
+    }
+}
+
+fn field_desc(name: &'static str, type_hash: u64, type_tag: u32, offset: u32) -> FieldDesc {
+    FieldDesc {
+        name: StrView::from_static(name),
+        type_hash,
+        type_tag,
+        offset,
+        size: 4,
+        align: 4,
+    }
+}
+
+fn register_test_module(
+    world: &mut World,
+    name: &'static str,
+    comps: &[ComponentDesc],
+    exports: &[ExportedFnDesc],
+) -> KalpaResult {
+    let md = ModuleDesc {
+        struct_size: size_of::<ModuleDesc>() as u32,
+        abi_version: ABI_VERSION,
+        name: StrView::from_static(name),
+        components: if comps.is_empty() {
+            ptr::null()
+        } else {
+            comps.as_ptr()
+        },
+        component_count: comps.len() as u32,
+        state_count: 0,
+        states: ptr::null(),
+        systems: ptr::null(),
+        system_count: 0,
+        observer_count: 0,
+        observers: ptr::null(),
+        exports: if exports.is_empty() {
+            ptr::null()
+        } else {
+            exports.as_ptr()
+        },
+        export_count: exports.len() as u32,
+        _pad: 0,
+    };
+    let mut load_ctx = LoadCtxData {
+        world,
+        staged: None,
+        last_error: None,
+    };
+    // SAFETY: `load_ctx` and `md` are valid stack-allocated descriptors for `register_module`.
+    unsafe {
+        (HOST_API.register_module.unwrap())((&mut load_ctx as *mut LoadCtxData<'_>).cast(), &md)
+    }
+}
+
+fn replay_cmds(world: &mut World, capacity: usize, build: impl FnOnce(&mut CmdWriter<'_>)) {
+    let mut slab = OwnedCmdSlab::empty();
+    slab.grow(capacity).unwrap();
+    let mut cmd_buf = slab.as_cmd_buf();
+    // SAFETY: `cmd_buf` points to valid 16B-aligned slab memory grown to `capacity` bytes.
+    let mut writer = unsafe { CmdWriter::from_cmd_buf(&mut cmd_buf).unwrap() };
+    build(&mut writer);
+    drop(writer);
+    slab.cursor = cmd_buf.cursor;
+    replay_cmd_slabs(world, vec![slab], 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_test_sys_ctx(
+    world: &mut World,
+    mod_name: &str,
+    sys_name: &str,
+    ticks: Option<(Tick, Tick)>,
+    queries: &[CompiledQuery],
+    resources: &[CompiledResAccess],
+    exported_fns: &[Option<ExportedEntryFn>],
+    call: impl FnOnce(*mut SysCtx),
+) {
+    let (last_run, this_run) =
+        ticks.unwrap_or_else(|| (world.last_change_tick(), world.change_tick()));
+    let faulted = AtomicBool::new(false);
+    let shared = SharedSysData {
+        world_cell: world.as_unsafe_world_cell(),
+        mod_name,
+        sys_name,
+        last_run,
+        this_run,
+        queries,
+        resources,
+        exported_fns,
+        faulted: &faulted,
+        worker_cmds: parking_lot::Mutex::new(Vec::new()),
+    };
+    let _ = shared.exec_with_worker(call);
+}
+
+fn table_summary_tick(world: &World, comp_id: ComponentId, expected_count: u32) -> Tick {
+    world
+        .storages()
+        .tables
+        .iter()
+        .find(|t| t.has_column(comp_id) && t.entity_count() == expected_count)
+        .unwrap()
+        .get_column(comp_id)
+        .unwrap()
+        .get_summary_tick()
+        .unwrap()
+        .get()
+}
+
+fn commit_dummy_module(world: &mut World, staged: StagedModule) -> ModId {
+    let faulted = Arc::new(AtomicBool::new(false));
+    let mod_ctx = Box::new(ModCtxData {
+        heap: ModHeap::new(4096),
+    });
+    let host_ctx = Box::new(HostCtxData {
+        faulted: Arc::clone(&faulted),
+        registry_during_init: AtomicPtr::new(ptr::null_mut()),
+    });
+    commit_staged_module(
+        world,
+        staged,
+        faulted,
+        mod_ctx,
+        host_ctx,
+        ModuleBackend::Dummy,
+    )
+    .expect("commit dummy module")
+}
+
+// ---------------------------------------------------------------------------
+// FFI Kernel Unit Tests
+// ---------------------------------------------------------------------------
+
+/// Verifies `ModHeap` (`TalcLock` v5) 16-byte alignment, in-place/fallback `realloc`, partial
+/// `dealloc` churn, non-panicking `NULL` return on quota exhaustion, and O(1) bulk slab drop.
 #[test]
 fn mod_heap_churn_quota_and_o1_drop() {
     let heap = ModHeap::new(128 * 1024);
@@ -70,13 +245,14 @@ fn mod_heap_churn_quota_and_o1_drop() {
         unsafe { heap.dealloc(p, 1024, 16) };
     }
     // Exhaust quota cleanly (returns null, never panics).
-    let oom = heap.alloc(512 * 1024, 16);
-    assert!(oom.is_null());
+    assert!(heap.alloc(512 * 1024, 16).is_null());
     assert!(heap.total_slab_bytes() <= heap.limit_bytes());
     assert!(heap.slab_count() >= 1);
     drop(heap);
 }
 
+/// Verifies frozen ABI Slots 3 (`iter_next_chunk`) and 10 (`spawn_task`) return
+/// `KalpaResult::ERR_UNSUPPORTED` in Run 1 without dereferencing arguments or invoking callbacks.
 #[test]
 fn slots_3_and_10_return_err_unsupported() {
     let mut chunk = ChunkView {
@@ -102,11 +278,11 @@ fn slots_3_and_10_return_err_unsupported() {
     assert_eq!(r10, KalpaResult::ERR_UNSUPPORTED);
 }
 
+/// Verifies all built-in components, resources, and `AppExit` resolve in `KalpaHostRegistry`,
+/// and that Slot 4 (`res_ptr`) exposes `TransformLayout` read-only while rejecting `is_mut == 1`.
 #[test]
 fn builtin_handles_and_transform_layout_slot4_read() {
-    let mut app = App::new();
-    super::init_ffi_resources(&mut app);
-    app.add_systems(Update, || {});
+    let mut app = test_app();
     let world = app.world_mut();
     let reg = world.resource::<KalpaHostRegistry>();
 
@@ -122,70 +298,57 @@ fn builtin_handles_and_transform_layout_slot4_read() {
         "EntityName",
         "KalpaDespawnOnExit",
     ] {
-        assert!(
-            reg.resolve(super::registry::HandleKind::Component, name, 0)
-                .is_ok()
-        );
+        assert!(reg.resolve(HandleKind::Component, name, 0).is_ok());
     }
     for name in ["FrameTime", "InputSnapshot", "TransformLayout"] {
-        assert!(
-            reg.resolve(super::registry::HandleKind::Resource, name, 0)
-                .is_ok()
-        );
+        assert!(reg.resolve(HandleKind::Resource, name, 0).is_ok());
     }
-    assert!(
-        reg.resolve(super::registry::HandleKind::Message, "AppExit", 0)
-            .is_ok()
-    );
+    assert!(reg.resolve(HandleKind::Message, "AppExit", 0).is_ok());
 
     let layout_h = reg
-        .resolve(super::registry::HandleKind::Resource, "TransformLayout", 0)
+        .resolve(HandleKind::Resource, "TransformLayout", 0)
         .unwrap();
     let comp_id = reg.get(layout_h).unwrap().comp_id.unwrap();
-    let res_access = [super::chunk_push::CompiledResAccess {
+    let res_access = [CompiledResAccess {
         handle: layout_h,
         comp_id: Some(comp_id),
         is_state: false,
         state_slot_ptr: None,
         writable: false,
     }];
-    let faulted = AtomicBool::new(false);
-    let last_run = world.last_change_tick();
-    let this_run = world.change_tick();
-    let shared = SharedSysData {
-        world_cell: world.as_unsafe_world_cell(),
-        mod_name: "test",
-        sys_name: "read_layout",
-        last_run,
-        this_run,
-        queries: &[],
-        resources: &res_access,
-        exported_fns: &[],
-        faulted: &faulted,
-        worker_cmds: parking_lot::Mutex::new(Vec::new()),
-    };
-    let mut worker = WorkerSysCtx::new(&shared);
-    let sys_ctx = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<SysCtx>();
-    // SAFETY: `sys_ctx` points to a valid stack `WorkerSysCtx` and `res_idx = 0` is in bounds.
-    let ptr = unsafe { (HOST_API.res_ptr.unwrap())(sys_ctx, 0, 0) };
-    assert!(!ptr.is_null());
-    // SAFETY: `ptr` points to the valid `TransformLayoutRes` resource bytes.
-    let read_layout = unsafe { ptr::read_unaligned(ptr.cast::<TransformLayout>()) };
-    assert_eq!(read_layout, TransformLayoutRes::default().0);
-    assert_eq!(read_layout.size as usize, size_of::<Transform>());
-    // SAFETY: `sys_ctx` is valid; mutable request on read-only resource must return null.
-    assert!(unsafe { (HOST_API.res_ptr.unwrap())(sys_ctx, 0, 1) }.is_null());
+
+    with_test_sys_ctx(
+        world,
+        "test",
+        "read_layout",
+        None,
+        &[],
+        &res_access,
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` points to a live stack `WorkerSysCtx` and `res_idx = 0` is valid.
+            let ptr = unsafe { (HOST_API.res_ptr.unwrap())(sys_ctx, 0, 0) };
+            assert!(!ptr.is_null());
+            // SAFETY: `ptr` points to the live `TransformLayoutRes` resource bytes.
+            let read_layout = unsafe { ptr::read_unaligned(ptr.cast::<TransformLayout>()) };
+            assert_eq!(read_layout, TransformLayoutRes::default().0);
+            assert_eq!(read_layout.size as usize, size_of::<Transform>());
+            // SAFETY: Mutable request on a read-only resource must return null.
+            assert!(unsafe { (HOST_API.res_ptr.unwrap())(sys_ctx, 0, 1) }.is_null());
+        },
+    );
 }
 
+/// Verifies `CmdBuf` replay resolves `TempSlot` parent/child hierarchies, auto-expands
+/// intra-module `required_comps` (`LOCAL_COMP_HANDLE_BIT`) from `default_bytes`, records
+/// `RelationEdges`, and halts re-entrant observer cascades strictly at `MAX_OBSERVER_DEPTH = 16`.
 #[test]
 fn cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth() {
-    let mut app = App::new();
-    super::init_ffi_resources(&mut app);
+    let mut app = test_app();
     app.init_resource::<ScheduleControl>();
 
     static OBS_COUNT: AtomicUsize = AtomicUsize::new(0);
     static EVENT_HANDLE_RAW: AtomicUsize = AtomicUsize::new(0);
-
     OBS_COUNT.store(0, Ordering::SeqCst);
 
     unsafe extern "C" fn recursive_observer(
@@ -219,111 +382,46 @@ fn cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth() {
         worker.sync_cmd_cursor(&buf);
     }
 
-    app.add_systems(Update, || {});
     let world = app.world_mut();
     let req_default = Vel { vx: 7.0, vy: -3.0 };
+    let req_handle = HandleId(LOCAL_COMP_HANDLE_BIT | 1);
     let comp_descs = [
         ComponentDesc {
-            name: StrView::from_static("TagA"),
-            schema_hash: 11,
-            fields: ptr::null(),
-            default_bytes: ptr::null(),
-            required_comps: &HandleId(LOCAL_COMP_HANDLE_BIT | 1),
-            size: 0,
-            align: 1,
-            flags: 0,
-            field_count: 0,
+            required_comps: &req_handle,
             required_count: 1,
+            ..comp_desc("TagA", 11, 0, 1, 0)
         },
         ComponentDesc {
-            name: StrView::from_static("VelComp"),
-            schema_hash: 22,
-            fields: ptr::null(),
-            default_bytes: (&req_default as *const Vel).cast::<u8>(),
-            required_comps: ptr::null(),
-            size: size_of::<Vel>() as u32,
-            align: align_of::<Vel>() as u32,
-            flags: 0,
-            field_count: 0,
-            required_count: 0,
+            default_bytes: ptr::from_ref(&req_default).cast::<u8>(),
+            ..comp_desc(
+                "VelComp",
+                22,
+                size_of::<Vel>() as u32,
+                align_of::<Vel>() as u32,
+                0,
+            )
         },
-        ComponentDesc {
-            name: StrView::from_static("PulseEvent"),
-            schema_hash: 33,
-            fields: ptr::null(),
-            default_bytes: ptr::null(),
-            required_comps: ptr::null(),
-            size: 0,
-            align: 1,
-            flags: kalpa_abi::COMP_FLAG_GLOBAL_EVENT,
-            field_count: 0,
-            required_count: 0,
-        },
-        ComponentDesc {
-            name: StrView::from_static("FollowsRel"),
-            schema_hash: 44,
-            fields: ptr::null(),
-            default_bytes: ptr::null(),
-            required_comps: ptr::null(),
-            size: 8,
-            align: 8,
-            flags: kalpa_abi::COMP_FLAG_RELATION,
-            field_count: 0,
-            required_count: 0,
-        },
+        comp_desc("PulseEvent", 33, 0, 1, kalpa_abi::COMP_FLAG_GLOBAL_EVENT),
+        comp_desc("FollowsRel", 44, 8, 8, kalpa_abi::COMP_FLAG_RELATION),
     ];
 
-    let mut load_ctx = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
+    assert_eq!(
+        register_test_module(world, "test_obs_mod", &comp_descs, &[]),
+        KalpaResult::OK
+    );
+
+    let (tag_h, vel_cid, ev_h, rel_h) = {
+        let reg = world.resource::<KalpaHostRegistry>();
+        let tag_h = reg.resolve(HandleKind::Component, "TagA", 11).unwrap();
+        let vel_h = reg.resolve(HandleKind::Component, "VelComp", 22).unwrap();
+        let ev_h = reg.resolve(HandleKind::Event, "PulseEvent", 33).unwrap();
+        let rel_h = reg.resolve(HandleKind::Relation, "FollowsRel", 44).unwrap();
+        (tag_h, reg.get(vel_h).unwrap().comp_id.unwrap(), ev_h, rel_h)
     };
-    let md = ModuleDesc {
-        struct_size: size_of::<ModuleDesc>() as u32,
-        abi_version: ABI_VERSION,
-        name: StrView::from_static("test_obs_mod"),
-        components: comp_descs.as_ptr(),
-        component_count: comp_descs.len() as u32,
-        state_count: 0,
-        states: ptr::null(),
-        systems: ptr::null(),
-        system_count: 0,
-        observer_count: 0,
-        observers: ptr::null(),
-        exports: ptr::null(),
-        export_count: 0,
-        _pad: 0,
-    };
-    // SAFETY: `load_ctx` and `md` are valid pointers for `register_module`.
-    let rc = unsafe {
-        (HOST_API.register_module.unwrap())((&mut load_ctx as *mut LoadCtxData<'_>).cast(), &md)
-    };
-    assert_eq!(rc, KalpaResult::OK);
-    let reg = load_ctx.world.resource::<KalpaHostRegistry>();
-    let tag_h = reg
-        .resolve(super::registry::HandleKind::Component, "TagA", 11)
-        .unwrap();
-    let vel_h = reg
-        .resolve(super::registry::HandleKind::Component, "VelComp", 22)
-        .unwrap();
-    let ev_h = reg
-        .resolve(super::registry::HandleKind::Event, "PulseEvent", 33)
-        .unwrap();
-    let rel_h = reg
-        .resolve(super::registry::HandleKind::Relation, "FollowsRel", 44)
-        .unwrap();
-    let vel_cid = reg.get(vel_h).unwrap().comp_id.unwrap();
-    let _ = vel_h;
     EVENT_HANDLE_RAW.store(ev_h.0 as usize, Ordering::SeqCst);
 
-    // Spawn parent/child via TempSlot + required component + relation edge.
-    let mut slab = OwnedCmdSlab::empty();
-    slab.grow(1024).unwrap();
-    let mut cmd_buf = slab.as_cmd_buf();
-    // SAFETY: `cmd_buf` points to valid 16B-aligned slab memory.
-    let mut writer = unsafe { CmdWriter::from_cmd_buf(&mut cmd_buf).unwrap() };
-    writer
-        .write(KalpaCmd::Spawn {
+    replay_cmds(world, 1024, |w| {
+        w.write(KalpaCmd::Spawn {
             parent: EntityTarget::Root,
             temp_slot: 1,
             comps: &[kalpa_abi::CmdComp {
@@ -333,44 +431,36 @@ fn cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth() {
             }],
         })
         .unwrap();
-    writer
-        .write(KalpaCmd::Spawn {
+        w.write(KalpaCmd::Spawn {
             parent: EntityTarget::Temp(1),
             temp_slot: 2,
             comps: &[],
         })
         .unwrap();
-    writer
-        .write(KalpaCmd::AddRelation {
+        w.write(KalpaCmd::AddRelation {
             source: EntityTarget::Temp(2),
             target: EntityTarget::Temp(1),
             rel: rel_h,
         })
         .unwrap();
-    drop(writer);
-    slab.cursor = cmd_buf.cursor;
-    replay_cmd_slabs(world, vec![slab], 0);
+    });
 
     let mut vel_vals = Vec::new();
     let mut parent_count = 0usize;
     let mut child_ent = None;
     let mut parent_ent = None;
-    for arch in world.archetypes().iter() {
-        if arch.is_empty() {
-            continue;
-        }
+    let child_of_cid = world.component_id::<bevy::prelude::ChildOf>().unwrap();
+    for arch in world.archetypes().iter().filter(|a| !a.is_empty()) {
         if arch.contains(vel_cid) {
-            let tid = arch.table_id();
-            let tbl = world.storages().tables.get(tid).unwrap();
+            let tbl = world.storages().tables.get(arch.table_id()).unwrap();
             let e = tbl.entities()[0];
             parent_ent = Some(e);
             let row0 = world.entities().get(e).unwrap().unwrap().table_row;
-            // SAFETY: `row0` is in bounds for `tbl` and `vel_cid` is present.
+            // SAFETY: `row0` is in bounds for `tbl` and `vel_cid` is present in this archetype.
             let ptr = unsafe { tbl.get_column(vel_cid).unwrap().get_data_unchecked(row0) };
             // SAFETY: `ptr` points to initialized `Vel` bytes.
             vel_vals.push(unsafe { ptr::read_unaligned(ptr.as_ptr().cast::<Vel>()) });
         }
-        let child_of_cid = world.component_id::<bevy::prelude::ChildOf>().unwrap();
         if arch.contains(child_of_cid) {
             parent_count += arch.entities().len();
             let tbl = world.storages().tables.get(arch.table_id()).unwrap();
@@ -385,7 +475,6 @@ fn cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth() {
         parent_ent.unwrap()
     ));
 
-    // Register recursive observer and trigger cascade: stops strictly at `MAX_OBSERVER_DEPTH = 16`.
     world
         .resource_mut::<KalpaRuntimeState>()
         .push_test_observer(CompiledObserver {
@@ -402,95 +491,53 @@ fn cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth() {
             faulted: Arc::new(AtomicBool::new(false)),
         });
 
-    let mut obs_slab = OwnedCmdSlab::empty();
-    obs_slab.grow(256).unwrap();
-    let mut ob = obs_slab.as_cmd_buf();
-    // SAFETY: `ob` points to valid 16B-aligned slab memory.
-    let mut w2 = unsafe { CmdWriter::from_cmd_buf(&mut ob).unwrap() };
-    w2.write(KalpaCmd::Trigger {
-        target: EntityTarget::Root,
-        event: ev_h,
-        bytes: &[],
-    })
-    .unwrap();
-    drop(w2);
-    obs_slab.cursor = ob.cursor;
-    replay_cmd_slabs(world, vec![obs_slab], 0);
+    replay_cmds(world, 256, |w| {
+        w.write(KalpaCmd::Trigger {
+            target: EntityTarget::Root,
+            event: ev_h,
+            bytes: &[],
+        })
+        .unwrap();
+    });
     assert_eq!(OBS_COUNT.load(Ordering::SeqCst), MAX_OBSERVER_DEPTH);
 }
 
+/// Verifies hot-reload field-wise POD migration on singleton `resource`s (preserving matching
+/// `(name, type_hash, size)` fields across reorders/resizes while seeding new fields from
+/// `default_bytes`) and verifies resized ECS `component`s return `ERR_SCHEMA_MISMATCH`.
 #[test]
 fn resource_pod_field_migration_and_component_schema_mismatch() {
-    let mut app = App::new();
-    super::init_ffi_resources(&mut app);
-    app.add_systems(Update, || {});
+    let mut app = test_app();
     let world = app.world_mut();
 
     let old_fields = [
-        FieldDesc {
-            name: StrView::from_static("speed"),
-            type_hash: 101,
-            type_tag: FIELD_TYPE_F32,
-            offset: 0,
-            size: 4,
-            align: 4,
-        },
-        FieldDesc {
-            name: StrView::from_static("count"),
-            type_hash: 102,
-            type_tag: FIELD_TYPE_U32,
-            offset: 4,
-            size: 4,
-            align: 4,
-        },
+        field_desc("speed", 101, FIELD_TYPE_F32, 0),
+        field_desc("count", 102, FIELD_TYPE_U32, 4),
     ];
     let old_def = OldCfg {
         speed: 1.0,
         count: 1,
     };
     let old_comp = ComponentDesc {
-        name: StrView::from_static("SimCfg"),
-        schema_hash: 0xAAAA,
         fields: old_fields.as_ptr(),
-        default_bytes: (&old_def as *const OldCfg).cast::<u8>(),
-        required_comps: ptr::null(),
-        size: size_of::<OldCfg>() as u32,
-        align: align_of::<OldCfg>() as u32,
-        flags: kalpa_abi::COMP_FLAG_RESOURCE,
+        default_bytes: ptr::from_ref(&old_def).cast::<u8>(),
         field_count: 2,
-        required_count: 0,
+        ..comp_desc(
+            "SimCfg",
+            0xAAAA,
+            size_of::<OldCfg>() as u32,
+            align_of::<OldCfg>() as u32,
+            kalpa_abi::COMP_FLAG_RESOURCE,
+        )
     };
-
-    let md1 = ModuleDesc {
-        struct_size: size_of::<ModuleDesc>() as u32,
-        abi_version: ABI_VERSION,
-        name: StrView::from_static("res_mod"),
-        components: &old_comp,
-        component_count: 1,
-        state_count: 0,
-        states: ptr::null(),
-        systems: ptr::null(),
-        system_count: 0,
-        observer_count: 0,
-        observers: ptr::null(),
-        exports: ptr::null(),
-        export_count: 0,
-        _pad: 0,
-    };
-    let mut l1 = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
-    };
-    // SAFETY: `l1` and `md1` are valid pointers for `register_module`.
-    let rc1 = unsafe {
-        (HOST_API.register_module.unwrap())((&mut l1 as *mut LoadCtxData<'_>).cast(), &md1)
-    };
-    assert_eq!(rc1, KalpaResult::OK);
+    assert_eq!(
+        register_test_module(world, "res_mod", &[old_comp], &[]),
+        KalpaResult::OK
+    );
 
     let res_h = world
         .resource::<KalpaHostRegistry>()
-        .resolve(super::registry::HandleKind::Resource, "SimCfg", 0xAAAA)
+        .resolve(HandleKind::Resource, "SimCfg", 0xAAAA)
         .unwrap();
     let cid1 = world
         .resource::<KalpaHostRegistry>()
@@ -498,44 +545,16 @@ fn resource_pod_field_migration_and_component_schema_mismatch() {
         .unwrap()
         .comp_id
         .unwrap();
-    let live_val = OldCfg {
+    let live_pod = PodBytes::from_value(OldCfg {
         speed: 42.5,
         count: 99,
-    };
-    // SAFETY: `live_val` is `OldCfg` (`8 B`, initialized POD) valid for reading `size_of::<OldCfg>()` bytes.
-    super::registry::write_live_resource_bytes(world, cid1, unsafe {
-        core::slice::from_raw_parts(
-            (&live_val as *const OldCfg).cast::<u8>(),
-            size_of::<OldCfg>(),
-        )
     });
+    write_live_resource_bytes(world, cid1, live_pod.as_slice());
 
-    // Hot-reload with reordered + new field -> preserves `speed` & `count`, initializes `extra` from default_bytes.
     let new_fields = [
-        FieldDesc {
-            name: StrView::from_static("count"),
-            type_hash: 102,
-            type_tag: FIELD_TYPE_U32,
-            offset: 0,
-            size: 4,
-            align: 4,
-        },
-        FieldDesc {
-            name: StrView::from_static("extra"),
-            type_hash: 101,
-            type_tag: FIELD_TYPE_F32,
-            offset: 4,
-            size: 4,
-            align: 4,
-        },
-        FieldDesc {
-            name: StrView::from_static("speed"),
-            type_hash: 101,
-            type_tag: FIELD_TYPE_F32,
-            offset: 8,
-            size: 4,
-            align: 4,
-        },
+        field_desc("count", 102, FIELD_TYPE_U32, 0),
+        field_desc("extra", 101, FIELD_TYPE_F32, 4),
+        field_desc("speed", 101, FIELD_TYPE_F32, 8),
     ];
     let new_def = NewCfg {
         count: 0,
@@ -543,31 +562,21 @@ fn resource_pod_field_migration_and_component_schema_mismatch() {
         speed: 0.0,
     };
     let new_comp = ComponentDesc {
-        name: StrView::from_static("SimCfg"),
-        schema_hash: 0xBBBB,
         fields: new_fields.as_ptr(),
-        default_bytes: (&new_def as *const NewCfg).cast::<u8>(),
-        required_comps: ptr::null(),
-        size: size_of::<NewCfg>() as u32,
-        align: align_of::<NewCfg>() as u32,
-        flags: kalpa_abi::COMP_FLAG_RESOURCE,
+        default_bytes: ptr::from_ref(&new_def).cast::<u8>(),
         field_count: 3,
-        required_count: 0,
+        ..comp_desc(
+            "SimCfg",
+            0xBBBB,
+            size_of::<NewCfg>() as u32,
+            align_of::<NewCfg>() as u32,
+            kalpa_abi::COMP_FLAG_RESOURCE,
+        )
     };
-    let md2 = ModuleDesc {
-        components: &new_comp,
-        ..md1
-    };
-    let mut l2 = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
-    };
-    // SAFETY: `l2` and `md2` are valid pointers for `register_module`.
-    let rc2 = unsafe {
-        (HOST_API.register_module.unwrap())((&mut l2 as *mut LoadCtxData<'_>).cast(), &md2)
-    };
-    assert_eq!(rc2, KalpaResult::OK);
+    assert_eq!(
+        register_test_module(world, "res_mod", &[new_comp], &[]),
+        KalpaResult::OK
+    );
 
     let cid2 = world
         .resource::<KalpaHostRegistry>()
@@ -588,103 +597,39 @@ fn resource_pod_field_migration_and_component_schema_mismatch() {
     );
 
     // Dense component resize MUST return ERR_SCHEMA_MISMATCH.
-    let c1 = ComponentDesc {
-        name: StrView::from_static("DenseItem"),
-        schema_hash: 1,
-        fields: ptr::null(),
-        default_bytes: ptr::null(),
-        required_comps: ptr::null(),
-        size: 4,
-        align: 4,
-        flags: 0,
-        field_count: 0,
-        required_count: 0,
-    };
-    let mut lc1 = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
-    };
-    let mdc1 = ModuleDesc {
-        components: &c1,
-        ..md1
-    };
-    // SAFETY: `lc1` and `mdc1` are valid pointers.
-    let rc_c1 = unsafe {
-        (HOST_API.register_module.unwrap())((&mut lc1 as *mut LoadCtxData<'_>).cast(), &mdc1)
-    };
-    assert_eq!(rc_c1, KalpaResult::OK);
-
+    let c1 = comp_desc("DenseItem", 1, 4, 4, 0);
+    assert_eq!(
+        register_test_module(world, "res_mod", &[c1], &[]),
+        KalpaResult::OK
+    );
     let c2 = ComponentDesc {
         schema_hash: 2,
         size: 8,
         ..c1
     };
-    let mut lc2 = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
-    };
-    let mdc2 = ModuleDesc {
-        components: &c2,
-        ..md1
-    };
-    // SAFETY: `lc2` and `mdc2` are valid pointers.
-    let rc_c2 = unsafe {
-        (HOST_API.register_module.unwrap())((&mut lc2 as *mut LoadCtxData<'_>).cast(), &mdc2)
-    };
-    assert_eq!(rc_c2, KalpaResult::ERR_SCHEMA_MISMATCH);
+    assert_eq!(
+        register_test_module(world, "res_mod", &[c2], &[]),
+        KalpaResult::ERR_SCHEMA_MISMATCH
+    );
 }
 
+/// Verifies Slot 2 `for_each_chunk` dirty-mask `summary_tick` stamping and `CHUNK_STOP` early exit,
+/// plus Slot 5 `entity_get` change detection (`is_mut == 0` leaves `summary_tick` untouched while
+/// `is_mut == 1` stamps `changed_tick` and `summary_tick`).
 #[test]
 fn summary_tick_dirtying_chunk_stop_and_slot5_entity_get() {
-    let mut app = App::new();
-    super::init_ffi_resources(&mut app);
-    app.add_systems(Update, || {});
+    let mut app = test_app();
     let world = app.world_mut();
 
-    let comp_desc = ComponentDesc {
-        name: StrView::from_static("Health"),
-        schema_hash: 77,
-        fields: ptr::null(),
-        default_bytes: ptr::null(),
-        required_comps: ptr::null(),
-        size: 4,
-        align: 4,
-        flags: 0,
-        field_count: 0,
-        required_count: 0,
-    };
-    let md = ModuleDesc {
-        struct_size: size_of::<ModuleDesc>() as u32,
-        abi_version: ABI_VERSION,
-        name: StrView::from_static("tick_mod"),
-        components: &comp_desc,
-        component_count: 1,
-        state_count: 0,
-        states: ptr::null(),
-        systems: ptr::null(),
-        system_count: 0,
-        observer_count: 0,
-        observers: ptr::null(),
-        exports: ptr::null(),
-        export_count: 0,
-        _pad: 0,
-    };
-    let mut l = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
-    };
-    // SAFETY: `l` and `md` are valid pointers.
-    let rc_reg = unsafe {
-        (HOST_API.register_module.unwrap())((&mut l as *mut LoadCtxData<'_>).cast(), &md)
-    };
-    assert_eq!(rc_reg, KalpaResult::OK);
+    let comp = comp_desc("Health", 77, 4, 4, 0);
+    assert_eq!(
+        register_test_module(world, "tick_mod", &[comp], &[]),
+        KalpaResult::OK
+    );
 
     let health_h = world
         .resource::<KalpaHostRegistry>()
-        .resolve(super::registry::HandleKind::Component, "Health", 77)
+        .resolve(HandleKind::Component, "Health", 77)
         .unwrap();
     let health_cid = world
         .resource::<KalpaHostRegistry>()
@@ -693,36 +638,30 @@ fn summary_tick_dirtying_chunk_stop_and_slot5_entity_get() {
         .comp_id
         .unwrap();
 
-    let mut slab = OwnedCmdSlab::empty();
-    slab.grow(512).unwrap();
-    let mut cb = slab.as_cmd_buf();
-    // SAFETY: `cb` points to valid 16B-aligned slab memory.
-    let mut w = unsafe { CmdWriter::from_cmd_buf(&mut cb).unwrap() };
-    let mut batch = Vec::new();
-    batch.extend_from_slice(&10u32.to_ne_bytes());
-    batch.extend_from_slice(&20u32.to_ne_bytes());
-    w.write(KalpaCmd::SpawnBatch {
-        count: 2,
-        comps: &[kalpa_abi::CmdBatchComp {
-            comp: health_h,
-            stride: 4,
-            align: 4,
-            bytes: &batch,
-        }],
-    })
-    .unwrap();
-    drop(w);
-    slab.cursor = cb.cursor;
-    replay_cmd_slabs(world, vec![slab], 0);
+    replay_cmds(world, 512, |w| {
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&10u32.to_ne_bytes());
+        batch.extend_from_slice(&20u32.to_ne_bytes());
+        w.write(KalpaCmd::SpawnBatch {
+            count: 2,
+            comps: &[kalpa_abi::CmdBatchComp {
+                comp: health_h,
+                stride: 4,
+                align: 4,
+                bytes: &batch,
+            }],
+        })
+        .unwrap();
+    });
 
     world.increment_change_tick();
     let this_run = world.change_tick();
     let last_run = world.last_change_tick();
 
-    let queries = [super::chunk_push::CompiledQuery {
+    let queries = [CompiledQuery {
         kind: QUERY_KIND_ECS,
         schema_hash: 0,
-        terms: vec![super::chunk_push::CompiledQueryTerm {
+        terms: vec![CompiledQueryTerm {
             handle: health_h,
             comp_id: Some(health_cid),
             stride: 4,
@@ -738,10 +677,9 @@ fn summary_tick_dirtying_chunk_stop_and_slot5_entity_get() {
         assert_eq!(ch.len, 2);
         // SAFETY: `ch.cols` has `col_count == 1` valid `ColView`.
         let col = unsafe { &*ch.cols };
-        // SAFETY: `col.changed_ticks` is valid for `ch.len` `u32` ticks and `col.ptr` for `ch.len` `u32` values.
+        // SAFETY: `col.ptr` holds `ch.len` `u32` values and `col.changed_ticks` holds `ch.len` `u32` ticks.
         unsafe {
-            let mut v0 = ptr::read_unaligned(col.ptr.cast::<u32>());
-            v0 += 5;
+            let v0 = ptr::read_unaligned(col.ptr.cast::<u32>()) + 5;
             ptr::write_unaligned(col.ptr.cast::<u32>(), v0);
             ptr::write_unaligned(col.changed_ticks, ch.this_run_tick);
             (*count_ptr.cast::<AtomicUsize>()).fetch_add(1, Ordering::SeqCst);
@@ -750,187 +688,108 @@ fn summary_tick_dirtying_chunk_stop_and_slot5_entity_get() {
     }
 
     let seen_chunks = AtomicUsize::new(0);
-    let faulted = AtomicBool::new(false);
-    {
-        let shared = SharedSysData {
-            world_cell: world.as_unsafe_world_cell(),
-            mod_name: "tick_mod",
-            sys_name: "dirty_sys",
-            last_run,
-            this_run,
-            queries: &queries,
-            resources: &[],
-            exported_fns: &[],
-            faulted: &faulted,
-            worker_cmds: parking_lot::Mutex::new(Vec::new()),
-        };
-        let mut worker = WorkerSysCtx::new(&shared);
-        let sys_ctx = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<SysCtx>();
-        // SAFETY: `sys_ctx` and `seen_chunks` are valid for this `for_each_chunk` call.
-        let rc_fe = unsafe {
-            (HOST_API.for_each_chunk.unwrap())(
-                sys_ctx,
-                0,
-                FOR_EACH_SEQ,
-                chunk_cb,
-                (&seen_chunks as *const AtomicUsize).cast_mut().cast(),
-            )
-        };
-        assert_eq!(rc_fe, KalpaResult::OK);
-    }
-    assert_eq!(seen_chunks.load(Ordering::SeqCst), 1);
-
-    let e0 = {
-        let table = world
-            .storages()
-            .tables
-            .iter()
-            .find(|t| t.has_column(health_cid) && t.entity_count() == 2)
-            .unwrap();
-        let summary = table
-            .get_column(health_cid)
-            .unwrap()
-            .get_summary_tick()
-            .unwrap()
-            .get();
-        assert_eq!(summary, this_run);
-        table.entities()[0]
-    };
-
-    world.increment_change_tick();
-    let next_run = world.change_tick();
-    {
-        let shared = SharedSysData {
-            world_cell: world.as_unsafe_world_cell(),
-            mod_name: "tick_mod",
-            sys_name: "entity_get_sys",
-            last_run: this_run,
-            this_run: next_run,
-            queries: &queries,
-            resources: &[],
-            exported_fns: &[],
-            faulted: &faulted,
-            worker_cmds: parking_lot::Mutex::new(Vec::new()),
-        };
-        let mut worker = WorkerSysCtx::new(&shared);
-        let sys_ctx = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<SysCtx>();
-        // SAFETY: `sys_ctx` is valid; `is_mut == 0` must not bump `summary_tick`.
-        let ro_ptr =
-            unsafe { (HOST_API.entity_get.unwrap())(sys_ctx, 0, EntityBits(e0.to_bits()), 0, 0) };
-        assert!(!ro_ptr.is_null());
-    }
-    assert_eq!(
-        world
-            .storages()
-            .tables
-            .iter()
-            .find(|t| t.has_column(health_cid) && t.entity_count() == 2)
-            .unwrap()
-            .get_column(health_cid)
-            .unwrap()
-            .get_summary_tick()
-            .unwrap()
-            .get(),
-        this_run
+    with_test_sys_ctx(
+        world,
+        "tick_mod",
+        "dirty_sys",
+        Some((last_run, this_run)),
+        &queries,
+        &[],
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` and `seen_chunks` are valid for this `for_each_chunk` call.
+            let rc_fe = unsafe {
+                (HOST_API.for_each_chunk.unwrap())(
+                    sys_ctx,
+                    0,
+                    FOR_EACH_SEQ,
+                    chunk_cb,
+                    ptr::from_ref(&seen_chunks).cast_mut().cast(),
+                )
+            };
+            assert_eq!(rc_fe, KalpaResult::OK);
+        },
     );
-    {
-        let shared = SharedSysData {
-            world_cell: world.as_unsafe_world_cell(),
-            mod_name: "tick_mod",
-            sys_name: "entity_get_sys",
-            last_run: this_run,
-            this_run: next_run,
-            queries: &queries,
-            resources: &[],
-            exported_fns: &[],
-            faulted: &faulted,
-            worker_cmds: parking_lot::Mutex::new(Vec::new()),
-        };
-        let mut worker = WorkerSysCtx::new(&shared);
-        let sys_ctx = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<SysCtx>();
-        // SAFETY: `sys_ctx` is valid; `is_mut == 1` bumps both `changed_tick` and `summary_tick`.
-        let rw_ptr =
-            unsafe { (HOST_API.entity_get.unwrap())(sys_ctx, 0, EntityBits(e0.to_bits()), 0, 1) };
-        assert!(!rw_ptr.is_null());
-    }
-    let summary_after = world
+    assert_eq!(seen_chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(table_summary_tick(world, health_cid, 2), this_run);
+
+    let e0 = world
         .storages()
         .tables
         .iter()
         .find(|t| t.has_column(health_cid) && t.entity_count() == 2)
         .unwrap()
-        .get_column(health_cid)
-        .unwrap()
-        .get_summary_tick()
-        .unwrap()
-        .get();
-    assert_eq!(summary_after, next_run);
+        .entities()[0];
+
+    world.increment_change_tick();
+    let next_run = world.change_tick();
+
+    with_test_sys_ctx(
+        world,
+        "tick_mod",
+        "entity_get_sys",
+        Some((this_run, next_run)),
+        &queries,
+        &[],
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` is valid; `is_mut == 0` must NOT bump `summary_tick`.
+            let ro = unsafe {
+                (HOST_API.entity_get.unwrap())(sys_ctx, 0, EntityBits(e0.to_bits()), 0, 0)
+            };
+            assert!(!ro.is_null());
+        },
+    );
+    assert_eq!(table_summary_tick(world, health_cid, 2), this_run);
+
+    with_test_sys_ctx(
+        world,
+        "tick_mod",
+        "entity_get_sys",
+        Some((this_run, next_run)),
+        &queries,
+        &[],
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` is valid; `is_mut == 1` bumps both `changed_tick` and `summary_tick`.
+            let rw = unsafe {
+                (HOST_API.entity_get.unwrap())(sys_ctx, 0, EntityBits(e0.to_bits()), 0, 1)
+            };
+            assert!(!rw.is_null());
+        },
+    );
+    assert_eq!(table_summary_tick(world, health_cid, 2), next_run);
 }
 
+/// Verifies `QUERY_KIND_MESSAGE` unified push over `DynamicMessageQueues` delivers contiguous POD
+/// slices and advances persistent per-`(mod_name, sys_name, msg_schema_hash)` reader cursors so a
+/// subsequent read observes zero already-consumed messages.
 #[test]
 fn dynamic_message_queue_persistent_cursors_and_par_push() {
-    let mut app = App::new();
-    super::init_ffi_resources(&mut app);
-    app.add_systems(Update, || {});
+    let mut app = test_app();
     let world = app.world_mut();
 
-    let msg_desc = ComponentDesc {
-        name: StrView::from_static("HitMsg"),
-        schema_hash: 0xDEAD_BEEF,
-        fields: ptr::null(),
-        default_bytes: ptr::null(),
-        required_comps: ptr::null(),
-        size: 4,
-        align: 4,
-        flags: kalpa_abi::COMP_FLAG_MESSAGE,
-        field_count: 0,
-        required_count: 0,
-    };
-    let md = ModuleDesc {
-        struct_size: size_of::<ModuleDesc>() as u32,
-        abi_version: ABI_VERSION,
-        name: StrView::from_static("msg_mod"),
-        components: &msg_desc,
-        component_count: 1,
-        state_count: 0,
-        states: ptr::null(),
-        systems: ptr::null(),
-        system_count: 0,
-        observer_count: 0,
-        observers: ptr::null(),
-        exports: ptr::null(),
-        export_count: 0,
-        _pad: 0,
-    };
-    let mut l = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
-    };
-    // SAFETY: `l` and `md` are valid pointers.
-    let rc_reg = unsafe {
-        (HOST_API.register_module.unwrap())((&mut l as *mut LoadCtxData<'_>).cast(), &md)
-    };
-    assert_eq!(rc_reg, KalpaResult::OK);
+    let msg_desc = comp_desc("HitMsg", 0xDEAD_BEEF, 4, 4, kalpa_abi::COMP_FLAG_MESSAGE);
+    assert_eq!(
+        register_test_module(world, "msg_mod", &[msg_desc], &[]),
+        KalpaResult::OK
+    );
 
     let msg_h = world
         .resource::<KalpaHostRegistry>()
-        .resolve(super::registry::HandleKind::Message, "HitMsg", 0xDEAD_BEEF)
+        .resolve(HandleKind::Message, "HitMsg", 0xDEAD_BEEF)
         .unwrap();
+    for val in [123u32, 456u32] {
+        world
+            .resource_mut::<DynamicMessageQueues>()
+            .push(msg_h, 4, 0xDEAD_BEEF, &val.to_ne_bytes())
+            .unwrap();
+    }
 
-    world
-        .resource_mut::<DynamicMessageQueues>()
-        .push(msg_h, 4, 0xDEAD_BEEF, &123u32.to_ne_bytes())
-        .unwrap();
-    world
-        .resource_mut::<DynamicMessageQueues>()
-        .push(msg_h, 4, 0xDEAD_BEEF, &456u32.to_ne_bytes())
-        .unwrap();
-
-    let queries = [super::chunk_push::CompiledQuery {
+    let queries = [CompiledQuery {
         kind: QUERY_KIND_MESSAGE,
         schema_hash: 0xDEAD_BEEF,
-        terms: vec![super::chunk_push::CompiledQueryTerm {
+        terms: vec![CompiledQueryTerm {
             handle: msg_h,
             comp_id: None,
             stride: 4,
@@ -957,70 +816,33 @@ fn dynamic_message_queue_persistent_cursors_and_par_push() {
         0
     }
 
-    let sum = AtomicUsize::new(0);
-    let faulted = AtomicBool::new(false);
-    {
-        let last_run = world.last_change_tick();
-        let this_run = world.change_tick();
-        let shared = SharedSysData {
-            world_cell: world.as_unsafe_world_cell(),
-            mod_name: "msg_mod",
-            sys_name: "reader_sys",
-            last_run,
-            this_run,
-            queries: &queries,
-            resources: &[],
-            exported_fns: &[],
-            faulted: &faulted,
-            worker_cmds: parking_lot::Mutex::new(Vec::new()),
-        };
-        let mut worker = WorkerSysCtx::new(&shared);
-        let sys_ctx = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<SysCtx>();
-        // SAFETY: `sys_ctx` and `sum` are valid for `for_each_chunk`.
-        let rc_par = unsafe {
-            (HOST_API.for_each_chunk.unwrap())(
-                sys_ctx,
-                0,
-                FOR_EACH_PAR,
-                msg_cb,
-                (&sum as *const AtomicUsize).cast_mut().cast(),
-            )
-        };
-        assert_eq!(rc_par, KalpaResult::OK);
+    for (flags, expected_sum) in [(FOR_EACH_PAR, 579usize), (FOR_EACH_SEQ, 0usize)] {
+        let sum = AtomicUsize::new(0);
+        with_test_sys_ctx(
+            world,
+            "msg_mod",
+            "reader_sys",
+            None,
+            &queries,
+            &[],
+            &[],
+            |sys_ctx| {
+                // SAFETY: `sys_ctx` and `sum` are valid for `for_each_chunk`.
+                let rc = unsafe {
+                    (HOST_API.for_each_chunk.unwrap())(
+                        sys_ctx,
+                        0,
+                        flags,
+                        msg_cb,
+                        ptr::from_ref(&sum).cast_mut().cast(),
+                    )
+                };
+                assert_eq!(rc, KalpaResult::OK);
+            },
+        );
+        assert_eq!(sum.load(Ordering::SeqCst), expected_sum);
     }
-    assert_eq!(sum.load(Ordering::SeqCst), 579);
 
-    let sum2 = AtomicUsize::new(0);
-    {
-        let last_run = world.last_change_tick();
-        let this_run = world.change_tick();
-        let shared = SharedSysData {
-            world_cell: world.as_unsafe_world_cell(),
-            mod_name: "msg_mod",
-            sys_name: "reader_sys",
-            last_run,
-            this_run,
-            queries: &queries,
-            resources: &[],
-            exported_fns: &[],
-            faulted: &faulted,
-            worker_cmds: parking_lot::Mutex::new(Vec::new()),
-        };
-        let mut worker = WorkerSysCtx::new(&shared);
-        let sys_ctx = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<SysCtx>();
-        // SAFETY: `sys_ctx` and `sum2` are valid for `for_each_chunk`.
-        let rc_seq = unsafe {
-            (HOST_API.for_each_chunk.unwrap())(
-                sys_ctx,
-                0,
-                FOR_EACH_SEQ,
-                msg_cb,
-                (&sum2 as *const AtomicUsize).cast_mut().cast(),
-            )
-        };
-        assert_eq!(rc_seq, KalpaResult::OK);
-    }
-    assert_eq!(sum2.load(Ordering::SeqCst), 0);
     assert_eq!(
         world
             .resource::<DynamicMessageQueues>()
@@ -1033,10 +855,12 @@ fn dynamic_message_queue_persistent_cursors_and_par_push() {
     );
 }
 
+/// Verifies Slot 11 (`call_exported`) zero-atomic synchronous dispatch, Slot 12 (`log_or_fault`)
+/// `LOG_LEVEL_FAULT` module disarm, permanent `OnceQueues` enqueue/drain lifecycle, and the
+/// leased-schedule guard returning `ModLoadError::ScheduleLeased`.
 #[test]
 fn slot11_call_exported_slot12_fault_once_queues_and_leased_guard() {
-    let mut app = App::new();
-    super::init_ffi_resources(&mut app);
+    let mut app = test_app();
 
     static ONCE_RAN: AtomicUsize = AtomicUsize::new(0);
     ONCE_RAN.store(0, Ordering::SeqCst);
@@ -1069,82 +893,52 @@ fn slot11_call_exported_slot12_fault_once_queues_and_leased_guard() {
         ONCE_RAN.fetch_add(1, Ordering::SeqCst);
     }
 
-    app.add_systems(Update, || {});
     let world = app.world_mut();
     let ex = ExportedFnDesc {
         name: StrView::from_static("add_two"),
         sig_hash: 999,
         func: Some(add_two),
     };
-    let md = ModuleDesc {
-        struct_size: size_of::<ModuleDesc>() as u32,
-        abi_version: ABI_VERSION,
-        name: StrView::from_static("exp_mod"),
-        components: ptr::null(),
-        component_count: 0,
-        state_count: 0,
-        states: ptr::null(),
-        systems: ptr::null(),
-        system_count: 0,
-        observer_count: 0,
-        observers: ptr::null(),
-        exports: &ex,
-        export_count: 1,
-        _pad: 0,
-    };
-    let mut l = LoadCtxData {
-        world,
-        staged: None,
-        last_error: None,
-    };
-    // SAFETY: `l` and `md` are valid pointers.
-    let rc_reg = unsafe {
-        (HOST_API.register_module.unwrap())((&mut l as *mut LoadCtxData<'_>).cast(), &md)
-    };
-    assert_eq!(rc_reg, KalpaResult::OK);
+    assert_eq!(
+        register_test_module(world, "exp_mod", &[], &[ex]),
+        KalpaResult::OK
+    );
+
     let fn_h = world
         .resource::<KalpaHostRegistry>()
-        .resolve(super::registry::HandleKind::ExportedFn, "add_two", 999)
+        .resolve(HandleKind::ExportedFn, "add_two", 999)
         .unwrap();
-
     let exported = world.resource::<KalpaHostRegistry>().exported_snapshot();
-    let faulted = AtomicBool::new(false);
-    {
-        let last_run = world.last_change_tick();
-        let this_run = world.change_tick();
-        let shared = SharedSysData {
-            world_cell: world.as_unsafe_world_cell(),
-            mod_name: "exp_mod",
-            sys_name: "caller",
-            last_run,
-            this_run,
-            queries: &[],
-            resources: &[],
-            exported_fns: &exported,
-            faulted: &faulted,
-            worker_cmds: parking_lot::Mutex::new(Vec::new()),
-        };
-        let mut worker = WorkerSysCtx::new(&shared);
-        let sys_ctx = (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<SysCtx>();
-        let arg = 40u32.to_ne_bytes();
-        let mut ret = [0u8; 4];
-        let mut ret_len = 0usize;
-        // SAFETY: `sys_ctx`, `arg`, `ret`, and `ret_len` satisfy Slot 11 preconditions.
-        let rc_call = unsafe {
-            (HOST_API.call_exported.unwrap())(
-                sys_ctx,
-                fn_h,
-                arg.as_ptr(),
-                4,
-                ret.as_mut_ptr(),
-                4,
-                &mut ret_len,
-            )
-        };
-        assert_eq!(rc_call, KalpaResult::OK);
-        assert_eq!(ret_len, 4);
-        assert_eq!(u32::from_ne_bytes(ret), 42);
-    }
+
+    with_test_sys_ctx(
+        world,
+        "exp_mod",
+        "caller",
+        None,
+        &[],
+        &[],
+        &exported,
+        |sys_ctx| {
+            let arg = 40u32.to_ne_bytes();
+            let mut ret = [0u8; 4];
+            let mut ret_len = 0usize;
+            // SAFETY: `sys_ctx`, `arg`, `ret`, and `ret_len` satisfy Slot 11 preconditions.
+            let rc_call = unsafe {
+                (HOST_API.call_exported.unwrap())(
+                    sys_ctx,
+                    fn_h,
+                    arg.as_ptr(),
+                    4,
+                    ret.as_mut_ptr(),
+                    4,
+                    &mut ret_len,
+                )
+            };
+            assert_eq!(rc_call, KalpaResult::OK);
+            assert_eq!(ret_len, 4);
+            assert_eq!(u32::from_ne_bytes(ret), 42);
+        },
+    );
 
     let host_ctx = HostCtxData {
         faulted: Arc::new(AtomicBool::new(false)),
@@ -1153,7 +947,7 @@ fn slot11_call_exported_slot12_fault_once_queues_and_leased_guard() {
     // SAFETY: `host_ctx` is a valid `HostCtxData` for `log_or_fault`.
     unsafe {
         (HOST_API.log_or_fault.unwrap())(
-            (&host_ctx as *const HostCtxData).cast(),
+            ptr::from_ref(&host_ctx).cast(),
             kalpa_abi::LOG_LEVEL_FAULT,
             StrView::from_static("exp_mod"),
             StrView::from_static("intentional test fault"),
@@ -1195,6 +989,7 @@ fn slot11_call_exported_slot12_fault_once_queues_and_leased_guard() {
     );
 }
 
+/// Smoke-checks that the core ABI descriptor types remain sized and importable from `kalpa_abi`.
 #[test]
 fn system_desc_smoke_compile_checks() {
     let _ = size_of::<SystemDesc>();
@@ -1203,6 +998,8 @@ fn system_desc_smoke_compile_checks() {
     let _ = size_of::<ResourceAccessDesc>();
 }
 
+/// Verifies that a topology-changing module reload preserves Slot 11 handles re-exported by v2
+/// (pointing at v2's updated function) while clearing handles dropped between v1 and v2.
 #[test]
 fn topology_changing_commit_preserves_reexported_handles_and_clears_removed() {
     let mut app = App::new();
@@ -1241,33 +1038,17 @@ fn topology_changing_commit_preserves_reexported_handles_and_clears_removed() {
         reg.refresh_exported_snapshot();
         (h1, h2)
     };
-
-    let staged_v1 = super::host_api::StagedModule {
-        name: "exp_reload_mod".to_owned(),
-        systems: Vec::new(),
-        observers: Vec::new(),
-        exported_handles: vec![h_kept, h_dropped],
-    };
-    let faulted_v1 = Arc::new(AtomicBool::new(false));
-    let mod_ctx_v1 = Box::new(super::host_api::ModCtxData {
-        heap: super::mod_heap::ModHeap::new(4096),
-    });
-    let host_ctx_v1 = Box::new(HostCtxData {
-        faulted: Arc::clone(&faulted_v1),
-        registry_during_init: AtomicPtr::new(ptr::null_mut()),
-    });
-    let id1 = super::lifecycle_ffi::commit_staged_module(
+    let id1 = commit_dummy_module(
         world,
-        staged_v1,
-        faulted_v1,
-        mod_ctx_v1,
-        host_ctx_v1,
-        super::lifecycle_ffi::ModuleBackend::Dummy,
-    )
-    .expect("commit v1");
+        StagedModule {
+            name: "exp_reload_mod".to_owned(),
+            systems: Vec::new(),
+            observers: Vec::new(),
+            exported_handles: vec![h_kept, h_dropped],
+        },
+    );
 
-    // Simulate v2 `slot_register_module`: re-registers `kept_fn` with `fn_v2`, drops `dropped_fn`,
-    // and changes system topology by adding a `sys_stub` system.
+    // Simulate v2: re-registers `kept_fn` -> `fn_v2`, omits `dropped_fn`, and changes topology.
     let h_kept_v2 = {
         let mut reg = world.resource_mut::<KalpaHostRegistry>();
         let h = reg.register_exported_fn("kept_fn", 1, fn_v2);
@@ -1276,43 +1057,29 @@ fn topology_changing_commit_preserves_reexported_handles_and_clears_removed() {
     };
     assert_eq!(h_kept_v2, h_kept);
 
-    let staged_v2 = super::host_api::StagedModule {
-        name: "exp_reload_mod".to_owned(),
-        systems: vec![super::host_api::StagedSystem {
-            name: "s1".to_owned(),
-            schedule_name: "Update".to_owned(),
-            set_name: String::new(),
-            before_set: String::new(),
-            after_set: String::new(),
-            entry_fn: sys_stub,
-            queries: Vec::new(),
-            resources: Vec::new(),
-            schedule_state_handle: HandleId::INVALID,
-            schedule_state_variant: 0,
-            when_state_handle: HandleId::INVALID,
-            when_state_variant: 0,
-            flags: 0,
-        }],
-        observers: Vec::new(),
-        exported_handles: vec![h_kept_v2],
-    };
-    let faulted_v2 = Arc::new(AtomicBool::new(false));
-    let mod_ctx_v2 = Box::new(super::host_api::ModCtxData {
-        heap: super::mod_heap::ModHeap::new(4096),
-    });
-    let host_ctx_v2 = Box::new(HostCtxData {
-        faulted: Arc::clone(&faulted_v2),
-        registry_during_init: AtomicPtr::new(ptr::null_mut()),
-    });
-    let id2 = super::lifecycle_ffi::commit_staged_module(
+    let id2 = commit_dummy_module(
         world,
-        staged_v2,
-        faulted_v2,
-        mod_ctx_v2,
-        host_ctx_v2,
-        super::lifecycle_ffi::ModuleBackend::Dummy,
-    )
-    .expect("commit v2");
+        StagedModule {
+            name: "exp_reload_mod".to_owned(),
+            systems: vec![StagedSystem {
+                name: "s1".to_owned(),
+                schedule_name: "Update".to_owned(),
+                set_name: String::new(),
+                before_set: String::new(),
+                after_set: String::new(),
+                entry_fn: sys_stub,
+                queries: Vec::new(),
+                resources: Vec::new(),
+                schedule_state_handle: HandleId::INVALID,
+                schedule_state_variant: 0,
+                when_state_handle: HandleId::INVALID,
+                when_state_variant: 0,
+                flags: 0,
+            }],
+            observers: Vec::new(),
+            exported_handles: vec![h_kept_v2],
+        },
+    );
     assert_ne!(id1, id2);
 
     let snap = world.resource::<KalpaHostRegistry>().exported_snapshot();

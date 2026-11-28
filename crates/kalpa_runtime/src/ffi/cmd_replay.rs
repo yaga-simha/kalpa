@@ -1,4 +1,42 @@
 //! Re-entrant 16-byte-aligned `CmdBuf` replayer with `TempSlot` resolution and `MAX_OBSERVER_DEPTH = 16`.
+//!
+//! # How Deferred Commands Work in Kalpa
+//!
+//! Guest systems execute inside parallel `ComputeTaskPool` workers and therefore cannot mutate
+//! Bevy archetypes directly. Instead, guests serialize structural world mutations into worker-local
+//! 16-byte-aligned [`OwnedCmdSlab`] buffers (`CmdBuf`), which the host replays inside
+//! `System::apply_deferred` (or immediately after one-shot / observer invocations):
+//!
+//! ```text
+//!  OwnedCmdSlab (16 B-aligned byte stream)
+//!     └── CmdRecordIter  ->  (CmdOpcode, flags, payload: &[u8])
+//!            └── CmdReader<'a>  (bounds-checked cursor; zero slice-index panics)
+//!                   ├── Spawn / SpawnBatch / Insert -> single-move `insert_by_ids` + `required_comps`
+//!                   ├── Despawn / Remove / InsertRes / RemoveRes / SetState / SendMsg
+//!                   ├── AddRelation / RemoveRelation / Observe / DebugGizmo
+//!                   └── Trigger / OnAdd / OnRemove  ->  synchronous observer dispatch
+//!                                                        └── nested `CmdBuf` replay (`depth + 1`)
+//!                                                            capped strictly at `MAX_OBSERVER_DEPTH = 16`
+//! ```
+//!
+//! # Key Safety & Performance Properties
+//!
+//! - **Single-archetype placement:** Explicit components and transitive `required_comps` defaults
+//!   are combined and passed in one `EntityWorldMut::insert_by_ids` call.
+//! - **Zero-copy fast path:** Component payloads inside a 16 B-aligned `CmdBuf` slab whose
+//!   alignment is `<= 16 B` and whose pointer satisfies that alignment are borrowed directly via
+//!   [`PodStorage::Borrowed`], avoiding heap copies; higher alignments or default bytes fall back
+//!   to [`AlignedPodBuf`].
+//! - **Panic-free decoding:** [`CmdReader`] validates every slice range via `.get(..)` and checked
+//!   arithmetic so malformed or truncated guest slabs fail softly without panicking.
+//!
+//! # Why `unsafe` Is Needed Here
+//!
+//! - `EntityWorldMut::insert_by_ids` accepts untyped [`OwningPtr`] values and requires proving
+//!   alignment, validity, and layout match against each `ComponentId`.
+//! - `read_unaligned` / `copy_nonoverlapping` decode packed `#[repr(C)]` command headers and
+//!   relation `EntityBits` values safely without alignment assumptions.
+//! - Synchronous observer invocation calls guest [`kalpa_abi::ObserverEntryFn`] machine code.
 
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{self, NonNull};
@@ -20,11 +58,12 @@ use kalpa_abi::{
     KalpaResult, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE,
 };
 
-use super::chunk_push::{OwnedCmdSlab, SharedSysData, WorkerSysCtx};
+use super::chunk_push::{OwnedCmdSlab, SharedSysData};
 use super::lifecycle_ffi::{CompiledObserver, KalpaRuntimeState};
 use super::registry::{
     AlignedPodBuf, DynamicMessageQueues, HandleKind, KalpaHostRegistry, MAX_POD_STACK_ALIGN,
-    RelationEdges, insert_dynamic_resource_bytes, write_live_resource_bytes,
+    PodBytes, RelationEdges, bytes_as_uninit, insert_dynamic_resource_bytes,
+    write_live_resource_bytes,
 };
 use crate::states::DynamicStates;
 
@@ -32,6 +71,7 @@ use crate::states::DynamicStates;
 pub(crate) const MAX_OBSERVER_DEPTH: usize = 16;
 const MAX_TEMP_SLOTS: usize = 65_536;
 
+/// Buffered debug gizmo primitive queued by `CmdOpcode::DebugGizmo` and drawn in `PostUpdate`.
 #[derive(Clone, Debug)]
 pub(crate) struct GizmoRecord {
     pub(crate) kind: u8,
@@ -59,11 +99,9 @@ pub(crate) fn flush_pending_gizmos_system(world: &mut World) {
         core::mem::take(&mut pending.items)
     };
 
-    if !world.contains_resource::<GizmoConfigStore>() {
-        return;
+    if world.contains_resource::<GizmoConfigStore>() {
+        let _ = world.run_system_once_with(draw_gizmos_helper, items);
     }
-
-    let _ = world.run_system_once_with(draw_gizmos_helper, items);
 }
 
 fn draw_gizmos_helper(
@@ -73,9 +111,7 @@ fn draw_gizmos_helper(
     for g in items {
         let color = Color::linear_rgba(g.color[0], g.color[1], g.color[2], g.color[3]);
         match g.kind {
-            GIZMO_KIND_LINE => {
-                gizmos.line(Vec3::from_array(g.p0), Vec3::from_array(g.p1), color);
-            }
+            GIZMO_KIND_LINE => gizmos.line(Vec3::from_array(g.p0), Vec3::from_array(g.p1), color),
             GIZMO_KIND_SPHERE => {
                 gizmos.sphere(
                     Isometry3d::from_translation(Vec3::from_array(g.p0)),
@@ -84,10 +120,9 @@ fn draw_gizmos_helper(
                 );
             }
             GIZMO_KIND_AABB => {
-                let center = Vec3::from_array(g.p0);
-                let half = Vec3::from_array(g.p1);
                 gizmos.cube(
-                    Transform::from_translation(center).with_scale(half * 2.0),
+                    Transform::from_translation(Vec3::from_array(g.p0))
+                        .with_scale(Vec3::from_array(g.p1) * 2.0),
                     color,
                 );
             }
@@ -96,16 +131,99 @@ fn draw_gizmos_helper(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Type-Safe, Bounds-Checked 16 B Command Stream Reader & TempSlot Table
+// ---------------------------------------------------------------------------
+
 const fn align16(n: usize) -> usize {
     (n + 15) & !15
 }
 
-fn read_unaligned_struct<T: Copy>(bytes: &[u8]) -> Option<T> {
+/// Bounds-checked forward cursor over a single `CmdBuf` record payload.
+///
+/// Every method uses checked arithmetic and `.get(..)`, making slice-indexing panics on
+/// malformed or truncated guest command streams impossible by construction.
+struct CmdReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CmdReader<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn skip(&mut self, len: usize) -> Option<()> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.bytes.len() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let arr: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_ne_bytes(arr))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let arr: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_ne_bytes(arr))
+    }
+
+    fn read_f32(&mut self) -> Option<f32> {
+        Some(f32::from_bits(self.read_u32()?))
+    }
+
+    fn read_f32_array<const N: usize>(&mut self) -> Option<[f32; N]> {
+        let mut out = [0.0f32; N];
+        for slot in &mut out {
+            *slot = self.read_f32()?;
+        }
+        Some(out)
+    }
+
+    fn read_pod<T: Copy>(&mut self) -> Option<T> {
+        let slice = self.take(size_of::<T>())?;
+        read_unaligned_pod::<T>(slice)
+    }
+
+    /// Reads `count` `CmdCompHeader` + 16-byte-padded component payloads starting at `self.pos`.
+    fn read_comp_entries(&mut self, count: usize) -> Option<Vec<(HandleId, &'a [u8], usize)>> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ch = self.read_pod::<CmdCompHeader>()?;
+            let len = ch.byte_len as usize;
+            let data = self.take(len)?;
+            out.push((ch.comp, data, ch.align.max(1) as usize));
+            // Advance past 16 B alignment padding without rejecting if the final record ended right
+            // at `payload_len` (the next header read will fail cleanly if more entries remain).
+            let pad = align16(len) - len;
+            self.pos = self.pos.checked_add(pad)?;
+        }
+        Some(out)
+    }
+}
+
+fn read_unaligned_pod<T: Copy>(bytes: &[u8]) -> Option<T> {
     if bytes.len() < size_of::<T>() {
         return None;
     }
     let mut tmp = MaybeUninit::<T>::uninit();
-    // SAFETY: `bytes.len() >= size_of::<T>()` and `tmp` is writable for `size_of::<T>()` bytes.
+    // SAFETY: `bytes.len() >= size_of::<T>()`, `tmp` is writable for `size_of::<T>()` bytes,
+    // and `T: Copy` is a plain C-ABI value type with no drop glue.
     unsafe {
         ptr::copy_nonoverlapping(
             bytes.as_ptr(),
@@ -116,32 +234,265 @@ fn read_unaligned_struct<T: Copy>(bytes: &[u8]) -> Option<T> {
     }
 }
 
-fn read_u32_ne(bytes: &[u8]) -> Option<u32> {
-    let arr: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
-    Some(u32::from_ne_bytes(arr))
+/// Iterator yielding validated 16-byte-framed `(opcode, flags, payload)` records from a slab.
+struct CmdRecordIter<'a> {
+    buf: &'a [u8],
+    offset: usize,
 }
 
-fn read_u64_ne(bytes: &[u8]) -> Option<u64> {
-    let arr: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
-    Some(u64::from_ne_bytes(arr))
-}
-
-fn read_f32_ne(bytes: &[u8]) -> Option<f32> {
-    Some(f32::from_bits(read_u32_ne(bytes)?))
-}
-
-fn resolve_target(kind: u8, raw: u64, temp_slots: &[Option<Entity>]) -> Option<Entity> {
-    match kind {
-        ENTITY_REF_EXISTING => Entity::try_from_bits(raw),
-        ENTITY_REF_TEMP => {
-            let slot = usize::try_from(raw).ok()?.checked_sub(1)?;
-            temp_slots.get(slot).copied().flatten()
-        }
-        _ => None,
+impl<'a> CmdRecordIter<'a> {
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, offset: 0 }
     }
 }
 
-/// Replays one or more worker `CmdBuf` slabs with bounded re-entrant observer flushing (`MAX_OBSERVER_DEPTH = 16`).
+impl<'a> Iterator for CmdRecordIter<'a> {
+    type Item = (CmdOpcode, u8, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(hdr_bytes) = self.buf.get(self.offset..self.offset + 16) {
+            let hdr = read_unaligned_pod::<CmdHeader>(hdr_bytes)?;
+            let payload_len = hdr.payload_len as usize;
+            let Some(record_total) = 16usize.checked_add(align16(payload_len)) else {
+                tracing::error!("kalpa: CmdBuf record length overflow");
+                return None;
+            };
+            let Some(end) = self.offset.checked_add(record_total) else {
+                tracing::error!("kalpa: CmdBuf record end overflow");
+                return None;
+            };
+            if end > self.buf.len() {
+                tracing::error!("kalpa: truncated CmdBuf record");
+                return None;
+            }
+            let payload_start = self.offset + 16;
+            let payload = self.buf.get(payload_start..payload_start + payload_len)?;
+            self.offset = end;
+
+            match CmdOpcode::from_u8(hdr.opcode) {
+                Some(opcode) => return Some((opcode, hdr.flags, payload)),
+                None => tracing::error!(opcode = hdr.opcode, "kalpa: unknown CmdOpcode"),
+            }
+        }
+        None
+    }
+}
+
+/// Per-slab 1-based temporary entity handle table (`ENTITY_REF_TEMP`) enabling spawn hierarchies
+/// (parent -> child -> relation -> insert) inside a single deferred command buffer.
+#[derive(Default)]
+struct TempSlots(Vec<Option<Entity>>);
+
+impl TempSlots {
+    fn resolve(&self, kind: u8, raw: u64) -> Option<Entity> {
+        match kind {
+            ENTITY_REF_EXISTING => Entity::try_from_bits(raw),
+            ENTITY_REF_TEMP => {
+                let slot = usize::try_from(raw).ok()?.checked_sub(1)?;
+                self.0.get(slot).copied().flatten()
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves `ENTITY_REF_ROOT` as `Some(None)`, a valid entity/temp ref as `Some(Some(e))`,
+    /// or an invalid/dangling reference as `None`.
+    fn resolve_or_root(&self, kind: u8, raw: u64) -> Option<Option<Entity>> {
+        if kind == ENTITY_REF_ROOT {
+            Some(None)
+        } else {
+            self.resolve(kind, raw).map(Some)
+        }
+    }
+
+    fn set(&mut self, temp_slot: u32, entity: Entity) {
+        if temp_slot > 0 && (temp_slot as usize) <= MAX_TEMP_SLOTS {
+            let idx = temp_slot as usize - 1;
+            if self.0.len() <= idx {
+                self.0.resize(idx + 1, None);
+            }
+            self.0[idx] = Some(entity);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Move Component Insertion & EntityName Sync
+// ---------------------------------------------------------------------------
+
+enum CompData<'a> {
+    /// Zero-copy slice inside a 16-byte-aligned `CmdBuf` slab.
+    Slab(&'a [u8]),
+    /// Owned padding-safe bytes (used for expanded `required_comps` defaults).
+    Owned(PodBytes),
+}
+
+struct PreparedComp<'a> {
+    handle: HandleId,
+    comp_id: ComponentId,
+    align: usize,
+    data: CompData<'a>,
+}
+
+enum PodStorage<'a> {
+    /// Borrowed directly from the aligned `CmdBuf` slab (`Drop = None` POD bytes).
+    Borrowed(&'a [u8]),
+    /// Heap-aligned copy used when `align > 16`, slab offset is unaligned, or bytes are owned.
+    Owned(AlignedPodBuf),
+}
+
+impl PodStorage<'_> {
+    fn owning_ptr(&mut self) -> OwningPtr<'_> {
+        match self {
+            Self::Owned(buf) => buf.owning_ptr(),
+            Self::Borrowed(slice) => {
+                let nn = if slice.is_empty() {
+                    NonNull::<u8>::dangling()
+                } else {
+                    // SAFETY: `slice.as_ptr()` is non-null, verified aligned to `item.align <= 16`,
+                    // and valid for `slice.len()` POD bytes inside the live `CmdBuf` slab.
+                    unsafe { NonNull::new_unchecked(slice.as_ptr().cast_mut()) }
+                };
+                // SAFETY: `nn` points to valid POD component bytes (`drop = None`) matching the
+                // target `ComponentId`'s layout.
+                unsafe { OwningPtr::new(nn) }
+            }
+        }
+    }
+}
+
+fn extract_entity_name(
+    handle: HandleId,
+    entity_name_handle: HandleId,
+    bytes: &[u8],
+) -> Option<String> {
+    if handle == entity_name_handle && bytes.len() == size_of::<InlineStr<64>>() {
+        read_unaligned_pod::<InlineStr<64>>(bytes).map(|inline| inline.as_str().to_owned())
+    } else {
+        None
+    }
+}
+
+fn sync_bevy_name(world: &mut World, entity: Entity, name: Option<String>, overwrite: bool) {
+    if let Some(name_str) = name
+        && let Ok(mut em) = world.get_entity_mut(entity)
+        && (overwrite || !em.contains::<Name>())
+    {
+        em.insert(Name::new(name_str));
+    }
+}
+
+fn prepare_spawn_or_insert_comps<'a>(
+    registry: &KalpaHostRegistry,
+    explicit: &[(HandleId, &'a [u8], usize)],
+    existing_on_entity: Option<&HashSet<ComponentId>>,
+) -> Result<(Vec<PreparedComp<'a>>, Option<String>), KalpaResult> {
+    let mut seen_handles = HashSet::new();
+    let mut prepared = Vec::with_capacity(explicit.len());
+    let mut synced_name: Option<String> = None;
+
+    for &(handle, bytes, req_align) in explicit {
+        let entry = registry.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        if entry.kind != HandleKind::Component {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
+        let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        if bytes.len() != entry.size {
+            return Err(KalpaResult::ERR_SCHEMA_MISMATCH);
+        }
+        if !seen_handles.insert(handle) {
+            continue;
+        }
+        if let Some(name) = extract_entity_name(handle, registry.entity_name_handle, bytes) {
+            synced_name = Some(name);
+        }
+        prepared.push(PreparedComp {
+            handle,
+            comp_id,
+            align: entry.align.max(req_align).max(1),
+            data: CompData::Slab(bytes),
+        });
+    }
+
+    // Expand transitive `required_comps` into the same batch so `insert_by_ids` performs ONE
+    // archetype move.
+    for &(handle, _, _) in explicit {
+        for req_handle in registry.expand_required_closure(handle)? {
+            if !seen_handles.insert(req_handle) {
+                continue;
+            }
+            let Some(req_entry) = registry.get(req_handle) else {
+                continue;
+            };
+            let Some(req_comp_id) = req_entry.comp_id else {
+                continue;
+            };
+            if existing_on_entity.is_some_and(|existing| existing.contains(&req_comp_id)) {
+                continue;
+            }
+            let Some(def_bytes) = registry.default_bytes_for(req_handle) else {
+                continue;
+            };
+            prepared.push(PreparedComp {
+                handle: req_handle,
+                comp_id: req_comp_id,
+                align: req_entry.align.max(1),
+                data: CompData::Owned(def_bytes),
+            });
+        }
+    }
+
+    Ok((prepared, synced_name))
+}
+
+fn insert_prepared_into_entity(
+    world: &mut World,
+    entity: Entity,
+    prepared: &[PreparedComp<'_>],
+) -> Result<(), KalpaResult> {
+    let mut comp_ids = Vec::with_capacity(prepared.len());
+    let mut storage = Vec::with_capacity(prepared.len());
+
+    for item in prepared {
+        comp_ids.push(item.comp_id);
+        match &item.data {
+            CompData::Slab(slice)
+                if item.align <= MAX_POD_STACK_ALIGN
+                    && (slice.is_empty()
+                        || (slice.as_ptr() as usize).is_multiple_of(item.align)) =>
+            {
+                storage.push(PodStorage::Borrowed(slice));
+            }
+            CompData::Slab(slice) => {
+                storage.push(PodStorage::Owned(AlignedPodBuf::from_slice(
+                    slice, item.align,
+                )?));
+            }
+            CompData::Owned(pod) => {
+                storage.push(PodStorage::Owned(AlignedPodBuf::from_pod(
+                    pod.as_slice(),
+                    item.align,
+                )?));
+            }
+        }
+    }
+
+    let mut em = world
+        .get_entity_mut(entity)
+        .map_err(|_| KalpaResult::ERR_NOT_FOUND)?;
+    let ptrs: Vec<OwningPtr<'_>> = storage.iter_mut().map(PodStorage::owning_ptr).collect();
+    // SAFETY: Every `ComponentId` in `comp_ids` was registered in `world`, and every paired
+    // `OwningPtr` is aligned and sized to match that `ComponentId`'s POD layout.
+    unsafe { em.insert_by_ids(&comp_ids, ptrs.into_iter()) };
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Replay Entry Point & Per-Opcode Handlers
+// ---------------------------------------------------------------------------
+
+/// Replays one or more worker `CmdBuf` slabs with bounded re-entrant observer flushing
+/// (`MAX_OBSERVER_DEPTH = 16`).
 pub(crate) fn replay_cmd_slabs(world: &mut World, slabs: Vec<OwnedCmdSlab>, depth: usize) {
     if slabs.is_empty() {
         return;
@@ -160,164 +511,11 @@ pub(crate) fn replay_cmd_slabs(world: &mut World, slabs: Vec<OwnedCmdSlab>, dept
         if buf.is_empty() {
             continue;
         }
-        let mut temp_slots: Vec<Option<Entity>> = Vec::new();
-        let mut offset = 0usize;
-        while offset + 16 <= buf.len() {
-            let Some(hdr) = read_unaligned_struct::<CmdHeader>(&buf[offset..offset + 16]) else {
-                break;
-            };
-            let payload_len = hdr.payload_len as usize;
-            let Some(record_total) = 16usize.checked_add(align16(payload_len)) else {
-                tracing::error!("kalpa: CmdBuf record length overflow");
-                break;
-            };
-            let Some(end) = offset.checked_add(record_total) else {
-                tracing::error!("kalpa: CmdBuf record end overflow");
-                break;
-            };
-            if end > buf.len() {
-                tracing::error!("kalpa: truncated CmdBuf record");
-                break;
-            }
-            let payload = &buf[offset + 16..offset + 16 + payload_len];
-            let Some(opcode) = CmdOpcode::from_u8(hdr.opcode) else {
-                tracing::error!(opcode = hdr.opcode, "kalpa: unknown CmdOpcode");
-                offset = end;
-                continue;
-            };
-            replay_one_cmd(world, opcode, hdr.flags, payload, &mut temp_slots, depth);
-            offset = end;
+        let mut temp_slots = TempSlots::default();
+        for (opcode, flags, payload) in CmdRecordIter::new(buf) {
+            replay_one_cmd(world, opcode, flags, payload, &mut temp_slots, depth);
         }
     }
-}
-
-struct PreparedComp {
-    handle: HandleId,
-    comp_id: ComponentId,
-    align: usize,
-    bytes: Vec<u8>,
-}
-
-fn prepare_spawn_or_insert_comps(
-    registry: &KalpaHostRegistry,
-    explicit: &[(HandleId, &[u8], usize)],
-    existing_on_entity: Option<&HashSet<ComponentId>>,
-) -> Result<(Vec<PreparedComp>, Option<String>), KalpaResult> {
-    let mut seen_handles = HashSet::new();
-    let mut prepared = Vec::with_capacity(explicit.len());
-    let mut synced_name: Option<String> = None;
-
-    for &(handle, bytes, req_align) in explicit {
-        let Some(entry) = registry.get(handle) else {
-            return Err(KalpaResult::ERR_NOT_FOUND);
-        };
-        if entry.kind != HandleKind::Component {
-            return Err(KalpaResult::ERR_INVALID_ARG);
-        }
-        let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
-        if bytes.len() != entry.size {
-            return Err(KalpaResult::ERR_SCHEMA_MISMATCH);
-        }
-        if !seen_handles.insert(handle) {
-            continue;
-        }
-        if handle == registry.entity_name_handle
-            && bytes.len() == size_of::<InlineStr<64>>()
-            && let Some(inline) = read_unaligned_struct::<InlineStr<64>>(bytes)
-        {
-            synced_name = Some(inline.as_str().to_owned());
-        }
-        prepared.push(PreparedComp {
-            handle,
-            comp_id,
-            align: entry.align.max(req_align).max(1),
-            bytes: bytes.to_vec(),
-        });
-    }
-
-    // Expand transitive `required_comps` in a single batch so `insert_by_ids` lands in one archetype move.
-    for &(handle, _, _) in explicit {
-        let closure = registry.expand_required_closure(handle)?;
-        for req_handle in closure {
-            if !seen_handles.insert(req_handle) {
-                continue;
-            }
-            let Some(req_entry) = registry.get(req_handle) else {
-                continue;
-            };
-            let Some(req_comp_id) = req_entry.comp_id else {
-                continue;
-            };
-            if let Some(existing) = existing_on_entity
-                && existing.contains(&req_comp_id)
-            {
-                continue;
-            }
-            let Some(def_bytes) = registry.default_bytes_for(req_handle) else {
-                continue;
-            };
-            prepared.push(PreparedComp {
-                handle: req_handle,
-                comp_id: req_comp_id,
-                align: req_entry.align.max(1),
-                bytes: def_bytes,
-            });
-        }
-    }
-
-    Ok((prepared, synced_name))
-}
-
-fn insert_prepared_into_entity(
-    world: &mut World,
-    entity: Entity,
-    prepared: &[PreparedComp],
-    slab_aligned_slices: Option<&[&[u8]]>,
-) -> Result<(), KalpaResult> {
-    let mut comp_ids = Vec::with_capacity(prepared.len());
-    let mut scratch_bufs: Vec<Option<AlignedPodBuf>> = Vec::with_capacity(prepared.len());
-
-    for (i, item) in prepared.iter().enumerate() {
-        comp_ids.push(item.comp_id);
-        let can_borrow_slab = slab_aligned_slices
-            .and_then(|s| s.get(i))
-            .is_some_and(|slice| {
-                item.align <= MAX_POD_STACK_ALIGN
-                    && (slice.is_empty() || (slice.as_ptr() as usize).is_multiple_of(item.align))
-            });
-        if can_borrow_slab {
-            scratch_bufs.push(None);
-        } else {
-            scratch_bufs.push(Some(AlignedPodBuf::from_slice(&item.bytes, item.align)?));
-        }
-    }
-
-    let mut em = world
-        .get_entity_mut(entity)
-        .map_err(|_| KalpaResult::ERR_NOT_FOUND)?;
-
-    // Build OwningPtrs right before calling `insert_by_ids` so lifetimes remain valid across the call.
-    let mut ptrs: Vec<OwningPtr<'_>> = Vec::with_capacity(prepared.len());
-    for (i, buf_opt) in scratch_bufs.iter_mut().enumerate() {
-        if let Some(buf) = buf_opt {
-            ptrs.push(buf.owning_ptr());
-        } else if let Some(slice) = slab_aligned_slices.and_then(|s| s.get(i)) {
-            let nn = if slice.is_empty() {
-                NonNull::<u8>::dangling()
-            } else {
-                // SAFETY: `slice.as_ptr()` is non-null, aligned to `item.align <= 16`, and valid for `slice.len()`.
-                unsafe { NonNull::new_unchecked(slice.as_ptr() as *mut u8) }
-            };
-            // SAFETY: `nn` points to valid POD component bytes inside the `CmdBuf` slab (`Drop = None`).
-            ptrs.push(unsafe { OwningPtr::new(nn) });
-        }
-    }
-
-    // SAFETY: Each `ComponentId` belongs to `world` and each `OwningPtr` matches its `ComponentId` layout.
-    unsafe {
-        em.insert_by_ids(&comp_ids, ptrs.into_iter());
-    }
-    Ok(())
 }
 
 fn replay_one_cmd(
@@ -325,7 +523,7 @@ fn replay_one_cmd(
     opcode: CmdOpcode,
     flags: u8,
     payload: &[u8],
-    temp_slots: &mut Vec<Option<Entity>>,
+    temp_slots: &mut TempSlots,
     depth: usize,
 ) {
     match opcode {
@@ -346,40 +544,20 @@ fn replay_one_cmd(
     }
 }
 
-fn parse_comp_entries(
-    payload: &[u8],
-    mut pos: usize,
-    comp_count: usize,
-) -> Option<Vec<(HandleId, &[u8], usize)>> {
-    let mut out = Vec::with_capacity(comp_count);
-    for _ in 0..comp_count {
-        let ch = read_unaligned_struct::<CmdCompHeader>(payload.get(pos..pos + 16)?)?;
-        pos += 16;
-        let len = ch.byte_len as usize;
-        let data = payload.get(pos..pos + len)?;
-        out.push((ch.comp, data, ch.align.max(1) as usize));
-        pos = pos.checked_add(align16(len))?;
-    }
-    Some(out)
-}
-
 fn replay_spawn(
     world: &mut World,
     parent_kind: u8,
     payload: &[u8],
-    temp_slots: &mut Vec<Option<Entity>>,
+    temp_slots: &mut TempSlots,
     depth: usize,
 ) {
-    let Some(parent_ref) = read_u64_ne(payload) else {
+    let mut r = CmdReader::new(payload);
+    let (Some(parent_ref), Some(temp_slot), Some(comp_count)) =
+        (r.read_u64(), r.read_u32(), r.read_u32())
+    else {
         return;
     };
-    let Some(temp_slot) = read_u32_ne(&payload[8..]) else {
-        return;
-    };
-    let Some(comp_count) = read_u32_ne(&payload[12..]) else {
-        return;
-    };
-    let Some(raw_comps) = parse_comp_entries(payload, 16, comp_count as usize) else {
+    let Some(raw_comps) = r.read_comp_entries(comp_count as usize) else {
         tracing::error!("kalpa: malformed Spawn CmdBuf record");
         return;
     };
@@ -387,7 +565,7 @@ fn replay_spawn(
     let parent_entity = if parent_kind == ENTITY_REF_ROOT {
         None
     } else {
-        resolve_target(parent_kind, parent_ref, temp_slots)
+        temp_slots.resolve(parent_kind, parent_ref)
     };
 
     let Ok((prepared, synced_name)) =
@@ -398,7 +576,6 @@ fn replay_spawn(
         return;
     };
 
-    let slab_slices: Vec<&[u8]> = raw_comps.iter().map(|(_, s, _)| *s).collect();
     let entity = world.spawn_empty().id();
     if let Some(parent) = parent_entity
         && world.entities().contains(parent)
@@ -406,40 +583,25 @@ fn replay_spawn(
     {
         em.insert(ChildOf(parent));
     }
-    if insert_prepared_into_entity(world, entity, &prepared, Some(&slab_slices)).is_err() {
+    if insert_prepared_into_entity(world, entity, &prepared).is_err() {
         world.despawn(entity);
         return;
     }
-    if let Some(name_str) = synced_name
-        && let Ok(mut em) = world.get_entity_mut(entity)
-        && !em.contains::<Name>()
-    {
-        em.insert(Name::new(name_str));
-    }
+    sync_bevy_name(world, entity, synced_name, false);
+    temp_slots.set(temp_slot, entity);
 
-    if temp_slot > 0 && (temp_slot as usize) <= MAX_TEMP_SLOTS {
-        let idx = temp_slot as usize - 1;
-        if temp_slots.len() <= idx {
-            temp_slots.resize(idx + 1, None);
-        }
-        temp_slots[idx] = Some(entity);
-    }
-
-    let handles: Vec<HandleId> = prepared.iter().map(|p| p.handle).collect();
-    for h in handles {
-        fire_lifecycle_observers(world, h, OBS_FLAG_ON_ADD, entity, depth);
+    for p in &prepared {
+        fire_lifecycle_observers(world, p.handle, OBS_FLAG_ON_ADD, entity, depth);
     }
 }
 
 fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
-    let Some(count) = read_u32_ne(payload) else {
-        return;
-    };
-    let Some(comp_count) = read_u32_ne(&payload[4..]) else {
+    let mut r = CmdReader::new(payload);
+    let (Some(count), Some(comp_count), Some(())) = (r.read_u32(), r.read_u32(), r.skip(8)) else {
         return;
     };
     let count = count as usize;
-    let Some(raw_cols) = parse_comp_entries(payload, 16, comp_count as usize) else {
+    let Some(raw_cols) = r.read_comp_entries(comp_count as usize) else {
         tracing::error!("kalpa: malformed SpawnBatch CmdBuf record");
         return;
     };
@@ -447,20 +609,23 @@ fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
         return;
     }
 
-    struct BatchMeta {
-        handle: HandleId,
-        comp_id: ComponentId,
-        stride: usize,
-        align: usize,
-        col_bytes_idx: usize,
-        default_bytes: Vec<u8>,
+    enum BatchColSource<'a> {
+        Column { slice: &'a [u8], stride: usize },
+        Default(PodBytes),
     }
 
-    let meta_res: Result<(Vec<BatchMeta>, Option<HandleId>), KalpaResult> =
+    struct BatchMeta<'a> {
+        handle: HandleId,
+        comp_id: ComponentId,
+        align: usize,
+        source: BatchColSource<'a>,
+    }
+
+    let meta_res: Result<(Vec<BatchMeta<'_>>, HandleId), KalpaResult> =
         world.resource_scope(|_w, reg: bevy::prelude::Mut<KalpaHostRegistry>| {
             let mut seen = HashSet::new();
             let mut metas = Vec::with_capacity(raw_cols.len());
-            for (idx, &(handle, bytes, req_align)) in raw_cols.iter().enumerate() {
+            for &(handle, bytes, req_align) in &raw_cols {
                 let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
                 if entry.kind != HandleKind::Component {
                     return Err(KalpaResult::ERR_INVALID_ARG);
@@ -476,10 +641,11 @@ fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
                     metas.push(BatchMeta {
                         handle,
                         comp_id,
-                        stride: entry.size,
                         align: entry.align.max(req_align).max(1),
-                        col_bytes_idx: idx,
-                        default_bytes: Vec::new(),
+                        source: BatchColSource::Column {
+                            slice: bytes,
+                            stride: entry.size,
+                        },
                     });
                 }
             }
@@ -500,14 +666,12 @@ fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
                     metas.push(BatchMeta {
                         handle: req_h,
                         comp_id: req_cid,
-                        stride: req_entry.size,
                         align: req_entry.align.max(1),
-                        col_bytes_idx: usize::MAX,
-                        default_bytes: def,
+                        source: BatchColSource::Default(def),
                     });
                 }
             }
-            Ok((metas, Some(reg.entity_name_handle)))
+            Ok((metas, reg.entity_name_handle))
         });
 
     let Ok((metas, entity_name_handle)) = meta_res else {
@@ -518,37 +682,31 @@ fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
         let mut prepared = Vec::with_capacity(metas.len());
         let mut synced_name: Option<String> = None;
         for m in &metas {
-            let bytes = if m.col_bytes_idx == usize::MAX {
-                m.default_bytes.clone()
-            } else {
-                let col_slice = raw_cols[m.col_bytes_idx].1;
-                let start = row * m.stride;
-                col_slice[start..start + m.stride].to_vec()
+            let data = match &m.source {
+                BatchColSource::Column { slice, stride } => {
+                    let start = row * *stride;
+                    let row_bytes = &slice[start..start + *stride];
+                    if let Some(name) = extract_entity_name(m.handle, entity_name_handle, row_bytes)
+                    {
+                        synced_name = Some(name);
+                    }
+                    CompData::Slab(row_bytes)
+                }
+                BatchColSource::Default(def) => CompData::Owned(def.clone()),
             };
-            if Some(m.handle) == entity_name_handle
-                && bytes.len() == size_of::<InlineStr<64>>()
-                && let Some(inline) = read_unaligned_struct::<InlineStr<64>>(&bytes)
-            {
-                synced_name = Some(inline.as_str().to_owned());
-            }
             prepared.push(PreparedComp {
                 handle: m.handle,
                 comp_id: m.comp_id,
                 align: m.align,
-                bytes,
+                data,
             });
         }
         let entity = world.spawn_empty().id();
-        if insert_prepared_into_entity(world, entity, &prepared, None).is_err() {
+        if insert_prepared_into_entity(world, entity, &prepared).is_err() {
             world.despawn(entity);
             return;
         }
-        if let Some(name_str) = synced_name
-            && let Ok(mut em) = world.get_entity_mut(entity)
-            && !em.contains::<Name>()
-        {
-            em.insert(Name::new(name_str));
-        }
+        sync_bevy_name(world, entity, synced_name, false);
         for m in &metas {
             fire_lifecycle_observers(world, m.handle, OBS_FLAG_ON_ADD, entity, depth);
         }
@@ -559,13 +717,13 @@ fn replay_despawn(
     world: &mut World,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &[Option<Entity>],
+    temp_slots: &TempSlots,
     depth: usize,
 ) {
-    let Some(bits) = read_u64_ne(payload) else {
+    let Some(bits) = CmdReader::new(payload).read_u64() else {
         return;
     };
-    let Some(entity) = resolve_target(target_kind, bits, temp_slots) else {
+    let Some(entity) = temp_slots.resolve(target_kind, bits) else {
         return;
     };
     if !world.entities().contains(entity) {
@@ -599,22 +757,20 @@ fn replay_insert(
     world: &mut World,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &[Option<Entity>],
+    temp_slots: &TempSlots,
     depth: usize,
 ) {
-    let Some(bits) = read_u64_ne(payload) else {
+    let mut r = CmdReader::new(payload);
+    let (Some(bits), Some(comp_count), Some(())) = (r.read_u64(), r.read_u32(), r.skip(4)) else {
         return;
     };
-    let Some(comp_count) = read_u32_ne(&payload[8..]) else {
-        return;
-    };
-    let Some(entity) = resolve_target(target_kind, bits, temp_slots) else {
+    let Some(entity) = temp_slots.resolve(target_kind, bits) else {
         return;
     };
     if !world.entities().contains(entity) {
         return;
     }
-    let Some(raw_comps) = parse_comp_entries(payload, 16, comp_count as usize) else {
+    let Some(raw_comps) = r.read_comp_entries(comp_count as usize) else {
         return;
     };
     let existing: HashSet<ComponentId> = world
@@ -629,15 +785,10 @@ fn replay_insert(
     else {
         return;
     };
-    let slab_slices: Vec<&[u8]> = raw_comps.iter().map(|(_, s, _)| *s).collect();
-    if insert_prepared_into_entity(world, entity, &prepared, Some(&slab_slices)).is_err() {
+    if insert_prepared_into_entity(world, entity, &prepared).is_err() {
         return;
     }
-    if let Some(name_str) = synced_name
-        && let Ok(mut em) = world.get_entity_mut(entity)
-    {
-        em.insert(Name::new(name_str));
-    }
+    sync_bevy_name(world, entity, synced_name, true);
     for p in prepared {
         if !existing.contains(&p.comp_id) {
             fire_lifecycle_observers(world, p.handle, OBS_FLAG_ON_ADD, entity, depth);
@@ -649,30 +800,28 @@ fn replay_remove(
     world: &mut World,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &[Option<Entity>],
+    temp_slots: &TempSlots,
     depth: usize,
 ) {
-    let Some(bits) = read_u64_ne(payload) else {
+    let mut r = CmdReader::new(payload);
+    let (Some(bits), Some(comp_raw)) = (r.read_u64(), r.read_u32()) else {
         return;
     };
-    let Some(comp_raw) = read_u32_ne(&payload[8..]) else {
-        return;
-    };
-    let Some(entity) = resolve_target(target_kind, bits, temp_slots) else {
+    let Some(entity) = temp_slots.resolve(target_kind, bits) else {
         return;
     };
     let handle = HandleId(comp_raw);
-    let comp_id = world
+    let Some(comp_id) = world
         .get_resource::<KalpaHostRegistry>()
         .and_then(|reg| reg.get(handle))
-        .and_then(|e| e.comp_id);
-    let Some(comp_id) = comp_id else {
+        .and_then(|e| e.comp_id)
+    else {
         return;
     };
-    let has_comp = world
+    if !world
         .get_entity(entity)
-        .is_ok_and(|er| er.contains_id(comp_id));
-    if !has_comp {
+        .is_ok_and(|er| er.contains_id(comp_id))
+    {
         return;
     }
     fire_lifecycle_observers(world, handle, OBS_FLAG_ON_REMOVE, entity, depth);
@@ -682,55 +831,53 @@ fn replay_remove(
 }
 
 fn replay_insert_res(world: &mut World, payload: &[u8]) {
-    let Some(ch) = read_unaligned_struct::<CmdCompHeader>(payload.get(..16).unwrap_or(&[])) else {
+    let mut r = CmdReader::new(payload);
+    let Some(ch) = r.read_pod::<CmdCompHeader>() else {
         return;
     };
-    let len = ch.byte_len as usize;
-    let Some(bytes) = payload.get(16..16 + len) else {
+    let Some(bytes) = r.take(ch.byte_len as usize) else {
         return;
     };
-    let meta = world
+    let Some((comp_id, expected_size, align)) = world
         .get_resource::<KalpaHostRegistry>()
         .and_then(|reg| reg.get(ch.comp))
         .filter(|e| e.kind == HandleKind::Resource)
-        .and_then(|e| Some((e.comp_id?, e.size, e.align.max(ch.align.max(1) as usize))));
-    let Some((comp_id, expected_size, align)) = meta else {
+        .and_then(|e| Some((e.comp_id?, e.size, e.align.max(ch.align.max(1) as usize))))
+    else {
         return;
     };
     if bytes.len() != expected_size {
         return;
     }
+    let raw = bytes_as_uninit(bytes);
     if world.resource_entities().get(comp_id).is_some() {
-        write_live_resource_bytes(world, comp_id, bytes);
+        write_live_resource_bytes(world, comp_id, raw);
     } else {
-        let _ = insert_dynamic_resource_bytes(world, comp_id, bytes, align);
+        let _ = insert_dynamic_resource_bytes(world, comp_id, raw, align);
     }
 }
 
 fn replay_remove_res(world: &mut World, payload: &[u8]) {
-    let Some(raw) = read_u32_ne(payload) else {
+    let Some(raw) = CmdReader::new(payload).read_u32() else {
         return;
     };
-    let comp_id = world
+    if let Some(cid) = world
         .get_resource::<KalpaHostRegistry>()
         .and_then(|reg| reg.get(HandleId(raw)))
         .filter(|e| e.kind == HandleKind::Resource)
-        .and_then(|e| e.comp_id);
-    if let Some(cid) = comp_id {
+        .and_then(|e| e.comp_id)
+    {
         world.remove_resource_by_id(cid);
     }
 }
 
 fn replay_set_state(world: &mut World, flags: u8, payload: &[u8]) {
-    let Some(state_raw) = read_u32_ne(payload) else {
+    let mut r = CmdReader::new(payload);
+    let (Some(state_raw), Some(next_variant)) = (r.read_u32(), r.read_u32()) else {
         return;
     };
-    let Some(next_variant) = read_u32_ne(&payload[4..]) else {
-        return;
-    };
-    let forced = (flags & 1) != 0;
     if let Some(mut states) = world.get_resource_mut::<DynamicStates>() {
-        states.set_next_state(HandleId(state_raw), next_variant, forced);
+        states.set_next_state(HandleId(state_raw), next_variant, (flags & 1) != 0);
     }
 }
 
@@ -738,32 +885,23 @@ fn replay_trigger(
     world: &mut World,
     target_kind: u8,
     payload: &[u8],
-    temp_slots: &[Option<Entity>],
+    temp_slots: &TempSlots,
     depth: usize,
 ) {
-    let Some(target_ref) = read_u64_ne(payload) else {
+    let mut r = CmdReader::new(payload);
+    let (Some(target_ref), Some(event_raw), Some(byte_len)) =
+        (r.read_u64(), r.read_u32(), r.read_u32())
+    else {
         return;
     };
-    let Some(event_raw) = read_u32_ne(&payload[8..]) else {
+    let Some(event_bytes) = r.take(byte_len as usize) else {
         return;
     };
-    let Some(byte_len) = read_u32_ne(&payload[12..]) else {
+    let Some(resolved) = temp_slots.resolve_or_root(target_kind, target_ref) else {
         return;
     };
-    let Some(event_bytes) = payload.get(16..16 + byte_len as usize) else {
-        return;
-    };
-
-    let target_bits = if target_kind == ENTITY_REF_ROOT {
-        EntityBits::INVALID
-    } else if let Some(e) = resolve_target(target_kind, target_ref, temp_slots) {
-        EntityBits(e.to_bits())
-    } else {
-        return;
-    };
-
-    let event_handle = HandleId(event_raw);
-    let observers = matching_observers(world, event_handle, 0, target_bits);
+    let target_bits = resolved.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
+    let observers = matching_observers(world, HandleId(event_raw), 0, target_bits);
     run_matched_observers(world, observers, target_bits, event_bytes, depth);
 }
 
@@ -787,10 +925,10 @@ fn matching_observers(
     required_flag: u32,
     target_bits: EntityBits,
 ) -> Vec<CompiledObserver> {
-    let Some(rt) = world.get_resource::<KalpaRuntimeState>() else {
-        return Vec::new();
-    };
-    rt.matching_observers(event_handle, required_flag, target_bits)
+    world
+        .get_resource::<KalpaRuntimeState>()
+        .map(|rt| rt.matching_observers(event_handle, required_flag, target_bits))
+        .unwrap_or_default()
 }
 
 fn run_matched_observers(
@@ -820,35 +958,28 @@ fn run_matched_observers(
     for obs in observers {
         let this_run = world.change_tick();
         let last_run = world.last_change_tick();
-        let mut nested_slabs = Vec::new();
-        {
-            let shared = SharedSysData {
-                world_cell: world.as_unsafe_world_cell(),
-                mod_name: &obs.mod_name,
-                sys_name: &obs.name,
-                last_run,
-                this_run,
-                queries: &obs.queries,
-                resources: &obs.resources,
-                exported_fns: &exported,
-                faulted: &obs.faulted,
-                worker_cmds: parking_lot::Mutex::new(Vec::new()),
-            };
-            let mut worker = WorkerSysCtx::new(&shared);
-            let sys_ctx_ptr =
-                (&mut worker as *mut WorkerSysCtx<'_, '_>).cast::<kalpa_abi::SysCtx>();
-            let ev_ptr = if event_bytes.is_empty() {
-                ptr::null()
-            } else {
-                event_bytes.as_ptr()
-            };
-            // SAFETY: `sys_ctx_ptr` points to a live `WorkerSysCtx`, and `ev_ptr` is valid for `event_bytes.len()` bytes.
-            unsafe {
-                (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, event_bytes.len());
-            }
-            worker.finish_into(&mut nested_slabs);
-            nested_slabs.extend(shared.worker_cmds.into_inner());
-        }
+        let ev_ptr = if event_bytes.is_empty() {
+            ptr::null()
+        } else {
+            event_bytes.as_ptr()
+        };
+        let shared = SharedSysData {
+            world_cell: world.as_unsafe_world_cell(),
+            mod_name: &obs.mod_name,
+            sys_name: &obs.name,
+            last_run,
+            this_run,
+            queries: &obs.queries,
+            resources: &obs.resources,
+            exported_fns: &exported,
+            faulted: &obs.faulted,
+            worker_cmds: parking_lot::Mutex::new(Vec::new()),
+        };
+        let nested_slabs = shared.exec_with_worker(|sys_ctx_ptr| {
+            // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation, and
+            // `ev_ptr` is null (when len == 0) or valid for reading `event_bytes.len()` bytes.
+            unsafe { (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, event_bytes.len()) };
+        });
         if !nested_slabs.is_empty() {
             replay_cmd_slabs(world, nested_slabs, depth + 1);
         }
@@ -856,13 +987,11 @@ fn run_matched_observers(
 }
 
 fn replay_send_msg(world: &mut World, payload: &[u8]) {
-    let Some(msg_raw) = read_u32_ne(payload) else {
+    let mut r = CmdReader::new(payload);
+    let (Some(msg_raw), Some(byte_len), Some(())) = (r.read_u32(), r.read_u32(), r.skip(8)) else {
         return;
     };
-    let Some(byte_len) = read_u32_ne(&payload[4..]) else {
-        return;
-    };
-    let Some(bytes) = payload.get(16..16 + byte_len as usize) else {
+    let Some(bytes) = r.take(byte_len as usize) else {
         return;
     };
     let msg_handle = HandleId(msg_raw);
@@ -880,7 +1009,6 @@ fn replay_send_msg(world: &mut World, payload: &[u8]) {
         let code = bytes.first().copied().unwrap_or(0);
         world.write_message(AppExit::from_code(code));
     }
-
     if let Some((size, schema_hash)) = msg_meta
         && let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>()
     {
@@ -888,45 +1016,37 @@ fn replay_send_msg(world: &mut World, payload: &[u8]) {
     }
 }
 
-fn replay_observe(world: &mut World, payload: &[u8], temp_slots: &[Option<Entity>]) {
-    let Some(target_ref) = read_u64_ne(payload) else {
+fn replay_observe(world: &mut World, payload: &[u8], temp_slots: &TempSlots) {
+    let mut r = CmdReader::new(payload);
+    let (Some(target_ref), Some(observer_idx)) = (r.read_u64(), r.read_u32()) else {
         return;
     };
-    let Some(observer_idx) = read_u32_ne(&payload[8..]) else {
+    let target_kind = r.read_u8().unwrap_or(ENTITY_REF_ROOT);
+    let Some(resolved) = temp_slots.resolve_or_root(target_kind, target_ref) else {
         return;
     };
-    let target_kind = *payload.get(12).unwrap_or(&ENTITY_REF_ROOT);
-    let target = if target_kind == ENTITY_REF_ROOT {
-        EntityBits::INVALID
-    } else if let Some(e) = resolve_target(target_kind, target_ref, temp_slots) {
-        EntityBits(e.to_bits())
-    } else {
-        return;
-    };
+    let target = resolved.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
         rt.attach_observer_index(observer_idx, target);
     }
 }
 
-fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &[Option<Entity>], add: bool) {
-    let Some(src_ref) = read_u64_ne(payload) else {
+fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &TempSlots, add: bool) {
+    let mut r = CmdReader::new(payload);
+    let (Some(src_ref), Some(dst_ref), Some(rel_raw)) = (r.read_u64(), r.read_u64(), r.read_u32())
+    else {
         return;
     };
-    let Some(dst_ref) = read_u64_ne(&payload[8..]) else {
-        return;
-    };
-    let Some(rel_raw) = read_u32_ne(&payload[16..]) else {
-        return;
-    };
-    let src_kind = *payload.get(20).unwrap_or(&0);
-    let dst_kind = *payload.get(21).unwrap_or(&0);
-    let Some(src) = resolve_target(src_kind, src_ref, temp_slots) else {
-        return;
-    };
-    let Some(dst) = resolve_target(dst_kind, dst_ref, temp_slots) else {
+    let src_kind = r.read_u8().unwrap_or(0);
+    let dst_kind = r.read_u8().unwrap_or(0);
+    let (Some(src), Some(dst)) = (
+        temp_slots.resolve(src_kind, src_ref),
+        temp_slots.resolve(dst_kind, dst_ref),
+    ) else {
         return;
     };
     let rel_h = HandleId(rel_raw);
+
     if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
         if add {
             edges.add(src, rel_h, dst);
@@ -935,21 +1055,23 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &[Option<Entit
         }
     }
 
-    let rel_meta = world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
-        if rel_h == reg.child_of_handle {
-            return Some((true, None));
-        }
-        reg.get(rel_h)
-            .filter(|e| e.kind == HandleKind::Relation)
-            .and_then(|e| e.comp_id)
-            .map(|cid| (false, Some(cid)))
-    });
-    let Some((is_child_of, comp_id_opt)) = rel_meta else {
+    let Some((is_child_of, comp_id_opt)) =
+        world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
+            if rel_h == reg.child_of_handle {
+                return Some((true, None));
+            }
+            reg.get(rel_h)
+                .filter(|e| e.kind == HandleKind::Relation)
+                .and_then(|e| e.comp_id)
+                .map(|cid| (false, Some(cid)))
+        })
+    else {
         return;
     };
     if !world.entities().contains(src) {
         return;
     }
+
     if is_child_of {
         if add {
             if world.entities().contains(dst)
@@ -964,20 +1086,17 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &[Option<Entit
         }
     } else if let Some(comp_id) = comp_id_opt {
         if add {
-            let bits = EntityBits(dst.to_bits());
-            let bytes = bits.0.to_ne_bytes();
+            let bytes = EntityBits(dst.to_bits()).0.to_ne_bytes();
             if let Ok(mut buf) = AlignedPodBuf::from_slice(&bytes, 8)
                 && let Ok(mut em) = world.get_entity_mut(src)
             {
                 let ptr = buf.owning_ptr();
-                // SAFETY: `ptr` owns an initialized 8 B / align 8 `EntityBits` matching `comp_id`'s layout.
-                unsafe {
-                    em.insert_by_ids(&[comp_id], core::iter::once(ptr));
-                }
+                // SAFETY: `ptr` owns an initialized 8 B / align 8 `EntityBits` matching `comp_id`.
+                unsafe { em.insert_by_ids(&[comp_id], core::iter::once(ptr)) };
             }
         } else if let Ok(mut em) = world.get_entity_mut(src) {
             let matches_dst = em.get_by_id(comp_id).is_ok_and(|ptr| {
-                // SAFETY: `ptr` points to 8 readable bytes of the relation `EntityBits`.
+                // SAFETY: `comp_id` is an 8 B relation component storing `EntityBits(u64)`.
                 let bits = unsafe { ptr::read_unaligned(ptr.as_ptr().cast::<u64>()) };
                 bits == dst.to_bits()
             });
@@ -989,32 +1108,14 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &[Option<Entit
 }
 
 fn replay_debug_gizmo(world: &mut World, payload: &[u8]) {
-    if payload.len() < 48 {
-        return;
-    }
-    let kind = payload[0];
-    let Some(radius) = read_f32_ne(&payload[4..]) else {
-        return;
-    };
-    let (Some(p0x), Some(p0y), Some(p0z)) = (
-        read_f32_ne(&payload[8..]),
-        read_f32_ne(&payload[12..]),
-        read_f32_ne(&payload[16..]),
-    ) else {
-        return;
-    };
-    let (Some(p1x), Some(p1y), Some(p1z)) = (
-        read_f32_ne(&payload[20..]),
-        read_f32_ne(&payload[24..]),
-        read_f32_ne(&payload[28..]),
-    ) else {
-        return;
-    };
-    let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
-        read_f32_ne(&payload[32..]),
-        read_f32_ne(&payload[36..]),
-        read_f32_ne(&payload[40..]),
-        read_f32_ne(&payload[44..]),
+    let mut r = CmdReader::new(payload);
+    let (Some(kind), Some(()), Some(radius), Some(p0), Some(p1), Some(color)) = (
+        r.read_u8(),
+        r.skip(3),
+        r.read_f32(),
+        r.read_f32_array::<3>(),
+        r.read_f32_array::<3>(),
+        r.read_f32_array::<4>(),
     ) else {
         return;
     };
@@ -1022,9 +1123,9 @@ fn replay_debug_gizmo(world: &mut World, payload: &[u8]) {
         gizmos.items.push(GizmoRecord {
             kind,
             radius,
-            p0: [p0x, p0y, p0z],
-            p1: [p1x, p1y, p1z],
-            color: [c0, c1, c2, c3],
+            p0,
+            p1,
+            color,
         });
     }
 }

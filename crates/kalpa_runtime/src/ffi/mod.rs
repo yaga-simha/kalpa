@@ -1,4 +1,73 @@
-//! Quarantined FFI boundary (`ChunkView`, `CmdBuf`, `ModHeap`, `libloading`, `JITModule` lifecycle).
+//! Quarantined `unsafe` FFI kernel for `kalpa_runtime`.
+//!
+//! Every other module in `kalpa_runtime` enforces `#![forbid(unsafe_code)]`. All low-level C-ABI
+//! marshaling, untyped Bevy ECS storage access, per-module heap slabs, native `.cdylib` loading,
+//! and Cranelift `JITModule` code-memory management live strictly inside this submodule tree.
+//!
+//! # Architecture Map
+//!
+//! ```text
+//!   Guest Code (`.kratu` Cranelift JIT or native `.cdylib`)
+//!       │
+//!       ▼  calls into frozen 13-slot C-ABI vtable (Slots 0..=12, strictly `nounwind`)
+//!   ┌───────────────────────────────────────────────────────────────────────────┐
+//!   │ `host_api.rs` — `HOST_API: KalpaHostApi`                                  │
+//!   │   • Slot 0 (`register_module`)  -> 3-phase atomic validate/commit/stage   │
+//!   │   • Slot 1 (`resolve_handle`)   -> init-time `(kind, name, hash)` lookup  │
+//!   │   • Slot 2 (`for_each_chunk`)   -> unified seq / par / message push       │
+//!   │   • Slot 4 (`res_ptr`)          -> singleton POD resource / state slot    │
+//!   │   • Slot 5 (`entity_get`)       -> O(1) random entity lookup + tick stamp │
+//!   │   • Slot 6 (`cmd_flush_or_grow`)-> grows worker-local 16 B `CmdBuf` slab  │
+//!   │   • Slots 7..=9 (`mem_*`)       -> `mod_heap.rs` (`TalcLock` `ModHeap`)   │
+//!   │   • Slot 11 (`call_exported`)   -> zero-atomic synchronous export call    │
+//!   │   • Slot 12 (`log_or_fault`)    -> <= 512 B stack log / fault disarm      │
+//!   │   • Slots 3 & 10                -> reserved (`ERR_UNSUPPORTED` in Run 1)  │
+//!   └──────────────┬─────────────────────────┬──────────────────┬───────────────┘
+//!                  │                         │                  │
+//!                  ▼                         ▼                  ▼
+//!          `registry.rs`              `chunk_push.rs`      `mod_heap.rs`
+//!     • 1-based `HandleId`s       • `SharedSysData`      • `TalcLock` v5
+//!     • Padding-safe `PodBytes`   • `WorkerSysCtx`       • 64 KiB->limit slabs
+//!     • Resource POD migration    • `ChunkView`/`ColView`• O(1) bulk drop
+//!     • `DynamicMessageQueues`    • Bevy `summary_tick`
+//!     • `RelationEdges`           • 16 B `OwnedCmdSlab`
+//!                                            │
+//!                                            ▼  deferred `CmdBuf` slabs
+//!                                     `cmd_replay.rs`
+//!                                 • Bounds-checked `CmdReader` + `TempSlots`
+//!                                 • Single-move `insert_by_ids` + `required_comps`
+//!                                 • Re-entrant observers (`MAX_OBSERVER_DEPTH = 16`)
+//!                                            │
+//!                                            ▼  frame end (after `Last`)
+//!                                    `lifecycle_ffi.rs`
+//!                                 • `KalpaDynamicSystem` (`FilteredAccessSet`)
+//!                                 • `ModLifecycleFlush` safe-point + leased guard
+//!                                 • In-place `SystemEntryFn` hot-swap (0 rebuild)
+//!                                 • Permanent `OncePre`/`OncePost` & `OnEnter`/`OnExit`
+//!                                            ▲
+//!                                            │  (`#[cfg(feature = "kratu-jit")]`)
+//!                                     `jit_loader.rs`
+//!                                 • `build_host_schema` + `host_api_syms`
+//!                                 • Direct-linked pure math leaves (`sinf`/`cosf`/`quat`)
+//!                                 • `JITModule` finalize + `free_memory()` quarantine
+//! ```
+//!
+//! # The Four Opaque Context Pointers
+//!
+//! - `*mut LoadCtx` -> stack-resident `LoadCtxData` valid only during `kalpa_module_init` (Slot 0).
+//! - `*const HostCtx` -> heap-pinned `HostCtxData` carrying `faulted` and an RAII-cleared
+//!   init-only registry pointer (Slots 1 and 12).
+//! - `*mut SysCtx` -> stack-resident `WorkerSysCtx` per main/worker thread during a single
+//!   system, observer, or one-shot invocation (Slots `2..=6` and `11`).
+//! - `*mut ModCtx` -> heap-pinned `ModCtxData` owning the module's isolated `ModHeap` (Slots `7..=9`).
+//!
+//! # Mandatory Unload / Eviction Order (at `ModLifecycleFlush`)
+//!
+//! 1. Disarm systems, observers, state-transition hooks, `OnceQueues`, and non-reexported exports,
+//!    and remove the module's `SystemSet` from all 6 dynamic Bevy schedules.
+//! 2. Drop `ModHeap` in O(1) (reclaiming all guest slabs while surviving ECS POD entities stay intact).
+//! 3. Release executable code memory (`drop(libloading::Library)` + shadow-file cleanup, or
+//!    `unsafe { JITModule::free_memory() }`).
 
 mod chunk_push;
 mod cmd_replay;
