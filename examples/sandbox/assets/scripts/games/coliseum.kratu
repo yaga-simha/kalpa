@@ -44,8 +44,8 @@ fsm ClmBossAi for entity require(Transform, ClmHealth)
     query(tf: &Transform, ai: &mut ClmBossBrain, sh: ?&ClmBossShield)
 {
     @default Orbiting, Charging, Nova, Staggered,
-    transition Orbiting -> Staggered when |c| c.sh.is_none() && c.ai.stagger_ready do |c| { c.ai.timer = 2.4; c.ai.stagger_ready = false; c.ai.shot_done = false; };
-    transition Charging -> Staggered when |c| c.sh.is_none() && c.ai.stagger_ready do |c| { c.ai.timer = 2.4; c.ai.stagger_ready = false; c.ai.shot_done = false; };
+    transition Orbiting -> Staggered when |c| if let Some(_) = c.sh { false } else { c.ai.stagger_ready } do |c| { c.ai.timer = 2.4; c.ai.stagger_ready = false; c.ai.shot_done = false; };
+    transition Charging -> Staggered when |c| if let Some(_) = c.sh { false } else { c.ai.stagger_ready } do |c| { c.ai.timer = 2.4; c.ai.stagger_ready = false; c.ai.shot_done = false; };
     transition Orbiting -> Charging when |c| c.ai.timer <= 0.0 do |c| {
         c.ai.timer = 1.1; c.ai.shot_done = false; debug::gizmo_line(c.tf.translation, c.ai.target_pos, vec4(1.0, 0.35, 0.2, 1.0));
     };
