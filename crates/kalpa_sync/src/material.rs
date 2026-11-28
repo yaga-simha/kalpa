@@ -15,7 +15,7 @@
 //!    - `@binding(103)` / `@binding(104)`: `tex1` / `sampler1`
 //!    - `@binding(105)` / `@binding(106)`: `tex2` / `sampler2`
 //!    - `@binding(107)` / `@binding(108)`: `tex3` / `sampler3`
-//! 3. **Why `shader_handle_cache` Exists:**
+//! 3. **Why `lock_shader_cache` Exists:**
 //!    Bevy's `#[bind_group_data(KalpaShaderKey)]` requires `KalpaShaderKey: Copy + Eq + Hash`,
 //!    whereas `Handle<Shader>` wraps an `Arc<StrongHandle>` and is **not** `Copy`. Storing
 //!    `Option<AssetId<Shader>>` in [`KalpaShaderKey`] and keeping a weak (`Weak<StrongHandle>`)

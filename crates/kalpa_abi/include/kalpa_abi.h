@@ -5,7 +5,7 @@
  *
  * This header is the exact C99/C11 counterpart of `crates/kalpa_abi/src/{lib,cmd}.rs`.
  * Every struct has zero implicit padding and is verified by compile-time assertions
- * in both Rust (`assert_abi_layout!`) and C (`KALPA_STATIC_ASSERT`).
+ * in both Rust (`assert_abi_layouts!`) and C (`KALPA_STATIC_ASSERT`).
  *
  * Target Assumptions:
  *   - 64-bit little-endian platform (`sizeof(void *) == 8`, `sizeof(size_t) == 8`).

@@ -38,7 +38,7 @@
 //!    `112 B` on 64-bit)**. Never add a 14th slot; extend behavior via [`cmd::CmdOpcode`] records,
 //!    [`QUERY_KIND_MESSAGE`], or Slot 11 exported calls.
 //! 2. **Zero Implicit Padding:** Every `#[repr(C)]` struct is sized and ordered so C99, C11, and
-//!    Rust agree on every field offset, enforced at compile time by `assert_abi_layout!` and in C
+//!    Rust agree on every field offset, enforced at compile time by `assert_abi_layouts!` and in C
 //!    by `KALPA_STATIC_ASSERT` inside `include/kalpa_abi.h`.
 //! 3. **No Hardcoded `Transform`:** Bevy's `Transform` is `#[repr(Rust)]` and may reorder fields
 //!    across builds (e.g. `-Zrandomize-layout`). Guests read field offsets dynamically from the

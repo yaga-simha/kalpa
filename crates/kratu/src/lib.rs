@@ -74,9 +74,10 @@ pub fn analyze(parse: &ParseOutput, schema: &HostSchema) -> Result<MirModule, Ve
 
 /// Compiles an analyzed [`MirModule`] to in-memory machine code via `cranelift-jit`.
 ///
-/// `host_api_syms` supplies the linker table mapping the 13 frozen `KalpaHostApi` slots and
-/// any direct-linked pure leaf symbols (`host_sinf`, `host_cosf`, `host_quat_from_euler`,
-/// `extern fn` leaves) to host function pointers.
+/// `host_api_syms` supplies the linker table mapping direct-linked pure leaf symbols
+/// (`host_sinf`, `host_cosf`, `host_quat_from_euler`, `extern fn` leaves) to host function
+/// pointers. The 13 frozen `KalpaHostApi` slots are not linked through `host_api_syms`; they
+/// are supplied at load time via `kalpa_module_init(api, ...)` and copied into `__kalpa_rt`.
 ///
 /// Returns a safe [`CompiledKratuModule`] whose `jit_module` is handed off to
 /// `kalpa_runtime::ffi::jit_loader` for pointer extraction and `ModLifecycleFlush` teardown.

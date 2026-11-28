@@ -6,7 +6,7 @@
 //! ```text
 //! Host Rust (`tracing::info!`, `warn!`, ...) ──┐
 //!                                              ├─► tracing_subscriber::Registry
-//! Guest FFI Slot 12 (`log_event`) ─────────────┘      └─► KalpaLogLayer::on_event
+//! Guest FFI Slot 12 (`log_or_fault`) ──────────┘      └─► KalpaLogLayer::on_event
 //!                                                           └─► Arc<Mutex<LogRingBuffer>> (cap 512)
 //!                                                                 └─► drain_into(&mut world_ring)
 //! ```

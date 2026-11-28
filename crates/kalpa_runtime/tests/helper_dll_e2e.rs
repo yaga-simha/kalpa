@@ -185,7 +185,7 @@ fn scenario_a_global_allocator_mod_heap_and_quota_breach() {
 /// 1. Load `helper_v1` and tick once (`HelperCfg` tuned to `{ alpha: 42.5, beta: 777 }`; `survivor`
 ///    entity spawned with `roughness = 0.25`).
 /// 2. Attempt to hot-reload `helper_bad` (resized `HelperPod`) -> assert
-///    [`ModLoadError::SchemaMismatch("HelperPod")`].
+///    [`ModLoadError::SchemaMismatch`]`("HelperPod")`.
 /// 3. Hot-reload `helper_v2` (reordered `beta`/`alpha` + new `gamma: u64` default) and tick ->
 ///    assert `v2_migrated` reports `alpha == 42.5`, `beta == 777.0`, and `gamma == 0xCAFE_BABE_1234_5678`.
 /// 4. Unload `v2` and run [`kalpa_runtime::ModLifecycleFlush`] -> assert `survivor` remains intact.

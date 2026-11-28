@@ -139,9 +139,11 @@ pub(crate) fn init_signature(module: &JITModule) -> ir::Signature {
 
 /// C ABI signature for a Kratu internal helper function, returning `(signature, uses_agg_out_ptr)`.
 ///
-/// Helpers always take `sys_ctx` first so they can log, read resources, or emit commands.
-/// Aggregate parameters pass by pointer; aggregate returns use a trailing out-pointer parameter
-/// so callers and callees agree identically on both x86_64 SysV and AArch64.
+/// Helpers always take `sys_ctx` first as a uniform internal calling-convention context parameter
+/// (pure helpers cannot read resources or emit ECS commands per `E0204`, and Slot 12 logging reads
+/// `host_ctx` from `__kalpa_rt`). Aggregate parameters pass by pointer; aggregate returns use a
+/// trailing out-pointer parameter so callers and callees agree identically on both x86_64 SysV
+/// and AArch64.
 pub(crate) fn helper_signature(module: &JITModule, hfn: &MirHelperFn) -> (ir::Signature, bool) {
     let ptr = module.target_config().pointer_type();
     let mut params = Vec::with_capacity(hfn.params.len() + 2);

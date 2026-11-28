@@ -70,7 +70,7 @@ const CUBE_HEIGHT: f32 = 1.0;
 
 /// Marker & orbit phase (radians) used by the non-JIT Rust fallback cube.
 ///
-/// Kept compiled under `kratu-jit` so HUD/shortcut queries share one code path via `is_target_cube`.
+/// Kept compiled under `kratu-jit` so HUD/shortcut queries share one code path via `for_each_target_cube`.
 #[derive(Component, Default)]
 struct OrbitCube(#[cfg_attr(feature = "kratu-jit", allow(dead_code))] f32);
 

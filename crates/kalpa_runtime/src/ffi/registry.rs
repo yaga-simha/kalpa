@@ -36,7 +36,7 @@
 //!   dynamic untyped Bevy components/resources.
 //! - Reading/writing untyped Bevy resources and handing [`OwningPtr`] to `insert_by_ids` require
 //!   raw pointer copies and aligned heap allocation.
-//! - Decoding guest C-ABI raw slices (`slice_from_raw`, `str_from_view`, `PodBytes::from_raw`)
+//! - Decoding guest C-ABI raw slices (`slice_from_raw`, `str_from_view`, `PodBytes::from_raw_or_zeroed`)
 //!   crosses the FFI boundary.
 
 use core::alloc::Layout;
