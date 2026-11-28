@@ -82,12 +82,14 @@
 //! assert!(rust_src.contains("pub fn regen(mut query: Query<&mut Health>)"));
 //! ```
 
-use crate::jit::KratuError;
+use crate::backend_types::KratuError;
 use crate::mir::types::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write as _;
 use std::mem;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 
 macro_rules! w { ($c:expr, $($t:tt)*) => {{ let s = format!($($t)*); $c.out.push_str(&s); $c.out.push('\n'); }}; }
@@ -264,23 +266,31 @@ struct TranspileCtx<'a> {
 }
 
 /// Formats generated Rust source with `rustfmt --edition 2024`, returning `None` if `rustfmt`
-/// is unavailable or exits non-zero so callers can fall back cleanly to the unformatted output.
+/// is unavailable, running on `wasm32`, or exits non-zero so callers fall back cleanly.
 pub fn format_rust(code: &str) -> Option<String> {
-    let mut child = Command::new("rustfmt")
-        .args(["--edition", "2024", "--emit", "stdout"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(code.as_bytes()).ok()?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = code;
+        None
     }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut child = Command::new("rustfmt")
+            .args(["--edition", "2024", "--emit", "stdout"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(code.as_bytes()).ok()?;
+        }
+        let output = child.wait_with_output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()
     }
-    String::from_utf8(output.stdout).ok()
 }
 
 /// Transpiles an analyzed [`MirModule`] into standalone idiomatic Bevy `0.20.1` Rust source,

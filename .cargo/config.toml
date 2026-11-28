@@ -6,5 +6,11 @@ rustflags = ["-C", "split-debuginfo=unpacked"]
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "split-debuginfo=unpacked"]
 
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "link-arg=--export-table",
+    "-C", "link-arg=--growable-table",
+]
+
 [build]
 incremental = true

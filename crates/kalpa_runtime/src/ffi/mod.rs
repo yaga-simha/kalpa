@@ -90,6 +90,8 @@ mod jit_loader;
 mod lifecycle_ffi;
 pub mod mod_heap;
 mod registry;
+#[cfg(target_arch = "wasm32")]
+mod wasm_loader;
 
 #[cfg(any(test, miri, kani))]
 mod formal_tests;
@@ -97,26 +99,38 @@ mod formal_tests;
 mod tests;
 
 #[cfg(feature = "kratu-jit")]
-pub use jit_loader::{build_host_schema, host_api_syms};
+pub use jit_loader::build_host_schema;
+#[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
+pub use jit_loader::host_api_syms;
 
-#[cfg(feature = "kratu-jit")]
+#[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
 pub(crate) use jit_loader::discard_compiled_kratu;
 #[cfg(feature = "kratu-jit")]
+pub(crate) use jit_loader::{apply_mir_ui_labels, extract_mir_ui_labels};
+#[cfg(feature = "kratu-jit")]
 pub(crate) use lifecycle_ffi::{begin_startup_batch, commit_startup_batch, discard_startup_batch};
+#[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+pub(crate) use wasm_loader::drain_wasm_hot_patches;
+#[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+pub use wasm_loader::kalpa_hot_patch_kratu;
 
 use std::path::Path;
 
 use bevy::prelude::{App, World};
-use kalpa_abi::{HandleId, HostCtx, KalpaHostApi, KalpaResult, LoadCtx, ModCtx, SystemEntryFn};
+use kalpa_abi::{HandleId, SystemEntryFn};
+#[cfg(not(target_arch = "wasm32"))]
+use kalpa_abi::{HostCtx, KalpaHostApi, KalpaResult, LoadCtx, ModCtx};
 
 #[cfg(feature = "kratu-jit")]
 use crate::types::KratuLoadError;
 use crate::types::{KalpaWorldExt, ModId, ModLoadError, OncePhase};
 
 /// C ABI initialization symbol resolved on native `.cdylib` helper modules.
+#[cfg(not(target_arch = "wasm32"))]
 pub const KALPA_MODULE_INIT_SYMBOL: &[u8] = b"kalpa_module_init\0";
 
 /// Function pointer signature exported as `kalpa_module_init` by native `.cdylib` helper modules.
+#[cfg(not(target_arch = "wasm32"))]
 pub type ModuleInitFn = unsafe extern "C" fn(
     api: *const KalpaHostApi,
     load_ctx: *mut LoadCtx,
@@ -133,13 +147,31 @@ impl KalpaWorldExt for World {
         lifecycle_ffi::load_native_dll_impl(self, path, heap_limit_bytes)
     }
 
-    #[cfg(feature = "kratu-jit")]
+    #[cfg(target_arch = "wasm32")]
+    fn load_wasm_dll(
+        &mut self,
+        wasm_bytes: &[u8],
+        heap_limit_bytes: usize,
+    ) -> Result<ModId, ModLoadError> {
+        wasm_loader::load_wasm_dll_impl(self, wasm_bytes, heap_limit_bytes)
+    }
+
+    #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
     fn load_compiled_kratu(
         &mut self,
         module: kratu::CompiledKratuModule,
         heap_limit_bytes: usize,
     ) -> Result<ModId, ModLoadError> {
         jit_loader::load_compiled_kratu_impl(self, module, heap_limit_bytes)
+    }
+
+    #[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+    fn load_compiled_kratu_wasm(
+        &mut self,
+        module: kratu::CompiledKratuWasm,
+        heap_limit_bytes: usize,
+    ) -> Result<ModId, ModLoadError> {
+        wasm_loader::load_compiled_kratu_wasm_impl(self, module, heap_limit_bytes)
     }
 
     #[cfg(feature = "kratu-jit")]

@@ -300,6 +300,9 @@ typedef struct KalpaChunkView {
     uint32_t last_run_tick;          /* Bevy system `last_run` tick */
     uint32_t this_run_tick;          /* Bevy system `this_run` tick */
     uint32_t flags;                  /* `KALPA_QUERY_KIND_*` */
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t _wasm_pad;              /* Explicit 32-bit padding before 8 B `dirty_col_mask` */
+#endif
     uint64_t dirty_col_mask;         /* Reserved pull-path dirty mask */
 } KalpaChunkView;
 
@@ -365,6 +368,9 @@ typedef struct KalpaComponentDesc {
     uint32_t flags;                      /* `KALPA_COMP_FLAG_*` */
     uint16_t field_count;
     uint16_t required_count;
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t _wasm_pad;
+#endif
 } KalpaComponentDesc;
 
 /* Dynamic root state or substate descriptor (`48 B`, align `8`). */
@@ -430,18 +436,24 @@ typedef struct KalpaObserverDesc {
     const KalpaResourceAccessDesc *resources;
     uint32_t res_count;
     uint32_t flags;                /* `KALPA_OBS_FLAG_*` */
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t _wasm_pad;
+#endif
 } KalpaObserverDesc;
 
-/* Cross-module exported function descriptor (`32 B`, align `8`). */
+/* Cross-module exported function descriptor (`32 B` on 64-bit, `24 B` on 32-bit, align `8`). */
 typedef struct KalpaExportedFnDesc {
     KalpaStrView name;
     uint64_t sig_hash;
     KalpaExportedEntryFn func;
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t _wasm_pad;
+#endif
 } KalpaExportedFnDesc;
 
-/* Top-level module manifest passed to Slot 0 (`88 B`, align `8`). */
+/* Top-level module manifest passed to Slot 0 (`88 B` on 64-bit, `56 B` on 32-bit). */
 typedef struct KalpaModuleDesc {
-    uint32_t struct_size; /* Must equal `sizeof(KalpaModuleDesc)` (`88`) */
+    uint32_t struct_size; /* Must equal `sizeof(KalpaModuleDesc)` */
     uint32_t abi_version; /* Must equal `KALPA_ABI_VERSION` */
     KalpaStrView name;
     const KalpaComponentDesc *components;
@@ -454,7 +466,9 @@ typedef struct KalpaModuleDesc {
     const KalpaObserverDesc *observers;
     const KalpaExportedFnDesc *exports;
     uint32_t export_count;
+#if UINTPTR_MAX != UINT32_MAX
     uint32_t _pad;
+#endif
 } KalpaModuleDesc;
 
 /* ============================================================================
@@ -603,25 +617,41 @@ enum {
  * 9. Compile-Time Size Parity Assertions (Must Match `crates/kalpa_abi`)
  * ============================================================================ */
 
+#if UINTPTR_MAX == UINT32_MAX
+KALPA_STATIC_ASSERT(sizeof(KalpaStrView) == 8, "KalpaStrView must be 8 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaColView) == 20, "KalpaColView must be 20 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaCmdBuf) == 12, "KalpaCmdBuf must be 12 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaChunkView) == 48, "KalpaChunkView must be 48 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaFieldDesc) == 32, "KalpaFieldDesc must be 32 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaComponentDesc) == 48, "KalpaComponentDesc must be 48 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaStateDesc) == 32, "KalpaStateDesc must be 32 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaQueryDesc) == 12, "KalpaQueryDesc must be 12 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaSystemDesc) == 76, "KalpaSystemDesc must be 76 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaObserverDesc) == 48, "KalpaObserverDesc must be 48 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaExportedFnDesc) == 24, "KalpaExportedFnDesc must be 24 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaModuleDesc) == 56, "KalpaModuleDesc must be 56 B on 32-bit");
+KALPA_STATIC_ASSERT(sizeof(KalpaHostApi) == 60, "KalpaHostApi must be 60 B on 32-bit");
+#else
 KALPA_STATIC_ASSERT(sizeof(KalpaStrView) == 16, "KalpaStrView must be 16 B");
-KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr32) == 36, "KalpaInlineStr32 must be 36 B");
-KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr64) == 68, "KalpaInlineStr64 must be 68 B");
-KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr128) == 132, "KalpaInlineStr128 must be 132 B");
-KALPA_STATIC_ASSERT(sizeof(KalpaTransformLayout) == 24, "KalpaTransformLayout must be 24 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaColView) == 32, "KalpaColView must be 32 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaCmdBuf) == 24, "KalpaCmdBuf must be 24 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaChunkView) == 64, "KalpaChunkView must be 64 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaFieldDesc) == 40, "KalpaFieldDesc must be 40 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaComponentDesc) == 64, "KalpaComponentDesc must be 64 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaStateDesc) == 48, "KalpaStateDesc must be 48 B");
-KALPA_STATIC_ASSERT(sizeof(KalpaQueryTermDesc) == 8, "KalpaQueryTermDesc must be 8 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaQueryDesc) == 16, "KalpaQueryDesc must be 16 B");
-KALPA_STATIC_ASSERT(sizeof(KalpaResourceAccessDesc) == 8, "KalpaResourceAccessDesc must be 8 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaSystemDesc) == 128, "KalpaSystemDesc must be 128 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaObserverDesc) == 64, "KalpaObserverDesc must be 64 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaExportedFnDesc) == 32, "KalpaExportedFnDesc must be 32 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaModuleDesc) == 88, "KalpaModuleDesc must be 88 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaHostApi) == 112, "KalpaHostApi must be 112 B");
+#endif
+KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr32) == 36, "KalpaInlineStr32 must be 36 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr64) == 68, "KalpaInlineStr64 must be 68 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr128) == 132, "KalpaInlineStr128 must be 132 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaTransformLayout) == 24, "KalpaTransformLayout must be 24 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaQueryTermDesc) == 8, "KalpaQueryTermDesc must be 8 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaResourceAccessDesc) == 8, "KalpaResourceAccessDesc must be 8 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaCmdHeader) == 16, "KalpaCmdHeader must be 16 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaCmdCompHeader) == 16, "KalpaCmdCompHeader must be 16 B");
 

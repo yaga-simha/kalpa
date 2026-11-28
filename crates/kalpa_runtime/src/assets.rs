@@ -65,29 +65,31 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "kratu-jit")]
-use std::time::Instant;
 
 use bevy::asset::io::Reader;
 use bevy::asset::{
     Asset, AssetApp, AssetEvent, AssetId, AssetLoader, AssetServer, Handle, LoadContext,
 };
 use bevy::ecs::message::{MessageCursor, Messages};
+#[cfg(feature = "kratu-jit")]
+use bevy::platform::time::Instant;
 use bevy::prelude::{App, Assets, IntoScheduleConfigs, Local, Resource, World};
 use bevy::reflect::TypePath;
 
 use crate::ffi::run_mod_lifecycle_flush;
 #[cfg(feature = "kratu-jit")]
 use crate::ffi::{
-    begin_startup_batch, build_host_schema, commit_startup_batch, discard_compiled_kratu,
-    discard_startup_batch, host_api_syms,
+    apply_mir_ui_labels, begin_startup_batch, build_host_schema, commit_startup_batch,
+    discard_startup_batch, extract_mir_ui_labels,
 };
+#[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
+use crate::ffi::{discard_compiled_kratu, host_api_syms};
 use crate::trust::{DetachedSigMap, sidecar_sig_path};
 #[cfg(feature = "kratu-jit")]
 use crate::trust::{current_trust_mode, verify_kratu_source, with_verified_load_token};
 #[cfg(feature = "kratu-jit")]
-use crate::types::{DEFAULT_MOD_HEAP_LIMIT, TrustMode};
-use crate::types::{KalpaWorldExt, ModId, ModLifecycleFlush};
+use crate::types::{DEFAULT_MOD_HEAP_LIMIT, KratuModuleDiagnostic, TrustMode};
+use crate::types::{KalpaWorldExt, KratuAssetStatus, ModId, ModLifecycleFlush};
 
 /// Loaded Kratu source module asset (`.kratu`) with resolved `use` dependency handles.
 #[derive(Asset, TypePath, Debug, Clone)]
@@ -222,12 +224,29 @@ pub struct KratuAssetRegistry {
     loaded: HashMap<AssetId<KalpaModuleAsset>, ModId>,
     last_good_sources: HashMap<AssetId<KalpaModuleAsset>, (String, String)>,
     last_good_sigs: HashMap<AssetId<KalpaModuleAsset>, Option<Vec<u8>>>,
+    statuses: HashMap<AssetId<KalpaModuleAsset>, (String, KratuAssetStatus)>,
 }
 
 impl KratuAssetRegistry {
     /// Returns the active [`ModId`] associated with `id`, if loaded.
     pub fn mod_id_for(&self, id: AssetId<KalpaModuleAsset>) -> Option<ModId> {
         self.loaded.get(&id).copied()
+    }
+
+    /// Iterates over `(asset_id, path, status)` for all tracked `.kratu` modules.
+    pub fn statuses(
+        &self,
+    ) -> impl Iterator<Item = (AssetId<KalpaModuleAsset>, &str, &KratuAssetStatus)> {
+        self.statuses
+            .iter()
+            .map(|(&id, (path, status))| (id, path.as_str(), status))
+    }
+
+    /// Returns `true` when any tracked `.kratu` module has a failed latest compile/load.
+    pub fn has_lkg_failure(&self) -> bool {
+        self.statuses
+            .values()
+            .any(|(_, s)| matches!(s, KratuAssetStatus::Failed { .. }))
     }
 
     /// Number of currently active asset-backed Kratu modules.
@@ -287,6 +306,7 @@ pub fn reload_kratu_assets(world: &mut World) {
         .map(|mut reg| {
             reg.last_good_sources.clear();
             reg.last_good_sigs.clear();
+            reg.statuses.clear();
             reg.loaded.drain().map(|(_, m)| m).collect()
         })
         .unwrap_or_default();
@@ -306,6 +326,7 @@ pub fn unload_kratu_assets(world: &mut World) {
         .map(|mut reg| {
             reg.last_good_sources.clear();
             reg.last_good_sigs.clear();
+            reg.statuses.clear();
             reg.loaded.drain().map(|(_, m)| m).collect()
         })
         .unwrap_or_default();
@@ -367,6 +388,7 @@ fn unload_removed_assets(world: &mut World, removed: HashSet<AssetId<KalpaModule
             .and_then(|mut reg| {
                 reg.last_good_sources.remove(&id);
                 reg.last_good_sigs.remove(&id);
+                reg.statuses.remove(&id);
                 reg.loaded.remove(&id)
             });
         if let Some(mid) = mod_id {
@@ -381,6 +403,9 @@ fn process_kratu_asset_events(
     world: &mut World,
     mut cursor: Local<MessageCursor<AssetEvent<KalpaModuleAsset>>>,
 ) {
+    #[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+    enqueue_wasm_hot_patches(world);
+
     let batch = drain_asset_changes(world, &mut cursor);
     unload_removed_assets(world, batch.removed);
 
@@ -403,6 +428,68 @@ fn process_kratu_asset_events(
             target: "kalpa::kratu",
             "KalpaModuleAsset loaded/modified, but `kalpa_runtime` was built without `kratu-jit`"
         );
+    }
+}
+
+/// Holds strong handles for newly-injected WASM hot-patch modules so Bevy's asset store keeps them alive.
+#[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+#[derive(Resource, Default)]
+struct WasmHotPatchHandles(Vec<Handle<KalpaModuleAsset>>);
+
+/// Applies pending browser JS live hot-patches into `Assets<KalpaModuleAsset>` + `PendingKratuReloads`.
+#[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+fn enqueue_wasm_hot_patches(world: &mut World) {
+    let patches = crate::ffi::drain_wasm_hot_patches();
+    if patches.is_empty() {
+        return;
+    }
+    let mut dirty_ids = Vec::with_capacity(patches.len());
+    let mut new_handles = Vec::new();
+    world.resource_scope(
+        |world, mut assets: bevy::prelude::Mut<Assets<KalpaModuleAsset>>| {
+            let asset_server = world.get_resource::<AssetServer>().cloned();
+            for (path, source) in patches {
+                let imports = extract_use_imports(&source);
+                let existing = assets
+                    .iter()
+                    .find(|(_, a)| a.path == path || a.path.ends_with(&path))
+                    .map(|(id, _)| id);
+                if let Some(id) = existing {
+                    if let Some(mut asset) = assets.get_mut(id) {
+                        asset.source = source;
+                        asset.imports = imports;
+                    }
+                    dirty_ids.push(id);
+                } else {
+                    let mut deps = Vec::new();
+                    if let Some(ref server) = asset_server {
+                        let parent = Path::new(&path).parent();
+                        for imp in &imports {
+                            if let Some(cand) =
+                                import_asset_candidates(parent, imp).into_iter().next()
+                            {
+                                deps.push(server.load::<KalpaModuleAsset>(cand));
+                            }
+                        }
+                    }
+                    let handle = assets.add(KalpaModuleAsset {
+                        path,
+                        source,
+                        imports,
+                        dependencies: deps,
+                    });
+                    dirty_ids.push(handle.id());
+                    new_handles.push(handle);
+                }
+            }
+        },
+    );
+    if !new_handles.is_empty() {
+        let mut store = world.get_resource_or_init::<WasmHotPatchHandles>();
+        store.0.extend(new_handles);
+    }
+    if let Some(mut pending) = world.get_resource_mut::<PendingKratuReloads>() {
+        pending.dirty.extend(dirty_ids);
     }
 }
 
@@ -544,12 +631,36 @@ struct ModuleSnapshot {
     detached_sig: Option<Vec<u8>>,
 }
 
-/// Ready-to-commit compiled JIT module paired with its source snapshot and compile timing.
+/// Target-appropriate compiled Kratu artifact (`CompiledKratuModule` on native, `CompiledKratuWasm` on `wasm32`).
+#[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
+type CompiledKratuArtifact = kratu::CompiledKratuModule;
+#[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+type CompiledKratuArtifact = kratu::CompiledKratuWasm;
+
+#[cfg(feature = "kratu-jit")]
+fn discard_artifact(artifact: CompiledKratuArtifact) {
+    #[cfg(not(target_arch = "wasm32"))]
+    discard_compiled_kratu(artifact);
+    #[cfg(target_arch = "wasm32")]
+    drop(artifact);
+}
+
+/// Ready-to-commit compiled module paired with its source snapshot, MIR UI labels, and compile timing.
 #[cfg(feature = "kratu-jit")]
 struct CompiledModuleEntry {
     snapshot: ModuleSnapshot,
-    compiled: kratu::CompiledKratuModule,
+    compiled: CompiledKratuArtifact,
     compile_ms: f64,
+    state_labels: Vec<(String, Vec<String>)>,
+    enum_labels: Vec<(u64, Vec<String>)>,
+}
+
+/// Structured compile failure returned from Step 1 before mutating world state.
+#[cfg(feature = "kratu-jit")]
+struct CompileFailure {
+    id: AssetId<KalpaModuleAsset>,
+    path: String,
+    diagnostics: Vec<KratuModuleDiagnostic>,
 }
 
 /// Record of a module committed during the atomic commit step so it can be rolled back if a
@@ -558,6 +669,65 @@ struct CompiledModuleEntry {
 struct CommittedModule {
     id: AssetId<KalpaModuleAsset>,
     mod_id: ModId,
+}
+
+/// Converts a UTF-8 byte offset inside `source` to 1-based `(line, col)` without panicking.
+#[cfg(feature = "kratu-jit")]
+fn byte_offset_to_line_col(source: &str, byte_off: usize) -> (u32, u32) {
+    let mut clamped = byte_off.min(source.len());
+    while clamped > 0 && !source.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let col = prefix[line_start..].chars().count() as u32 + 1;
+    (line, col)
+}
+
+/// Maps `kratu::Diagnostic` items to [`KratuModuleDiagnostic`] records with 1-based `(line, col)`.
+#[cfg(feature = "kratu-jit")]
+fn collect_kratu_diags(
+    path: &str,
+    source: &str,
+    diags: &[kratu::Diagnostic],
+) -> Vec<KratuModuleDiagnostic> {
+    diags
+        .iter()
+        .map(|d| {
+            let (line, col) = byte_offset_to_line_col(source, d.span.start);
+            KratuModuleDiagnostic {
+                path: path.to_owned(),
+                message: d.message.clone(),
+                line: Some(line),
+                col: Some(col),
+            }
+        })
+        .collect()
+}
+
+/// Records a [`KratuAssetStatus::Failed`] entry in [`KratuAssetRegistry`], preserving whether an LKG
+/// snapshot is currently active for `id`.
+#[cfg(feature = "kratu-jit")]
+fn record_asset_failure(
+    world: &mut World,
+    id: AssetId<KalpaModuleAsset>,
+    path: String,
+    diagnostics: Vec<KratuModuleDiagnostic>,
+) {
+    if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
+        let lkg_active = reg.loaded.contains_key(&id);
+        reg.statuses.insert(
+            id,
+            (
+                path,
+                KratuAssetStatus::Failed {
+                    lkg_active,
+                    diagnostics,
+                },
+            ),
+        );
+    }
 }
 
 /// Executes the two-step atomic cascade reload (Step 1: compile all, Step 2: commit or roll back).
@@ -570,9 +740,16 @@ fn compile_and_commit_cascade(world: &mut World, ordered: &[AssetId<KalpaModuleA
 
     let trust_mode = current_trust_mode(world);
     let schema = build_host_schema(world);
+    #[cfg(not(target_arch = "wasm32"))]
     let syms = host_api_syms();
-    let Some(compiled_batch) = compile_cascade_batch(snapshots, &trust_mode, &schema, &syms) else {
-        return;
+    #[cfg(target_arch = "wasm32")]
+    let syms: Vec<(&'static str, *const u8)> = Vec::new();
+    let compiled_batch = match compile_cascade_batch(snapshots, &trust_mode, &schema, &syms) {
+        Ok(batch) => batch,
+        Err(failure) => {
+            record_asset_failure(world, failure.id, failure.path, failure.diagnostics);
+            return;
+        }
     };
 
     commit_cascade_batch(world, compiled_batch);
@@ -608,7 +785,7 @@ fn compile_single_module(
     trust_mode: &TrustMode,
     schema: &kratu::HostSchema,
     syms: &[(&'static str, *const u8)],
-) -> Option<CompiledModuleEntry> {
+) -> Result<CompiledModuleEntry, CompileFailure> {
     let t0 = Instant::now();
     let verified_source = match verify_kratu_source(
         trust_mode,
@@ -624,7 +801,16 @@ fn compile_single_module(
                 error = %err,
                 "Kratu signature verification failed; preserving last-known-good module"
             );
-            return None;
+            return Err(CompileFailure {
+                id: snapshot.id,
+                diagnostics: vec![KratuModuleDiagnostic {
+                    path: snapshot.path.clone(),
+                    message: err.to_string(),
+                    line: None,
+                    col: None,
+                }],
+                path: snapshot.path,
+            });
         }
     };
 
@@ -642,7 +828,12 @@ fn compile_single_module(
                 diag.render(&snapshot.path, verified_source)
             );
         }
-        return None;
+        let diagnostics = collect_kratu_diags(&snapshot.path, verified_source, &parsed.diagnostics);
+        return Err(CompileFailure {
+            id: snapshot.id,
+            path: snapshot.path,
+            diagnostics,
+        });
     }
 
     let mir = match kratu::analyze(&parsed, schema) {
@@ -656,11 +847,24 @@ fn compile_single_module(
                     diag.render(&snapshot.path, verified_source)
                 );
             }
-            return None;
+            let diagnostics = collect_kratu_diags(&snapshot.path, verified_source, &diags);
+            return Err(CompileFailure {
+                id: snapshot.id,
+                path: snapshot.path,
+                diagnostics,
+            });
         }
     };
 
-    let compiled = match kratu::compile_jit(&mir, syms) {
+    let (state_labels, enum_labels) = extract_mir_ui_labels(&mir);
+    #[cfg(not(target_arch = "wasm32"))]
+    let compile_res = kratu::compile_jit(&mir, syms);
+    #[cfg(target_arch = "wasm32")]
+    let compile_res = {
+        let _ = syms;
+        kratu::compile_wasm(&mir)
+    };
+    let compiled = match compile_res {
         Ok(compiled) => compiled,
         Err(err) => {
             tracing::error!(
@@ -669,40 +873,52 @@ fn compile_single_module(
                 error = %err,
                 "Kratu JIT compile failed; preserving last-known-good module"
             );
-            return None;
+            return Err(CompileFailure {
+                id: snapshot.id,
+                diagnostics: vec![KratuModuleDiagnostic {
+                    path: snapshot.path.clone(),
+                    message: err.to_string(),
+                    line: None,
+                    col: None,
+                }],
+                path: snapshot.path,
+            });
         }
     };
 
-    Some(CompiledModuleEntry {
+    Ok(CompiledModuleEntry {
         snapshot,
         compiled,
         compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        state_labels,
+        enum_labels,
     })
 }
 
 /// Step 1 (Compile All): verifies and compiles every module in the DAG cascade before swapping any live module.
 ///
 /// If any module fails signature check, parse, sema, or JIT compilation, every previously compiled `JITModule` in
-/// this batch is immediately freed and `None` is returned so the live world keeps its LKG modules.
+/// this batch is immediately freed and `Err(failure)` is returned so the live world keeps its LKG modules.
 #[cfg(feature = "kratu-jit")]
 fn compile_cascade_batch(
     snapshots: Vec<ModuleSnapshot>,
     trust_mode: &TrustMode,
     schema: &kratu::HostSchema,
     syms: &[(&'static str, *const u8)],
-) -> Option<Vec<CompiledModuleEntry>> {
+) -> Result<Vec<CompiledModuleEntry>, CompileFailure> {
     let mut compiled_batch = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
-        if let Some(entry) = compile_single_module(snapshot, trust_mode, schema, syms) {
-            compiled_batch.push(entry);
-        } else {
-            for entry in compiled_batch {
-                discard_compiled_kratu(entry.compiled);
+        match compile_single_module(snapshot, trust_mode, schema, syms) {
+            Ok(entry) => compiled_batch.push(entry),
+            Err(failure) => {
+                for entry in compiled_batch {
+                    discard_artifact(entry.compiled);
+                }
+                return Err(failure);
             }
-            return None;
         }
     }
-    Some(compiled_batch)
+    Ok(compiled_batch)
 }
 
 /// Step 2 (Atomic Commit): loads every compiled module in topological order under a deferred
@@ -711,6 +927,7 @@ fn compile_cascade_batch(
 fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEntry>) {
     let mut committed = Vec::with_capacity(compiled_batch.len());
     let mut pending_lkg = Vec::with_capacity(compiled_batch.len());
+    let mut pending_labels = Vec::with_capacity(compiled_batch.len());
     let mut iter = compiled_batch.into_iter();
 
     // Defer newly-added modules' `Startup` systems until the entire cascade commits cleanly.
@@ -718,23 +935,40 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
 
     while let Some(entry) = iter.next() {
         let mod_name = entry.compiled.metadata.name.clone();
+        let compile_ms = entry.compile_ms;
+        let state_labels = entry.state_labels;
+        let enum_labels = entry.enum_labels;
         let t_load = Instant::now();
         let load_res = with_verified_load_token(world, |w| {
-            w.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                w.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                w.load_compiled_kratu_wasm(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+            }
         });
         match load_res {
             Ok(mod_id) => {
                 let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
                 if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
                     reg.loaded.insert(entry.snapshot.id, mod_id);
+                    reg.statuses.insert(
+                        entry.snapshot.id,
+                        (
+                            entry.snapshot.path.clone(),
+                            KratuAssetStatus::Loaded { compile_ms, mod_id },
+                        ),
+                    );
                 }
                 tracing::info!(
                     target: "kalpa::kratu",
                     path = %entry.snapshot.path,
                     module = %mod_name,
                     mod_id = mod_id.0,
-                    compile_ms = format_args!("{:.2}", entry.compile_ms),
-                    total_ms = format_args!("{:.2}", entry.compile_ms + load_ms),
+                    compile_ms = format_args!("{:.2}", compile_ms),
+                    total_ms = format_args!("{:.2}", compile_ms + load_ms),
                     "Kratu module loaded/hot-reloaded"
                 );
                 committed.push(CommittedModule {
@@ -742,6 +976,7 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
                     mod_id,
                 });
                 pending_lkg.push(entry.snapshot);
+                pending_labels.push((state_labels, enum_labels));
             }
             Err(err) => {
                 tracing::error!(
@@ -753,11 +988,22 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
                 );
                 // Discard deferred `Startup` runs and reset `defer_startup` before rolling back.
                 discard_startup_batch(world);
-                // Free every remaining uncommitted JITModule before rolling back upstream modules.
+                // Free every remaining uncommitted artifact before rolling back upstream modules.
                 for remaining in iter {
-                    discard_compiled_kratu(remaining.compiled);
+                    discard_artifact(remaining.compiled);
                 }
                 rollback_cascade_commits(world, committed);
+                record_asset_failure(
+                    world,
+                    entry.snapshot.id,
+                    entry.snapshot.path.clone(),
+                    vec![KratuModuleDiagnostic {
+                        path: entry.snapshot.path,
+                        message: err.to_string(),
+                        line: None,
+                        col: None,
+                    }],
+                );
                 return;
             }
         }
@@ -770,6 +1016,9 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
             reg.last_good_sigs.insert(snap.id, snap.detached_sig);
         }
     }
+    for (state_labels, enum_labels) in pending_labels {
+        apply_mir_ui_labels(world, &state_labels, &enum_labels);
+    }
     commit_startup_batch(world);
 }
 
@@ -780,7 +1029,10 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
 fn rollback_cascade_commits(world: &mut World, committed: Vec<CommittedModule>) {
     let trust_mode = current_trust_mode(world);
     let schema = build_host_schema(world);
+    #[cfg(not(target_arch = "wasm32"))]
     let syms = host_api_syms();
+    #[cfg(target_arch = "wasm32")]
+    let syms: Vec<(&'static str, *const u8)> = Vec::new();
     for prev in committed.into_iter().rev() {
         let lkg = world.get_resource::<KratuAssetRegistry>().and_then(|reg| {
             reg.last_good_sources.get(&prev.id).map(|(p, s)| {
@@ -803,12 +1055,19 @@ fn rollback_cascade_commits(world: &mut World, committed: Vec<CommittedModule>) 
             source: lkg_source,
             detached_sig: lkg_sig,
         };
-        let Some(entry) = compile_single_module(snap, &trust_mode, &schema, &syms) else {
+        let Ok(entry) = compile_single_module(snap, &trust_mode, &schema, &syms) else {
             unload_and_forget(world, prev);
             continue;
         };
         let load_res = with_verified_load_token(world, |w| {
-            w.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                w.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                w.load_compiled_kratu_wasm(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+            }
         });
         match load_res {
             Ok(restored_id) => {

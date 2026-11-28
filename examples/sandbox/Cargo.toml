@@ -32,6 +32,13 @@ bevy = { workspace = true, features = [
 kalpa_abi.workspace = true
 kalpa_runtime.workspace = true
 kalpa_sync.workspace = true
+ved.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { workspace = true, features = ["multi_threaded", "file_watcher"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { workspace = true, features = ["webgpu"] }
 
 [build-dependencies]
 kratu.workspace = true

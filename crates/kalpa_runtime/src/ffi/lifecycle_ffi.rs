@@ -61,7 +61,9 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::app::{App, FixedUpdate, Last, Main, PostUpdate, PreUpdate, Startup, Update};
@@ -91,16 +93,19 @@ use super::host_api::{
 };
 use super::mod_heap::ModHeap;
 use super::registry::{DynamicMessageQueues, KalpaHostRegistry, RelationEdges};
+#[cfg(not(target_arch = "wasm32"))]
 use super::{KALPA_MODULE_INIT_SYMBOL, ModuleInitFn};
 use crate::states::DynamicStates;
 use crate::types::{
-    ExternalSetRegistry, KalpaDynamicSet, ModId, ModLifecycleFlush, ModLoadError, OncePhase,
-    ScheduleControl, SystemControlEntry,
+    ExternalSetRegistry, KalpaDynamicSet, KalpaRegistryRevision, ModId, ModLifecycleFlush,
+    ModLoadError, OncePhase, OnceSystemInfo, ScheduleControl, SystemControlEntry,
 };
+use kalpa_abi::{HostCtx, KalpaHostApi, LoadCtx, ModCtx};
 
 /// Monotonic generator for [`ModId`] handles.
 static NEXT_MOD_ID: AtomicU64 = AtomicU64::new(1);
 /// Monotonic sequence suffix for shadow-copied `.dylib`/`.so`/`.dll` temp filenames.
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_SHADOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical list of Bevy schedules that host dynamic Kalpa systems and `OncePre`/`OncePost` anchors.
@@ -239,12 +244,15 @@ struct StateTransitionSystem {
 
 /// Backing executable code container for a loaded module.
 pub(crate) enum ModuleBackend {
+    #[cfg(not(target_arch = "wasm32"))]
     Native {
         lib: libloading::Library,
         shadow_path: PathBuf,
     },
-    #[cfg(feature = "kratu-jit")]
+    #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
     Jit(Box<Mutex<cranelift_jit::JITModule>>),
+    #[cfg(target_arch = "wasm32")]
+    Wasm(Box<super::wasm_loader::WasmModuleHandle>),
     #[cfg(test)]
     Dummy,
 }
@@ -256,15 +264,20 @@ impl ModuleBackend {
     /// dropping `ModHeap`.
     pub(crate) fn free(self) {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Native { lib, shadow_path } => {
                 drop(lib);
                 let _ = std::fs::remove_file(shadow_path);
             }
-            #[cfg(feature = "kratu-jit")]
+            #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
             Self::Jit(jit) => {
                 // SAFETY: Caller has disarmed all dynamic systems, observers, state systems,
                 // exports, and `OnceQueues` referencing `jit`, and dropped `ModHeap` first.
                 unsafe { jit.into_inner().free_memory() };
+            }
+            #[cfg(target_arch = "wasm32")]
+            Self::Wasm(handle) => {
+                handle.free();
             }
             #[cfg(test)]
             Self::Dummy => {}
@@ -472,6 +485,8 @@ struct KalpaDynamicSystem {
     pending_cmds: Vec<OwnedCmdSlab>,
     dyn_states_comp_id: Option<ComponentId>,
     msg_queues_comp_id: Option<ComponentId>,
+    last_duration_us: Arc<AtomicU64>,
+    peak_duration_us: Arc<AtomicU64>,
 }
 
 impl System for KalpaDynamicSystem {
@@ -526,10 +541,15 @@ impl System for KalpaDynamicSystem {
             faulted: &self.faulted,
             worker_cmds: Mutex::new(Vec::new()),
         };
+        let t0 = bevy::platform::time::Instant::now();
         let collected = shared.exec_with_worker(|sys_ctx_ptr| {
             // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation.
             unsafe { entry_fn(sys_ctx_ptr) };
         });
+        let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+        self.peak_duration_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
         self.pending_cmds.extend(collected);
         self.last_run = this_run;
         Ok(())
@@ -654,7 +674,8 @@ pub(crate) fn init_ffi_resources(app: &mut App) {
         .init_resource::<OnceQueues>()
         .init_resource::<PendingModLifecycleOps>()
         .init_resource::<RelationEdges>()
-        .init_resource::<PendingDebugGizmos>();
+        .init_resource::<PendingDebugGizmos>()
+        .init_resource::<KalpaRegistryRevision>();
 
     app.world_mut()
         .resource_scope(|world, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
@@ -716,17 +737,17 @@ impl Drop for InitRegistryGuard<'_> {
     }
 }
 
-/// Shared initialization + rollback + commit driver used by both native `.cdylib` and Cranelift JIT loaders.
-///
-/// Keeps `backend` alive throughout `init_fn`, guarantees `registry_during_init` is cleared via
-/// [`InitRegistryGuard`], and enforces the mandatory rollback order (`mod_ctx -> host_ctx -> backend.free`)
-/// if initialization fails or stages no module.
-pub(crate) fn run_module_init_and_commit(
+/// Shared initialization + rollback + commit driver parameterized by the backend's init invocation
+/// (used by native `.cdylib`, Cranelift JIT, and browser `wasm32` loaders).
+pub(crate) fn run_module_init_with_and_commit<F>(
     world: &mut World,
-    init_fn: ModuleInitFn,
     heap_limit_bytes: usize,
     backend: ModuleBackend,
-) -> Result<ModId, ModLoadError> {
+    call_init: F,
+) -> Result<ModId, ModLoadError>
+where
+    F: FnOnce(*const KalpaHostApi, *mut LoadCtx, *const HostCtx, *mut ModCtx) -> KalpaResult,
+{
     let faulted = Arc::new(AtomicBool::new(false));
     let mut mod_ctx = Box::new(ModCtxData {
         heap: ModHeap::new(heap_limit_bytes),
@@ -749,9 +770,7 @@ pub(crate) fn run_module_init_and_commit(
         let load_ctx_ptr = ptr::from_mut(&mut load_ctx).cast::<kalpa_abi::LoadCtx>();
         let host_ctx_ptr = ptr::from_ref(&*host_ctx).cast::<kalpa_abi::HostCtx>();
         let mod_ctx_ptr = ptr::from_mut(&mut *mod_ctx).cast::<kalpa_abi::ModCtx>();
-        // SAFETY: All 4 pointers satisfy the frozen `ModuleInitFn` contract and `backend` remains
-        // live on the stack for the entire duration of `init_fn`.
-        let res = unsafe { init_fn(&HOST_API, load_ctx_ptr, host_ctx_ptr, mod_ctx_ptr) };
+        let res = call_init(&HOST_API, load_ctx_ptr, host_ctx_ptr, mod_ctx_ptr);
         (res, load_ctx.staged, load_ctx.last_error)
     };
 
@@ -766,7 +785,23 @@ pub(crate) fn run_module_init_and_commit(
     commit_staged_module(world, staged, faulted, mod_ctx, host_ctx, backend)
 }
 
+/// Shared initialization + rollback + commit driver used by native `.cdylib` and Cranelift JIT loaders.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_module_init_and_commit(
+    world: &mut World,
+    init_fn: ModuleInitFn,
+    heap_limit_bytes: usize,
+    backend: ModuleBackend,
+) -> Result<ModId, ModLoadError> {
+    run_module_init_with_and_commit(world, heap_limit_bytes, backend, |api, lc, hc, mc| {
+        // SAFETY: All 4 pointers satisfy the frozen `ModuleInitFn` contract and `backend` remains
+        // live on the stack for the entire duration of `init_fn`.
+        unsafe { init_fn(api, lc, hc, mc) }
+    })
+}
+
 /// Loads a native `.cdylib` helper module from `path` with an isolated `ModHeap`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn load_native_dll_impl(
     world: &mut World,
     path: &Path,
@@ -807,6 +842,18 @@ pub(crate) fn load_native_dll_impl(
     )
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn load_native_dll_impl(
+    _world: &mut World,
+    path: &Path,
+    _heap_limit_bytes: usize,
+) -> Result<ModId, ModLoadError> {
+    Err(ModLoadError::Library(format!(
+        "native DLL `{}` unsupported on wasm32; use load_wasm_dll",
+        path.display()
+    )))
+}
+
 /// Maps a Slot 0 failure (`KalpaResult` + optional detail) to a user-facing [`ModLoadError`].
 fn map_init_error(res: KalpaResult, last_err: Option<(KalpaResult, String)>) -> ModLoadError {
     if let Some((code, name)) = last_err {
@@ -827,6 +874,7 @@ fn map_init_error(res: KalpaResult, last_err: Option<(KalpaResult, String)>) -> 
 
 /// Copies a `.cdylib` to a unique process/sequence temp path so the original file stays unlocked
 /// for recompilation on Windows/macOS/Linux while loaded.
+#[cfg(not(target_arch = "wasm32"))]
 fn shadow_copy_library(src: &Path) -> Result<PathBuf, ModLoadError> {
     if !src.exists() {
         return Err(ModLoadError::Library(format!(
@@ -1042,12 +1090,16 @@ fn install_fresh_module(
         }
 
         let enabled = Arc::new(AtomicBool::new(true));
+        let last_duration_us = Arc::new(AtomicU64::new(0));
+        let peak_duration_us = Arc::new(AtomicU64::new(0));
         if let Some(mut sc) = world.get_resource_mut::<ScheduleControl>() {
             sc.entries.push(SystemControlEntry {
                 mod_id,
                 name: sys.name.clone(),
                 schedule_name: sys.schedule_name.clone(),
                 enabled: Arc::clone(&enabled),
+                last_duration_us: Arc::clone(&last_duration_us),
+                peak_duration_us: Arc::clone(&peak_duration_us),
             });
         }
 
@@ -1065,6 +1117,8 @@ fn install_fresh_module(
             pending_cmds: Vec::new(),
             dyn_states_comp_id: None,
             msg_queues_comp_id: None,
+            last_duration_us,
+            peak_duration_us,
         };
         add_dynamic_system_to_schedule(world, mod_id, sys, dyn_sys);
     }
@@ -1101,7 +1155,35 @@ fn install_fresh_module(
     }
 
     run_once_entries(world, deferred_startup_runs);
+    bump_registry_revision(world);
     Ok(mod_id)
+}
+
+/// Increments [`KalpaRegistryRevision`] after module load, hot-swap, or eviction.
+pub(crate) fn bump_registry_revision(world: &mut World) {
+    if let Some(mut rev) = world.get_resource_mut::<KalpaRegistryRevision>() {
+        rev.0 = rev.0.wrapping_add(1);
+    }
+}
+
+/// Lists all registered `once` systems declared across currently loaded modules.
+pub(crate) fn list_once_systems_impl(world: &World) -> Vec<OnceSystemInfo> {
+    let Some(rt) = world.get_resource::<KalpaRuntimeState>() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in &rt.modules {
+        for o in &m.once_systems {
+            out.push(OnceSystemInfo {
+                mod_id: m.id,
+                mod_name: o.mod_name.clone(),
+                name: o.sys_name.clone(),
+                schedule_name: o.schedule_name.clone(),
+                phase: o.phase,
+            });
+        }
+    }
+    out
 }
 
 /// Clears Slot 11 dispatch slots for exports removed across a reload and refreshes the snapshot.
@@ -1165,6 +1247,8 @@ fn push_state_systems_into(
                 name: sys.name.clone(),
                 schedule_name: sys.schedule_name.clone(),
                 enabled: Arc::clone(&enabled),
+                last_duration_us: Arc::new(AtomicU64::new(0)),
+                peak_duration_us: Arc::new(AtomicU64::new(0)),
             });
         }
         new_states.push(StateTransitionSystem {
@@ -1332,6 +1416,7 @@ fn evict_module_with_preserved_exports(
     if let Some(backend) = module.backend.take() {
         backend.free();
     }
+    bump_registry_revision(world);
 }
 
 // ---------------------------------------------------------------------------

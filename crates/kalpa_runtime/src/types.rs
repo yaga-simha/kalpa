@@ -48,10 +48,11 @@ use core::mem::{align_of, offset_of, size_of};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
+use bevy::ecs::archetype::Archetype;
 use bevy::ecs::schedule::{InternedSystemSet, ScheduleLabel, SystemSet};
-use bevy::prelude::{Component, Resource, Transform};
+use bevy::prelude::{Component, Entity, Resource, Transform};
 use kalpa_abi::{HandleId, InlineStr, KalpaResult, SystemEntryFn, TransformLayout};
 
 /// Module verification / trust policy configured on [`KalpaPlugin`].
@@ -146,6 +147,12 @@ pub enum OncePhase {
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KalpaDynamicSet;
 
+/// System set enclosing [`InputSnapshot`] capture in `PreUpdate`.
+///
+/// Downstream overlays (such as VEd) order input arbitration `.after(KalpaInputSet).before(KalpaDynamicSet)`.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KalpaInputSet;
+
 /// Non-generic equivalent of Bevy `DespawnOnExit<S>` (`8 B`, align `4`).
 ///
 /// Evaluated by [`crate::kalpa_state_transition_system`] inside `StateTransition`: any entity
@@ -182,6 +189,10 @@ pub struct SystemControlEntry {
     pub schedule_name: String,
     /// Lock-free runtime enable/disable flag checked before invoking the guest function pointer.
     pub enabled: Arc<AtomicBool>,
+    /// Most recent execution duration in microseconds.
+    pub last_duration_us: Arc<AtomicU64>,
+    /// Peak observed execution duration in microseconds.
+    pub peak_duration_us: Arc<AtomicU64>,
 }
 
 /// Host resource controlling runtime system enable toggles and deferred schedule reorders.
@@ -393,12 +404,28 @@ pub trait KalpaWorldExt {
         heap_limit_bytes: usize,
     ) -> Result<ModId, ModLoadError>;
 
+    /// Loads (or hot-reloads) a pre-compiled `wasm32` `dylink.0` `.wasm` helper module.
+    #[cfg(target_arch = "wasm32")]
+    fn load_wasm_dll(
+        &mut self,
+        wasm_bytes: &[u8],
+        heap_limit_bytes: usize,
+    ) -> Result<ModId, ModLoadError>;
+
     /// Loads (or hot-reloads) a pre-compiled Kratu JIT module with a `ModHeap` limit of
-    /// `heap_limit_bytes`.
-    #[cfg(feature = "kratu-jit")]
+    /// `heap_limit_bytes` (native only).
+    #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
     fn load_compiled_kratu(
         &mut self,
         module: kratu::CompiledKratuModule,
+        heap_limit_bytes: usize,
+    ) -> Result<ModId, ModLoadError>;
+
+    /// Loads (or hot-reloads) a Kratu-emitted WebAssembly module (`wasm32` only).
+    #[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+    fn load_compiled_kratu_wasm(
+        &mut self,
+        module: kratu::CompiledKratuWasm,
         heap_limit_bytes: usize,
     ) -> Result<ModId, ModLoadError>;
 
@@ -463,6 +490,160 @@ pub trait KalpaAppExt {
         name: &'static str,
         set: S,
     ) -> &mut Self;
+}
+
+// ============================================================================
+// Safe Runtime Introspection & Status Types (100% UI-Free)
+// ============================================================================
+
+/// Metadata for a single POD field preserved from [`kalpa_abi::FieldDesc`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KalpaFieldMeta {
+    /// Field identifier.
+    pub name: String,
+    /// Canonical FNV-1a 64-bit type hash.
+    pub type_hash: u64,
+    /// ABI field type tag (`kalpa_abi::FIELD_TYPE_*`, `0..=21`).
+    pub type_tag: u32,
+    /// Byte offset inside the owning component or resource.
+    pub offset: u32,
+    /// Field byte size.
+    pub size: u32,
+    /// Human-readable variant names captured for Kratu enums (empty for `.cdylib` or non-enums).
+    pub enum_variants: Vec<String>,
+}
+
+/// Cached metadata snapshot for one registered Kalpa component, resource, or curated built-in.
+#[derive(Clone, Debug)]
+pub struct KalpaTypeMeta {
+    /// Dense 1-based host handle.
+    pub handle: HandleId,
+    /// Canonical type name.
+    pub name: String,
+    /// `true` when registered as a singleton `resource`.
+    pub is_resource: bool,
+    /// `true` when zero-sized (`size == 0`, i.e., a tag component).
+    pub is_tag: bool,
+    /// Canonical FNV-1a 64-bit schema hash.
+    pub schema_hash: u64,
+    /// Byte size (`0` for tags).
+    pub size: usize,
+    /// Byte alignment (`>= 1`).
+    pub align: usize,
+    /// Flat field descriptors (`FieldDesc`).
+    pub fields: Vec<KalpaFieldMeta>,
+    /// Default byte payload (`size` bytes, or empty for zero-sized tags).
+    pub default_bytes: Vec<u8>,
+}
+
+/// Monotonic revision counter bumped whenever registered Kalpa types or variant labels change.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KalpaRegistryRevision(pub u64);
+
+/// Structured diagnostic snapshot captured during live `.kratu` asset reloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KratuModuleDiagnostic {
+    /// Asset path that failed compilation or loading.
+    pub path: String,
+    /// Short compiler or load error headline.
+    pub message: String,
+    /// 1-based source line number if known.
+    pub line: Option<u32>,
+    /// 1-based source column number if known.
+    pub col: Option<u32>,
+}
+
+/// Per-asset live compile/LKG status exposed by [`crate::KratuAssetRegistry`].
+#[derive(Clone, Debug)]
+pub enum KratuAssetStatus {
+    /// Latest compile & hot-reload succeeded.
+    Loaded {
+        /// End-to-end compile duration in milliseconds.
+        compile_ms: f64,
+        /// Active loaded module handle.
+        mod_id: ModId,
+    },
+    /// Latest compile or load failed; last-known-good module remains active if `lkg_active` is `true`.
+    Failed {
+        /// `true` when a prior working version of this module is still running.
+        lkg_active: bool,
+        /// One or more structured diagnostics for the failed reload.
+        diagnostics: Vec<KratuModuleDiagnostic>,
+    },
+}
+
+/// Read-only view of a registered dynamic state or substate machine.
+#[derive(Clone, Debug)]
+pub struct DynamicStateInfo {
+    /// State handle ID.
+    pub handle: HandleId,
+    /// State name.
+    pub name: String,
+    /// Optional `(parent_state_handle, required_parent_variant)` for substates.
+    pub parent: Option<(HandleId, u32)>,
+    /// Total number of declared variants.
+    pub variant_count: u32,
+    /// Default variant discriminant.
+    pub default_variant: u32,
+    /// Currently active variant discriminant (`None` if inactive).
+    pub current_variant: Option<u32>,
+    /// Variant names captured from `MirModule` under `kratu-jit` (empty for `.cdylib`).
+    pub variant_names: Vec<String>,
+}
+
+/// Read-only summary of a registered `once` system declared by a loaded module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnceSystemInfo {
+    /// Owning module ID.
+    pub mod_id: ModId,
+    /// Owning module name.
+    pub mod_name: String,
+    /// One-shot system name.
+    pub name: String,
+    /// Target Bevy schedule name (`"FixedUpdate"`, `"Update"`, etc.).
+    pub schedule_name: String,
+    /// Anchor phase (`Pre` or `Post`).
+    pub phase: OncePhase,
+}
+
+/// Zero-allocation [`World`] extension trait for safe UI-free inspection and POD state tuning.
+pub trait KalpaInspectorExt {
+    /// Returns cached metadata for all registered Kalpa components, resources, and built-ins.
+    fn kalpa_types(&self) -> &[KalpaTypeMeta];
+
+    /// Populates `out` with all registered Kalpa [`HandleId`]s present on `entity`.
+    fn entity_kalpa_handles_into(&self, entity: Entity, out: &mut Vec<HandleId>);
+
+    /// Populates `out` with all registered Kalpa [`HandleId`]s present on `arch` (`O(archetypes)`).
+    fn kalpa_archetype_handles_into(&self, arch: &Archetype, out: &mut Vec<HandleId>);
+
+    /// Copies live POD component bytes for `(entity, handle)` into `buf`, returning its `changed_tick`.
+    fn read_pod_component_into(
+        &self,
+        entity: Entity,
+        handle: HandleId,
+        buf: &mut Vec<u8>,
+    ) -> Option<u32>;
+
+    /// Writes `bytes` into `(entity, handle)` and stamps Bevy `changed_ticks` + dense `summary_tick`.
+    fn write_pod_component(
+        &mut self,
+        entity: Entity,
+        handle: HandleId,
+        bytes: &[u8],
+    ) -> Result<u32, KalpaResult>;
+
+    /// Copies live POD singleton resource bytes for `handle` into `buf`.
+    fn read_pod_resource_into(&self, handle: HandleId, buf: &mut Vec<u8>) -> bool;
+
+    /// Overwrites live POD singleton resource bytes for `handle`.
+    fn write_pod_resource(&mut self, handle: HandleId, bytes: &[u8]) -> Result<(), KalpaResult>;
+
+    /// Lists all registered dynamic states and substates in deterministic handle order.
+    fn list_dynamic_states(&self) -> Vec<DynamicStateInfo>;
+
+    /// Lists all `once` systems declared across currently loaded modules.
+    fn list_once_systems(&self) -> Vec<OnceSystemInfo>;
 }
 
 // Compile-time ABI layout invariants for every `#[repr(C)]` host POD type.

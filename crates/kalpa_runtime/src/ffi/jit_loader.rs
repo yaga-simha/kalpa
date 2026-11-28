@@ -49,21 +49,32 @@
 //! ```
 
 use core::mem::{align_of, offset_of, size_of};
+#[cfg(not(target_arch = "wasm32"))]
 use core::ptr;
 use std::path::Path;
 
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::math::{EulerRot, Quat};
 use bevy::prelude::{ChildOf, GlobalTransform, Transform, World};
-use kalpa_abi::{KalpaResult, TransformLayout};
-use kratu::jit::{HOST_COSF_SYM, HOST_QUAT_FROM_EULER_SYM, HOST_SINF_SYM};
+#[cfg(not(target_arch = "wasm32"))]
+use kalpa_abi::KalpaResult;
+use kalpa_abi::TransformLayout;
+use kratu::backend_types::HOST_QUAT_FROM_EULER_SYM;
+#[cfg(not(target_arch = "wasm32"))]
+use kratu::backend_types::{HOST_COSF_SYM, HOST_SINF_SYM};
 use kratu::mir::MirType;
 use kratu::{HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema};
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::ModuleInitFn;
+#[cfg(not(target_arch = "wasm32"))]
 use super::host_api::HOST_API;
+#[cfg(not(target_arch = "wasm32"))]
 use super::lifecycle_ffi::{ModuleBackend, is_lifecycle_safe_now, run_module_init_and_commit};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::types::ModLoadError;
 use crate::types::{
-    EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, KratuLoadError, ModId, ModLoadError,
+    EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, KratuLoadError, ModId,
     TransformLayoutRes,
 };
 use crate::{CameraParams, LightParams, MeshSource, ShaderUniforms, SurfaceAssets, SurfaceParams};
@@ -78,11 +89,13 @@ const _: () = {
 // ---------------------------------------------------------------------------
 
 /// Direct-linked pure leaf computing `f32::sin` without `libc`.
+#[cfg(not(target_arch = "wasm32"))]
 extern "C" fn host_sinf(x: f32) -> f32 {
     x.sin()
 }
 
 /// Direct-linked pure leaf computing `f32::cos` without `libc`.
+#[cfg(not(target_arch = "wasm32"))]
 extern "C" fn host_cosf(x: f32) -> f32 {
     x.cos()
 }
@@ -91,6 +104,7 @@ extern "C" fn host_cosf(x: f32) -> f32 {
 ///
 /// # Safety
 /// - `out_xyzw` MUST be null (no-op) or writable for `[f32; 4]`.
+#[cfg(not(target_arch = "wasm32"))]
 unsafe extern "C" fn host_quat_from_euler(x: f32, y: f32, z: f32, out_xyzw: *mut [f32; 4]) {
     if out_xyzw.is_null() {
         return;
@@ -101,6 +115,7 @@ unsafe extern "C" fn host_quat_from_euler(x: f32, y: f32, z: f32, out_xyzw: *mut
 }
 
 /// Returns the frozen 13 `HOST_API` slot symbols plus direct-linked pure host leaf symbols (zero `libc`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
     let mut syms = vec![
         (HOST_SINF_SYM, host_sinf as *const u8),
@@ -399,6 +414,7 @@ pub fn build_host_schema(world: &World) -> HostSchema {
 // ---------------------------------------------------------------------------
 
 /// Releases an uncommitted [`kratu::CompiledKratuModule`] whose ownership never entered the runtime.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn discard_compiled_kratu(module: kratu::CompiledKratuModule) {
     // SAFETY: `module` was never committed to `KalpaRuntimeState`, so no systems, observers,
     // exports, or `OnceQueues` hold function pointers into its JIT pages.
@@ -406,6 +422,7 @@ pub(crate) fn discard_compiled_kratu(module: kratu::CompiledKratuModule) {
 }
 
 /// Loads a finalized [`kratu::CompiledKratuModule`] into `world` at a lifecycle-safe point.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn load_compiled_kratu_impl(
     world: &mut World,
     module: kratu::CompiledKratuModule,
@@ -491,9 +508,83 @@ pub(crate) fn reload_kratu_source_impl(
         }
     };
 
-    let compiled = kratu::compile_jit(&mir, &host_api_syms())?;
-    crate::trust::with_verified_load_token(world, |w| {
-        load_compiled_kratu_impl(w, compiled, heap_limit_bytes)
-    })
-    .map_err(KratuLoadError::Load)
+    let (state_labels, enum_labels) = extract_mir_ui_labels(&mir);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mod_id = {
+        let compiled = kratu::compile_jit(&mir, &host_api_syms())?;
+        crate::trust::with_verified_load_token(world, |w| {
+            load_compiled_kratu_impl(w, compiled, heap_limit_bytes)
+        })
+        .map_err(KratuLoadError::Load)?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mod_id = {
+        let compiled = kratu::compile_wasm(&mir)?;
+        crate::trust::with_verified_load_token(world, |w| {
+            super::wasm_loader::load_compiled_kratu_wasm_impl(w, compiled, heap_limit_bytes)
+        })
+        .map_err(KratuLoadError::Load)?
+    };
+    apply_mir_ui_labels(world, &state_labels, &enum_labels);
+    Ok(mod_id)
+}
+
+/// Extracted `(state_labels, enum_labels)` metadata from a [`kratu::MirModule`].
+pub(crate) type MirUiLabels = (Vec<(String, Vec<String>)>, Vec<(u64, Vec<String>)>);
+
+/// Extracts `(state_name, variant_names)` and `(enum_type_hash, variant_names)` from a [`kratu::MirModule`].
+pub(crate) fn extract_mir_ui_labels(mir: &kratu::MirModule) -> MirUiLabels {
+    let states = mir
+        .states
+        .iter()
+        .map(|st| (st.name.clone(), st.variants.clone()))
+        .collect();
+    let enums = mir
+        .enums
+        .iter()
+        .filter_map(|ty| match ty {
+            MirType::Enum { variants, .. } => {
+                let mut sorted = variants.clone();
+                sorted.sort_by_key(|(_, disc)| *disc);
+                let names = sorted.into_iter().map(|(n, _)| n).collect();
+                Some((ty.type_hash(), names))
+            }
+            _ => None,
+        })
+        .collect();
+    (states, enums)
+}
+
+/// Applies extracted state and enum variant labels to [`crate::DynamicStates`] and
+/// [`super::registry::KalpaHostRegistry`], rebuilding the cached type metadata slice.
+pub(crate) fn apply_mir_ui_labels(
+    world: &mut World,
+    states: &[(String, Vec<String>)],
+    enums: &[(u64, Vec<String>)],
+) {
+    if states.is_empty() && enums.is_empty() {
+        return;
+    }
+    let state_handles: Vec<(kalpa_abi::HandleId, String, Vec<String>)> = {
+        let Some(mut reg) = world.get_resource_mut::<super::registry::KalpaHostRegistry>() else {
+            return;
+        };
+        for &(type_hash, ref variants) in enums {
+            reg.set_enum_variants(type_hash, variants.clone());
+        }
+        reg.rebuild_type_meta_cache();
+        states
+            .iter()
+            .filter_map(|(name, variants)| {
+                reg.lookup_by_name(super::registry::HandleKind::State, name)
+                    .map(|h| (h, name.clone(), variants.clone()))
+            })
+            .collect()
+    };
+    if let Some(mut dyn_states) = world.get_resource_mut::<crate::states::DynamicStates>() {
+        for (h, name, variants) in state_handles {
+            dyn_states.set_state_metadata(h, name, variants);
+        }
+    }
+    super::lifecycle_ffi::bump_registry_revision(world);
 }

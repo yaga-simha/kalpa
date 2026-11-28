@@ -1,8 +1,8 @@
-# VEd UI/UX Visual Reference Assets (Blender Dark-Slate Tiled Workspaces)
+# VEd UI/UX Visual Reference Assets
 
-Visual UI/UX references for `../VED_SPEC.md` live in this directory under the filenames below:
+Earlier multi-workspace concept mockups in this directory (retained for Blender dark-slate color, typography, and dense widget-styling reference):
 
-1. `ved_ws1_play.jpg` — **`Play` Workspace:** Full-bleed live 3D game with slim Blender Dark-Slate top bar (`F12` collapses to 0 pixels)
-2. `ved_ws2_scene.jpg` — **`Scene` Workspace:** Virtualized `O(archetypes)` Outliner (left) + True `Camera::viewport` 3D Viewport with Clickable RGB Gizmo (center, full vertical height) + POD Inspector with Lazy Inline Asset Pickers & `Copy as .kratu` (right)
-3. `ved_ws3_systems.jpg` — **`Systems` Workspace:** Loaded `.kratu` Modules card + Kalpa Schedule/System Swimlanes (Lock-Free Mute, EMA/Peak µs Timing, `Run Once`), Global `Resources` POD Editor & `DynamicStates` Live Switcher
-4. `ved_ws4_perf.jpg` — **`Perf` Workspace:** Live `10 Hz` FPS/Frame-ms/Entity/Archetype/`SurfaceMaterialCache` Metrics, Filterable `LogRingBuffer` Console & `LKG Active` `Diagnostic::render` Card
+1. `ved_ws1_play.jpg` — Full-bleed gameplay with slim floating top transport pill (`F12` collapses all UI).
+2. `ved_ws2_scene.jpg` — Blender dark-slate `Transform` / `SurfaceParams` / `SurfaceAssets` / POD component styling & RGB orientation triad.
+3. `ved_ws3_systems.jpg` — Kalpa schedule swimlanes (`Startup`, `FixedUpdate`, `Update`), lock-free Mute, `µs` timings, `Run Once`, `SandboxConfig` POD resource, and `DynamicStates` pills (consolidated into VEd's floating `Systems` / `World` drawer tabs so the 3D game remains 100% visible).
+4. `ved_ws4_perf.jpg` — `LKG Active` rustc-style compile diagnostic card with 1-click `Open at Line in Zed` (surfaced in slim VEd as an automatic overlay banner on compile error, deferring full `LogRingBuffer` tailing to your terminal).

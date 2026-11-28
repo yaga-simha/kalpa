@@ -56,15 +56,18 @@
 //! ```
 
 use core::alloc::Layout;
-use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bevy::ecs::archetype::Archetype;
 use bevy::ecs::component::{ComponentCloneBehavior, ComponentDescriptor, ComponentId, StorageType};
 use bevy::ecs::resource::IsResource;
-use bevy::prelude::{ChildOf, Component, Entity, GlobalTransform, Resource, Transform, World};
+use bevy::prelude::{
+    ChildOf, Component, Entity, GlobalTransform, Mat4, Quat, Resource, Transform, Vec3, World,
+};
 use bevy::ptr::OwningPtr;
 use kalpa_abi::{
     COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE, COMP_FLAG_RELATION,
@@ -74,7 +77,11 @@ use kalpa_abi::{
     StrView,
 };
 
-use crate::types::{EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, TransformLayoutRes};
+use crate::states::DynamicStates;
+use crate::types::{
+    DynamicStateInfo, EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, KalpaFieldMeta,
+    KalpaInspectorExt, KalpaTypeMeta, OnceSystemInfo, TransformLayoutRes,
+};
 use crate::{CameraParams, LightParams, MeshSource, ShaderUniforms, SurfaceAssets, SurfaceParams};
 
 /// Maximum alignment (`16 B`) guaranteed directly by 16-byte-aligned `CmdBuf` slabs.
@@ -334,6 +341,7 @@ impl CompDescKind {
 pub(crate) struct RegisteredField {
     pub(crate) name: String,
     pub(crate) type_hash: u64,
+    pub(crate) type_tag: u32,
     pub(crate) offset: u32,
     pub(crate) size: u32,
 }
@@ -389,6 +397,8 @@ pub(crate) struct KalpaHostRegistry {
     by_comp_id: HashMap<ComponentId, HandleId>,
     exported_fns: Vec<Option<ExportedEntryFn>>,
     exported_snapshot: Arc<Vec<Option<ExportedEntryFn>>>,
+    enum_variants: HashMap<u64, Vec<String>>,
+    cached_meta: Vec<KalpaTypeMeta>,
     pub(crate) app_exit_handle: HandleId,
     pub(crate) entity_name_handle: HandleId,
     pub(crate) child_of_handle: HandleId,
@@ -448,6 +458,7 @@ impl KalpaHostRegistry {
         app_exit.comp_flags = COMP_FLAG_MESSAGE;
         app_exit.default_bytes = PodBytes::zeroed(1);
         self.app_exit_handle = self.alloc_entry(app_exit);
+        self.rebuild_type_meta_cache();
     }
 
     /// Registers a built-in Rust `T: Component` and captures its storage type and default builder.
@@ -761,7 +772,93 @@ impl KalpaHostRegistry {
             }
         }
 
+        self.rebuild_type_meta_cache();
         Ok(local_handles)
+    }
+
+    /// Registers human-readable variant names for a Kratu enum keyed by its `FieldDesc::type_hash`.
+    #[cfg(feature = "kratu-jit")]
+    pub(crate) fn set_enum_variants(&mut self, type_hash: u64, variants: Vec<String>) {
+        if !variants.is_empty() {
+            self.enum_variants.insert(type_hash, variants);
+        }
+    }
+
+    /// Rebuilds the zero-alloc [`KalpaTypeMeta`] slice returned by [`KalpaInspectorExt::kalpa_types`].
+    pub(crate) fn rebuild_type_meta_cache(&mut self) {
+        self.cached_meta.clear();
+        for entry in &self.entries {
+            if !matches!(entry.kind, HandleKind::Component | HandleKind::Resource) {
+                continue;
+            }
+            let fields = entry
+                .fields
+                .iter()
+                .map(|f| KalpaFieldMeta {
+                    name: f.name.clone(),
+                    type_hash: f.type_hash,
+                    type_tag: f.type_tag,
+                    offset: f.offset,
+                    size: f.size,
+                    enum_variants: self
+                        .enum_variants
+                        .get(&f.type_hash)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect();
+            let mut default_bytes = vec![0u8; entry.size];
+            if !entry.default_bytes.is_empty() && entry.default_bytes.as_slice().len() == entry.size
+            {
+                if entry.fields.is_empty() {
+                    // SAFETY: Built-in `kalpa_sync` / host POD types with zero fields have zero
+                    // uninitialized padding, or `MaybeUninit<u8>` bytes initialized by `default_pod_of`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            entry.default_bytes.as_slice().as_ptr().cast::<u8>(),
+                            default_bytes.as_mut_ptr(),
+                            entry.size,
+                        );
+                    }
+                } else {
+                    for f in &entry.fields {
+                        let start = f.offset as usize;
+                        let end = start.saturating_add(f.size as usize);
+                        if end <= entry.size {
+                            // SAFETY: Logical field range `start..end` inside `default_bytes` is initialized.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    entry
+                                        .default_bytes
+                                        .as_slice()
+                                        .as_ptr()
+                                        .add(start)
+                                        .cast::<u8>(),
+                                    default_bytes.as_mut_ptr().add(start),
+                                    end - start,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            self.cached_meta.push(KalpaTypeMeta {
+                handle: entry.handle,
+                name: entry.name.clone(),
+                is_resource: entry.kind == HandleKind::Resource,
+                is_tag: entry.kind == HandleKind::Component && entry.size == 0,
+                schema_hash: entry.schema_hash,
+                size: entry.size,
+                align: entry.align,
+                fields,
+                default_bytes,
+            });
+        }
+    }
+
+    /// Returns the cached type metadata slice for zero-allocation UI reads.
+    pub(crate) fn cached_type_meta(&self) -> &[KalpaTypeMeta] {
+        &self.cached_meta
     }
 
     /// Registers a new POD component/relation or validates schema equality when reusing an existing one.
@@ -1094,6 +1191,7 @@ fn read_fields(desc: &ComponentDesc) -> Result<Vec<RegisteredField>, (KalpaResul
         out.push(RegisteredField {
             name: fname,
             type_hash: f.type_hash,
+            type_tag: f.type_tag,
             offset: f.offset,
             size: f.size,
         });
@@ -1297,3 +1395,302 @@ impl RelationEdges {
         self.edges.contains(&(source, rel, target))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Safe Zero-Alloc World Introspection (`KalpaInspectorExt`)
+// ---------------------------------------------------------------------------
+
+/// Copies logical field bytes from an untyped live POD pointer into zero-initialized `buf`.
+///
+/// # Safety
+/// - `src` MUST be readable for `entry.size` bytes matching `entry`'s registered layout.
+unsafe fn copy_registered_pod_into(src: *const u8, entry: &RegisteredEntry, buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.resize(entry.size, 0);
+    if entry.size == 0 {
+        return;
+    }
+    if entry.fields.is_empty() {
+        // SAFETY: Zero-field built-in POD types have zero uninitialized padding.
+        unsafe { ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), entry.size) };
+        return;
+    }
+    for f in &entry.fields {
+        let start = f.offset as usize;
+        let len = f.size as usize;
+        if let Some(end) = start.checked_add(len)
+            && end <= entry.size
+        {
+            // SAFETY: Field range `start..end` within `src` holds initialized POD bytes.
+            unsafe { ptr::copy_nonoverlapping(src.add(start), buf.as_mut_ptr().add(start), len) };
+        }
+    }
+}
+
+impl KalpaInspectorExt for World {
+    fn kalpa_types(&self) -> &[KalpaTypeMeta] {
+        self.get_resource::<KalpaHostRegistry>()
+            .map_or(&[], KalpaHostRegistry::cached_type_meta)
+    }
+
+    fn entity_kalpa_handles_into(&self, entity: Entity, out: &mut Vec<HandleId>) {
+        out.clear();
+        let Some(reg) = self.get_resource::<KalpaHostRegistry>() else {
+            return;
+        };
+        let Ok(ent) = self.get_entity(entity) else {
+            return;
+        };
+        self.kalpa_archetype_handles_into(ent.archetype(), out);
+        // Preserve stable HandleId order across repeated reads.
+        let _ = reg;
+    }
+
+    fn kalpa_archetype_handles_into(&self, arch: &Archetype, out: &mut Vec<HandleId>) {
+        out.clear();
+        let Some(reg) = self.get_resource::<KalpaHostRegistry>() else {
+            return;
+        };
+        for &comp_id in arch.components() {
+            if let Some(h) = reg.get_handle_for_comp_id(comp_id) {
+                out.push(h);
+            }
+        }
+        out.sort_by_key(|h| h.0);
+    }
+
+    fn read_pod_component_into(
+        &self,
+        entity: Entity,
+        handle: HandleId,
+        buf: &mut Vec<u8>,
+    ) -> Option<u32> {
+        let reg = self.get_resource::<KalpaHostRegistry>()?;
+        let entry = reg.get(handle)?;
+        if entry.kind != HandleKind::Component && entry.kind != HandleKind::Relation {
+            return None;
+        }
+        let comp_id = entry.comp_id?;
+        let ent = self.get_entity(entity).ok()?;
+        if !ent.contains_id(comp_id) {
+            return None;
+        }
+
+        let tick = ent
+            .get_change_ticks_by_id(comp_id)
+            .map_or(0, |t| t.changed.get());
+
+        // Handle `#[repr(Rust)]` Bevy Transform / GlobalTransform safely without reading padding.
+        if entry.name == "Transform" {
+            let tf = ent.get::<Transform>()?;
+            buf.clear();
+            buf.resize(size_of::<Transform>(), 0);
+            let t_off = offset_of!(Transform, translation);
+            let r_off = offset_of!(Transform, rotation);
+            let s_off = offset_of!(Transform, scale);
+            for (dst_off, slice) in [
+                (t_off, bytemuck_f32_3(tf.translation.to_array()).as_slice()),
+                (r_off, bytemuck_f32_4(tf.rotation.to_array()).as_slice()),
+                (s_off, bytemuck_f32_3(tf.scale.to_array()).as_slice()),
+            ] {
+                if let Some(dst) = buf.get_mut(dst_off..dst_off + slice.len()) {
+                    dst.copy_from_slice(slice);
+                }
+            }
+            return Some(tick);
+        }
+        if entry.name == "GlobalTransform" {
+            let gt = ent.get::<GlobalTransform>()?;
+            let cols = gt.to_matrix().to_cols_array();
+            buf.clear();
+            buf.reserve(64);
+            for f in cols {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+            return Some(tick);
+        }
+
+        let ptr = ent.get_by_id(comp_id).ok()?;
+        // SAFETY: `ptr` points to `entry.size` readable bytes for `comp_id`.
+        unsafe { copy_registered_pod_into(ptr.as_ptr(), entry, buf) };
+        Some(tick)
+    }
+
+    fn write_pod_component(
+        &mut self,
+        entity: Entity,
+        handle: HandleId,
+        bytes: &[u8],
+    ) -> Result<u32, KalpaResult> {
+        let (comp_id, expected_size, storage_type, name) = {
+            let reg = self
+                .get_resource::<KalpaHostRegistry>()
+                .ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            if entry.kind != HandleKind::Component && entry.kind != HandleKind::Relation {
+                return Err(KalpaResult::ERR_INVALID_ARG);
+            }
+            let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            (comp_id, entry.size, entry.storage_type, entry.name.clone())
+        };
+
+        if name == "GlobalTransform" {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
+        if bytes.len() != expected_size {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
+
+        if name == "Transform" {
+            let t_off = offset_of!(Transform, translation);
+            let r_off = offset_of!(Transform, rotation);
+            let s_off = offset_of!(Transform, scale);
+            let tr = read_vec3_le(bytes, t_off).ok_or(KalpaResult::ERR_INVALID_ARG)?;
+            let rot = read_quat_le(bytes, r_off).ok_or(KalpaResult::ERR_INVALID_ARG)?;
+            let sc = read_vec3_le(bytes, s_off).ok_or(KalpaResult::ERR_INVALID_ARG)?;
+            let mut em = self
+                .get_entity_mut(entity)
+                .map_err(|_| KalpaResult::ERR_NOT_FOUND)?;
+            let mut tf = em
+                .get_mut::<Transform>()
+                .ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            tf.translation = tr;
+            tf.rotation = rot;
+            tf.scale = sc;
+            let tick = self
+                .get_entity(entity)
+                .ok()
+                .and_then(|e| e.get_change_ticks::<Transform>().map(|t| t.changed.get()))
+                .unwrap_or(0);
+            return Ok(tick);
+        }
+
+        let this_run = self.change_tick();
+        let loc = {
+            let mut em = self
+                .get_entity_mut(entity)
+                .map_err(|_| KalpaResult::ERR_NOT_FOUND)?;
+            let loc = em.location();
+            let mut_untyped = em
+                .get_mut_by_id(comp_id)
+                .map_err(|_| KalpaResult::ERR_NOT_FOUND)?;
+            let dst = mut_untyped.into_inner().as_ptr();
+            if !bytes.is_empty() {
+                // SAFETY: `dst` points to `bytes.len()` writable bytes of component `comp_id`.
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            }
+            loc
+        };
+
+        if storage_type == StorageType::Table
+            && let Some(table) = self.storages().tables.get(loc.table_id)
+            && let Some(col) = table.get_column(comp_id)
+            && let Some(summary) = col.get_summary_tick()
+        {
+            summary.set(this_run);
+        }
+        Ok(this_run.get())
+    }
+
+    fn read_pod_resource_into(&self, handle: HandleId, buf: &mut Vec<u8>) -> bool {
+        let Some(reg) = self.get_resource::<KalpaHostRegistry>() else {
+            return false;
+        };
+        let Some(entry) = reg.get(handle) else {
+            return false;
+        };
+        if entry.kind != HandleKind::Resource {
+            return false;
+        }
+        let Some(comp_id) = entry.comp_id else {
+            return false;
+        };
+        let Some(ptr) = self.get_resource_by_id(comp_id) else {
+            return false;
+        };
+        // SAFETY: `ptr` points to `entry.size` readable bytes of live resource `comp_id`.
+        unsafe { copy_registered_pod_into(ptr.as_ptr(), entry, buf) };
+        true
+    }
+
+    fn write_pod_resource(&mut self, handle: HandleId, bytes: &[u8]) -> Result<(), KalpaResult> {
+        let (comp_id, expected_size) = {
+            let reg = self
+                .get_resource::<KalpaHostRegistry>()
+                .ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            if entry.kind != HandleKind::Resource {
+                return Err(KalpaResult::ERR_INVALID_ARG);
+            }
+            let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            (comp_id, entry.size)
+        };
+        if bytes.len() != expected_size {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
+        let mut res_mut = self
+            .get_resource_mut_by_id(comp_id)
+            .ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        if !bytes.is_empty() {
+            let dst = res_mut.as_mut().as_ptr();
+            // SAFETY: `dst` points to `bytes.len()` writable bytes of resource `comp_id`.
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        }
+        Ok(())
+    }
+
+    fn list_dynamic_states(&self) -> Vec<DynamicStateInfo> {
+        self.get_resource::<DynamicStates>()
+            .map_or_else(Vec::new, DynamicStates::list_states)
+    }
+
+    fn list_once_systems(&self) -> Vec<OnceSystemInfo> {
+        super::lifecycle_ffi::list_once_systems_impl(self)
+    }
+}
+
+fn bytemuck_f32_3(v: [f32; 3]) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    for (i, f) in v.into_iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+fn bytemuck_f32_4(v: [f32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, f) in v.into_iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+fn read_f32_le(bytes: &[u8], off: usize) -> Option<f32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_vec3_le(bytes: &[u8], off: usize) -> Option<Vec3> {
+    Some(Vec3::new(
+        read_f32_le(bytes, off)?,
+        read_f32_le(bytes, off + 4)?,
+        read_f32_le(bytes, off + 8)?,
+    ))
+}
+
+fn read_quat_le(bytes: &[u8], off: usize) -> Option<Quat> {
+    let q = Quat::from_xyzw(
+        read_f32_le(bytes, off)?,
+        read_f32_le(bytes, off + 4)?,
+        read_f32_le(bytes, off + 8)?,
+        read_f32_le(bytes, off + 12)?,
+    );
+    Some(if q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    })
+}
+
+/// Ensures unused imports (`Mat4`) do not trigger warnings if `GlobalTransform` read uses `to_matrix`.
+const _: usize = size_of::<Mat4>();

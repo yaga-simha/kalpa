@@ -1,0 +1,4993 @@
+//! MIR -> WebAssembly 2.0 bytecode emitter (`#![forbid(unsafe_code)]`, zero traps).
+//!
+//! Translates every Kratu MIR helper function, system, observer, chunk callback, expression,
+//! command-buffer mutation, and stack-formatted log call into pure WebAssembly 2.0 bytecode using
+//! shared `env.memory`, `env.__indirect_function_table`, `env.__memory_base`, `env.__table_base`,
+//! and `env.__stack_pointer`.
+
+use std::collections::HashMap;
+
+use kalpa_abi::{
+    CmdOpcode, ENTITY_REF_EXISTING, ENTITY_REF_ROOT, ENTITY_REF_TEMP, GIZMO_KIND_SPHERE,
+    LOG_LEVEL_ERROR, LOG_LEVEL_FAULT, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG,
+    RESOLVE_KIND_REL, RESOLVE_KIND_STATE,
+};
+
+use crate::backend_types::{
+    HOST_COSF_SYM, HOST_QUAT_FROM_EULER_SYM, HOST_SINF_SYM, JIT_LOOP_FUEL, JIT_STACK_LOG_CAP,
+    KratuError,
+};
+use crate::mir::{
+    AssignOp, BinOp, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind,
+    IntrinsicKind, MirConst, MirExpr, MirLValue, MirModule, MirObserverKind, MirPattern,
+    MirQueryAccess, MirQueryChain, MirSink, MirSpawn, MirSpawnComp, MirStmt, MirType, OptionLayout,
+    OptionMethodKind, UnaryOp, align_up,
+};
+
+use super::data::{
+    RT_HANDLES_OFFSET, RT_HOST_CTX_OFFSET, RT_MOD_CTX_OFFSET, WASM_HOST_API_SIZE, WasmModuleData,
+};
+use super::encode::{FuncBody, ValType, WasmModuleBuilder};
+
+/// Imported globals / functions indices.
+pub(crate) const GLOBAL_MEMORY_BASE: u32 = 0;
+pub(crate) const GLOBAL_TABLE_BASE: u32 = 1;
+pub(crate) const GLOBAL_STACK_POINTER: u32 = 2;
+
+pub(crate) const FN_HOST_SINF: u32 = 0;
+pub(crate) const FN_HOST_COSF: u32 = 1;
+pub(crate) const FN_HOST_QUAT_FROM_EULER: u32 = 2;
+pub(crate) const NUM_IMPORT_FUNCS: u32 = 3;
+
+/// Pre-interned WASM type indices shared across reloc, init, host ABI calls, and runnables.
+pub(crate) struct CommonTypes {
+    pub(crate) ty_void: u32,
+    pub(crate) ty_init: u32,
+    pub(crate) ty_sys: u32,
+    pub(crate) ty_obs: u32,
+    pub(crate) ty_cb: u32,
+    pub(crate) ty_slot0: u32,
+    pub(crate) ty_slot1: u32,
+    pub(crate) ty_slot2: u32,
+    pub(crate) ty_slot4: u32,
+    pub(crate) ty_slot5: u32,
+    pub(crate) ty_slot6: u32,
+    pub(crate) ty_slot12: u32,
+    pub(crate) ty_sin_cos: u32,
+    pub(crate) ty_quat_euler: u32,
+}
+
+impl CommonTypes {
+    pub(crate) fn new(b: &mut WasmModuleBuilder) -> Self {
+        Self {
+            ty_void: b.intern_type(&[], &[]),
+            ty_init: b.intern_type(
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                &[ValType::I32],
+            ),
+            ty_sys: b.intern_type(&[ValType::I32], &[]),
+            ty_obs: b.intern_type(
+                &[ValType::I32, ValType::I64, ValType::I32, ValType::I32],
+                &[],
+            ),
+            ty_cb: b.intern_type(&[ValType::I32, ValType::I32], &[ValType::I64]),
+            ty_slot0: b.intern_type(&[ValType::I32, ValType::I32], &[ValType::I32]),
+            ty_slot1: b.intern_type(
+                &[
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I64,
+                    ValType::I32,
+                ],
+                &[ValType::I32],
+            ),
+            ty_slot2: b.intern_type(
+                &[
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                &[ValType::I32],
+            ),
+            ty_slot4: b.intern_type(&[ValType::I32, ValType::I32, ValType::I32], &[ValType::I32]),
+            ty_slot5: b.intern_type(
+                &[
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I64,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                &[ValType::I32],
+            ),
+            ty_slot6: b.intern_type(&[ValType::I32, ValType::I32, ValType::I32], &[ValType::I32]),
+            ty_slot12: b.intern_type(
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                &[],
+            ),
+            ty_sin_cos: b.intern_type(&[ValType::F32], &[ValType::F32]),
+            ty_quat_euler: b.intern_type(
+                &[ValType::F32, ValType::F32, ValType::F32, ValType::I32],
+                &[],
+            ),
+        }
+    }
+}
+
+/// Maps a scalar [`MirType`] to its WASM stack value type (`None` for aggregates stored via `i32` ptr).
+pub(crate) fn wasm_scalar_type(ty: &MirType) -> Option<ValType> {
+    match ty {
+        MirType::Bool
+        | MirType::U8
+        | MirType::I8
+        | MirType::U16
+        | MirType::I16
+        | MirType::U32
+        | MirType::I32
+        | MirType::Enum { .. } => Some(ValType::I32),
+        MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity => Some(ValType::I64),
+        MirType::F32 => Some(ValType::F32),
+        MirType::F64 => Some(ValType::F64),
+        MirType::Option(inner) => match MirType::option_niche_layout(inner) {
+            OptionLayout::EntityNiche => Some(ValType::I64),
+            OptionLayout::BoolNiche | OptionLayout::EnumNiche => Some(ValType::I32),
+            OptionLayout::PodTag { .. } => None,
+        },
+        MirType::Unit
+        | MirType::Vec2
+        | MirType::Vec3
+        | MirType::Vec4
+        | MirType::Quat
+        | MirType::Mat4
+        | MirType::InlineStr(_)
+        | MirType::Array(..)
+        | MirType::Struct { .. } => None,
+    }
+}
+
+pub(crate) fn wasm_val_type(ty: &MirType) -> ValType {
+    wasm_scalar_type(ty).unwrap_or(ValType::I32)
+}
+
+fn lvalue_ty(lv: &MirLValue) -> MirType {
+    match lv {
+        MirLValue::Local { ty, .. }
+        | MirLValue::QueryCol { ty, .. }
+        | MirLValue::Res { ty, .. }
+        | MirLValue::Field { ty, .. } => ty.clone(),
+        MirLValue::Index { elem_ty, .. } => elem_ty.clone(),
+    }
+}
+
+type MatchArmExpr = (MirPattern, Vec<MirStmt>, Option<Box<MirExpr>>);
+
+#[derive(Clone, Debug)]
+pub(crate) enum LocalBinding {
+    Scalar {
+        local_idx: u32,
+        ty: MirType,
+    },
+    /// Aggregate stored at `[sp_local + stack_off]` (address passed around as `i32`).
+    StackBuf {
+        stack_off: u32,
+    },
+    /// Pointer-backed value stored in an `i32` local.
+    PtrLocal {
+        local_idx: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ActiveQuery {
+    Chunk {
+        chunk_local: u32,
+        row_local: u32,
+        dirty_local: u32,
+    },
+    Entity {
+        query_idx: u32,
+        target_local: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct LoopFrame {
+    block_depth_at_entry: u32,
+}
+
+#[derive(Clone, Copy)]
+struct StackFrameInfo {
+    sp_local: u32,
+    orig_sp_local: u32,
+    has_stack: bool,
+    scratch_off: u32,
+}
+
+pub(crate) struct FuncEmit<'a> {
+    pub(crate) builder: &'a mut WasmModuleBuilder,
+    pub(crate) data: &'a mut WasmModuleData,
+    pub(crate) mir: &'a MirModule,
+    pub(crate) types: &'a CommonTypes,
+    pub(crate) helper_func_indices: &'a [u32],
+    pub(crate) fb: FuncBody,
+    unit_idx: i32,
+    unit_ctx_local: Option<u32>,
+    in_state_map: HashMap<String, u32>,
+    pub(crate) locals: HashMap<String, LocalBinding>,
+    queries: HashMap<u32, ActiveQuery>,
+    event_payload: Option<(u32, MirType)>,
+    event_target_local: Option<u32>,
+    cmd_buf_local: Option<u32>,
+    ret_ty: Option<MirType>,
+    fuel_local: u32,
+    stack: StackFrameInfo,
+    next_stack_off: u32,
+    ctrl_depth: u32,
+    loop_stack: Vec<LoopFrame>,
+}
+
+impl<'a> FuncEmit<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        builder: &'a mut WasmModuleBuilder,
+        data: &'a mut WasmModuleData,
+        mir: &'a MirModule,
+        types: &'a CommonTypes,
+        helper_func_indices: &'a [u32],
+        param_count: u32,
+        unit_idx: i32,
+        unit_ctx_local: Option<u32>,
+        in_state_map: HashMap<String, u32>,
+        ret_ty: Option<MirType>,
+    ) -> Self {
+        let mut fb = FuncBody::new(param_count);
+        let fuel_local = fb.local(ValType::I32);
+        let orig_sp_local = fb.local(ValType::I32);
+        let sp_local = fb.local(ValType::I32);
+        Self {
+            builder,
+            data,
+            mir,
+            types,
+            helper_func_indices,
+            fb,
+            unit_idx,
+            unit_ctx_local,
+            in_state_map,
+            locals: HashMap::new(),
+            queries: HashMap::new(),
+            event_payload: None,
+            event_target_local: None,
+            cmd_buf_local: None,
+            ret_ty,
+            fuel_local,
+            stack: StackFrameInfo {
+                sp_local,
+                orig_sp_local,
+                has_stack: true,
+                scratch_off: 0,
+            },
+            next_stack_off: 128,
+            ctrl_depth: 0,
+            loop_stack: Vec::new(),
+        }
+    }
+
+    pub(crate) fn alloc_stack(&mut self, size: u32, align: u32) -> u32 {
+        let al = align.max(4);
+        self.next_stack_off = align_up(self.next_stack_off, al);
+        let off = self.next_stack_off;
+        self.next_stack_off += size.max(4);
+        off
+    }
+
+    pub(crate) fn finalize_body(mut self) -> Vec<u8> {
+        let frame_size = align_up(self.next_stack_off, 16);
+        let mut pre = FuncBody::new(0);
+        pre.i32_const(JIT_LOOP_FUEL as i32);
+        pre.local_set(self.fuel_local);
+        pre.global_get(GLOBAL_STACK_POINTER);
+        pre.local_set(self.stack.orig_sp_local);
+        pre.local_get(self.stack.orig_sp_local);
+        pre.i32_const(frame_size as i32);
+        pre.op(0x6B);
+        pre.local_tee(self.stack.sp_local);
+        pre.global_set(GLOBAL_STACK_POINTER);
+
+        let mut combined = pre.code;
+        combined.append(&mut self.fb.code);
+        self.fb.code = combined;
+        self.emit_epilogue_restore();
+        self.fb.finish()
+    }
+
+    fn emit_epilogue_restore(&mut self) {
+        if self.stack.has_stack {
+            self.fb.local_get(self.stack.orig_sp_local);
+            self.fb.global_set(GLOBAL_STACK_POINTER);
+        }
+    }
+
+    fn emit_return_now(&mut self) {
+        self.emit_epilogue_restore();
+        self.fb.ret();
+    }
+
+    fn push_block_void(&mut self) {
+        self.fb.block_void();
+        self.ctrl_depth += 1;
+    }
+
+    fn push_loop_void(&mut self) {
+        self.fb.loop_void();
+        self.ctrl_depth += 1;
+    }
+
+    fn push_if_void(&mut self) {
+        self.fb.if_void();
+        self.ctrl_depth += 1;
+    }
+
+    fn push_if_val(&mut self, ty: ValType) {
+        self.fb.if_val(ty);
+        self.ctrl_depth += 1;
+    }
+
+    fn pop_end(&mut self) {
+        self.fb.end();
+        self.ctrl_depth = self.ctrl_depth.saturating_sub(1);
+    }
+
+    // --- Runtime / Data Segment Addressing ---
+
+    fn emit_rt_addr(&mut self, offset_from_rt: u32) {
+        self.fb.global_get(GLOBAL_MEMORY_BASE);
+        self.fb
+            .i32_const((self.data.rt_off + offset_from_rt) as i32);
+        self.fb.op(0x6A);
+    }
+
+    fn emit_slot_idx(&mut self, slot: u32) {
+        // `KalpaHostApi` header is `(struct_size: u32, abi_version: u32)` = 8 B before slot 0.
+        self.emit_rt_addr(8 + slot * 4);
+        self.fb.i32_load(0);
+    }
+
+    fn emit_host_ctx(&mut self) {
+        self.emit_rt_addr(RT_HOST_CTX_OFFSET);
+        self.fb.i32_load(0);
+    }
+
+    fn emit_load_handle(&mut self, h_idx: u32) {
+        self.emit_rt_addr(RT_HANDLES_OFFSET + h_idx * 4);
+        self.fb.i32_load(0);
+    }
+
+    fn emit_str_addr(&mut self, str_off: u32) {
+        let base = self.data.strs_base_off() + str_off;
+        self.fb.global_get(GLOBAL_MEMORY_BASE);
+        self.fb.i32_const(base as i32);
+        self.fb.op(0x6A);
+    }
+
+    fn emit_scratch_addr(&mut self, off: u32) {
+        self.fb.local_get(self.stack.sp_local);
+        if off > 0 {
+            self.fb.i32_const(off as i32);
+            self.fb.op(0x6A);
+        }
+    }
+
+    fn emit_log_static(&mut self, level: u32, target: &str, msg: &str) {
+        let (toff, tlen) = self.data.str_pool.intern(target);
+        let (moff, mlen) = self.data.str_pool.intern(msg);
+        let sv0 = self.stack.scratch_off;
+        let sv1 = self.stack.scratch_off + 8;
+        self.fb.local_get(self.stack.sp_local);
+        self.emit_str_addr(toff);
+        self.fb.i32_store(sv0);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(tlen as i32);
+        self.fb.i32_store(sv0 + 4);
+        self.fb.local_get(self.stack.sp_local);
+        self.emit_str_addr(moff);
+        self.fb.i32_store(sv1);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(mlen as i32);
+        self.fb.i32_store(sv1 + 4);
+
+        self.emit_host_ctx();
+        self.fb.i32_const(level as i32);
+        self.emit_scratch_addr(sv0);
+        self.emit_scratch_addr(sv1);
+        self.emit_slot_idx(12);
+        self.fb.call_indirect(self.types.ty_slot12);
+    }
+
+    fn emit_zero_mem(&mut self, dst_local: u32, size: u32) {
+        for off in 0..size {
+            self.fb.local_get(dst_local);
+            self.fb.i32_const(0);
+            self.fb.i32_store8(off);
+        }
+    }
+
+    fn emit_copy_mem(&mut self, dst_local: u32, src_local: u32, size: u32) {
+        let mut off = 0u32;
+        while off + 4 <= size {
+            self.fb.local_get(dst_local);
+            self.fb.local_get(src_local);
+            self.fb.i32_load(off);
+            self.fb.i32_store(off);
+            off += 4;
+        }
+        while off < size {
+            self.fb.local_get(dst_local);
+            self.fb.local_get(src_local);
+            self.fb.i32_load8_u(off);
+            self.fb.i32_store8(off);
+            off += 1;
+        }
+    }
+
+    fn emit_zero_mem_dyn(&mut self, dst_local: u32, len_local: u32) {
+        let idx = self.fb.local(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.local_set(idx);
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(idx);
+        self.fb.local_get(len_local);
+        self.fb.op(0x4F);
+        self.fb.br_if(1);
+        self.fb.local_get(dst_local);
+        self.fb.local_get(idx);
+        self.fb.op(0x6A);
+        self.fb.i32_const(0);
+        self.fb.i32_store8(0);
+        self.fb.local_get(idx);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(idx);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+    }
+
+    fn emit_zero_val(&mut self, ty: &MirType) {
+        match wasm_scalar_type(ty) {
+            Some(ValType::I32) => self.fb.i32_const(0),
+            Some(ValType::I64) => self.fb.i64_const(0),
+            Some(ValType::F32) => self.fb.f32_const(0.0),
+            Some(ValType::F64) => self.fb.f64_const(0.0),
+            None => {
+                if *ty == MirType::Unit {
+                    self.fb.i32_const(0);
+                } else {
+                    let (sz, al) = ty.layout();
+                    let off = self.alloc_stack(sz, al);
+                    let dl = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dl);
+                    self.emit_zero_mem(dl, sz);
+                    self.fb.local_get(dl);
+                }
+            }
+        }
+    }
+
+    fn emit_load_from_addr(&mut self, addr_local: u32, offset: u32, ty: &MirType) {
+        match ty {
+            MirType::Bool | MirType::U8 | MirType::Enum { .. } => {
+                self.fb.local_get(addr_local);
+                self.fb.i32_load8_u(offset);
+            }
+            MirType::I8 => {
+                self.fb.local_get(addr_local);
+                self.fb.i32_load8_s(offset);
+            }
+            MirType::U16 => {
+                self.fb.local_get(addr_local);
+                self.fb.i32_load16_u(offset);
+            }
+            MirType::I16 => {
+                self.fb.local_get(addr_local);
+                self.fb.i32_load16_s(offset);
+            }
+            MirType::U32 | MirType::I32 => {
+                self.fb.local_get(addr_local);
+                self.fb.i32_load(offset);
+            }
+            MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity => {
+                self.fb.local_get(addr_local);
+                self.fb.i64_load(offset);
+            }
+            MirType::F32 => {
+                self.fb.local_get(addr_local);
+                self.fb.f32_load(offset);
+            }
+            MirType::F64 => {
+                self.fb.local_get(addr_local);
+                self.fb.f64_load(offset);
+            }
+            MirType::Option(inner) => match MirType::option_niche_layout(inner) {
+                OptionLayout::EntityNiche => {
+                    self.fb.local_get(addr_local);
+                    self.fb.i64_load(offset);
+                }
+                OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
+                    self.fb.local_get(addr_local);
+                    self.fb.i32_load8_u(offset);
+                }
+                OptionLayout::PodTag { .. } => {
+                    self.fb.local_get(addr_local);
+                    if offset > 0 {
+                        self.fb.i32_const(offset as i32);
+                        self.fb.op(0x6A);
+                    }
+                }
+            },
+            _ => {
+                self.fb.local_get(addr_local);
+                if offset > 0 {
+                    self.fb.i32_const(offset as i32);
+                    self.fb.op(0x6A);
+                }
+            }
+        }
+    }
+
+    fn emit_store_val(&mut self, dst_local: u32, offset: u32, ty: &MirType, val_local: u32) {
+        match ty {
+            MirType::Bool | MirType::U8 | MirType::I8 | MirType::Enum { .. } => {
+                self.fb.local_get(dst_local);
+                self.fb.local_get(val_local);
+                self.fb.i32_store8(offset);
+            }
+            MirType::U16 | MirType::I16 => {
+                self.fb.local_get(dst_local);
+                self.fb.local_get(val_local);
+                self.fb.i32_store16(offset);
+            }
+            MirType::U32 | MirType::I32 => {
+                self.fb.local_get(dst_local);
+                self.fb.local_get(val_local);
+                self.fb.i32_store(offset);
+            }
+            MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity => {
+                self.fb.local_get(dst_local);
+                self.fb.local_get(val_local);
+                self.fb.i64_store(offset);
+            }
+            MirType::F32 => {
+                self.fb.local_get(dst_local);
+                self.fb.local_get(val_local);
+                self.fb.f32_store(offset);
+            }
+            MirType::F64 => {
+                self.fb.local_get(dst_local);
+                self.fb.local_get(val_local);
+                self.fb.f64_store(offset);
+            }
+            MirType::Option(inner) => match MirType::option_niche_layout(inner) {
+                OptionLayout::EntityNiche => {
+                    self.fb.local_get(dst_local);
+                    self.fb.local_get(val_local);
+                    self.fb.i64_store(offset);
+                }
+                OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
+                    self.fb.local_get(dst_local);
+                    self.fb.local_get(val_local);
+                    self.fb.i32_store8(offset);
+                }
+                OptionLayout::PodTag { size, .. } => {
+                    let dl = self.fb.local(ValType::I32);
+                    self.fb.local_get(dst_local);
+                    if offset > 0 {
+                        self.fb.i32_const(offset as i32);
+                        self.fb.op(0x6A);
+                    }
+                    self.fb.local_set(dl);
+                    self.emit_copy_mem(dl, val_local, size);
+                }
+            },
+            MirType::Unit => {}
+            _ => {
+                let sz = ty.size();
+                if sz > 0 {
+                    let dl = self.fb.local(ValType::I32);
+                    self.fb.local_get(dst_local);
+                    if offset > 0 {
+                        self.fb.i32_const(offset as i32);
+                        self.fb.op(0x6A);
+                    }
+                    self.fb.local_set(dl);
+                    self.emit_copy_mem(dl, val_local, sz);
+                }
+            }
+        }
+    }
+
+    fn emit_eval_to_local(&mut self, expr: &MirExpr, ty: &MirType) -> Result<u32, KratuError> {
+        let loc = self.fb.local(wasm_val_type(ty));
+        self.eval_expr(expr)?;
+        self.fb.local_set(loc);
+        Ok(loc)
+    }
+
+    fn emit_call_res_ptr(&mut self, res_idx: u32) -> Result<u32, KratuError> {
+        let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
+            KratuError::Codegen("resource access outside runnable unit context".into())
+        })?;
+        let out = self.fb.local(ValType::I32);
+        self.fb.local_get(ctx_loc);
+        self.fb.i32_const(res_idx as i32);
+        self.fb.i32_const(0); // is_mut = 0
+        self.emit_slot_idx(4);
+        self.fb.call_indirect(self.types.ty_slot4);
+        self.fb.local_set(out);
+        Ok(out)
+    }
+
+    fn emit_call_entity_get(
+        &mut self,
+        query_idx: u32,
+        target_local: u32,
+        term_idx: u32,
+        is_mut: bool,
+    ) -> Result<u32, KratuError> {
+        let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
+            KratuError::Codegen("entity query access outside runnable unit context".into())
+        })?;
+        let out = self.fb.local(ValType::I32);
+        self.fb.local_get(ctx_loc);
+        self.fb.i32_const(query_idx as i32);
+        self.fb.local_get(target_local);
+        self.fb.i32_const(term_idx as i32);
+        self.fb.i32_const(i32::from(is_mut));
+        self.emit_slot_idx(5);
+        self.fb.call_indirect(self.types.ty_slot5);
+        self.fb.local_set(out);
+        Ok(out)
+    }
+
+    fn emit_query_elem_ptr(
+        &mut self,
+        query_idx: u32,
+        term_idx: u32,
+        col_idx: u32,
+        sparse: bool,
+        write: bool,
+    ) -> Result<u32, KratuError> {
+        let aq = *self.queries.get(&query_idx).ok_or_else(|| {
+            KratuError::Codegen(format!("query `{query_idx}` not active in current scope"))
+        })?;
+        match aq {
+            ActiveQuery::Chunk {
+                chunk_local,
+                row_local,
+                dirty_local,
+            } => {
+                let col_ptr = self.fb.local(ValType::I32);
+                self.fb.local_get(chunk_local);
+                self.fb.i32_load(8);
+                if col_idx > 0 {
+                    self.fb.i32_const((col_idx * 20) as i32);
+                    self.fb.op(0x6A);
+                }
+                self.fb.local_set(col_ptr);
+
+                let base_ptr = self.fb.local(ValType::I32);
+                self.fb.local_get(col_ptr);
+                self.fb.i32_load(0);
+                self.fb.local_set(base_ptr);
+
+                if write && col_idx < 63 {
+                    self.fb.local_get(dirty_local);
+                    self.fb.i64_const(1i64 << col_idx);
+                    self.fb.op(0x84);
+                    self.fb.local_set(dirty_local);
+
+                    let cticks = self.fb.local(ValType::I32);
+                    self.fb.local_get(col_ptr);
+                    self.fb.i32_load(8);
+                    self.fb.local_tee(cticks);
+                    self.fb.i32_const(0);
+                    self.fb.op(0x47);
+                    self.push_if_void();
+                    self.fb.local_get(cticks);
+                    self.fb.local_get(row_local);
+                    self.fb.i32_const(4);
+                    self.fb.op(0x6C);
+                    self.fb.op(0x6A);
+                    self.fb.local_get(chunk_local);
+                    self.fb.i32_load(28);
+                    self.fb.i32_store(0);
+                    self.pop_end();
+                }
+
+                let elem_ptr = self.fb.local(ValType::I32);
+                self.fb.local_get(base_ptr);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_val(ValType::I32);
+                self.fb.i32_const(0);
+                self.fb.else_();
+                if sparse {
+                    self.fb.local_get(base_ptr);
+                    self.fb.local_get(row_local);
+                    self.fb.i32_const(4);
+                    self.fb.op(0x6C);
+                    self.fb.op(0x6A);
+                    self.fb.i32_load(0);
+                } else {
+                    self.fb.local_get(base_ptr);
+                    self.fb.local_get(row_local);
+                    self.fb.local_get(col_ptr);
+                    self.fb.i32_load(12);
+                    self.fb.op(0x6C);
+                    self.fb.op(0x6A);
+                }
+                self.pop_end();
+                self.fb.local_set(elem_ptr);
+                Ok(elem_ptr)
+            }
+            ActiveQuery::Entity {
+                query_idx: eq_idx,
+                target_local,
+            } => self.emit_call_entity_get(eq_idx, target_local, term_idx, write),
+        }
+    }
+
+    // --- Statement Lowering ---
+
+    pub(crate) fn emit_stmts(&mut self, stmts: &[MirStmt]) -> Result<bool, KratuError> {
+        for s in stmts {
+            if self.emit_stmt(s)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn emit_stmt(&mut self, stmt: &MirStmt) -> Result<bool, KratuError> {
+        match stmt {
+            MirStmt::Let {
+                name,
+                ty,
+                mutable: _,
+                expr,
+            } => {
+                if *ty == MirType::Unit {
+                    self.eval_expr(expr)?;
+                    self.fb.drop_();
+                } else if let Some(vty) = wasm_scalar_type(ty) {
+                    let loc = self.fb.local(vty);
+                    self.eval_expr(expr)?;
+                    self.fb.local_set(loc);
+                    self.locals.insert(
+                        name.clone(),
+                        LocalBinding::Scalar {
+                            local_idx: loc,
+                            ty: ty.clone(),
+                        },
+                    );
+                } else {
+                    let (sz, al) = ty.layout();
+                    let stack_off = self.alloc_stack(sz, al);
+                    let src_loc = self.emit_eval_to_local(expr, ty)?;
+                    let dst_loc = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(stack_off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst_loc);
+                    self.emit_copy_mem(dst_loc, src_loc, sz);
+                    self.locals
+                        .insert(name.clone(), LocalBinding::StackBuf { stack_off });
+                }
+            }
+            MirStmt::Assign { target, op, expr } => self.emit_assign(target, *op, expr)?,
+            MirStmt::Spawn(sp) => self.emit_cmd_spawn(sp)?,
+            MirStmt::SpawnBatch {
+                var,
+                start,
+                end,
+                inclusive,
+                item,
+            } => self.emit_cmd_spawn_batch(var, start, end, *inclusive, item)?,
+            MirStmt::Insert { entity, comps } => self.emit_cmd_insert(entity, comps)?,
+            MirStmt::Remove { entity, comps } => self.emit_cmd_remove(entity, comps)?,
+            MirStmt::Despawn { entity } => {
+                let ent = self.emit_eval_to_local(entity, &MirType::Entity)?;
+                self.emit_cmd_despawn_local(ent)?;
+            }
+            MirStmt::SetState { state, variant } => self.emit_cmd_set_state(state, *variant)?,
+            MirStmt::AddRelation { rel, src, dst } => {
+                self.emit_cmd_relation(true, rel, src, dst)?;
+            }
+            MirStmt::RemoveRelation { rel, src, dst } => {
+                self.emit_cmd_relation(false, rel, src, dst)?;
+            }
+            MirStmt::Trigger {
+                target,
+                event,
+                payload,
+            } => self.emit_cmd_trigger(target.as_ref(), event, payload)?,
+            MirStmt::SendMsg { message, payload } => self.emit_cmd_send_msg(message, payload)?,
+            MirStmt::QueryChain(q) => {
+                self.emit_query_chain(q, q.bind_result.is_some())?;
+                if let Some(bname) = &q.bind_result {
+                    let rty = q.sink.result_type();
+                    if let Some(vty) = wasm_scalar_type(&rty) {
+                        let loc = self.fb.local(vty);
+                        self.fb.local_set(loc);
+                        self.locals.insert(
+                            bname.clone(),
+                            LocalBinding::Scalar {
+                                local_idx: loc,
+                                ty: rty,
+                            },
+                        );
+                    } else {
+                        let (sz, al) = rty.layout();
+                        let soff = self.alloc_stack(sz, al);
+                        let sl = self.fb.local(ValType::I32);
+                        self.fb.local_set(sl);
+                        let dl = self.fb.local(ValType::I32);
+                        self.fb.local_get(self.stack.sp_local);
+                        self.fb.i32_const(soff as i32);
+                        self.fb.op(0x6A);
+                        self.fb.local_set(dl);
+                        self.emit_copy_mem(dl, sl, sz);
+                        self.locals
+                            .insert(bname.clone(), LocalBinding::StackBuf { stack_off: soff });
+                    }
+                } else {
+                    self.fb.drop_();
+                }
+            }
+            MirStmt::Log { level, fmt, args } => {
+                self.emit_stack_log(u32::from(*level), fmt, args)?;
+            }
+            MirStmt::Assert { cond, msg } => {
+                self.eval_expr(cond)?;
+                self.fb.op(0x45);
+                self.push_if_void();
+                let tgt = self.mir.name.clone();
+                self.emit_log_static(LOG_LEVEL_ERROR, &tgt, msg);
+                self.pop_end();
+            }
+            MirStmt::DebugGizmo { kind, args } => self.emit_cmd_debug_gizmo(*kind, args)?,
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.eval_expr(cond)?;
+                self.push_if_void();
+                let t = self.emit_stmts(then_body)?;
+                if !else_body.is_empty() {
+                    self.fb.else_();
+                    let e = self.emit_stmts(else_body)?;
+                    self.pop_end();
+                    return Ok(t && e);
+                }
+                self.pop_end();
+            }
+            MirStmt::Match {
+                scrutinee,
+                scrutinee_ty,
+                arms,
+            } => {
+                let sv = self.emit_eval_to_local(scrutinee, scrutinee_ty)?;
+                self.emit_match_stmt(sv, scrutinee_ty, arms)?;
+            }
+            MirStmt::ForRange {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+            } => self.emit_for_loop(var, start, end, *inclusive, body)?,
+            MirStmt::Break => {
+                if let Some(lf) = self.loop_stack.last().copied() {
+                    let rel = self.ctrl_depth - lf.block_depth_at_entry;
+                    self.fb.br(rel);
+                    return Ok(true);
+                }
+            }
+            MirStmt::Continue => {
+                if let Some(lf) = self.loop_stack.last().copied() {
+                    let rel = self.ctrl_depth - (lf.block_depth_at_entry + 2);
+                    self.fb.br(rel);
+                    return Ok(true);
+                }
+            }
+            MirStmt::Return(opt_expr) => {
+                if let Some(e) = opt_expr {
+                    self.eval_expr(e)?;
+                    if matches!(self.ret_ty, Some(MirType::Unit) | None) {
+                        self.fb.drop_();
+                    }
+                }
+                self.emit_return_now();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn emit_match_stmt(
+        &mut self,
+        sv: u32,
+        sty: &MirType,
+        arms: &[(MirPattern, Vec<MirStmt>)],
+    ) -> Result<(), KratuError> {
+        let outer_depth = self.ctrl_depth;
+        self.push_block_void();
+        for (pat, body) in arms {
+            let opt_bind = self.emit_test_pattern(sv, sty, pat)?;
+            self.push_if_void();
+            let saved = opt_bind
+                .as_ref()
+                .and_then(|(n, b)| self.locals.insert(n.clone(), b.clone()));
+            let term = self.emit_stmts(body)?;
+            if let Some((n, _)) = &opt_bind {
+                match saved {
+                    Some(prev) => {
+                        self.locals.insert(n.clone(), prev);
+                    }
+                    None => {
+                        self.locals.remove(n);
+                    }
+                }
+            }
+            if !term {
+                let rel = self.ctrl_depth - (outer_depth + 1);
+                self.fb.br(rel);
+            }
+            self.pop_end();
+        }
+        self.pop_end();
+        Ok(())
+    }
+
+    fn emit_for_loop(
+        &mut self,
+        var_name: &str,
+        start: &MirExpr,
+        end: &MirExpr,
+        inclusive: bool,
+        body: &[MirStmt],
+    ) -> Result<(), KratuError> {
+        let var_ty = start.ty();
+        let vty = wasm_val_type(&var_ty);
+        let signed = var_ty.is_signed_int();
+        let s_loc = self.emit_eval_to_local(start, &var_ty)?;
+        let e_loc = self.emit_eval_to_local(end, &var_ty)?;
+        let idx_loc = self.fb.local(vty);
+        self.fb.local_get(s_loc);
+        self.fb.local_set(idx_loc);
+        let saved = self.locals.insert(
+            var_name.to_owned(),
+            LocalBinding::Scalar {
+                local_idx: idx_loc,
+                ty: var_ty.clone(),
+            },
+        );
+
+        let block_depth_at_entry = self.ctrl_depth;
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(idx_loc);
+        self.fb.local_get(e_loc);
+        let exit_cmp = match (vty, signed, inclusive) {
+            (ValType::I64, true, true) => 0x55,
+            (ValType::I64, true, false) => 0x59,
+            (ValType::I64, false, true) => 0x56,
+            (ValType::I64, false, false) => 0x5A,
+            (_, true, true) => 0x4A,
+            (_, true, false) => 0x4E,
+            (_, false, true) => 0x4B,
+            (_, false, false) => 0x4F,
+        };
+        self.fb.op(exit_cmp);
+        self.fb.br_if(1);
+
+        self.push_block_void();
+        self.loop_stack.push(LoopFrame {
+            block_depth_at_entry,
+        });
+        let _ = self.emit_stmts(body)?;
+        self.loop_stack.pop();
+        self.pop_end();
+
+        self.fb.local_get(self.fuel_local);
+        self.fb.i32_const(1);
+        self.fb.op(0x6B);
+        self.fb.local_tee(self.fuel_local);
+        self.fb.i32_const(0);
+        self.fb.op(0x4E);
+        self.push_if_void();
+        let mod_name = self.mir.name.clone();
+        self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "loop fuel exhausted");
+        self.fb.br(2);
+        self.pop_end();
+
+        if inclusive {
+            self.fb.local_get(idx_loc);
+            self.fb.local_get(e_loc);
+            self.fb.op(if vty == ValType::I64 { 0x51 } else { 0x46 });
+            self.fb.br_if(1);
+        }
+        self.fb.local_get(idx_loc);
+        if vty == ValType::I64 {
+            self.fb.i64_const(1);
+            self.fb.op(0x7C);
+        } else {
+            self.fb.i32_const(1);
+            self.fb.op(0x6A);
+        }
+        self.fb.local_set(idx_loc);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+
+        match saved {
+            Some(prev) => {
+                self.locals.insert(var_name.to_owned(), prev);
+            }
+            None => {
+                self.locals.remove(var_name);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_assign(
+        &mut self,
+        target: &MirLValue,
+        op: AssignOp,
+        expr: &MirExpr,
+    ) -> Result<(), KratuError> {
+        let lty = lvalue_ty(target);
+        let rhs_loc = self.emit_eval_to_local(expr, &expr.ty())?;
+        let ptr_and_off: Option<(u32, u32)> = match target {
+            MirLValue::Local { name, .. } => match self.locals.get(name).cloned() {
+                Some(LocalBinding::Scalar { local_idx, .. }) => {
+                    if op == AssignOp::Assign {
+                        self.fb.local_get(rhs_loc);
+                        self.fb.local_set(local_idx);
+                    } else {
+                        self.emit_compound_binop(op, &lty, local_idx, &expr.ty(), rhs_loc)?;
+                        self.fb.local_set(local_idx);
+                    }
+                    return Ok(());
+                }
+                Some(LocalBinding::StackBuf { stack_off }) => {
+                    let dl = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(stack_off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dl);
+                    Some((dl, 0))
+                }
+                Some(LocalBinding::PtrLocal { local_idx }) => Some((local_idx, 0)),
+                None => return Err(KratuError::Codegen(format!("unbound assign `{name}`"))),
+            },
+            MirLValue::QueryCol {
+                query_idx,
+                term_idx,
+                col_idx,
+                sparse,
+                ..
+            } => {
+                let p = self.emit_query_elem_ptr(*query_idx, *term_idx, *col_idx, *sparse, true)?;
+                Some((p, 0))
+            }
+            MirLValue::Res { .. } => {
+                return Err(KratuError::Codegen(
+                    "direct resource write requires Query/Command".into(),
+                ));
+            }
+            MirLValue::Field { base, offset, .. } => {
+                let p = self.resolve_lvalue_ptr(base, true)?;
+                Some((p, *offset))
+            }
+            MirLValue::Index {
+                base,
+                index,
+                elem_size,
+                len,
+                ..
+            } => {
+                let p = self.resolve_lvalue_ptr(base, true)?;
+                let idx_loc = self.emit_eval_to_local(index, &index.ty())?;
+                if *len == 0 {
+                    return Ok(());
+                }
+                let clamped = self.emit_bounds_guard(idx_loc, &index.ty(), *len)?;
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(p);
+                self.fb.local_get(clamped);
+                self.fb.i32_const(*elem_size as i32);
+                self.fb.op(0x6C);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                Some((dst, 0))
+            }
+        };
+
+        if let Some((ptr_loc, off)) = ptr_and_off {
+            self.fb.local_get(ptr_loc);
+            self.fb.i32_const(0);
+            self.fb.op(0x47);
+            self.push_if_void();
+            if op == AssignOp::Assign {
+                self.emit_store_val(ptr_loc, off, &lty, rhs_loc);
+            } else if matches!(lty, MirType::Vec2 | MirType::Vec3 | MirType::Vec4) {
+                let cur_ptr = self.fb.local(ValType::I32);
+                self.fb.local_get(ptr_loc);
+                if off > 0 {
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                }
+                self.fb.local_set(cur_ptr);
+                let res_buf = self.emit_vec_binop_mem(
+                    assign_to_binop(op),
+                    &lty,
+                    cur_ptr,
+                    &expr.ty(),
+                    rhs_loc,
+                )?;
+                let sz = lty.size();
+                self.emit_copy_mem(cur_ptr, res_buf, sz);
+            } else {
+                let cur_val = self.fb.local(wasm_val_type(&lty));
+                self.emit_load_from_addr(ptr_loc, off, &lty);
+                self.fb.local_set(cur_val);
+                let new_val = self.fb.local(wasm_val_type(&lty));
+                self.emit_compound_binop(op, &lty, cur_val, &expr.ty(), rhs_loc)?;
+                self.fb.local_set(new_val);
+                self.emit_store_val(ptr_loc, off, &lty, new_val);
+            }
+            self.pop_end();
+        }
+        Ok(())
+    }
+
+    fn resolve_lvalue_ptr(&mut self, lv: &MirLValue, write: bool) -> Result<u32, KratuError> {
+        match lv {
+            MirLValue::Local { name, .. } => match self.locals.get(name).cloned() {
+                Some(LocalBinding::StackBuf { stack_off }) => {
+                    let dl = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(stack_off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dl);
+                    Ok(dl)
+                }
+                Some(LocalBinding::PtrLocal { local_idx }) => Ok(local_idx),
+                _ => Err(KratuError::Codegen(format!(
+                    "expected pointer-backed lvalue for `{name}`"
+                ))),
+            },
+            MirLValue::QueryCol {
+                query_idx,
+                term_idx,
+                col_idx,
+                sparse,
+                ..
+            } => self.emit_query_elem_ptr(*query_idx, *term_idx, *col_idx, *sparse, write),
+            MirLValue::Res { res_idx, .. } => self.emit_call_res_ptr(*res_idx),
+            MirLValue::Field { base, offset, .. } => {
+                let bp = self.resolve_lvalue_ptr(base, write)?;
+                let out = self.fb.local(ValType::I32);
+                self.fb.local_get(bp);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_val(ValType::I32);
+                self.fb.i32_const(0);
+                self.fb.else_();
+                self.fb.local_get(bp);
+                if *offset > 0 {
+                    self.fb.i32_const(*offset as i32);
+                    self.fb.op(0x6A);
+                }
+                self.pop_end();
+                self.fb.local_set(out);
+                Ok(out)
+            }
+            MirLValue::Index {
+                base,
+                index,
+                elem_size,
+                len,
+                ..
+            } => {
+                let bp = self.resolve_lvalue_ptr(base, write)?;
+                let idx = self.emit_eval_to_local(index, &index.ty())?;
+                let clamped = self.emit_bounds_guard(idx, &index.ty(), *len)?;
+                let out = self.fb.local(ValType::I32);
+                self.fb.local_get(bp);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_val(ValType::I32);
+                self.fb.i32_const(0);
+                self.fb.else_();
+                self.fb.local_get(bp);
+                self.fb.local_get(clamped);
+                self.fb.i32_const(*elem_size as i32);
+                self.fb.op(0x6C);
+                self.fb.op(0x6A);
+                self.pop_end();
+                self.fb.local_set(out);
+                Ok(out)
+            }
+        }
+    }
+
+    fn emit_bounds_guard(
+        &mut self,
+        idx_loc: u32,
+        idx_ty: &MirType,
+        len: u32,
+    ) -> Result<u32, KratuError> {
+        let idx32 = self.fb.local(ValType::I32);
+        self.fb.local_get(idx_loc);
+        if wasm_val_type(idx_ty) == ValType::I64 {
+            self.fb.op(0xA7);
+        }
+        self.fb.local_set(idx32);
+
+        let oob = self.fb.local(ValType::I32);
+        self.fb.local_get(idx32);
+        self.fb.i32_const(len as i32);
+        self.fb.op(0x4F);
+        self.fb.local_set(oob);
+
+        self.fb.local_get(oob);
+        self.push_if_void();
+        let mod_name = self.mir.name.clone();
+        self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "array index out of bounds");
+        self.fb.i32_const(0);
+        self.fb.local_set(idx32);
+        self.pop_end();
+        Ok(idx32)
+    }
+
+    // --- Queries & Callbacks ---
+
+    fn emit_query_chain(
+        &mut self,
+        chain: &MirQueryChain,
+        force_result: bool,
+    ) -> Result<(), KratuError> {
+        if let Some(ent_expr) = &chain.entity_target {
+            return self.emit_entity_query_chain(chain, ent_expr);
+        }
+        self.emit_slot2_query_chain(chain, force_result)
+    }
+
+    fn emit_entity_query_chain(
+        &mut self,
+        chain: &MirQueryChain,
+        ent_expr: &MirExpr,
+    ) -> Result<(), KratuError> {
+        let target_loc = self.emit_eval_to_local(ent_expr, &MirType::Entity)?;
+        let res_ty = chain.sink.result_type();
+        let has_res = res_ty != MirType::Unit;
+        let out_loc = if has_res {
+            Some(self.fb.local(wasm_val_type(&res_ty)))
+        } else {
+            None
+        };
+
+        if let Some(ol) = out_loc {
+            match &chain.sink {
+                MirSink::Reduce { init, .. } => {
+                    self.eval_expr(init)?;
+                    self.fb.local_set(ol);
+                }
+                _ => {
+                    self.emit_zero_val(&res_ty);
+                    self.fb.local_set(ol);
+                }
+            }
+        }
+
+        let matched = self.fb.local(ValType::I32);
+        self.fb.local_get(target_loc);
+        self.fb.i64_const(0);
+        self.fb.op(0x52);
+        self.fb.local_set(matched);
+
+        for t in &chain.terms {
+            let Some(tidx) = t.term_idx else { continue };
+            let expect_present = match t.access {
+                MirQueryAccess::Read
+                | MirQueryAccess::Write
+                | MirQueryAccess::With
+                | MirQueryAccess::Changed
+                | MirQueryAccess::Added => true,
+                MirQueryAccess::Without => false,
+                MirQueryAccess::Entity | MirQueryAccess::OptRead | MirQueryAccess::OptWrite => {
+                    continue;
+                }
+            };
+            self.fb.local_get(matched);
+            self.push_if_void();
+            let p = self.emit_call_entity_get(chain.query_idx, target_loc, tidx, false)?;
+            self.fb.local_get(p);
+            self.fb.i32_const(0);
+            self.fb.op(if expect_present { 0x47 } else { 0x46 });
+            self.fb.local_set(matched);
+            self.pop_end();
+        }
+
+        let prev_q = self.queries.insert(
+            chain.query_idx,
+            ActiveQuery::Entity {
+                query_idx: chain.query_idx,
+                target_local: target_loc,
+            },
+        );
+
+        if let Some(named_expr) = &chain.named_target
+            && let Some(tidx) = chain
+                .terms
+                .iter()
+                .find(|t| t.comp_name == "EntityName")
+                .and_then(|t| t.term_idx)
+        {
+            self.fb.local_get(matched);
+            self.push_if_void();
+            let np = self.emit_call_entity_get(chain.query_idx, target_loc, tidx, false)?;
+            self.fb.local_get(np);
+            self.fb.i32_const(0);
+            self.fb.op(0x47);
+            self.push_if_void();
+            let tgt_loc = self.emit_eval_to_local(named_expr, &named_expr.ty())?;
+            let tcap = match named_expr.ty() {
+                MirType::InlineStr(c) => c,
+                _ => 64,
+            };
+            self.emit_inline_str_eq(np, 64, tgt_loc, tcap);
+            self.fb.local_set(matched);
+            self.fb.else_();
+            self.fb.i32_const(0);
+            self.fb.local_set(matched);
+            self.pop_end();
+            self.pop_end();
+        }
+
+        if let Some(filt) = &chain.filter {
+            self.fb.local_get(matched);
+            self.push_if_void();
+            self.eval_expr(filt)?;
+            self.fb.local_set(matched);
+            self.pop_end();
+        }
+
+        self.fb.local_get(matched);
+        self.push_if_void();
+        match &chain.sink {
+            MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                let _ = self.emit_stmts(body)?;
+                if let Some(ol) = out_loc {
+                    self.fb.i64_const(1);
+                    self.fb.local_set(ol);
+                }
+            }
+            MirSink::SpawnBatch { item, .. } => {
+                self.emit_cmd_spawn(item)?;
+                if let Some(ol) = out_loc {
+                    self.fb.i64_const(1);
+                    self.fb.local_set(ol);
+                }
+            }
+            MirSink::Despawn => {
+                self.emit_cmd_despawn_local(target_loc)?;
+                if let Some(ol) = out_loc {
+                    self.fb.i64_const(1);
+                    self.fb.local_set(ol);
+                }
+            }
+            MirSink::Trigger {
+                event,
+                payload,
+                target,
+            } => {
+                let tv = target
+                    .as_ref()
+                    .map(|te| self.emit_eval_to_local(te, &MirType::Entity))
+                    .transpose()?;
+                self.emit_cmd_trigger_local(tv, event, payload)?;
+                if let Some(ol) = out_loc {
+                    self.fb.i64_const(1);
+                    self.fb.local_set(ol);
+                }
+            }
+            MirSink::SendMsg { message, payload } => {
+                self.emit_cmd_send_msg(message, payload)?;
+                if let Some(ol) = out_loc {
+                    self.fb.i64_const(1);
+                    self.fb.local_set(ol);
+                }
+            }
+            MirSink::Reduce {
+                init: _,
+                acc_name,
+                expr,
+            } => {
+                if let Some(ol) = out_loc {
+                    let ity = res_ty;
+                    let bind = if wasm_scalar_type(&ity).is_some() {
+                        LocalBinding::Scalar {
+                            local_idx: ol,
+                            ty: ity,
+                        }
+                    } else {
+                        LocalBinding::PtrLocal { local_idx: ol }
+                    };
+                    let saved = self.locals.insert(acc_name.clone(), bind);
+                    self.eval_expr(expr)?;
+                    self.fb.local_set(ol);
+                    if let Some(prev) = saved {
+                        self.locals.insert(acc_name.clone(), prev);
+                    } else {
+                        self.locals.remove(acc_name);
+                    }
+                }
+            }
+            MirSink::Count => {
+                if let Some(ol) = out_loc {
+                    self.fb.i64_const(1);
+                    self.fb.local_set(ol);
+                }
+            }
+            MirSink::Any { expr } => {
+                if let Some(ol) = out_loc {
+                    self.eval_expr(expr)?;
+                    self.fb.local_set(ol);
+                }
+            }
+        }
+        self.pop_end();
+
+        if let Some(prev) = prev_q {
+            self.queries.insert(chain.query_idx, prev);
+        } else {
+            self.queries.remove(&chain.query_idx);
+        }
+
+        if let Some(ol) = out_loc {
+            self.fb.local_get(ol);
+        } else {
+            self.fb.i32_const(0);
+        }
+        Ok(())
+    }
+
+    fn emit_slot2_query_chain(
+        &mut self,
+        chain: &MirQueryChain,
+        force_result: bool,
+    ) -> Result<(), KratuError> {
+        let mut ud_size = 0u32;
+        let mut alloc_ud = |size: u32, align: u32| -> u32 {
+            ud_size = align_up(ud_size, align);
+            let off = ud_size;
+            ud_size += size;
+            off
+        };
+
+        let sink_ty = match &chain.sink {
+            MirSink::Any { .. } => Some(MirType::Bool),
+            MirSink::Reduce { init, .. } => Some(init.ty()),
+            MirSink::Count => Some(MirType::Usize),
+            _ => (force_result || chain.bind_result.is_some()).then_some(MirType::Usize),
+        };
+        let sink_offset = sink_ty.as_ref().map(|st| {
+            let (sz, al) = st.layout();
+            alloc_ud(sz.max(8), al.max(8))
+        });
+
+        let mut local_names: Vec<String> = self.locals.keys().cloned().collect();
+        local_names.sort();
+        let mut captures = Vec::new();
+        for lname in local_names {
+            let Some(binding) = self.locals.get(&lname) else {
+                continue;
+            };
+            match binding {
+                LocalBinding::Scalar { local_idx, ty } => {
+                    let (sz, al) = ty.layout();
+                    let off = alloc_ud(sz.max(4), al.max(4));
+                    captures.push((lname, *local_idx, ty.clone(), true, off));
+                }
+                LocalBinding::StackBuf { stack_off } => {
+                    let off = alloc_ud(4, 4);
+                    captures.push((lname, *stack_off, MirType::U32, false, off));
+                }
+                LocalBinding::PtrLocal { local_idx } => {
+                    let off = alloc_ud(4, 4);
+                    captures.push((lname, *local_idx, MirType::U32, false, off));
+                }
+            }
+        }
+        let ud_stack_off = self.alloc_stack(ud_size.max(8), 8);
+        let ud_ptr = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(ud_stack_off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(ud_ptr);
+
+        if let Some(soff) = sink_offset {
+            match &chain.sink {
+                MirSink::Reduce { init, .. } => {
+                    let ity = init.ty();
+                    let il = self.emit_eval_to_local(init, &ity)?;
+                    self.emit_store_val(ud_ptr, soff, &ity, il);
+                }
+                MirSink::Any { .. } => {
+                    self.fb.local_get(ud_ptr);
+                    self.fb.i32_const(0);
+                    self.fb.i32_store8(soff);
+                }
+                _ => {
+                    self.fb.local_get(ud_ptr);
+                    self.fb.i64_const(0);
+                    self.fb.i64_store(soff);
+                }
+            }
+        }
+
+        for (lname, src, cty, is_scalar, uoff) in &captures {
+            if *is_scalar {
+                self.emit_store_val(ud_ptr, *uoff, cty, *src);
+            } else {
+                match self.locals.get(lname).cloned() {
+                    Some(LocalBinding::StackBuf { stack_off }) => {
+                        self.fb.local_get(ud_ptr);
+                        self.fb.local_get(self.stack.sp_local);
+                        self.fb.i32_const(stack_off as i32);
+                        self.fb.op(0x6A);
+                        self.fb.i32_store(*uoff);
+                    }
+                    Some(LocalBinding::PtrLocal { local_idx }) => {
+                        self.fb.local_get(ud_ptr);
+                        self.fb.local_get(local_idx);
+                        self.fb.i32_store(*uoff);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut cb_ctx = FuncEmit::new(
+            self.builder,
+            self.data,
+            self.mir,
+            self.types,
+            self.helper_func_indices,
+            2,
+            self.unit_idx,
+            None,
+            HashMap::new(),
+            None,
+        );
+        let chunk_arg = 0u32;
+        let ud_arg = 1u32;
+        let sys_ctx_loc = cb_ctx.fb.local(ValType::I32);
+        cb_ctx.fb.local_get(chunk_arg);
+        cb_ctx.fb.i32_load(0);
+        cb_ctx.fb.local_set(sys_ctx_loc);
+        cb_ctx.unit_ctx_local = Some(sys_ctx_loc);
+
+        let cb_loc = cb_ctx.fb.local(ValType::I32);
+        cb_ctx.fb.local_get(chunk_arg);
+        cb_ctx.fb.i32_load(12);
+        cb_ctx.fb.local_set(cb_loc);
+        cb_ctx.cmd_buf_local = Some(cb_loc);
+
+        for (lname, _, cty, is_scalar, uoff) in &captures {
+            if *is_scalar {
+                let loc = cb_ctx.fb.local(wasm_val_type(cty));
+                cb_ctx.emit_load_from_addr(ud_arg, *uoff, cty);
+                cb_ctx.fb.local_set(loc);
+                cb_ctx.locals.insert(
+                    lname.clone(),
+                    LocalBinding::Scalar {
+                        local_idx: loc,
+                        ty: cty.clone(),
+                    },
+                );
+            } else {
+                let loc = cb_ctx.fb.local(ValType::I32);
+                cb_ctx.fb.local_get(ud_arg);
+                cb_ctx.fb.i32_load(*uoff);
+                cb_ctx.fb.local_set(loc);
+                cb_ctx
+                    .locals
+                    .insert(lname.clone(), LocalBinding::PtrLocal { local_idx: loc });
+            }
+        }
+
+        cb_ctx.emit_chunk_callback_body(chain, chunk_arg, ud_arg, sink_offset)?;
+        let cb_code = cb_ctx.finalize_body();
+
+        let cb_func_idx = NUM_IMPORT_FUNCS + self.builder.func_type_indices.len() as u32;
+        self.builder.func_type_indices.push(self.types.ty_cb);
+        self.builder.codes.push(cb_code);
+        let cb_rel_table_idx = self.builder.elem_func_indices.len() as u32;
+        self.builder.elem_func_indices.push(cb_func_idx);
+
+        let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
+            KratuError::Codegen("Slot 2 query outside runnable unit context".into())
+        })?;
+        self.fb.local_get(ctx_loc);
+        self.fb.i32_const(chain.query_idx as i32);
+        self.fb.i32_const(0); // FOR_EACH_SEQ (single-threaded wasm32)
+        self.fb.global_get(GLOBAL_TABLE_BASE);
+        if cb_rel_table_idx > 0 {
+            self.fb.i32_const(cb_rel_table_idx as i32);
+            self.fb.op(0x6A);
+        }
+        self.fb.local_get(ud_ptr);
+        self.emit_slot_idx(2);
+        self.fb.call_indirect(self.types.ty_slot2);
+        self.fb.drop_();
+
+        if let (Some(soff), Some(st)) = (sink_offset, &sink_ty) {
+            self.emit_load_from_addr(ud_ptr, soff, st);
+        } else {
+            self.fb.i32_const(0);
+        }
+        Ok(())
+    }
+
+    fn emit_chunk_callback_body(
+        &mut self,
+        chain: &MirQueryChain,
+        chunk_arg: u32,
+        ud_arg: u32,
+        sink_offset: Option<u32>,
+    ) -> Result<(), KratuError> {
+        let len_loc = self.fb.local(ValType::I32);
+        self.fb.local_get(chunk_arg);
+        self.fb.i32_load(16);
+        self.fb.local_set(len_loc);
+
+        let dirty_loc = self.fb.local(ValType::I64);
+        self.fb.i64_const(0);
+        self.fb.local_set(dirty_loc);
+
+        let row_loc = self.fb.local(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.local_set(row_loc);
+
+        self.queries.insert(
+            chain.query_idx,
+            ActiveQuery::Chunk {
+                chunk_local: chunk_arg,
+                row_local: row_loc,
+                dirty_local: dirty_loc,
+            },
+        );
+
+        let changed_added_terms: Vec<(u32, bool)> = chain
+            .terms
+            .iter()
+            .filter_map(|t| {
+                let cidx = t.col_idx?;
+                let is_ch = t.access == MirQueryAccess::Changed;
+                let is_ad = t.access == MirQueryAccess::Added;
+                (is_ch || is_ad).then_some((cidx, is_ch))
+            })
+            .collect();
+
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(row_loc);
+        self.fb.local_get(len_loc);
+        self.fb.op(0x4F);
+        self.fb.br_if(1);
+
+        let row_pass = self.fb.local(ValType::I32);
+        self.fb.i32_const(1);
+        self.fb.local_set(row_pass);
+
+        for &(cidx, is_ch) in &changed_added_terms {
+            let col_ptr = self.fb.local(ValType::I32);
+            self.fb.local_get(chunk_arg);
+            self.fb.i32_load(8);
+            if cidx > 0 {
+                self.fb.i32_const((cidx * 20) as i32);
+                self.fb.op(0x6A);
+            }
+            self.fb.local_set(col_ptr);
+            let tick_off = if is_ch { 8 } else { 4 };
+            let ticks_arr = self.fb.local(ValType::I32);
+            self.fb.local_get(col_ptr);
+            self.fb.i32_load(tick_off);
+            self.fb.local_tee(ticks_arr);
+            self.fb.i32_const(0);
+            self.fb.op(0x47);
+            self.push_if_void();
+            let row_tick = self.fb.local(ValType::I32);
+            self.fb.local_get(ticks_arr);
+            self.fb.local_get(row_loc);
+            self.fb.i32_const(4);
+            self.fb.op(0x6C);
+            self.fb.op(0x6A);
+            self.fb.i32_load(0);
+            self.fb.local_set(row_tick);
+
+            let this_tick = self.fb.local(ValType::I32);
+            self.fb.local_get(chunk_arg);
+            self.fb.i32_load(28);
+            self.fb.local_set(this_tick);
+
+            self.fb.local_get(row_pass);
+            self.fb.local_get(this_tick);
+            self.fb.local_get(row_tick);
+            self.fb.op(0x6B);
+            self.fb.local_get(this_tick);
+            self.fb.local_get(chunk_arg);
+            self.fb.i32_load(24);
+            self.fb.op(0x6B);
+            self.fb.op(0x49);
+            self.fb.op(0x71);
+            self.fb.local_set(row_pass);
+            self.pop_end();
+        }
+
+        if let Some(named_expr) = &chain.named_target
+            && let Some(t) = chain.terms.iter().find(|t| t.comp_name == "EntityName")
+            && let Some(cidx) = t.col_idx
+        {
+            self.fb.local_get(row_pass);
+            self.push_if_void();
+            let np = self.emit_query_elem_ptr(
+                chain.query_idx,
+                t.term_idx.unwrap_or(0),
+                cidx,
+                t.sparse,
+                false,
+            )?;
+            self.fb.local_get(np);
+            self.fb.i32_const(0);
+            self.fb.op(0x47);
+            self.push_if_void();
+            let tgt_loc = self.emit_eval_to_local(named_expr, &named_expr.ty())?;
+            let tcap = match named_expr.ty() {
+                MirType::InlineStr(c) => c,
+                _ => 64,
+            };
+            self.emit_inline_str_eq(np, 64, tgt_loc, tcap);
+            self.fb.local_set(row_pass);
+            self.fb.else_();
+            self.fb.i32_const(0);
+            self.fb.local_set(row_pass);
+            self.pop_end();
+            self.pop_end();
+        }
+
+        if let Some(filt) = &chain.filter {
+            self.fb.local_get(row_pass);
+            self.push_if_void();
+            self.eval_expr(filt)?;
+            self.fb.local_set(row_pass);
+            self.pop_end();
+        }
+
+        self.fb.local_get(row_pass);
+        self.push_if_void();
+        match &chain.sink {
+            MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                let _ = self.emit_stmts(body)?;
+                if let Some(soff) = sink_offset {
+                    self.fb.local_get(ud_arg);
+                    self.fb.local_get(ud_arg);
+                    self.fb.i64_load(soff);
+                    self.fb.i64_const(1);
+                    self.fb.op(0x7C);
+                    self.fb.i64_store(soff);
+                }
+            }
+            MirSink::SpawnBatch { item, .. } => {
+                self.emit_cmd_spawn(item)?;
+            }
+            MirSink::Despawn => {
+                let ent = self.fb.local(ValType::I64);
+                self.emit_read_query_entity(chain.query_idx)?;
+                self.fb.local_set(ent);
+                self.emit_cmd_despawn_local(ent)?;
+            }
+            MirSink::Trigger {
+                event,
+                payload,
+                target,
+            } => {
+                let tv = target
+                    .as_ref()
+                    .map(|te| self.emit_eval_to_local(te, &MirType::Entity))
+                    .transpose()?;
+                self.emit_cmd_trigger_local(tv, event, payload)?;
+            }
+            MirSink::SendMsg { message, payload } => {
+                self.emit_cmd_send_msg(message, payload)?;
+            }
+            MirSink::Reduce {
+                init,
+                acc_name,
+                expr,
+            } => {
+                if let Some(soff) = sink_offset {
+                    let ity = init.ty();
+                    let cur_acc = self.fb.local(wasm_val_type(&ity));
+                    self.emit_load_from_addr(ud_arg, soff, &ity);
+                    self.fb.local_set(cur_acc);
+                    let bind = if wasm_scalar_type(&ity).is_some() {
+                        LocalBinding::Scalar {
+                            local_idx: cur_acc,
+                            ty: ity.clone(),
+                        }
+                    } else {
+                        LocalBinding::PtrLocal { local_idx: cur_acc }
+                    };
+                    let saved = self.locals.insert(acc_name.clone(), bind);
+                    let next_l = self.emit_eval_to_local(expr, &ity)?;
+                    self.emit_store_val(ud_arg, soff, &ity, next_l);
+                    if let Some(prev) = saved {
+                        self.locals.insert(acc_name.clone(), prev);
+                    } else {
+                        self.locals.remove(acc_name);
+                    }
+                }
+            }
+            MirSink::Count => {
+                if let Some(soff) = sink_offset {
+                    self.fb.local_get(ud_arg);
+                    self.fb.local_get(ud_arg);
+                    self.fb.i64_load(soff);
+                    self.fb.i64_const(1);
+                    self.fb.op(0x7C);
+                    self.fb.i64_store(soff);
+                }
+            }
+            MirSink::Any { expr } => {
+                if let Some(soff) = sink_offset {
+                    self.eval_expr(expr)?;
+                    self.push_if_void();
+                    self.fb.local_get(ud_arg);
+                    self.fb.i32_const(1);
+                    self.fb.i32_store8(soff);
+                    self.fb.local_get(dirty_loc);
+                    self.fb.i64_const(i64::MIN);
+                    self.fb.op(0x84);
+                    self.emit_return_now();
+                    self.pop_end();
+                }
+            }
+        }
+        self.pop_end();
+
+        self.fb.local_get(row_loc);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(row_loc);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+
+        self.fb.local_get(dirty_loc);
+        Ok(())
+    }
+
+    fn emit_read_query_entity(&mut self, query_idx: u32) -> Result<(), KratuError> {
+        let aq = *self
+            .queries
+            .get(&query_idx)
+            .ok_or_else(|| KratuError::Codegen(format!("query `{query_idx}` not active")))?;
+        match aq {
+            ActiveQuery::Chunk {
+                chunk_local,
+                row_local,
+                ..
+            } => {
+                let ents = self.fb.local(ValType::I32);
+                self.fb.local_get(chunk_local);
+                self.fb.i32_load(4);
+                self.fb.local_tee(ents);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_val(ValType::I64);
+                self.fb.i64_const(0);
+                self.fb.else_();
+                self.fb.local_get(ents);
+                self.fb.local_get(row_local);
+                self.fb.i32_const(8);
+                self.fb.op(0x6C);
+                self.fb.op(0x6A);
+                self.fb.i64_load(0);
+                self.pop_end();
+            }
+            ActiveQuery::Entity { target_local, .. } => {
+                self.fb.local_get(target_local);
+            }
+        }
+        Ok(())
+    }
+
+    // --- Expression Evaluation ---
+
+    pub(crate) fn eval_expr(&mut self, expr: &MirExpr) -> Result<(), KratuError> {
+        match expr {
+            MirExpr::Literal(c) => self.eval_const(c, None),
+            MirExpr::Local { name, ty } => {
+                if *ty == MirType::Unit {
+                    self.fb.i32_const(0);
+                    return Ok(());
+                }
+                match self.locals.get(name).cloned() {
+                    Some(LocalBinding::Scalar { local_idx, .. }) => self.fb.local_get(local_idx),
+                    Some(LocalBinding::StackBuf { stack_off }) => {
+                        self.fb.local_get(self.stack.sp_local);
+                        self.fb.i32_const(stack_off as i32);
+                        self.fb.op(0x6A);
+                    }
+                    Some(LocalBinding::PtrLocal { local_idx }) => self.fb.local_get(local_idx),
+                    None => return Err(KratuError::Codegen(format!("unbound local `{name}`"))),
+                }
+            }
+            MirExpr::StateHandle(state_name) => {
+                let h_idx = self.data.handle_index(RESOLVE_KIND_STATE, state_name)?;
+                self.emit_load_handle(h_idx);
+            }
+            MirExpr::QueryEntity(q_idx) => {
+                self.emit_read_query_entity(*q_idx)?;
+            }
+            MirExpr::QueryColRead {
+                query_idx,
+                term_idx,
+                col_idx,
+                is_opt: _,
+                sparse,
+                ty,
+            } => {
+                let p =
+                    self.emit_query_elem_ptr(*query_idx, *term_idx, *col_idx, *sparse, false)?;
+                self.emit_safe_load_or_zero(p, ty);
+            }
+            MirExpr::QueryOptIsSome {
+                query_idx,
+                term_idx,
+                col_idx,
+                sparse,
+            } => {
+                let p =
+                    self.emit_query_elem_ptr(*query_idx, *term_idx, *col_idx, *sparse, false)?;
+                self.fb.local_get(p);
+                self.fb.i32_const(0);
+                self.fb.op(0x47);
+            }
+            MirExpr::ResRead { res_idx, ty } => {
+                let p = self.emit_call_res_ptr(*res_idx)?;
+                self.emit_safe_load_or_zero(p, ty);
+            }
+            MirExpr::EventPayload(ty) => match self.event_payload.clone() {
+                Some((ploc, _)) => self.emit_safe_load_or_zero(ploc, ty),
+                None => self.emit_zero_val(ty),
+            },
+            MirExpr::EventTarget => match self.event_target_local {
+                Some(tloc) => self.fb.local_get(tloc),
+                None => self.fb.i64_const(0),
+            },
+            MirExpr::InState { state, variant } => {
+                let ridx = self.in_state_map.get(state).copied().ok_or_else(|| {
+                    KratuError::Codegen(format!("missing InState resource for `{state}`"))
+                })?;
+                let p = self.emit_call_res_ptr(ridx)?;
+                self.fb.local_get(p);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_val(ValType::I32);
+                self.fb.i32_const(0);
+                self.fb.else_();
+                self.fb.local_get(p);
+                self.fb.i32_load(0);
+                self.fb.i32_const(*variant as i32);
+                self.fb.op(0x46);
+                self.pop_end();
+            }
+            MirExpr::Field { base, offset, ty } => {
+                let bp = self.emit_eval_to_local(base, &base.ty())?;
+                self.emit_load_from_addr(bp, *offset, ty);
+            }
+            MirExpr::Index {
+                base,
+                index,
+                elem_size,
+                len,
+                elem_ty,
+            } => {
+                let bp = self.emit_eval_to_local(base, &base.ty())?;
+                let idx_loc = self.emit_eval_to_local(index, &index.ty())?;
+                if *len == 0 {
+                    self.emit_zero_val(elem_ty);
+                    return Ok(());
+                }
+                let clamped = self.emit_bounds_guard(idx_loc, &index.ty(), *len)?;
+                let addr = self.fb.local(ValType::I32);
+                self.fb.local_get(bp);
+                self.fb.local_get(clamped);
+                self.fb.i32_const(*elem_size as i32);
+                self.fb.op(0x6C);
+                self.fb.op(0x6A);
+                self.fb.local_set(addr);
+                self.emit_load_from_addr(addr, 0, elem_ty);
+            }
+            MirExpr::Swizzle {
+                base,
+                indices,
+                ty,
+                src_lanes: _,
+            } => {
+                let bp = self.emit_eval_to_local(base, &base.ty())?;
+                if indices.len() == 1 {
+                    self.fb.local_get(bp);
+                    self.fb.f32_load(u32::from(indices[0]) * 4);
+                } else {
+                    let (sz, al) = ty.layout();
+                    let off = self.alloc_stack(sz, al);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    for (dst_i, &src_i) in indices.iter().enumerate() {
+                        self.fb.local_get(dst);
+                        self.fb.local_get(bp);
+                        self.fb.f32_load(u32::from(src_i) * 4);
+                        self.fb.f32_store((dst_i as u32) * 4);
+                    }
+                    self.fb.local_get(dst);
+                }
+            }
+            MirExpr::Unary { op, expr, ty } => self.eval_unary(*op, expr, ty)?,
+            MirExpr::Binary { op, lhs, rhs, ty } => self.eval_binary(*op, lhs, rhs, ty)?,
+            MirExpr::Cast { expr, from, to } => self.eval_cast(expr, from, to)?,
+            MirExpr::ConstructVec { elems, ty } => self.eval_construct_vec(ty, elems)?,
+            MirExpr::ConstructMat { elems } => {
+                let off = self.alloc_stack(64, 16);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                for (i, ex) in elems.iter().enumerate() {
+                    let fl = self.emit_eval_to_local(ex, &MirType::F32)?;
+                    self.fb.local_get(dst);
+                    self.fb.local_get(fl);
+                    self.fb.f32_store((i as u32) * 4);
+                }
+                self.fb.local_get(dst);
+            }
+            MirExpr::ConstructArray {
+                elem_ty,
+                elems,
+                repeat,
+            } => {
+                let len = repeat.unwrap_or(elems.len() as u32);
+                let (sz, al) = MirType::Array(Box::new(elem_ty.clone()), len).layout();
+                let off = self.alloc_stack(sz.max(4), al);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                let esz = elem_ty.size();
+                if repeat.is_some() && !elems.is_empty() {
+                    let v = self.emit_eval_to_local(&elems[0], elem_ty)?;
+                    for i in 0..len {
+                        self.emit_store_val(dst, i * esz, elem_ty, v);
+                    }
+                } else {
+                    for (i, el) in elems.iter().enumerate() {
+                        let v = self.emit_eval_to_local(el, elem_ty)?;
+                        self.emit_store_val(dst, (i as u32) * esz, elem_ty, v);
+                    }
+                }
+                self.fb.local_get(dst);
+            }
+            MirExpr::ConstructStruct {
+                ty,
+                default_bytes,
+                field_writes,
+            } => {
+                let (size, align) = ty.layout();
+                let off = self.alloc_stack(size.max(4), align);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                self.emit_init_bytes_into(dst, size, default_bytes);
+                for (foff, fexpr) in field_writes {
+                    let fty = fexpr.ty();
+                    let fv = self.emit_eval_to_local(fexpr, &fty)?;
+                    self.emit_store_val(dst, *foff, &fty, fv);
+                }
+                self.fb.local_get(dst);
+            }
+            MirExpr::OptionNone { inner_ty } => self.eval_option_none(inner_ty),
+            MirExpr::OptionSome { inner_ty, expr } => {
+                let inner_loc = self.emit_eval_to_local(expr, inner_ty)?;
+                match MirType::option_niche_layout(inner_ty) {
+                    OptionLayout::EntityNiche
+                    | OptionLayout::BoolNiche
+                    | OptionLayout::EnumNiche => self.fb.local_get(inner_loc),
+                    OptionLayout::PodTag {
+                        size,
+                        align,
+                        value_offset,
+                    } => {
+                        let off = self.alloc_stack(size, align);
+                        let dst = self.fb.local(ValType::I32);
+                        self.fb.local_get(self.stack.sp_local);
+                        self.fb.i32_const(off as i32);
+                        self.fb.op(0x6A);
+                        self.fb.local_set(dst);
+                        self.emit_zero_mem(dst, size);
+                        self.fb.local_get(dst);
+                        self.fb.i32_const(1);
+                        self.fb.i32_store8(0);
+                        self.emit_store_val(dst, value_offset, inner_ty, inner_loc);
+                        self.fb.local_get(dst);
+                    }
+                }
+            }
+            MirExpr::OptionMethod {
+                kind,
+                expr,
+                default,
+                inner_ty,
+            } => self.eval_option_method(*kind, expr, default.as_deref(), inner_ty)?,
+            MirExpr::InlineStrMethod { kind, expr, cap: _ } => {
+                let sp = self.emit_eval_to_local(expr, &expr.ty())?;
+                match kind {
+                    InlineStrMethodKind::Len => {
+                        self.fb.local_get(sp);
+                        self.fb.i32_load(0);
+                    }
+                    InlineStrMethodKind::IsEmpty => {
+                        self.fb.local_get(sp);
+                        self.fb.i32_load(0);
+                        self.fb.i32_const(0);
+                        self.fb.op(0x46);
+                    }
+                }
+            }
+            MirExpr::InputMethod {
+                res_idx,
+                kind,
+                code,
+            } => self.eval_input_method(*res_idx, *kind, *code)?,
+            MirExpr::GlobalTransformMethod { kind, expr } => {
+                self.eval_global_transform_method(*kind, expr)?;
+            }
+            MirExpr::MathIntrinsic { kind, args, ty } => {
+                self.eval_math_intrinsic(*kind, args, ty)?;
+            }
+            MirExpr::ExternFnCall {
+                path: _,
+                symbol,
+                params: _,
+                ret,
+                args,
+            } => self.eval_extern_fn_call(symbol, args, ret)?,
+            MirExpr::HelperFnCall { name, args, ret } => {
+                let fn_idx = self
+                    .mir
+                    .helper_fns
+                    .iter()
+                    .position(|h| h.name == *name)
+                    .ok_or_else(|| KratuError::Codegen(format!("unknown helper `{name}`")))?;
+                let target_fn = self.helper_func_indices[fn_idx];
+                let mut arg_locs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_locs.push(self.emit_eval_to_local(a, &a.ty())?);
+                }
+                for al in arg_locs {
+                    self.fb.local_get(al);
+                }
+                self.fb.call(target_fn);
+                if *ret == MirType::Unit {
+                    self.fb.i32_const(0);
+                }
+            }
+            MirExpr::QueryExpr(q) => self.emit_query_chain(q, true)?,
+            MirExpr::IfExpr {
+                cond,
+                then_body,
+                then_val,
+                else_body,
+                else_val,
+                ty,
+            } => self.eval_if_expr(
+                cond,
+                then_body,
+                then_val.as_deref(),
+                else_body,
+                else_val.as_deref(),
+                ty,
+            )?,
+            MirExpr::MatchExpr {
+                scrutinee,
+                scrutinee_ty,
+                arms,
+                ty,
+            } => self.eval_match_expr(scrutinee, scrutinee_ty, arms, ty)?,
+        }
+        Ok(())
+    }
+
+    fn eval_input_method(
+        &mut self,
+        res_idx: u32,
+        kind: InputMethodKind,
+        code: u32,
+    ) -> Result<(), KratuError> {
+        let p = self.emit_call_res_ptr(res_idx)?;
+        self.fb.local_get(p);
+        self.fb.i32_const(0);
+        self.fb.op(0x46);
+        self.push_if_val(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.else_();
+        match kind {
+            InputMethodKind::IsPressed | InputMethodKind::JustPressed => {
+                let base_off = if kind == InputMethodKind::IsPressed {
+                    0u32
+                } else {
+                    32
+                };
+                self.fb.local_get(p);
+                self.fb.i64_load(base_off + (code / 64).min(3) * 8);
+                self.fb.i64_const(i64::from(code % 64));
+                self.fb.op(0x88); // i64.shr_u
+                self.fb.i64_const(1);
+                self.fb.op(0x83); // i64.and
+                self.fb.i64_const(0);
+                self.fb.op(0x52); // i64.ne
+            }
+            InputMethodKind::MousePressed => {
+                self.fb.local_get(p);
+                self.fb.i32_load(64);
+                self.fb.i32_const((code & 31) as i32);
+                self.fb.op(0x76); // i32.shr_u
+                self.fb.i32_const(1);
+                self.fb.op(0x71);
+                self.fb.i32_const(0);
+                self.fb.op(0x47);
+            }
+        }
+        self.pop_end();
+        Ok(())
+    }
+
+    fn eval_extern_fn_call(
+        &mut self,
+        symbol: &str,
+        args: &[MirExpr],
+        ret: &MirType,
+    ) -> Result<(), KratuError> {
+        if symbol == HOST_SINF_SYM && args.len() == 1 {
+            self.eval_expr(&args[0])?;
+            self.fb.call(FN_HOST_SINF);
+        } else if symbol == HOST_COSF_SYM && args.len() == 1 {
+            self.eval_expr(&args[0])?;
+            self.fb.call(FN_HOST_COSF);
+        } else if symbol == HOST_QUAT_FROM_EULER_SYM && args.len() == 3 {
+            let x = self.emit_eval_to_local(&args[0], &MirType::F32)?;
+            let y = self.emit_eval_to_local(&args[1], &MirType::F32)?;
+            let z = self.emit_eval_to_local(&args[2], &MirType::F32)?;
+            let off = self.alloc_stack(16, 16);
+            let dst = self.fb.local(ValType::I32);
+            self.fb.local_get(self.stack.sp_local);
+            self.fb.i32_const(off as i32);
+            self.fb.op(0x6A);
+            self.fb.local_set(dst);
+            self.fb.local_get(x);
+            self.fb.local_get(y);
+            self.fb.local_get(z);
+            self.fb.local_get(dst);
+            self.fb.call(FN_HOST_QUAT_FROM_EULER);
+            self.fb.local_get(dst);
+        } else {
+            let mod_name = self.mir.name.clone();
+            let msg = format!("extern fn `{symbol}` unavailable on wasm32 without host table");
+            self.emit_log_static(LOG_LEVEL_ERROR, &mod_name, &msg);
+            self.emit_zero_val(ret);
+        }
+        Ok(())
+    }
+
+    fn emit_safe_load_or_zero(&mut self, ptr_local: u32, ty: &MirType) {
+        if *ty == MirType::Unit {
+            self.fb.i32_const(0);
+            return;
+        }
+        self.fb.local_get(ptr_local);
+        self.fb.i32_const(0);
+        self.fb.op(0x46);
+        self.push_if_val(wasm_val_type(ty));
+        self.emit_zero_val(ty);
+        self.fb.else_();
+        self.emit_load_from_addr(ptr_local, 0, ty);
+        self.pop_end();
+    }
+
+    fn eval_const(&mut self, c: &MirConst, target_str_cap: Option<u32>) {
+        match c {
+            MirConst::Unit => self.fb.i32_const(0),
+            MirConst::Bool(b) => self.fb.i32_const(i32::from(*b)),
+            MirConst::U8(v) => self.fb.i32_const(i32::from(*v)),
+            MirConst::I8(v) => self.fb.i32_const(i32::from(*v)),
+            MirConst::U16(v) => self.fb.i32_const(i32::from(*v)),
+            MirConst::I16(v) => self.fb.i32_const(i32::from(*v)),
+            MirConst::U32(v) => self.fb.i32_const(*v as i32),
+            MirConst::I32(v) => self.fb.i32_const(*v),
+            MirConst::U64(v) => self.fb.i64_const(*v as i64),
+            MirConst::I64(v) => self.fb.i64_const(*v),
+            MirConst::Usize(v) => self.fb.i64_const(*v as i64),
+            MirConst::F32(v) => self.fb.f32_const(*v),
+            MirConst::F64(v) => self.fb.f64_const(*v),
+            MirConst::EnumVariant { discriminant, .. } => {
+                self.fb.i32_const(i32::from(*discriminant))
+            }
+            MirConst::Vec2(arr) => self.alloc_const_floats(arr, 4),
+            MirConst::Vec3(arr) => self.alloc_const_floats(arr, 4),
+            MirConst::Vec4(arr) | MirConst::Quat(arr) => self.alloc_const_floats(arr, 16),
+            MirConst::Mat4(arr) => self.alloc_const_floats(arr, 16),
+            MirConst::Str(s) => {
+                let cap = target_str_cap.unwrap_or_else(|| align_up(s.len().max(4) as u32, 4));
+                let off = self.alloc_stack(4 + cap, 4);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                self.emit_write_str_literal(dst, s, cap);
+                self.fb.local_get(dst);
+            }
+        }
+    }
+
+    fn alloc_const_floats(&mut self, arr: &[f32], align: u32) {
+        let off = self.alloc_stack((arr.len() * 4) as u32, align);
+        let dst = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dst);
+        for (i, &f) in arr.iter().enumerate() {
+            self.fb.local_get(dst);
+            self.fb.f32_const(f);
+            self.fb.f32_store((i as u32) * 4);
+        }
+        self.fb.local_get(dst);
+    }
+
+    fn emit_write_str_literal(&mut self, dst: u32, s: &str, cap: u32) {
+        let end = truncate_utf8_len(s.as_bytes(), cap as usize);
+        self.emit_zero_mem(dst, 4 + cap);
+        self.fb.local_get(dst);
+        self.fb.i32_const(end as i32);
+        self.fb.i32_store(0);
+        if end > 0 {
+            let (soff, _) = self.data.str_pool.intern(&s[..end]);
+            let src = self.fb.local(ValType::I32);
+            self.emit_str_addr(soff);
+            self.fb.local_set(src);
+            let dpay = self.fb.local(ValType::I32);
+            self.fb.local_get(dst);
+            self.fb.i32_const(4);
+            self.fb.op(0x6A);
+            self.fb.local_set(dpay);
+            self.emit_copy_mem(dpay, src, end as u32);
+        }
+    }
+
+    fn emit_init_bytes_into(&mut self, dst_local: u32, size: u32, default_bytes: &[u8]) {
+        if size == 0 {
+            return;
+        }
+        if default_bytes.is_empty() {
+            self.emit_zero_mem(dst_local, size);
+            return;
+        }
+        self.emit_zero_mem(dst_local, size);
+        let copy_len = (default_bytes.len() as u32).min(size);
+        if let (Some(defaults_off), Some(&slice_off)) = (
+            self.data.defaults_off,
+            self.data.default_slices.get(default_bytes),
+        ) {
+            let src = self.fb.local(ValType::I32);
+            self.fb.global_get(GLOBAL_MEMORY_BASE);
+            self.fb.i32_const((defaults_off + slice_off) as i32);
+            self.fb.op(0x6A);
+            self.fb.local_set(src);
+            self.emit_copy_mem(dst_local, src, copy_len);
+        } else {
+            for (i, &b) in default_bytes[..copy_len as usize].iter().enumerate() {
+                self.fb.local_get(dst_local);
+                self.fb.i32_const(i32::from(b));
+                self.fb.i32_store8(i as u32);
+            }
+        }
+    }
+
+    // --- Vector, Quat, Mat4 & Arithmetic ---
+
+    fn eval_construct_vec(&mut self, ty: &MirType, elems: &[MirExpr]) -> Result<(), KratuError> {
+        let (sz, al) = ty.layout();
+        let off = self.alloc_stack(sz, al);
+        let dst = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dst);
+        for (i, ex) in elems.iter().enumerate() {
+            let fl = self.emit_eval_to_local(ex, &MirType::F32)?;
+            self.fb.local_get(dst);
+            self.fb.local_get(fl);
+            self.fb.f32_store((i as u32) * 4);
+        }
+        self.fb.local_get(dst);
+        Ok(())
+    }
+
+    fn eval_unary(&mut self, op: UnaryOp, expr: &MirExpr, ty: &MirType) -> Result<(), KratuError> {
+        match op {
+            UnaryOp::Neg => {
+                if ty.is_float() {
+                    self.eval_expr(expr)?;
+                    self.fb.op(if *ty == MirType::F64 { 0x9A } else { 0x8C });
+                } else if ty.is_int() {
+                    let v = self.emit_eval_to_local(expr, ty)?;
+                    if wasm_val_type(ty) == ValType::I64 {
+                        self.fb.i64_const(0);
+                        self.fb.local_get(v);
+                        self.fb.op(0x7D);
+                    } else {
+                        self.fb.i32_const(0);
+                        self.fb.local_get(v);
+                        self.fb.op(0x6B);
+                    }
+                } else if let Some(lanes) = vec_lanes(ty) {
+                    let vp = self.emit_eval_to_local(expr, ty)?;
+                    let (sz, al) = ty.layout();
+                    let off = self.alloc_stack(sz, al);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    for i in 0..lanes {
+                        self.fb.local_get(dst);
+                        self.fb.local_get(vp);
+                        self.fb.f32_load(i * 4);
+                        self.fb.op(0x8C);
+                        self.fb.f32_store(i * 4);
+                    }
+                    self.fb.local_get(dst);
+                } else {
+                    return Err(KratuError::Codegen(format!("unsupported Neg on {ty:?}")));
+                }
+            }
+            UnaryOp::Not => {
+                self.eval_expr(expr)?;
+                self.fb.op(0x45);
+            }
+            UnaryOp::BitNot => {
+                let v = self.emit_eval_to_local(expr, ty)?;
+                if wasm_val_type(ty) == ValType::I64 {
+                    self.fb.local_get(v);
+                    self.fb.i64_const(-1);
+                    self.fb.op(0x85);
+                } else {
+                    self.fb.local_get(v);
+                    self.fb.i32_const(-1);
+                    self.fb.op(0x73);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &MirExpr,
+        rhs: &MirExpr,
+        ty: &MirType,
+    ) -> Result<(), KratuError> {
+        if op == BinOp::And {
+            self.eval_expr(lhs)?;
+            self.push_if_val(ValType::I32);
+            self.eval_expr(rhs)?;
+            self.fb.else_();
+            self.fb.i32_const(0);
+            self.pop_end();
+            return Ok(());
+        }
+        if op == BinOp::Or {
+            self.eval_expr(lhs)?;
+            self.push_if_val(ValType::I32);
+            self.fb.i32_const(1);
+            self.fb.else_();
+            self.eval_expr(rhs)?;
+            self.pop_end();
+            return Ok(());
+        }
+
+        let (lty, rty) = (lhs.ty(), rhs.ty());
+        if vec_lanes(ty).is_some() {
+            if op == BinOp::Mul {
+                match (&lty, &rty) {
+                    (MirType::Quat, MirType::Quat) => {
+                        let q1 = self.emit_eval_to_local(lhs, &lty)?;
+                        let q2 = self.emit_eval_to_local(rhs, &rty)?;
+                        self.emit_quat_mul(q1, q2);
+                        return Ok(());
+                    }
+                    (MirType::Quat, MirType::Vec3) => {
+                        let q = self.emit_eval_to_local(lhs, &lty)?;
+                        let v = self.emit_eval_to_local(rhs, &rty)?;
+                        self.emit_quat_mul_vec3(q, v);
+                        return Ok(());
+                    }
+                    (MirType::Mat4, MirType::Vec4) => {
+                        let m = self.emit_eval_to_local(lhs, &lty)?;
+                        let v = self.emit_eval_to_local(rhs, &rty)?;
+                        self.emit_mat4_mul_vec4(m, v);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            let lv = self.emit_eval_to_local(lhs, &lty)?;
+            let rv = self.emit_eval_to_local(rhs, &rty)?;
+            let dst = self.emit_vec_binop_mem(op, &lty, lv, &rty, rv)?;
+            self.fb.local_get(dst);
+            return Ok(());
+        }
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && let Some(lanes) = vec_lanes(&lty).or_else(|| vec_lanes(&rty))
+        {
+            let lv = self.emit_eval_to_local(lhs, &lty)?;
+            let rv = self.emit_eval_to_local(rhs, &rty)?;
+            let acc = self.fb.local(ValType::I32);
+            self.fb.i32_const(1);
+            self.fb.local_set(acc);
+            for i in 0..lanes {
+                self.fb.local_get(acc);
+                self.fb.local_get(lv);
+                self.fb.f32_load(i * 4);
+                self.fb.local_get(rv);
+                self.fb.f32_load(i * 4);
+                self.fb.op(0x5B);
+                self.fb.op(0x71);
+                self.fb.local_set(acc);
+            }
+            self.fb.local_get(acc);
+            if op == BinOp::Ne {
+                self.fb.op(0x45);
+            }
+            return Ok(());
+        }
+        let lv = self.emit_eval_to_local(lhs, &lty)?;
+        let rv = self.emit_eval_to_local(rhs, &rty)?;
+        self.apply_binary_locals(op, &lty, lv, &rty, rv, ty)
+    }
+
+    fn emit_compound_binop(
+        &mut self,
+        op: AssignOp,
+        lty: &MirType,
+        lv: u32,
+        rty: &MirType,
+        rv: u32,
+    ) -> Result<(), KratuError> {
+        self.apply_binary_locals(assign_to_binop(op), lty, lv, rty, rv, lty)
+    }
+
+    fn apply_binary_locals(
+        &mut self,
+        op: BinOp,
+        lty: &MirType,
+        lv: u32,
+        _rty: &MirType,
+        rv: u32,
+        _out_ty: &MirType,
+    ) -> Result<(), KratuError> {
+        let vty = wasm_val_type(lty);
+        if lty.is_float() {
+            let is_f64 = vty == ValType::F64;
+            if op == BinOp::Rem {
+                self.fb.local_get(rv);
+                self.fb.f64_const(0.0);
+                if !is_f64 {
+                    self.fb.op(0xB6);
+                }
+                self.fb.op(if is_f64 { 0x61 } else { 0x5B });
+                self.push_if_val(vty);
+                if is_f64 {
+                    self.fb.f64_const(0.0);
+                } else {
+                    self.fb.f32_const(0.0);
+                }
+                self.fb.else_();
+                self.fb.local_get(lv);
+                self.fb.local_get(lv);
+                self.fb.local_get(rv);
+                self.fb.op(if is_f64 { 0xA3 } else { 0x95 }); // div
+                self.fb.op_fc(if is_f64 { 6 } else { 4 }); // i64.trunc_sat
+                self.fb.op(if is_f64 { 0xB9 } else { 0xB4 }); // convert_i64_s
+                self.fb.local_get(rv);
+                self.fb.op(if is_f64 { 0xA2 } else { 0x94 }); // mul
+                self.fb.op(if is_f64 { 0xA1 } else { 0x93 }); // sub
+                self.pop_end();
+                return Ok(());
+            }
+            self.fb.local_get(lv);
+            self.fb.local_get(rv);
+            let code = match (op, is_f64) {
+                (BinOp::Add, false) => 0x92,
+                (BinOp::Sub, false) => 0x93,
+                (BinOp::Mul, false) => 0x94,
+                (BinOp::Div, false) => 0x95,
+                (BinOp::Eq, false) => 0x5B,
+                (BinOp::Ne, false) => 0x5C,
+                (BinOp::Lt, false) => 0x5D,
+                (BinOp::Gt, false) => 0x5E,
+                (BinOp::Le, false) => 0x5F,
+                (BinOp::Ge, false) => 0x60,
+                (BinOp::Add, true) => 0xA0,
+                (BinOp::Sub, true) => 0xA1,
+                (BinOp::Mul, true) => 0xA2,
+                (BinOp::Div, true) => 0xA3,
+                (BinOp::Eq, true) => 0x61,
+                (BinOp::Ne, true) => 0x62,
+                (BinOp::Lt, true) => 0x63,
+                (BinOp::Gt, true) => 0x64,
+                (BinOp::Le, true) => 0x65,
+                (BinOp::Ge, true) => 0x66,
+                _ => return Err(KratuError::Codegen(format!("invalid float binop {op:?}"))),
+            };
+            self.fb.op(code);
+            return Ok(());
+        }
+
+        let is64 = vty == ValType::I64;
+        let signed = lty.is_signed_int();
+        if matches!(op, BinOp::Div | BinOp::Rem) {
+            self.fb.local_get(rv);
+            self.fb.op(if is64 { 0x50 } else { 0x45 });
+            self.push_if_val(vty);
+            let mod_name = self.mir.name.clone();
+            let msg = if op == BinOp::Div {
+                "integer division by zero"
+            } else {
+                "integer remainder by zero"
+            };
+            self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, msg);
+            if is64 {
+                self.fb.i64_const(0);
+            } else {
+                self.fb.i32_const(0);
+            }
+            self.fb.else_();
+            if signed {
+                // Guard T::MIN / -1 overflow trap in WASM integer division.
+                let min_cmp = self.fb.local(ValType::I32);
+                self.fb.local_get(lv);
+                if is64 {
+                    self.fb.i64_const(i64::MIN);
+                    self.fb.op(0x51);
+                    self.fb.local_get(rv);
+                    self.fb.i64_const(-1);
+                    self.fb.op(0x51);
+                } else {
+                    self.fb.i32_const(i32::MIN);
+                    self.fb.op(0x46);
+                    self.fb.local_get(rv);
+                    self.fb.i32_const(-1);
+                    self.fb.op(0x46);
+                }
+                self.fb.op(0x71);
+                self.fb.local_tee(min_cmp);
+                self.push_if_val(vty);
+                if op == BinOp::Div {
+                    if is64 {
+                        self.fb.i64_const(i64::MIN);
+                    } else {
+                        self.fb.i32_const(i32::MIN);
+                    }
+                } else if is64 {
+                    self.fb.i64_const(0);
+                } else {
+                    self.fb.i32_const(0);
+                }
+                self.fb.else_();
+                self.fb.local_get(lv);
+                self.fb.local_get(rv);
+                self.fb.op(match (op, is64) {
+                    (BinOp::Div, false) => 0x6D,
+                    (BinOp::Div, true) => 0x7F,
+                    (BinOp::Rem, false) => 0x6F,
+                    _ => 0x81,
+                });
+                self.pop_end();
+            } else {
+                self.fb.local_get(lv);
+                self.fb.local_get(rv);
+                self.fb.op(match (op, is64) {
+                    (BinOp::Div, false) => 0x6E,
+                    (BinOp::Div, true) => 0x80,
+                    (BinOp::Rem, false) => 0x70,
+                    _ => 0x82,
+                });
+            }
+            self.pop_end();
+            return Ok(());
+        }
+
+        self.fb.local_get(lv);
+        self.fb.local_get(rv);
+        let code = match (op, is64, signed) {
+            (BinOp::Add, false, _) => 0x6A,
+            (BinOp::Sub, false, _) => 0x6B,
+            (BinOp::Mul, false, _) => 0x6C,
+            (BinOp::BitAnd, false, _) => 0x71,
+            (BinOp::BitOr, false, _) => 0x72,
+            (BinOp::BitXor, false, _) => 0x73,
+            (BinOp::Shl, false, _) => 0x74,
+            (BinOp::Shr, false, true) => 0x75,
+            (BinOp::Shr, false, false) => 0x76,
+            (BinOp::Eq, false, _) => 0x46,
+            (BinOp::Ne, false, _) => 0x47,
+            (BinOp::Lt, false, true) => 0x48,
+            (BinOp::Lt, false, false) => 0x49,
+            (BinOp::Gt, false, true) => 0x4A,
+            (BinOp::Gt, false, false) => 0x4B,
+            (BinOp::Le, false, true) => 0x4C,
+            (BinOp::Le, false, false) => 0x4D,
+            (BinOp::Ge, false, true) => 0x4E,
+            (BinOp::Ge, false, false) => 0x4F,
+            (BinOp::Add, true, _) => 0x7C,
+            (BinOp::Sub, true, _) => 0x7D,
+            (BinOp::Mul, true, _) => 0x7E,
+            (BinOp::BitAnd, true, _) => 0x83,
+            (BinOp::BitOr, true, _) => 0x84,
+            (BinOp::BitXor, true, _) => 0x85,
+            (BinOp::Shl, true, _) => 0x86,
+            (BinOp::Shr, true, true) => 0x87,
+            (BinOp::Shr, true, false) => 0x88,
+            (BinOp::Eq, true, _) => 0x51,
+            (BinOp::Ne, true, _) => 0x52,
+            (BinOp::Lt, true, true) => 0x53,
+            (BinOp::Lt, true, false) => 0x54,
+            (BinOp::Gt, true, true) => 0x55,
+            (BinOp::Gt, true, false) => 0x56,
+            (BinOp::Le, true, true) => 0x57,
+            (BinOp::Le, true, false) => 0x58,
+            (BinOp::Ge, true, true) => 0x59,
+            (BinOp::Ge, true, false) => 0x5A,
+            _ => return Err(KratuError::Codegen(format!("unsupported int op {op:?}"))),
+        };
+        self.fb.op(code);
+        Ok(())
+    }
+
+    fn emit_vec_binop_mem(
+        &mut self,
+        op: BinOp,
+        lty: &MirType,
+        lv: u32,
+        rty: &MirType,
+        rv: u32,
+    ) -> Result<u32, KratuError> {
+        let out_ty = if vec_lanes(lty).is_some() { lty } else { rty };
+        let lanes = vec_lanes(out_ty).unwrap_or(4);
+        let (sz, al) = out_ty.layout();
+        let off = self.alloc_stack(sz, al);
+        let dst = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dst);
+
+        let opcode = match op {
+            BinOp::Add => 0x92,
+            BinOp::Sub => 0x93,
+            BinOp::Mul => 0x94,
+            BinOp::Div => 0x95,
+            _ => return Err(KratuError::Codegen(format!("invalid vec op {op:?}"))),
+        };
+        for i in 0..lanes {
+            self.fb.local_get(dst);
+            if vec_lanes(lty).is_some() {
+                self.fb.local_get(lv);
+                self.fb.f32_load(i * 4);
+            } else {
+                self.fb.local_get(lv);
+            }
+            if vec_lanes(rty).is_some() {
+                self.fb.local_get(rv);
+                self.fb.f32_load(i * 4);
+            } else {
+                self.fb.local_get(rv);
+            }
+            self.fb.op(opcode);
+            self.fb.f32_store(i * 4);
+        }
+        Ok(dst)
+    }
+
+    fn emit_quat_mul(&mut self, q1: u32, q2: u32) {
+        let off = self.alloc_stack(16, 16);
+        let dst = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dst);
+        let load = |s: &mut Self, p: u32, lane: u32| {
+            s.fb.local_get(p);
+            s.fb.f32_load(lane * 4);
+        };
+        self.fb.local_get(dst);
+        load(self, q1, 3);
+        load(self, q2, 0);
+        self.fb.op(0x94);
+        load(self, q1, 0);
+        load(self, q2, 3);
+        self.fb.op(0x94);
+        self.fb.op(0x92);
+        load(self, q1, 1);
+        load(self, q2, 2);
+        self.fb.op(0x94);
+        self.fb.op(0x92);
+        load(self, q1, 2);
+        load(self, q2, 1);
+        self.fb.op(0x94);
+        self.fb.op(0x93);
+        self.fb.f32_store(0);
+
+        self.fb.local_get(dst);
+        load(self, q1, 3);
+        load(self, q2, 1);
+        self.fb.op(0x94);
+        load(self, q1, 0);
+        load(self, q2, 2);
+        self.fb.op(0x94);
+        self.fb.op(0x93);
+        load(self, q1, 1);
+        load(self, q2, 3);
+        self.fb.op(0x94);
+        self.fb.op(0x92);
+        load(self, q1, 2);
+        load(self, q2, 0);
+        self.fb.op(0x94);
+        self.fb.op(0x92);
+        self.fb.f32_store(4);
+
+        self.fb.local_get(dst);
+        load(self, q1, 3);
+        load(self, q2, 2);
+        self.fb.op(0x94);
+        load(self, q1, 0);
+        load(self, q2, 1);
+        self.fb.op(0x94);
+        self.fb.op(0x92);
+        load(self, q1, 1);
+        load(self, q2, 0);
+        self.fb.op(0x94);
+        self.fb.op(0x93);
+        load(self, q1, 2);
+        load(self, q2, 3);
+        self.fb.op(0x94);
+        self.fb.op(0x92);
+        self.fb.f32_store(8);
+
+        self.fb.local_get(dst);
+        load(self, q1, 3);
+        load(self, q2, 3);
+        self.fb.op(0x94);
+        load(self, q1, 0);
+        load(self, q2, 0);
+        self.fb.op(0x94);
+        self.fb.op(0x93);
+        load(self, q1, 1);
+        load(self, q2, 1);
+        self.fb.op(0x94);
+        self.fb.op(0x93);
+        load(self, q1, 2);
+        load(self, q2, 2);
+        self.fb.op(0x94);
+        self.fb.op(0x93);
+        self.fb.f32_store(12);
+        self.fb.local_get(dst);
+    }
+
+    fn emit_quat_mul_vec3(&mut self, q: u32, v: u32) {
+        let t_off = self.alloc_stack(12, 4);
+        let t_loc = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(t_off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(t_loc);
+        self.emit_cross3_into(t_loc, q, v);
+        for i in 0..3 {
+            self.fb.local_get(t_loc);
+            self.fb.local_get(t_loc);
+            self.fb.f32_load(i * 4);
+            self.fb.f32_const(2.0);
+            self.fb.op(0x94);
+            self.fb.f32_store(i * 4);
+        }
+        let c2_off = self.alloc_stack(12, 4);
+        let c2_loc = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(c2_off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(c2_loc);
+        self.emit_cross3_into(c2_loc, q, t_loc);
+
+        let dst_off = self.alloc_stack(12, 4);
+        let dst = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(dst_off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dst);
+        for i in 0..3 {
+            self.fb.local_get(dst);
+            self.fb.local_get(v);
+            self.fb.f32_load(i * 4);
+            self.fb.local_get(q);
+            self.fb.f32_load(12);
+            self.fb.local_get(t_loc);
+            self.fb.f32_load(i * 4);
+            self.fb.op(0x94);
+            self.fb.op(0x92);
+            self.fb.local_get(c2_loc);
+            self.fb.f32_load(i * 4);
+            self.fb.op(0x92);
+            self.fb.f32_store(i * 4);
+        }
+        self.fb.local_get(dst);
+    }
+
+    fn emit_cross3_into(&mut self, dst: u32, a: u32, b: u32) {
+        let triples = [(1u32, 2u32, 0u32), (2, 0, 1), (0, 1, 2)];
+        for (i0, i1, out_i) in triples {
+            self.fb.local_get(dst);
+            self.fb.local_get(a);
+            self.fb.f32_load(i0 * 4);
+            self.fb.local_get(b);
+            self.fb.f32_load(i1 * 4);
+            self.fb.op(0x94);
+            self.fb.local_get(a);
+            self.fb.f32_load(i1 * 4);
+            self.fb.local_get(b);
+            self.fb.f32_load(i0 * 4);
+            self.fb.op(0x94);
+            self.fb.op(0x93);
+            self.fb.f32_store(out_i * 4);
+        }
+    }
+
+    fn emit_mat4_mul_vec4(&mut self, m: u32, v: u32) {
+        let off = self.alloc_stack(16, 16);
+        let dst = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dst);
+        for row in 0..4u32 {
+            self.fb.local_get(dst);
+            for col in 0..4u32 {
+                self.fb.local_get(m);
+                self.fb.f32_load((col * 4 + row) * 4);
+                self.fb.local_get(v);
+                self.fb.f32_load(col * 4);
+                self.fb.op(0x94);
+                if col > 0 {
+                    self.fb.op(0x92);
+                }
+            }
+            self.fb.f32_store(row * 4);
+        }
+        self.fb.local_get(dst);
+    }
+
+    fn eval_cast(
+        &mut self,
+        expr: &MirExpr,
+        from: &MirType,
+        to: &MirType,
+    ) -> Result<(), KratuError> {
+        self.eval_expr(expr)?;
+        let fv = wasm_val_type(from);
+        let tv = wasm_val_type(to);
+        if fv == tv {
+            return Ok(());
+        }
+        match (fv, tv, from.is_signed_int(), to.is_signed_int()) {
+            (ValType::I32, ValType::I64, true, _) => self.fb.op(0xAC),
+            (ValType::I32, ValType::I64, false, _) => self.fb.op(0xAD),
+            (ValType::I64, ValType::I32, _, _) => self.fb.op(0xA7),
+            (ValType::I32, ValType::F32, true, _) => self.fb.op(0xB2),
+            (ValType::I32, ValType::F32, false, _) => self.fb.op(0xB3),
+            (ValType::I64, ValType::F32, true, _) => self.fb.op(0xB4),
+            (ValType::I64, ValType::F32, false, _) => self.fb.op(0xB5),
+            (ValType::I32, ValType::F64, true, _) => self.fb.op(0xB7),
+            (ValType::I32, ValType::F64, false, _) => self.fb.op(0xB8),
+            (ValType::I64, ValType::F64, true, _) => self.fb.op(0xB9),
+            (ValType::I64, ValType::F64, false, _) => self.fb.op(0xBA),
+            (ValType::F32, ValType::F64, _, _) => self.fb.op(0xBB),
+            (ValType::F64, ValType::F32, _, _) => self.fb.op(0xB6),
+            (ValType::F32, ValType::I32, _, true) => self.fb.op_fc(0),
+            (ValType::F32, ValType::I32, _, false) => self.fb.op_fc(1),
+            (ValType::F64, ValType::I32, _, true) => self.fb.op_fc(2),
+            (ValType::F64, ValType::I32, _, false) => self.fb.op_fc(3),
+            (ValType::F32, ValType::I64, _, true) => self.fb.op_fc(4),
+            (ValType::F32, ValType::I64, _, false) => self.fb.op_fc(5),
+            (ValType::F64, ValType::I64, _, true) => self.fb.op_fc(6),
+            (ValType::F64, ValType::I64, _, false) => self.fb.op_fc(7),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn eval_global_transform_method(
+        &mut self,
+        kind: GlobalTransformMethodKind,
+        expr: &MirExpr,
+    ) -> Result<(), KratuError> {
+        let gp = self.emit_eval_to_local(expr, &expr.ty())?;
+        let (base_off, neg) = match kind {
+            GlobalTransformMethodKind::Right => (0u32, false),
+            GlobalTransformMethodKind::Up => (16, false),
+            GlobalTransformMethodKind::Forward => (32, true),
+            GlobalTransformMethodKind::Translation => (48, false),
+        };
+        let off = self.alloc_stack(12, 4);
+        let dst = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dst);
+        for row in 0..3u32 {
+            self.fb.local_get(dst);
+            self.fb.local_get(gp);
+            self.fb.f32_load(base_off + row * 4);
+            if neg {
+                self.fb.op(0x8C);
+            }
+            self.fb.f32_store(row * 4);
+        }
+        self.fb.local_get(dst);
+        Ok(())
+    }
+
+    fn eval_math_intrinsic(
+        &mut self,
+        kind: IntrinsicKind,
+        args: &[MirExpr],
+        ty: &MirType,
+    ) -> Result<(), KratuError> {
+        match kind {
+            IntrinsicKind::Sin | IntrinsicKind::Cos => {
+                self.eval_expr(&args[0])?;
+                self.fb.call(if kind == IntrinsicKind::Sin {
+                    FN_HOST_SINF
+                } else {
+                    FN_HOST_COSF
+                });
+            }
+            IntrinsicKind::Sqrt => {
+                self.eval_expr(&args[0])?;
+                self.fb.op(if *ty == MirType::F64 { 0x9F } else { 0x91 });
+            }
+            IntrinsicKind::Abs => {
+                if ty.is_float() {
+                    self.eval_expr(&args[0])?;
+                    self.fb.op(if *ty == MirType::F64 { 0x99 } else { 0x8B });
+                } else if let Some(lanes) = vec_lanes(ty) {
+                    let vp = self.emit_eval_to_local(&args[0], ty)?;
+                    let (sz, al) = ty.layout();
+                    let off = self.alloc_stack(sz, al);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    for i in 0..lanes {
+                        self.fb.local_get(dst);
+                        self.fb.local_get(vp);
+                        self.fb.f32_load(i * 4);
+                        self.fb.op(0x8B);
+                        self.fb.f32_store(i * 4);
+                    }
+                    self.fb.local_get(dst);
+                } else {
+                    let v = self.emit_eval_to_local(&args[0], ty)?;
+                    let is64 = wasm_val_type(ty) == ValType::I64;
+                    self.fb.local_get(v);
+                    if is64 {
+                        self.fb.i64_const(0);
+                        self.fb.op(0x53);
+                    } else {
+                        self.fb.i32_const(0);
+                        self.fb.op(0x48);
+                    }
+                    self.push_if_val(wasm_val_type(ty));
+                    if is64 {
+                        self.fb.i64_const(0);
+                        self.fb.local_get(v);
+                        self.fb.op(0x7D);
+                    } else {
+                        self.fb.i32_const(0);
+                        self.fb.local_get(v);
+                        self.fb.op(0x6B);
+                    }
+                    self.fb.else_();
+                    self.fb.local_get(v);
+                    self.pop_end();
+                }
+            }
+            IntrinsicKind::Min | IntrinsicKind::Max => {
+                if let Some(lanes) = vec_lanes(ty) {
+                    let a = self.emit_eval_to_local(&args[0], ty)?;
+                    let b = self.emit_eval_to_local(&args[1], ty)?;
+                    let (sz, al) = ty.layout();
+                    let off = self.alloc_stack(sz, al);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    let code = if kind == IntrinsicKind::Min {
+                        0x96
+                    } else {
+                        0x97
+                    };
+                    for i in 0..lanes {
+                        self.fb.local_get(dst);
+                        self.fb.local_get(a);
+                        self.fb.f32_load(i * 4);
+                        self.fb.local_get(b);
+                        self.fb.f32_load(i * 4);
+                        self.fb.op(code);
+                        self.fb.f32_store(i * 4);
+                    }
+                    self.fb.local_get(dst);
+                } else {
+                    let a = self.emit_eval_to_local(&args[0], ty)?;
+                    let b = self.emit_eval_to_local(&args[1], ty)?;
+                    self.fb.local_get(a);
+                    self.fb.local_get(b);
+                    if ty.is_float() {
+                        let code = match (kind, *ty == MirType::F64) {
+                            (IntrinsicKind::Min, false) => 0x96,
+                            (IntrinsicKind::Max, false) => 0x97,
+                            (IntrinsicKind::Min, true) => 0xA4,
+                            _ => 0xA5,
+                        };
+                        self.fb.op(code);
+                    } else {
+                        let is64 = wasm_val_type(ty) == ValType::I64;
+                        let signed = ty.is_signed_int();
+                        let cmp = match (kind, is64, signed) {
+                            (IntrinsicKind::Min, false, true) => 0x48,
+                            (IntrinsicKind::Min, false, false) => 0x49,
+                            (IntrinsicKind::Max, false, true) => 0x4A,
+                            (IntrinsicKind::Max, false, false) => 0x4B,
+                            (IntrinsicKind::Min, true, true) => 0x53,
+                            (IntrinsicKind::Min, true, false) => 0x54,
+                            (IntrinsicKind::Max, true, true) => 0x55,
+                            _ => 0x56,
+                        };
+                        self.fb.op(cmp);
+                        self.push_if_val(wasm_val_type(ty));
+                        self.fb.local_get(a);
+                        self.fb.else_();
+                        self.fb.local_get(b);
+                        self.pop_end();
+                    }
+                }
+            }
+            IntrinsicKind::Clamp => {
+                if let Some(lanes) = vec_lanes(ty) {
+                    let x = self.emit_eval_to_local(&args[0], ty)?;
+                    let lo = self.emit_eval_to_local(&args[1], ty)?;
+                    let hi = self.emit_eval_to_local(&args[2], ty)?;
+                    let (sz, al) = ty.layout();
+                    let off = self.alloc_stack(sz, al);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    for i in 0..lanes {
+                        self.fb.local_get(dst);
+                        self.fb.local_get(x);
+                        self.fb.f32_load(i * 4);
+                        self.fb.local_get(lo);
+                        self.fb.f32_load(i * 4);
+                        self.fb.op(0x97);
+                        self.fb.local_get(hi);
+                        self.fb.f32_load(i * 4);
+                        self.fb.op(0x96);
+                        self.fb.f32_store(i * 4);
+                    }
+                    self.fb.local_get(dst);
+                } else {
+                    let x = self.emit_eval_to_local(&args[0], ty)?;
+                    let lo = self.emit_eval_to_local(&args[1], ty)?;
+                    let hi = self.emit_eval_to_local(&args[2], ty)?;
+                    if ty.is_float() {
+                        let is64 = *ty == MirType::F64;
+                        self.fb.local_get(x);
+                        self.fb.local_get(lo);
+                        self.fb.op(if is64 { 0xA5 } else { 0x97 });
+                        self.fb.local_get(hi);
+                        self.fb.op(if is64 { 0xA4 } else { 0x96 });
+                    } else {
+                        let vty = wasm_val_type(ty);
+                        let is64 = vty == ValType::I64;
+                        let lt = if is64 {
+                            if ty.is_signed_int() { 0x53 } else { 0x54 }
+                        } else if ty.is_signed_int() {
+                            0x48
+                        } else {
+                            0x49
+                        };
+                        let gt = if is64 {
+                            if ty.is_signed_int() { 0x55 } else { 0x56 }
+                        } else if ty.is_signed_int() {
+                            0x4A
+                        } else {
+                            0x4B
+                        };
+                        self.fb.local_get(x);
+                        self.fb.local_get(lo);
+                        self.fb.op(lt);
+                        self.push_if_val(vty);
+                        self.fb.local_get(lo);
+                        self.fb.else_();
+                        self.fb.local_get(x);
+                        self.fb.local_get(hi);
+                        self.fb.op(gt);
+                        self.push_if_val(vty);
+                        self.fb.local_get(hi);
+                        self.fb.else_();
+                        self.fb.local_get(x);
+                        self.pop_end();
+                        self.pop_end();
+                    }
+                }
+            }
+            IntrinsicKind::Mix => {
+                if let Some(lanes) = vec_lanes(ty) {
+                    let a = self.emit_eval_to_local(&args[0], ty)?;
+                    let b = self.emit_eval_to_local(&args[1], ty)?;
+                    let tty = args[2].ty();
+                    let t = self.emit_eval_to_local(&args[2], &tty)?;
+                    let t_is_vec = vec_lanes(&tty).is_some();
+                    let (sz, al) = ty.layout();
+                    let off = self.alloc_stack(sz, al);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    for i in 0..lanes {
+                        self.fb.local_get(dst);
+                        self.fb.local_get(a);
+                        self.fb.f32_load(i * 4);
+                        self.fb.local_get(b);
+                        self.fb.f32_load(i * 4);
+                        self.fb.local_get(a);
+                        self.fb.f32_load(i * 4);
+                        self.fb.op(0x93);
+                        if t_is_vec {
+                            self.fb.local_get(t);
+                            self.fb.f32_load(i * 4);
+                        } else {
+                            self.fb.local_get(t);
+                        }
+                        self.fb.op(0x94);
+                        self.fb.op(0x92);
+                        self.fb.f32_store(i * 4);
+                    }
+                    self.fb.local_get(dst);
+                } else {
+                    let is64 = *ty == MirType::F64;
+                    let a = self.emit_eval_to_local(&args[0], ty)?;
+                    let b = self.emit_eval_to_local(&args[1], ty)?;
+                    let t = self.emit_eval_to_local(&args[2], ty)?;
+                    self.fb.local_get(a);
+                    self.fb.local_get(b);
+                    self.fb.local_get(a);
+                    self.fb.op(if is64 { 0xA1 } else { 0x93 });
+                    self.fb.local_get(t);
+                    self.fb.op(if is64 { 0xA2 } else { 0x94 });
+                    self.fb.op(if is64 { 0xA0 } else { 0x92 });
+                }
+            }
+            IntrinsicKind::Dot | IntrinsicKind::Length => {
+                let vty = args[0].ty();
+                let lanes = vec_lanes(&vty).unwrap_or(3);
+                let a = self.emit_eval_to_local(&args[0], &vty)?;
+                let b = if kind == IntrinsicKind::Length {
+                    a
+                } else {
+                    self.emit_eval_to_local(&args[1], &vty)?
+                };
+                for i in 0..lanes {
+                    self.fb.local_get(a);
+                    self.fb.f32_load(i * 4);
+                    self.fb.local_get(b);
+                    self.fb.f32_load(i * 4);
+                    self.fb.op(0x94);
+                    if i > 0 {
+                        self.fb.op(0x92);
+                    }
+                }
+                if kind == IntrinsicKind::Length {
+                    self.fb.op(0x91);
+                }
+            }
+            IntrinsicKind::Normalize => {
+                let lanes = vec_lanes(ty).unwrap_or(3);
+                let v = self.emit_eval_to_local(&args[0], ty)?;
+                let (sz, al) = ty.layout();
+                let off = self.alloc_stack(sz, al);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+
+                let len = self.fb.local(ValType::F32);
+                for i in 0..lanes {
+                    self.fb.local_get(v);
+                    self.fb.f32_load(i * 4);
+                    self.fb.local_get(v);
+                    self.fb.f32_load(i * 4);
+                    self.fb.op(0x94);
+                    if i > 0 {
+                        self.fb.op(0x92);
+                    }
+                }
+                self.fb.op(0x91);
+                self.fb.local_tee(len);
+                self.fb.f32_const(1.0e-12);
+                self.fb.op(0x5E);
+                self.push_if_void();
+                for i in 0..lanes {
+                    self.fb.local_get(dst);
+                    self.fb.local_get(v);
+                    self.fb.f32_load(i * 4);
+                    self.fb.local_get(len);
+                    self.fb.op(0x95);
+                    self.fb.f32_store(i * 4);
+                }
+                self.fb.else_();
+                self.emit_zero_mem(dst, sz);
+                self.pop_end();
+                self.fb.local_get(dst);
+            }
+            IntrinsicKind::Cross => {
+                let a = self.emit_eval_to_local(&args[0], &MirType::Vec3)?;
+                let b = self.emit_eval_to_local(&args[1], &MirType::Vec3)?;
+                let off = self.alloc_stack(12, 4);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                self.emit_cross3_into(dst, a, b);
+                self.fb.local_get(dst);
+            }
+        }
+        Ok(())
+    }
+
+    // --- Option / Pattern / Branch Expressions ---
+
+    fn eval_option_none(&mut self, inner: &MirType) {
+        match MirType::option_niche_layout(inner) {
+            OptionLayout::EntityNiche => self.fb.i64_const(0),
+            OptionLayout::BoolNiche => self.fb.i32_const(2),
+            OptionLayout::EnumNiche => self.fb.i32_const(255),
+            OptionLayout::PodTag { size, align, .. } => {
+                let off = self.alloc_stack(size, align);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_tee(dst);
+                self.emit_zero_mem(dst, size);
+            }
+        }
+    }
+
+    fn emit_option_is_some(&mut self, inner: &MirType, opt_loc: u32) {
+        match MirType::option_niche_layout(inner) {
+            OptionLayout::EntityNiche => {
+                self.fb.local_get(opt_loc);
+                self.fb.i64_const(0);
+                self.fb.op(0x52);
+            }
+            OptionLayout::BoolNiche => {
+                self.fb.local_get(opt_loc);
+                self.fb.i32_const(2);
+                self.fb.op(0x47);
+            }
+            OptionLayout::EnumNiche => {
+                self.fb.local_get(opt_loc);
+                self.fb.i32_const(255);
+                self.fb.op(0x47);
+            }
+            OptionLayout::PodTag { .. } => {
+                self.fb.local_get(opt_loc);
+                self.fb.i32_load8_u(0);
+                self.fb.i32_const(0);
+                self.fb.op(0x47);
+            }
+        }
+    }
+
+    fn emit_option_unwrap(&mut self, inner: &MirType, opt_loc: u32) {
+        match MirType::option_niche_layout(inner) {
+            OptionLayout::EntityNiche | OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
+                self.fb.local_get(opt_loc);
+            }
+            OptionLayout::PodTag { value_offset, .. } => {
+                self.emit_load_from_addr(opt_loc, value_offset, inner);
+            }
+        }
+    }
+
+    fn eval_option_method(
+        &mut self,
+        kind: OptionMethodKind,
+        expr: &MirExpr,
+        default: Option<&MirExpr>,
+        inner: &MirType,
+    ) -> Result<(), KratuError> {
+        let opt_loc = self.emit_eval_to_local(expr, &expr.ty())?;
+        self.emit_option_is_some(inner, opt_loc);
+        match kind {
+            OptionMethodKind::IsSome => {}
+            OptionMethodKind::IsNone => self.fb.op(0x45),
+            OptionMethodKind::UnwrapOr => {
+                let def = default.ok_or_else(|| {
+                    KratuError::Codegen("OptionMethod::UnwrapOr missing default".into())
+                })?;
+                self.push_if_val(wasm_val_type(inner));
+                self.emit_option_unwrap(inner, opt_loc);
+                self.fb.else_();
+                self.eval_expr(def)?;
+                self.pop_end();
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_test_pattern(
+        &mut self,
+        sv: u32,
+        sty: &MirType,
+        pat: &MirPattern,
+    ) -> Result<Option<(String, LocalBinding)>, KratuError> {
+        match pat {
+            MirPattern::Wildcard => {
+                self.fb.i32_const(1);
+                Ok(None)
+            }
+            MirPattern::Int(imm) => {
+                self.fb.local_get(sv);
+                if wasm_val_type(sty) == ValType::I64 {
+                    self.fb.i64_const(*imm);
+                    self.fb.op(0x51);
+                } else {
+                    self.fb.i32_const(*imm as i32);
+                    self.fb.op(0x46);
+                }
+                Ok(None)
+            }
+            MirPattern::Bool(b) => {
+                self.fb.local_get(sv);
+                self.fb.i32_const(0);
+                self.fb.op(if *b { 0x47 } else { 0x46 });
+                Ok(None)
+            }
+            MirPattern::EnumVariant(d) => {
+                self.fb.local_get(sv);
+                self.fb.i32_const(*d as i32);
+                self.fb.op(0x46);
+                Ok(None)
+            }
+            MirPattern::None => {
+                if let MirType::Option(inner) = sty {
+                    self.emit_option_is_some(inner, sv);
+                    self.fb.op(0x45);
+                } else {
+                    self.fb.i32_const(0);
+                }
+                Ok(None)
+            }
+            MirPattern::Some { binding, inner } => {
+                let MirType::Option(inner_ty) = sty else {
+                    self.fb.i32_const(0);
+                    return Ok(None);
+                };
+                self.emit_option_is_some(inner_ty, sv);
+                let out_bind = self.fb.local(wasm_val_type(inner_ty));
+                let inner_ok = self.fb.local(ValType::I32);
+                self.push_if_val(ValType::I32);
+                self.emit_option_unwrap(inner_ty, sv);
+                self.fb.local_set(out_bind);
+                let inner_b = self.emit_test_pattern(out_bind, inner_ty, inner)?;
+                self.fb.else_();
+                self.fb.i32_const(0);
+                self.pop_end();
+                self.fb.local_set(inner_ok);
+                self.fb.local_get(inner_ok);
+                Ok(binding
+                    .as_ref()
+                    .map(|bname| {
+                        let lb = if wasm_scalar_type(inner_ty).is_some() {
+                            LocalBinding::Scalar {
+                                local_idx: out_bind,
+                                ty: (**inner_ty).clone(),
+                            }
+                        } else {
+                            LocalBinding::PtrLocal {
+                                local_idx: out_bind,
+                            }
+                        };
+                        (bname.clone(), lb)
+                    })
+                    .or(inner_b))
+            }
+        }
+    }
+
+    fn eval_if_expr(
+        &mut self,
+        cond: &MirExpr,
+        then_body: &[MirStmt],
+        then_val: Option<&MirExpr>,
+        else_body: &[MirStmt],
+        else_val: Option<&MirExpr>,
+        ty: &MirType,
+    ) -> Result<(), KratuError> {
+        self.eval_expr(cond)?;
+        let res_vty = wasm_val_type(ty);
+        self.push_if_val(res_vty);
+        let t = self.emit_stmts(then_body)?;
+        if !t {
+            if let Some(tv) = then_val {
+                self.eval_expr(tv)?;
+            } else {
+                self.emit_zero_val(ty);
+            }
+        }
+        self.fb.else_();
+        let e = self.emit_stmts(else_body)?;
+        if !e {
+            if let Some(ev) = else_val {
+                self.eval_expr(ev)?;
+            } else {
+                self.emit_zero_val(ty);
+            }
+        }
+        self.pop_end();
+        Ok(())
+    }
+
+    fn eval_match_expr(
+        &mut self,
+        scrutinee: &MirExpr,
+        scrutinee_ty: &MirType,
+        arms: &[MatchArmExpr],
+        ty: &MirType,
+    ) -> Result<(), KratuError> {
+        let sv = self.emit_eval_to_local(scrutinee, scrutinee_ty)?;
+        let res_loc = self.fb.local(wasm_val_type(ty));
+        self.emit_zero_val(ty);
+        self.fb.local_set(res_loc);
+
+        let outer = self.ctrl_depth;
+        self.push_block_void();
+        for (pat, body, tail) in arms {
+            let opt_bind = self.emit_test_pattern(sv, scrutinee_ty, pat)?;
+            self.push_if_void();
+            let saved = opt_bind
+                .as_ref()
+                .and_then(|(n, b)| self.locals.insert(n.clone(), b.clone()));
+            let term = self.emit_stmts(body)?;
+            if !term {
+                if let Some(te) = tail {
+                    self.eval_expr(te)?;
+                    self.fb.local_set(res_loc);
+                }
+                let rel = self.ctrl_depth - (outer + 1);
+                self.fb.br(rel);
+            }
+            if let Some((n, _)) = &opt_bind {
+                match saved {
+                    Some(prev) => {
+                        self.locals.insert(n.clone(), prev);
+                    }
+                    None => {
+                        self.locals.remove(n);
+                    }
+                }
+            }
+            self.pop_end();
+        }
+        self.pop_end();
+        self.fb.local_get(res_loc);
+        Ok(())
+    }
+
+    fn emit_inline_str_eq(&mut self, a: u32, a_cap: u32, b: u32, b_cap: u32) {
+        let alen = self.fb.local(ValType::I32);
+        let blen = self.fb.local(ValType::I32);
+        self.fb.local_get(a);
+        self.fb.i32_load(0);
+        self.fb.local_set(alen);
+        self.fb.local_get(b);
+        self.fb.i32_load(0);
+        self.fb.local_set(blen);
+
+        let min_cap = a_cap.min(b_cap);
+        let ok = self.fb.local(ValType::I32);
+        self.fb.local_get(alen);
+        self.fb.local_get(blen);
+        self.fb.op(0x46);
+        self.fb.local_get(alen);
+        self.fb.i32_const(min_cap as i32);
+        self.fb.op(0x4D);
+        self.fb.op(0x71);
+        self.fb.local_tee(ok);
+
+        self.push_if_void();
+        let i = self.fb.local(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.local_set(i);
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(i);
+        self.fb.local_get(alen);
+        self.fb.op(0x4F);
+        self.fb.br_if(1);
+        self.fb.local_get(a);
+        self.fb.local_get(i);
+        self.fb.op(0x6A);
+        self.fb.i32_load8_u(4);
+        self.fb.local_get(b);
+        self.fb.local_get(i);
+        self.fb.op(0x6A);
+        self.fb.i32_load8_u(4);
+        self.fb.op(0x47);
+        self.push_if_void();
+        self.fb.i32_const(0);
+        self.fb.local_set(ok);
+        self.fb.br(2);
+        self.pop_end();
+        self.fb.local_get(i);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(i);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+        self.pop_end();
+        self.fb.local_get(ok);
+    }
+
+    // --- Commands (`CmdBuf` 12 B on `wasm32`: `+0 ptr`, `+4 cursor`, `+8 cap`) ---
+
+    fn emit_with_cmd_buf<F>(&mut self, f: F) -> Result<(), KratuError>
+    where
+        F: FnOnce(&mut Self, u32) -> Result<(), KratuError>,
+    {
+        if let Some(cb) = self.cmd_buf_local {
+            return f(self, cb);
+        }
+        let off = self.alloc_stack(16, 8);
+        let cb = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_tee(cb);
+        self.emit_zero_mem(cb, 12);
+        f(self, cb)?;
+        let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
+            KratuError::Codegen("Slot 6 cmd_flush_or_grow outside unit context".into())
+        })?;
+        self.fb.local_get(ctx_loc);
+        self.fb.local_get(cb);
+        self.fb.i32_const(0);
+        self.emit_slot_idx(6);
+        self.fb.call_indirect(self.types.ty_slot6);
+        self.fb.drop_();
+        Ok(())
+    }
+
+    fn emit_cmd_reserve(&mut self, cb: u32, needed_loc: u32) -> Result<u32, KratuError> {
+        self.fb.local_get(cb);
+        self.fb.i32_load(8);
+        self.fb.local_get(cb);
+        self.fb.i32_load(4);
+        self.fb.op(0x6B);
+        self.fb.local_get(needed_loc);
+        self.fb.op(0x49);
+        self.push_if_void();
+        let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
+            KratuError::Codegen("Slot 6 cmd_flush_or_grow outside unit context".into())
+        })?;
+        self.fb.local_get(ctx_loc);
+        self.fb.local_get(cb);
+        self.fb.local_get(needed_loc);
+        self.emit_slot_idx(6);
+        self.fb.call_indirect(self.types.ty_slot6);
+        self.fb.drop_();
+        self.pop_end();
+
+        let rec = self.fb.local(ValType::I32);
+        self.fb.local_get(cb);
+        self.fb.i32_load(0);
+        self.fb.local_get(cb);
+        self.fb.i32_load(4);
+        self.fb.op(0x6A);
+        self.fb.local_set(rec);
+        Ok(rec)
+    }
+
+    fn emit_cmd_advance(&mut self, cb: u32, total_loc: u32) {
+        self.fb.local_get(cb);
+        self.fb.i32_load(0);
+        self.fb.i32_const(0);
+        self.fb.op(0x47);
+        self.push_if_void();
+        self.fb.local_get(cb);
+        self.fb.local_get(cb);
+        self.fb.i32_load(4);
+        self.fb.local_get(total_loc);
+        self.fb.op(0x6A);
+        self.fb.i32_store(4);
+        self.pop_end();
+    }
+
+    fn emit_cmd_header(&mut self, rec: u32, op: CmdOpcode, flags: u8, payload_len: u32, aux: u64) {
+        self.fb.local_get(rec);
+        self.fb.i32_const(i32::from(op as u8));
+        self.fb.i32_store8(0);
+        self.fb.local_get(rec);
+        self.fb.i32_const(i32::from(flags));
+        self.fb.i32_store8(1);
+        self.fb.local_get(rec);
+        self.fb.i32_const(0);
+        self.fb.i32_store16(2);
+        self.fb.local_get(rec);
+        self.fb.i32_const(payload_len as i32);
+        self.fb.i32_store(4);
+        self.fb.local_get(rec);
+        self.fb.i64_const(aux as i64);
+        self.fb.i64_store(8);
+    }
+
+    fn emit_cmd_static_record<F>(
+        &mut self,
+        cb: u32,
+        op: CmdOpcode,
+        flags: u8,
+        payload_len: u32,
+        write_body: F,
+    ) -> Result<(), KratuError>
+    where
+        F: FnOnce(&mut Self, u32) -> Result<(), KratuError>,
+    {
+        let total = 16 + align_up(payload_len, 16);
+        let tot_loc = self.fb.local(ValType::I32);
+        self.fb.i32_const(total as i32);
+        self.fb.local_set(tot_loc);
+        let rec = self.emit_cmd_reserve(cb, tot_loc)?;
+        self.fb.local_get(cb);
+        self.fb.i32_load(0);
+        self.fb.i32_const(0);
+        self.fb.op(0x47);
+        self.push_if_void();
+        self.emit_zero_mem(rec, total);
+        self.emit_cmd_header(rec, op, flags, payload_len, 0);
+        write_body(self, rec)?;
+        self.emit_cmd_advance(cb, tot_loc);
+        self.pop_end();
+        Ok(())
+    }
+
+    fn emit_comp_entries(
+        &mut self,
+        rec: u32,
+        mut off: u32,
+        comps: &[MirSpawnComp],
+    ) -> Result<(), KratuError> {
+        for c in comps {
+            let h_idx = self.data.handle_index(RESOLVE_KIND_COMP, &c.comp_name)?;
+            self.fb.local_get(rec);
+            self.emit_load_handle(h_idx);
+            self.fb.i32_store(off);
+            self.fb.local_get(rec);
+            self.fb.i32_const(c.size as i32);
+            self.fb.i32_store(off + 4);
+            self.fb.local_get(rec);
+            self.fb.i32_const(c.align.max(1) as i32);
+            self.fb.i32_store(off + 8);
+            self.fb.local_get(rec);
+            self.fb.i32_const(0);
+            self.fb.i32_store(off + 12);
+
+            let dst = self.fb.local(ValType::I32);
+            self.fb.local_get(rec);
+            self.fb.i32_const((off + 16) as i32);
+            self.fb.op(0x6A);
+            self.fb.local_set(dst);
+            self.emit_materialize_spawn_comp(c, dst)?;
+            off += 16 + align_up(c.size, 16);
+        }
+        Ok(())
+    }
+
+    fn emit_materialize_spawn_comp(
+        &mut self,
+        c: &MirSpawnComp,
+        dst: u32,
+    ) -> Result<(), KratuError> {
+        self.emit_init_bytes_into(dst, c.size, &c.default_bytes);
+        for (foff, fexpr) in &c.field_writes {
+            let fty = fexpr.ty();
+            let v = self.emit_eval_to_local(fexpr, &fty)?;
+            self.emit_store_val(dst, *foff, &fty, v);
+        }
+        Ok(())
+    }
+
+    fn emit_cmd_spawn(&mut self, sp: &MirSpawn) -> Result<(), KratuError> {
+        let mut temp_ids = Vec::new();
+        self.emit_with_cmd_buf(|ctx, cb| ctx.emit_spawn_tree(cb, sp, None, &mut temp_ids))
+    }
+
+    fn emit_spawn_tree(
+        &mut self,
+        cb: u32,
+        sp: &MirSpawn,
+        parent_temp: Option<u32>,
+        temp_ids: &mut Vec<u32>,
+    ) -> Result<(), KratuError> {
+        let temp_slot = (temp_ids.len() + 1) as u32;
+        temp_ids.push(temp_slot);
+        let plen = comps_payload_len(&sp.comps);
+        self.emit_cmd_static_record(
+            cb,
+            CmdOpcode::Spawn,
+            if parent_temp.is_some() {
+                ENTITY_REF_TEMP
+            } else {
+                ENTITY_REF_ROOT
+            },
+            plen,
+            |ctx, rec| {
+                ctx.fb.local_get(rec);
+                ctx.fb.i64_const(parent_temp.map_or(0, i64::from));
+                ctx.fb.i64_store(16);
+                ctx.fb.local_get(rec);
+                ctx.fb.i32_const(temp_slot as i32);
+                ctx.fb.i32_store(24);
+                ctx.fb.local_get(rec);
+                ctx.fb.i32_const(sp.comps.len() as i32);
+                ctx.fb.i32_store(28);
+                ctx.emit_comp_entries(rec, 32, &sp.comps)
+            },
+        )?;
+        for ch in &sp.children {
+            self.emit_spawn_tree(cb, ch, Some(temp_slot), temp_ids)?;
+        }
+        Ok(())
+    }
+
+    fn emit_cmd_spawn_batch(
+        &mut self,
+        var_name: &str,
+        start: &MirExpr,
+        end: &MirExpr,
+        inclusive: bool,
+        item: &MirSpawn,
+    ) -> Result<(), KratuError> {
+        let var_ty = start.ty();
+        let s_loc = self.emit_eval_to_local(start, &var_ty)?;
+        let e_loc = self.emit_eval_to_local(end, &var_ty)?;
+        let vty = wasm_val_type(&var_ty);
+        let s64 = self.fb.local(ValType::I64);
+        let e64 = self.fb.local(ValType::I64);
+        for (src, dst) in [(s_loc, s64), (e_loc, e64)] {
+            self.fb.local_get(src);
+            if vty != ValType::I64 {
+                self.fb.op(if var_ty.is_signed_int() { 0xAC } else { 0xAD });
+            }
+            self.fb.local_set(dst);
+        }
+
+        let empty = self.fb.local(ValType::I32);
+        self.fb.local_get(s64);
+        self.fb.local_get(e64);
+        self.fb.op(if inclusive { 0x55 } else { 0x59 });
+        self.fb.local_set(empty);
+
+        self.fb.local_get(empty);
+        self.fb.op(0x45);
+        self.push_if_void();
+        let count64 = self.fb.local(ValType::I64);
+        self.fb.local_get(e64);
+        self.fb.local_get(s64);
+        self.fb.op(0x7D);
+        if inclusive {
+            self.fb.i64_const(1);
+            self.fb.op(0x7C);
+        }
+        self.fb.local_set(count64);
+        let count32 = self.fb.local(ValType::I32);
+        self.fb.local_get(count64);
+        self.fb.op(0xA7);
+        self.fb.local_set(count32);
+
+        let plen_loc = self.fb.local(ValType::I32);
+        self.fb.i32_const(16);
+        self.fb.local_set(plen_loc);
+        for c in &item.comps {
+            let blen = self.fb.local(ValType::I32);
+            self.fb.local_get(count32);
+            self.fb.i32_const(c.size as i32);
+            self.fb.op(0x6C);
+            self.fb.i32_const(15);
+            self.fb.op(0x6A);
+            self.fb.i32_const(!15);
+            self.fb.op(0x71);
+            self.fb.i32_const(16);
+            self.fb.op(0x6A);
+            self.fb.local_set(blen);
+            self.fb.local_get(plen_loc);
+            self.fb.local_get(blen);
+            self.fb.op(0x6A);
+            self.fb.local_set(plen_loc);
+        }
+        let tot_loc = self.fb.local(ValType::I32);
+        self.fb.local_get(plen_loc);
+        self.fb.i32_const(15);
+        self.fb.op(0x6A);
+        self.fb.i32_const(!15);
+        self.fb.op(0x71);
+        self.fb.i32_const(16);
+        self.fb.op(0x6A);
+        self.fb.local_set(tot_loc);
+
+        let saved_var = self.locals.get(var_name).cloned();
+        self.emit_with_cmd_buf(|ctx, cb| {
+            let rec = ctx.emit_cmd_reserve(cb, tot_loc)?;
+            ctx.fb.local_get(cb);
+            ctx.fb.i32_load(0);
+            ctx.fb.i32_const(0);
+            ctx.fb.op(0x47);
+            ctx.push_if_void();
+            ctx.emit_zero_mem(rec, 32);
+            ctx.fb.local_get(rec);
+            ctx.fb.i32_const(i32::from(CmdOpcode::SpawnBatch as u8));
+            ctx.fb.i32_store8(0);
+            ctx.fb.local_get(rec);
+            ctx.fb.local_get(plen_loc);
+            ctx.fb.i32_store(4);
+            ctx.fb.local_get(rec);
+            ctx.fb.local_get(count32);
+            ctx.fb.i32_store(16);
+            ctx.fb.local_get(rec);
+            ctx.fb.i32_const(item.comps.len() as i32);
+            ctx.fb.i32_store(20);
+
+            let cur_off = ctx.fb.local(ValType::I32);
+            ctx.fb.i32_const(32);
+            ctx.fb.local_set(cur_off);
+
+            let ind_loc = ctx.fb.local(vty);
+            ctx.locals.insert(
+                var_name.to_owned(),
+                LocalBinding::Scalar {
+                    local_idx: ind_loc,
+                    ty: var_ty.clone(),
+                },
+            );
+
+            for c in &item.comps {
+                let hdr_ptr = ctx.fb.local(ValType::I32);
+                ctx.fb.local_get(rec);
+                ctx.fb.local_get(cur_off);
+                ctx.fb.op(0x6A);
+                ctx.fb.local_set(hdr_ptr);
+                let h_idx = ctx.data.handle_index(RESOLVE_KIND_COMP, &c.comp_name)?;
+                let blen32 = ctx.fb.local(ValType::I32);
+                ctx.fb.local_get(count32);
+                ctx.fb.i32_const(c.size as i32);
+                ctx.fb.op(0x6C);
+                ctx.fb.local_set(blen32);
+
+                ctx.fb.local_get(hdr_ptr);
+                ctx.emit_load_handle(h_idx);
+                ctx.fb.i32_store(0);
+                ctx.fb.local_get(hdr_ptr);
+                ctx.fb.local_get(blen32);
+                ctx.fb.i32_store(4);
+                ctx.fb.local_get(hdr_ptr);
+                ctx.fb.i32_const(c.align.max(1) as i32);
+                ctx.fb.i32_store(8);
+                ctx.fb.local_get(hdr_ptr);
+                ctx.fb.i32_const(0);
+                ctx.fb.i32_store(12);
+
+                let data_base = ctx.fb.local(ValType::I32);
+                ctx.fb.local_get(hdr_ptr);
+                ctx.fb.i32_const(16);
+                ctx.fb.op(0x6A);
+                ctx.fb.local_set(data_base);
+
+                let aligned_blen = ctx.fb.local(ValType::I32);
+                ctx.fb.local_get(blen32);
+                ctx.fb.i32_const(15);
+                ctx.fb.op(0x6A);
+                ctx.fb.i32_const(!15);
+                ctx.fb.op(0x71);
+                ctx.fb.local_set(aligned_blen);
+                ctx.emit_zero_mem_dyn(data_base, aligned_blen);
+
+                let iv = ctx.fb.local(ValType::I32);
+                ctx.fb.i32_const(0);
+                ctx.fb.local_set(iv);
+                ctx.push_block_void();
+                ctx.push_loop_void();
+                ctx.fb.local_get(iv);
+                ctx.fb.local_get(count32);
+                ctx.fb.op(0x4F);
+                ctx.fb.br_if(1);
+
+                ctx.fb.local_get(s64);
+                ctx.fb.local_get(iv);
+                ctx.fb.op(0xAD);
+                ctx.fb.op(0x7C);
+                if vty != ValType::I64 {
+                    ctx.fb.op(0xA7);
+                }
+                ctx.fb.local_set(ind_loc);
+
+                let edst = ctx.fb.local(ValType::I32);
+                ctx.fb.local_get(data_base);
+                ctx.fb.local_get(iv);
+                ctx.fb.i32_const(c.size as i32);
+                ctx.fb.op(0x6C);
+                ctx.fb.op(0x6A);
+                ctx.fb.local_set(edst);
+                ctx.emit_materialize_spawn_comp(c, edst)?;
+
+                ctx.fb.local_get(iv);
+                ctx.fb.i32_const(1);
+                ctx.fb.op(0x6A);
+                ctx.fb.local_set(iv);
+                ctx.fb.br(0);
+                ctx.pop_end();
+                ctx.pop_end();
+
+                ctx.fb.local_get(cur_off);
+                ctx.fb.local_get(aligned_blen);
+                ctx.fb.i32_const(16);
+                ctx.fb.op(0x6A);
+                ctx.fb.op(0x6A);
+                ctx.fb.local_set(cur_off);
+            }
+            ctx.emit_cmd_advance(cb, tot_loc);
+            ctx.pop_end();
+            Ok(())
+        })?;
+
+        match saved_var {
+            Some(prev) => {
+                self.locals.insert(var_name.to_owned(), prev);
+            }
+            None => {
+                self.locals.remove(var_name);
+            }
+        }
+        self.pop_end();
+        Ok(())
+    }
+
+    fn emit_cmd_insert(
+        &mut self,
+        entity: &MirExpr,
+        comps: &[MirSpawnComp],
+    ) -> Result<(), KratuError> {
+        let ent = self.emit_eval_to_local(entity, &MirType::Entity)?;
+        let plen = comps_payload_len(comps);
+        self.emit_with_cmd_buf(|ctx, cb| {
+            ctx.emit_cmd_static_record(
+                cb,
+                CmdOpcode::Insert,
+                ENTITY_REF_EXISTING,
+                plen,
+                |c, rec| {
+                    c.fb.local_get(rec);
+                    c.fb.local_get(ent);
+                    c.fb.i64_store(16);
+                    c.fb.local_get(rec);
+                    c.fb.i32_const(comps.len() as i32);
+                    c.fb.i32_store(24);
+                    c.emit_comp_entries(rec, 32, comps)
+                },
+            )
+        })
+    }
+
+    fn emit_cmd_remove(&mut self, entity: &MirExpr, comps: &[String]) -> Result<(), KratuError> {
+        let ent = self.emit_eval_to_local(entity, &MirType::Entity)?;
+        self.emit_with_cmd_buf(|ctx, cb| {
+            for comp_name in comps {
+                let h_idx = ctx.data.handle_index(RESOLVE_KIND_COMP, comp_name)?;
+                ctx.emit_cmd_static_record(
+                    cb,
+                    CmdOpcode::Remove,
+                    ENTITY_REF_EXISTING,
+                    16,
+                    |c, rec| {
+                        c.fb.local_get(rec);
+                        c.fb.local_get(ent);
+                        c.fb.i64_store(16);
+                        c.fb.local_get(rec);
+                        c.emit_load_handle(h_idx);
+                        c.fb.i32_store(24);
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn emit_cmd_despawn_local(&mut self, ent: u32) -> Result<(), KratuError> {
+        self.emit_with_cmd_buf(|ctx, cb| {
+            ctx.emit_cmd_static_record(cb, CmdOpcode::Despawn, ENTITY_REF_EXISTING, 16, |c, rec| {
+                c.fb.local_get(rec);
+                c.fb.local_get(ent);
+                c.fb.i64_store(16);
+                Ok(())
+            })
+        })
+    }
+
+    fn emit_cmd_set_state(&mut self, state: &str, variant: u32) -> Result<(), KratuError> {
+        let h_idx = self.data.handle_index(RESOLVE_KIND_STATE, state)?;
+        self.emit_with_cmd_buf(|ctx, cb| {
+            ctx.emit_cmd_static_record(cb, CmdOpcode::SetState, 0, 16, |c, rec| {
+                c.fb.local_get(rec);
+                c.emit_load_handle(h_idx);
+                c.fb.i32_store(16);
+                c.fb.local_get(rec);
+                c.fb.i32_const(variant as i32);
+                c.fb.i32_store(20);
+                Ok(())
+            })
+        })
+    }
+
+    fn emit_cmd_relation(
+        &mut self,
+        add: bool,
+        rel: &str,
+        src: &MirExpr,
+        dst: &MirExpr,
+    ) -> Result<(), KratuError> {
+        let h_idx = self.data.handle_index(RESOLVE_KIND_REL, rel)?;
+        let src_v = self.emit_eval_to_local(src, &MirType::Entity)?;
+        let dst_v = self.emit_eval_to_local(dst, &MirType::Entity)?;
+        let op = if add {
+            CmdOpcode::AddRelation
+        } else {
+            CmdOpcode::RemoveRelation
+        };
+        self.emit_with_cmd_buf(|ctx, cb| {
+            ctx.emit_cmd_static_record(cb, op, 0, 32, |c, rec| {
+                c.fb.local_get(rec);
+                c.fb.local_get(src_v);
+                c.fb.i64_store(16);
+                c.fb.local_get(rec);
+                c.fb.local_get(dst_v);
+                c.fb.i64_store(24);
+                c.fb.local_get(rec);
+                c.emit_load_handle(h_idx);
+                c.fb.i32_store(32);
+                c.fb.local_get(rec);
+                c.fb.i32_const(i32::from(ENTITY_REF_EXISTING));
+                c.fb.i32_store8(36);
+                c.fb.local_get(rec);
+                c.fb.i32_const(i32::from(ENTITY_REF_EXISTING));
+                c.fb.i32_store8(37);
+                Ok(())
+            })
+        })
+    }
+
+    fn emit_cmd_trigger(
+        &mut self,
+        target: Option<&MirExpr>,
+        event: &str,
+        payload: &MirExpr,
+    ) -> Result<(), KratuError> {
+        let tv = target
+            .map(|t| self.emit_eval_to_local(t, &MirType::Entity))
+            .transpose()?;
+        self.emit_cmd_trigger_local(tv, event, payload)
+    }
+
+    fn emit_cmd_trigger_local(
+        &mut self,
+        target_local: Option<u32>,
+        event: &str,
+        payload: &MirExpr,
+    ) -> Result<(), KratuError> {
+        let h_idx = self.data.handle_index(RESOLVE_KIND_EVENT, event)?;
+        let flags = if target_local.is_some() {
+            ENTITY_REF_EXISTING
+        } else {
+            ENTITY_REF_ROOT
+        };
+        let p_ty = payload.ty();
+        let blen = p_ty.size();
+        let pv = self.emit_eval_to_local(payload, &p_ty)?;
+        self.emit_with_cmd_buf(|ctx, cb| {
+            ctx.emit_cmd_static_record(cb, CmdOpcode::Trigger, flags, 16 + blen, |c, rec| {
+                c.fb.local_get(rec);
+                match target_local {
+                    Some(tl) => c.fb.local_get(tl),
+                    None => c.fb.i64_const(0),
+                }
+                c.fb.i64_store(16);
+                c.fb.local_get(rec);
+                c.emit_load_handle(h_idx);
+                c.fb.i32_store(24);
+                c.fb.local_get(rec);
+                c.fb.i32_const(blen as i32);
+                c.fb.i32_store(28);
+                if blen > 0 {
+                    c.emit_store_val(rec, 32, &p_ty, pv);
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn emit_cmd_send_msg(&mut self, message: &str, payload: &MirExpr) -> Result<(), KratuError> {
+        let h_idx = self.data.handle_index(RESOLVE_KIND_MSG, message)?;
+        let p_ty = payload.ty();
+        let blen = p_ty.size();
+        let pv = self.emit_eval_to_local(payload, &p_ty)?;
+        self.emit_with_cmd_buf(|ctx, cb| {
+            ctx.emit_cmd_static_record(cb, CmdOpcode::SendMsg, 0, 16 + blen, |c, rec| {
+                c.fb.local_get(rec);
+                c.emit_load_handle(h_idx);
+                c.fb.i32_store(16);
+                c.fb.local_get(rec);
+                c.fb.i32_const(blen as i32);
+                c.fb.i32_store(20);
+                if blen > 0 {
+                    c.emit_store_val(rec, 32, &p_ty, pv);
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn emit_cmd_debug_gizmo(&mut self, kind: u8, args: &[MirExpr]) -> Result<(), KratuError> {
+        let (p0, p1, rad, col) = match (kind, args.len()) {
+            (GIZMO_KIND_SPHERE, 3..) => (
+                self.emit_eval_to_local(&args[0], &args[0].ty())?,
+                None,
+                Some(self.emit_eval_to_local(&args[1], &MirType::F32)?),
+                self.emit_eval_to_local(&args[2], &args[2].ty())?,
+            ),
+            (_, 3..) => (
+                self.emit_eval_to_local(&args[0], &args[0].ty())?,
+                Some(self.emit_eval_to_local(&args[1], &args[1].ty())?),
+                None,
+                self.emit_eval_to_local(&args[2], &args[2].ty())?,
+            ),
+            _ => return Ok(()),
+        };
+        self.emit_with_cmd_buf(|ctx, cb| {
+            ctx.emit_cmd_static_record(cb, CmdOpcode::DebugGizmo, 0, 48, |c, rec| {
+                c.fb.local_get(rec);
+                c.fb.i32_const(i32::from(kind));
+                c.fb.i32_store8(16);
+                if let Some(rv) = rad {
+                    c.fb.local_get(rec);
+                    c.fb.local_get(rv);
+                    c.fb.f32_store(20);
+                }
+                for i in 0..3u32 {
+                    c.fb.local_get(rec);
+                    c.fb.local_get(p0);
+                    c.fb.f32_load(i * 4);
+                    c.fb.f32_store(24 + i * 4);
+                }
+                if let Some(p1v) = p1 {
+                    for i in 0..3u32 {
+                        c.fb.local_get(rec);
+                        c.fb.local_get(p1v);
+                        c.fb.f32_load(i * 4);
+                        c.fb.f32_store(36 + i * 4);
+                    }
+                }
+                for i in 0..4u32 {
+                    c.fb.local_get(rec);
+                    c.fb.local_get(col);
+                    c.fb.f32_load(i * 4);
+                    c.fb.f32_store(48 + i * 4);
+                }
+                Ok(())
+            })
+        })
+    }
+
+    // --- Stack-Formatted Logging (`Slot 12`) ---
+
+    fn emit_stack_log(
+        &mut self,
+        level: u32,
+        fmt: &str,
+        args: &[MirExpr],
+    ) -> Result<(), KratuError> {
+        if args.is_empty() {
+            let mod_name = self.mir.name.clone();
+            self.emit_log_static(level, &mod_name, fmt);
+            return Ok(());
+        }
+        let parts: Vec<&str> = fmt.split("{}").collect();
+        let buf_off = self.alloc_stack(JIT_STACK_LOG_CAP as u32, 4);
+        let buf = self.fb.local(ValType::I32);
+        let cur = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(buf_off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(buf);
+        self.fb.i32_const(0);
+        self.fb.local_set(cur);
+
+        for (i, part) in parts.iter().enumerate() {
+            self.emit_log_append_str(buf, cur, part);
+            if let Some(arg) = args.get(i) {
+                self.emit_log_append_arg(buf, cur, arg)?;
+            }
+        }
+
+        let mod_name = self.mir.name.clone();
+        let (toff, tlen) = self.data.str_pool.intern(&mod_name);
+        let sv0 = self.stack.scratch_off;
+        let sv1 = self.stack.scratch_off + 8;
+        self.fb.local_get(self.stack.sp_local);
+        self.emit_str_addr(toff);
+        self.fb.i32_store(sv0);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(tlen as i32);
+        self.fb.i32_store(sv0 + 4);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.local_get(buf);
+        self.fb.i32_store(sv1);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.local_get(cur);
+        self.fb.i32_store(sv1 + 4);
+
+        self.emit_host_ctx();
+        self.fb.i32_const(level as i32);
+        self.emit_scratch_addr(sv0);
+        self.emit_scratch_addr(sv1);
+        self.emit_slot_idx(12);
+        self.fb.call_indirect(self.types.ty_slot12);
+        Ok(())
+    }
+
+    fn emit_log_append_byte(&mut self, buf: u32, cur: u32, byte_expr: impl FnOnce(&mut FuncBody)) {
+        self.fb.local_get(cur);
+        self.fb.i32_const(JIT_STACK_LOG_CAP as i32);
+        self.fb.op(0x49);
+        self.push_if_void();
+        self.fb.local_get(buf);
+        self.fb.local_get(cur);
+        self.fb.op(0x6A);
+        byte_expr(&mut self.fb);
+        self.fb.i32_store8(0);
+        self.fb.local_get(cur);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(cur);
+        self.pop_end();
+    }
+
+    fn emit_log_append_str(&mut self, buf: u32, cur: u32, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let (off, len) = self.data.str_pool.intern(s);
+        let src = self.fb.local(ValType::I32);
+        self.emit_str_addr(off);
+        self.fb.local_set(src);
+        let i = self.fb.local(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.local_set(i);
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(i);
+        self.fb.i32_const(len as i32);
+        self.fb.op(0x4F);
+        self.fb.local_get(cur);
+        self.fb.i32_const(JIT_STACK_LOG_CAP as i32);
+        self.fb.op(0x4F);
+        self.fb.op(0x72);
+        self.fb.br_if(1);
+
+        self.fb.local_get(buf);
+        self.fb.local_get(cur);
+        self.fb.op(0x6A);
+        self.fb.local_get(src);
+        self.fb.local_get(i);
+        self.fb.op(0x6A);
+        self.fb.i32_load8_u(0);
+        self.fb.i32_store8(0);
+        self.fb.local_get(cur);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(cur);
+        self.fb.local_get(i);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(i);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+    }
+
+    fn emit_log_append_arg(&mut self, buf: u32, cur: u32, arg: &MirExpr) -> Result<(), KratuError> {
+        let ty = arg.ty();
+        let val = self.emit_eval_to_local(arg, &ty)?;
+        match ty {
+            MirType::Bool => {
+                self.fb.local_get(val);
+                self.push_if_void();
+                self.emit_log_append_str(buf, cur, "true");
+                self.fb.else_();
+                self.emit_log_append_str(buf, cur, "false");
+                self.pop_end();
+            }
+            MirType::InlineStr(cap) => {
+                let slen = self.fb.local(ValType::I32);
+                self.fb.local_get(val);
+                self.fb.i32_load(0);
+                self.fb.local_tee(slen);
+                self.fb.i32_const(cap as i32);
+                self.fb.op(0x4B);
+                self.push_if_void();
+                self.fb.i32_const(cap as i32);
+                self.fb.local_set(slen);
+                self.pop_end();
+                let i = self.fb.local(ValType::I32);
+                self.fb.i32_const(0);
+                self.fb.local_set(i);
+                self.push_block_void();
+                self.push_loop_void();
+                self.fb.local_get(i);
+                self.fb.local_get(slen);
+                self.fb.op(0x4F);
+                self.fb.br_if(1);
+                self.emit_log_append_byte(buf, cur, |fb| {
+                    fb.local_get(val);
+                    fb.local_get(i);
+                    fb.op(0x6A);
+                    fb.i32_load8_u(4);
+                });
+                self.fb.local_get(i);
+                self.fb.i32_const(1);
+                self.fb.op(0x6A);
+                self.fb.local_set(i);
+                self.fb.br(0);
+                self.pop_end();
+                self.pop_end();
+            }
+            MirType::F32 | MirType::F64 => {
+                let f64_l = self.fb.local(ValType::F64);
+                self.fb.local_get(val);
+                if ty == MirType::F32 {
+                    self.fb.op(0xBB);
+                }
+                self.fb.local_set(f64_l);
+                self.fb.local_get(f64_l);
+                self.fb.local_get(f64_l);
+                self.fb.op(0x62);
+                self.push_if_void();
+                self.emit_log_append_str(buf, cur, "NaN");
+                self.fb.else_();
+                self.fb.local_get(f64_l);
+                self.fb.f64_const(0.0);
+                self.fb.op(0x63);
+                self.push_if_void();
+                self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'-')));
+                self.fb.local_get(f64_l);
+                self.fb.op(0x9A);
+                self.fb.local_set(f64_l);
+                self.pop_end();
+                let int_p = self.fb.local(ValType::I64);
+                self.fb.local_get(f64_l);
+                self.fb.op_fc(6);
+                self.fb.local_set(int_p);
+                self.emit_log_append_u64(buf, cur, int_p);
+                self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'.')));
+                let frac = self.fb.local(ValType::I64);
+                self.fb.local_get(f64_l);
+                self.fb.local_get(int_p);
+                self.fb.op(0xB9);
+                self.fb.op(0xA1);
+                self.fb.f64_const(1000.0);
+                self.fb.op(0xA2);
+                self.fb.op_fc(6);
+                self.fb.local_set(frac);
+                for div in [100i64, 10, 1] {
+                    self.emit_log_append_byte(buf, cur, |fb| {
+                        fb.local_get(frac);
+                        fb.i64_const(div);
+                        fb.op(0x80);
+                        fb.i64_const(10);
+                        fb.op(0x82);
+                        fb.op(0xA7);
+                        fb.i32_const(i32::from(b'0'));
+                        fb.op(0x6A);
+                    });
+                }
+                self.pop_end();
+            }
+            MirType::Entity => {
+                self.emit_log_append_str(buf, cur, "Entity(");
+                self.emit_log_append_u64(buf, cur, val);
+                self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b')')));
+            }
+            _ if ty.is_int() => {
+                let uval = self.fb.local(ValType::I64);
+                let is64 = wasm_val_type(&ty) == ValType::I64;
+                if ty.is_signed_int() {
+                    let s64 = self.fb.local(ValType::I64);
+                    self.fb.local_get(val);
+                    if !is64 {
+                        self.fb.op(0xAC);
+                    }
+                    self.fb.local_tee(s64);
+                    self.fb.i64_const(0);
+                    self.fb.op(0x53);
+                    self.push_if_void();
+                    self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'-')));
+                    self.fb.i64_const(0);
+                    self.fb.local_get(s64);
+                    self.fb.op(0x7D);
+                    self.fb.local_set(uval);
+                    self.fb.else_();
+                    self.fb.local_get(s64);
+                    self.fb.local_set(uval);
+                    self.pop_end();
+                } else {
+                    self.fb.local_get(val);
+                    if !is64 {
+                        self.fb.op(0xAD);
+                    }
+                    self.fb.local_set(uval);
+                }
+                self.emit_log_append_u64(buf, cur, uval);
+            }
+            _ => self.emit_log_append_str(buf, cur, "<val>"),
+        }
+        Ok(())
+    }
+
+    fn emit_log_append_u64(&mut self, buf: u32, cur: u32, val: u32) {
+        let dig_off = self.alloc_stack(24, 4);
+        let dptr = self.fb.local(ValType::I32);
+        self.fb.local_get(self.stack.sp_local);
+        self.fb.i32_const(dig_off as i32);
+        self.fb.op(0x6A);
+        self.fb.local_set(dptr);
+
+        let n = self.fb.local(ValType::I64);
+        let cnt = self.fb.local(ValType::I32);
+        self.fb.local_get(val);
+        self.fb.local_set(n);
+        self.fb.i32_const(0);
+        self.fb.local_set(cnt);
+
+        self.fb.local_get(n);
+        self.fb.i64_const(0);
+        self.fb.op(0x51);
+        self.push_if_void();
+        self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'0')));
+        self.fb.else_();
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(n);
+        self.fb.i64_const(0);
+        self.fb.op(0x51);
+        self.fb.br_if(1);
+        self.fb.local_get(dptr);
+        self.fb.local_get(cnt);
+        self.fb.op(0x6A);
+        self.fb.local_get(n);
+        self.fb.i64_const(10);
+        self.fb.op(0x82);
+        self.fb.op(0xA7);
+        self.fb.i32_const(i32::from(b'0'));
+        self.fb.op(0x6A);
+        self.fb.i32_store8(0);
+        self.fb.local_get(cnt);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(cnt);
+        self.fb.local_get(n);
+        self.fb.i64_const(10);
+        self.fb.op(0x80);
+        self.fb.local_set(n);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(cnt);
+        self.fb.i32_const(0);
+        self.fb.op(0x4E);
+        self.fb.br_if(1);
+        self.fb.local_get(cnt);
+        self.fb.i32_const(1);
+        self.fb.op(0x6B);
+        self.fb.local_set(cnt);
+        self.emit_log_append_byte(buf, cur, |fb| {
+            fb.local_get(dptr);
+            fb.local_get(cnt);
+            fb.op(0x6A);
+            fb.i32_load8_u(0);
+        });
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+        self.pop_end();
+    }
+
+    // --- Observer Body Wrapper ---
+
+    pub(crate) fn emit_observer_body(
+        &mut self,
+        obs_kind: MirObserverKind,
+        event_ty: &MirType,
+        body: &[MirStmt],
+    ) -> Result<(), KratuError> {
+        let _ = obs_kind;
+        let tgt_local = 1u32;
+        let payload_local = 2u32;
+        let cmd_buf_local = 3u32;
+        self.event_target_local = Some(tgt_local);
+        if *event_ty != MirType::Unit {
+            self.event_payload = Some((payload_local, event_ty.clone()));
+        }
+        self.cmd_buf_local = Some(cmd_buf_local);
+        let _ = self.emit_stmts(body)?;
+        Ok(())
+    }
+}
+
+fn assign_to_binop(op: AssignOp) -> BinOp {
+    match op {
+        AssignOp::Assign => BinOp::Add,
+        AssignOp::AddAssign => BinOp::Add,
+        AssignOp::SubAssign => BinOp::Sub,
+        AssignOp::MulAssign => BinOp::Mul,
+        AssignOp::DivAssign => BinOp::Div,
+        AssignOp::RemAssign => BinOp::Rem,
+        AssignOp::BitAndAssign => BinOp::BitAnd,
+        AssignOp::BitOrAssign => BinOp::BitOr,
+        AssignOp::BitXorAssign => BinOp::BitXor,
+        AssignOp::ShlAssign => BinOp::Shl,
+        AssignOp::ShrAssign => BinOp::Shr,
+    }
+}
+
+fn vec_lanes(ty: &MirType) -> Option<u32> {
+    match ty {
+        MirType::Vec2 => Some(2),
+        MirType::Vec3 => Some(3),
+        MirType::Vec4 | MirType::Quat => Some(4),
+        _ => None,
+    }
+}
+
+fn comps_payload_len(comps: &[MirSpawnComp]) -> u32 {
+    let mut len = 16u32;
+    for c in comps {
+        len += 16 + align_up(c.size, 16);
+    }
+    len
+}
+
+fn truncate_utf8_len(bytes: &[u8], cap: usize) -> usize {
+    let mut end = bytes.len().min(cap);
+    while end > 0 && (bytes[end - 1] & 0b1100_0000) == 0b1000_0000 {
+        let mut start = end - 1;
+        while start > 0 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+            start -= 1;
+        }
+        let width = match bytes[start] {
+            b if b < 0x80 => 1,
+            b if (b & 0xE0) == 0xC0 => 2,
+            b if (b & 0xF0) == 0xE0 => 3,
+            b if (b & 0xF8) == 0xF0 => 4,
+            _ => 1,
+        };
+        if start + width <= end {
+            break;
+        }
+        end = start;
+    }
+    end
+}
+
+/// Emits `__wasm_apply_data_relocs` (applied idempotently once at load using `__memory_base` / `__table_base`).
+pub(crate) fn build_reloc_func(
+    reloc_flag_off: u32,
+    data_relocs: &[u32],
+    table_relocs: &[u32],
+) -> Vec<u8> {
+    let mut fb = FuncBody::new(0);
+    let flag_ptr = fb.local(ValType::I32);
+    fb.global_get(GLOBAL_MEMORY_BASE);
+    if reloc_flag_off > 0 {
+        fb.i32_const(reloc_flag_off as i32);
+        fb.op(0x6A);
+    }
+    fb.local_tee(flag_ptr);
+    fb.i32_load(0);
+    fb.i32_const(0);
+    fb.op(0x46);
+    fb.if_void();
+    fb.local_get(flag_ptr);
+    fb.i32_const(1);
+    fb.i32_store(0);
+
+    for &off in data_relocs {
+        fb.global_get(GLOBAL_MEMORY_BASE);
+        if off > 0 {
+            fb.i32_const(off as i32);
+            fb.op(0x6A);
+        }
+        fb.global_get(GLOBAL_MEMORY_BASE);
+        if off > 0 {
+            fb.i32_const(off as i32);
+            fb.op(0x6A);
+        }
+        fb.i32_load(0);
+        fb.global_get(GLOBAL_MEMORY_BASE);
+        fb.op(0x6A);
+        fb.i32_store(0);
+    }
+    for &off in table_relocs {
+        fb.global_get(GLOBAL_MEMORY_BASE);
+        if off > 0 {
+            fb.i32_const(off as i32);
+            fb.op(0x6A);
+        }
+        fb.global_get(GLOBAL_MEMORY_BASE);
+        if off > 0 {
+            fb.i32_const(off as i32);
+            fb.op(0x6A);
+        }
+        fb.i32_load(0);
+        fb.global_get(GLOBAL_TABLE_BASE);
+        fb.op(0x6A);
+        fb.i32_store(0);
+    }
+    fb.end();
+    fb.finish()
+}
+
+/// Emits `kalpa_module_init(host_api_ptr: i32, load_ctx: i32, host_ctx: i32, mod_ctx: i32) -> i32`.
+pub(crate) fn build_module_init_func(data: &WasmModuleData, types: &CommonTypes) -> Vec<u8> {
+    let mut fb = FuncBody::new(4);
+    let orig_sp = fb.local(ValType::I32);
+    let sp = fb.local(ValType::I32);
+    fb.global_get(GLOBAL_STACK_POINTER);
+    fb.local_set(orig_sp);
+    fb.local_get(orig_sp);
+    fb.i32_const(32);
+    fb.op(0x6B);
+    fb.local_tee(sp);
+    fb.global_set(GLOBAL_STACK_POINTER);
+
+    let rt_ptr = fb.local(ValType::I32);
+    fb.global_get(GLOBAL_MEMORY_BASE);
+    if data.rt_off > 0 {
+        fb.i32_const(data.rt_off as i32);
+        fb.op(0x6A);
+    }
+    fb.local_set(rt_ptr);
+
+    for word in 0..(WASM_HOST_API_SIZE / 4) {
+        let off = word * 4;
+        fb.local_get(rt_ptr);
+        fb.local_get(0);
+        fb.i32_load(off);
+        fb.i32_store(off);
+    }
+    fb.local_get(rt_ptr);
+    fb.local_get(2); // host_ctx
+    fb.i32_store(RT_HOST_CTX_OFFSET);
+    fb.local_get(rt_ptr);
+    fb.local_get(3); // mod_ctx
+    fb.i32_store(RT_MOD_CTX_OFFSET);
+
+    let status = fb.local(ValType::I32);
+    fb.i32_const(0);
+    fb.local_set(status);
+
+    let emit_resolve =
+        |fb: &mut FuncBody, idx: usize, hkey_kind: u32, str_off: u32, str_len: u32, hash: u64| {
+            fb.local_get(sp);
+            fb.global_get(GLOBAL_MEMORY_BASE);
+            fb.i32_const((data.strs_base_off() + str_off) as i32);
+            fb.op(0x6A);
+            fb.i32_store(0);
+            fb.local_get(sp);
+            fb.i32_const(str_len as i32);
+            fb.i32_store(4);
+
+            fb.local_get(2); // host_ctx
+            fb.i32_const(hkey_kind as i32);
+            fb.local_get(sp);
+            fb.i64_const(hash as i64);
+            fb.local_get(rt_ptr);
+            fb.i32_const((RT_HANDLES_OFFSET + (idx as u32) * 4) as i32);
+            fb.op(0x6A);
+            fb.local_get(rt_ptr);
+            fb.i32_load(12); // Slot 1 (8 + 1 * 4)
+            fb.call_indirect(types.ty_slot1);
+            fb.local_set(status);
+        };
+
+    for (idx, (hk, (soff, slen))) in data.handles.iter().enumerate() {
+        if matches!(
+            hk.kind,
+            RESOLVE_KIND_COMP | RESOLVE_KIND_EVENT | RESOLVE_KIND_MSG | RESOLVE_KIND_REL
+        ) {
+            emit_resolve(&mut fb, idx, hk.kind, *soff, *slen, hk.expected_hash);
+            fb.local_get(status);
+            fb.i32_const(0);
+            fb.op(0x47);
+            fb.if_void();
+            fb.local_get(orig_sp);
+            fb.global_set(GLOBAL_STACK_POINTER);
+            fb.local_get(status);
+            fb.ret();
+            fb.end();
+        }
+    }
+    for patch in &data.pre_type_reg_patches {
+        if let Some(abs_off) = data.patch_abs_offset(patch) {
+            fb.global_get(GLOBAL_MEMORY_BASE);
+            if abs_off > 0 {
+                fb.i32_const(abs_off as i32);
+                fb.op(0x6A);
+            }
+            fb.local_get(rt_ptr);
+            fb.i32_load(RT_HANDLES_OFFSET + patch.handle_idx * 4);
+            fb.i32_store(0);
+        }
+    }
+
+    if let (true, Some(p1_off)) = (data.has_locals, data.md_p1_off) {
+        fb.local_get(1); // load_ctx
+        fb.global_get(GLOBAL_MEMORY_BASE);
+        if p1_off > 0 {
+            fb.i32_const(p1_off as i32);
+            fb.op(0x6A);
+        }
+        fb.local_get(rt_ptr);
+        fb.i32_load(8); // Slot 0 (8 + 0 * 4)
+        fb.call_indirect(types.ty_slot0);
+        fb.local_set(status);
+        fb.local_get(status);
+        fb.i32_const(0);
+        fb.op(0x47);
+        fb.if_void();
+        fb.local_get(orig_sp);
+        fb.global_set(GLOBAL_STACK_POINTER);
+        fb.local_get(status);
+        fb.ret();
+        fb.end();
+    }
+
+    for (idx, (hk, (soff, slen))) in data.handles.iter().enumerate() {
+        if !matches!(
+            hk.kind,
+            RESOLVE_KIND_COMP | RESOLVE_KIND_EVENT | RESOLVE_KIND_MSG | RESOLVE_KIND_REL
+        ) {
+            emit_resolve(&mut fb, idx, hk.kind, *soff, *slen, hk.expected_hash);
+            fb.local_get(status);
+            fb.i32_const(0);
+            fb.op(0x47);
+            fb.if_void();
+            fb.local_get(orig_sp);
+            fb.global_set(GLOBAL_STACK_POINTER);
+            fb.local_get(status);
+            fb.ret();
+            fb.end();
+        }
+    }
+    for patch in &data.post_type_reg_patches {
+        if let Some(abs_off) = data.patch_abs_offset(patch) {
+            fb.global_get(GLOBAL_MEMORY_BASE);
+            if abs_off > 0 {
+                fb.i32_const(abs_off as i32);
+                fb.op(0x6A);
+            }
+            fb.local_get(rt_ptr);
+            fb.i32_load(RT_HANDLES_OFFSET + patch.handle_idx * 4);
+            fb.i32_store(0);
+        }
+    }
+
+    if data.has_runnables {
+        fb.local_get(1); // load_ctx
+        fb.global_get(GLOBAL_MEMORY_BASE);
+        if data.md_p2_off > 0 {
+            fb.i32_const(data.md_p2_off as i32);
+            fb.op(0x6A);
+        }
+        fb.local_get(rt_ptr);
+        fb.i32_load(8); // Slot 0 (8 + 0 * 4)
+        fb.call_indirect(types.ty_slot0);
+        fb.local_set(status);
+    }
+
+    fb.local_get(orig_sp);
+    fb.global_set(GLOBAL_STACK_POINTER);
+    fb.local_get(status);
+    fb.finish()
+}

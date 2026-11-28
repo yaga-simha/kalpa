@@ -121,7 +121,11 @@ pub use assets::{
     BlobAsset, KalpaModuleAsset, KratuAssetRegistry, reload_kratu_assets, unload_kratu_assets,
 };
 #[cfg(feature = "kratu-jit")]
-pub use ffi::{build_host_schema, host_api_syms};
+pub use ffi::build_host_schema;
+#[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
+pub use ffi::host_api_syms;
+#[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
+pub use ffi::kalpa_hot_patch_kratu;
 pub use kalpa_sync::*;
 pub use lifecycle::sim_should_run;
 pub use logging::KalpaLogLayer;

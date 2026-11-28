@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
-//! Kalpa + Kratu 3D starter sandbox (`KalpaPlugin` + native `bevy_feathers` HUD + live `.kratu`/`.wesl`).
+//! Kalpa + Kratu 3D starter sandbox (`KalpaPlugin` + `VedPlugin` + live `.kratu`/`.wesl`).
 //!
 //! # Intent
-//! Demonstrate the canonical Kalpa developer workflow: start from a small, idiomatic native Bevy
-//! `0.20.1` application with a `bevy_feathers` HUD, attach [`KalpaPlugin`], and let live `.kratu`
-//! scripts and `.wesl` shaders drive and augment the 3D scene with sub-15 ms hot-reloads.
+//! Demonstrate the canonical Kalpa developer workflow: start from an idiomatic native Bevy
+//! `0.20.1` 3D scene, attach [`KalpaPlugin`] and [`VedPlugin`], and let live `.kratu` scripts and
+//! `.wesl` shaders drive and augment the 3D scene with sub-15 ms hot-reloads while VEd handles
+//! runtime inspection and transport controls (`F12`).
 //!
 //! # How It Delivers
 //!
 //! ```text
 //!  ┌──────────────────────────┐        ┌────────────────────────────────────────────┐
-//!  │ Native bevy_feathers HUD │───────►│ SimTransport / SurfaceParams / Assets      │
-//!  │ (bsn! buttons & slider)  │        │ (mutated directly by HUD + keyboard)       │
+//!  │ VEd Overlay (F12)        │───────►│ SimTransport / POD Components / Resources  │
+//!  │ (VedPlugin::default())   │        │ (live tweaking + Detach Cam + Mute/Once)   │
 //!  └──────────────────────────┘        └─────────────────────┬──────────────────────┘
 //!                                                            │
 //!  ┌──────────────────────────┐                              ▼
@@ -27,7 +28,7 @@
 //!
 //! - **Default (`cargo run -p sandbox`):** Spawns a pure-Rust `OrbitCube` fallback so you can
 //!   exercise [`KalpaPlugin`], `kalpa_sync` (`SurfaceParams` / `SurfaceAssets` / `ShaderUniforms`),
-//!   the `bevy_feathers` HUD, and live `hologram.wesl` hot-reload without `cranelift-jit`.
+//!   [`VedPlugin`], and live `hologram.wesl` hot-reload without `cranelift-jit`.
 //! - **Live Kratu JIT (`cargo run -p sandbox --features kratu-jit`):** Loads
 //!   `assets/scripts/cube.kratu` via `KalpaModuleAsset`. Editing `cube.kratu` or `hologram.wesl`
 //!   hot-reloads the running scene in place at `ModLifecycleFlush`.
@@ -35,20 +36,18 @@
 //!
 //! # Constraints & Order of Operations
 //! - **Strict safety & UI isolation:** Enforces `#![forbid(unsafe_code)]`; `bevy_feathers` lives
-//!   strictly in this app crate (never inside `kalpa_sync` or `kalpa_runtime`).
-//! - **Hot/cold material split:** The HUD slider mutates `48 B` `SurfaceParams::roughness` and
-//!   `update_shader_uniforms` advances `ShaderUniforms::params[0][0]`, keeping `792 B`
-//!   [`SurfaceAssets`] untouched except when toggling `hologram.wesl` (`H` or button click).
+//!   strictly in `ved` / the app crate (never inside `kalpa_sync` or `kalpa_runtime`).
+//! - **Hot/cold material split:** `update_shader_uniforms` advances `ShaderUniforms::params[0][0]`,
+//!   keeping `792 B` [`SurfaceAssets`] untouched except when toggling `hologram.wesl` (`H`).
 //! - **Deterministic simulation gating:** All `FixedUpdate` systems use `.run_if(sim_should_run)`
-//!   so [`SimTransport`] pause (`Space`) and single-tick stepping (`.`) govern both Rust and JIT.
+//!   so [`SimTransport`](kalpa_runtime::SimTransport) pause (`Space`) and single-tick stepping
+//!   (`.`) in VEd govern both Rust and JIT.
 //!
 //! # Outcomes
 //! A self-contained interactive 3D sandbox showcasing:
-//! - `Space` — Play / Pause `FixedUpdate` simulation ([`SimTransport`])
-//! - `.` — Step exactly `+1` `FixedUpdate` tick while paused
+//! - `F12` / `` ` `` — Toggle VEd runtime overlay (`Space` pause, `.` step, `O` once, `R` reload, `C` detach cam)
 //! - `H` — Toggle custom `hologram.wesl` fragment shader on the hero cube
-//! - `O` — Trigger Kratu `once` verification systems (`--features kratu-jit`)
-//! - `R` — Reset cube material/slider state (or reload `.kratu` assets if `"hero_cube"` is missing)
+//! - `R` (while VEd is collapsed) — Reset cube material/shader state (or reload `.kratu` assets if `"hero_cube"` is missing)
 //!
 //! # Examples
 //!
@@ -56,28 +55,19 @@
 //! cargo run -p sandbox --features kratu-jit
 //! ```
 
-use bevy::feathers::{
-    FeathersPlugins,
-    controls::{ButtonVariant, FeathersButton, FeathersSlider},
-    dark_theme::create_dark_theme,
-    display::caption,
-    rounded_corners::RoundedCorners,
-    theme::{ThemeBackgroundColor, UiTheme},
-    tokens,
-};
 use bevy::prelude::*;
-use bevy::ui_widgets::{Activate, SliderValue, ValueChange, slider_self_update};
 use kalpa_abi::InlineStr;
-use kalpa_runtime::{
-    CameraParams, EntityName, KalpaPlugin, LightParams, MeshSource, ShaderUniforms, SimTransport,
-    SurfaceAssets, SurfaceParams, sim_should_run,
-};
 #[cfg(feature = "kratu-jit")]
-use kalpa_runtime::{KalpaModuleAsset, KalpaWorldExt};
+use kalpa_runtime::KalpaModuleAsset;
+use kalpa_runtime::{
+    CameraParams, EntityName, KalpaPlugin, LightParams, MeshSource, ShaderUniforms, SurfaceAssets,
+    SurfaceParams, sim_should_run,
+};
+use ved::{VedInputFocus, VedPlugin, VedState};
 
 /// Asset-relative path to the live-reloaded custom fragment shader.
 const HOLOGRAM_SHADER: &str = "shaders/hologram.wesl";
-/// Default roughness shared by the hero cube and the Feathers HUD slider.
+/// Default roughness for the pure-Rust fallback cube and soft resets.
 const INITIAL_ROUGHNESS: f32 = 0.25;
 /// Default orbital radius (meters) for the pure-Rust fallback cube (`not(feature = "kratu-jit")`).
 #[cfg(not(feature = "kratu-jit"))]
@@ -88,7 +78,7 @@ const CUBE_HEIGHT: f32 = 1.0;
 
 /// Marker & orbit phase (radians) used by the non-JIT Rust fallback cube.
 ///
-/// Kept compiled under `kratu-jit` so HUD/shortcut queries share one code path via [`for_each_target_cube`].
+/// Kept compiled under `kratu-jit` so shortcut queries share one code path via [`for_each_target_cube`].
 #[derive(Component, Default)]
 struct OrbitCube(#[cfg_attr(feature = "kratu-jit", allow(dead_code))] f32);
 
@@ -104,20 +94,19 @@ struct ActiveKratuScript {
 type CubeQuery<'w, 's, D> =
     Query<'w, 's, (D, Option<&'static EntityName>, Option<&'static OrbitCube>)>;
 
-/// Query item tuple used by HUD/keyboard actions that update both material params and shader paths.
+/// Query item tuple used by keyboard actions that update both material params and shader paths.
 type CubeSurfaceRow = (
     Entity,
     &'static mut SurfaceParams,
     &'static mut SurfaceAssets,
 );
 
-/// Builds and runs the Bevy `App` with [`DefaultPlugins`], [`KalpaPlugin`], `FeathersPlugins`,
-/// the dark `UiTheme`, `Startup` scene/HUD builders, and transport-gated `FixedUpdate` loops.
+/// Builds and runs the Bevy `App` with [`DefaultPlugins`], [`KalpaPlugin`], [`VedPlugin`],
+/// `Startup` scene setup, and transport-gated `FixedUpdate` loops.
 fn main() {
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins, KalpaPlugin::default(), FeathersPlugins))
-        .insert_resource(UiTheme(create_dark_theme()))
-        .add_systems(Startup, (setup_scene, setup_hud))
+    app.add_plugins((DefaultPlugins, KalpaPlugin::default(), VedPlugin::default()))
+        .add_systems(Startup, setup_scene)
         .add_systems(Update, keyboard_shortcuts);
 
     #[cfg(not(feature = "kratu-jit"))]
@@ -257,85 +246,8 @@ fn setup_scene(
 }
 
 // ============================================================================
-// 2. Native `bevy_feathers` Starter HUD & Observers
+// 2. Sandbox Shortcuts & FixedUpdate Simulation
 // ============================================================================
-
-/// Spawns a compact dark-themed `bevy_feathers` control panel using Bevy `0.20.1` `bsn!` scenes
-/// and named `On<Activate>` / `On<ValueChange<f32>>` observers.
-fn setup_hud(mut commands: Commands) {
-    commands.queue_spawn_scene(bsn! {
-        Node {
-            position_type: PositionType::Absolute,
-            left: px(12),
-            top: px(12),
-            width: px(220),
-            padding: UiRect::all(px(12)),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(8),
-        }
-        ThemeBackgroundColor(tokens::WINDOW_BG)
-        Children [
-            @FeathersButton {
-                @variant: ButtonVariant::Primary,
-                @caption: bsn! { @caption("Play / Pause") },
-                @corners: RoundedCorners::All,
-            }
-            on(on_play_pause)
-            --
-            @FeathersButton {
-                @caption: bsn! { @caption("Step +1 Tick") },
-                @corners: RoundedCorners::All,
-            }
-            on(on_step_once)
-            --
-            @FeathersSlider { @min: 0.05, @max: 1.0 }
-            SliderValue(INITIAL_ROUGHNESS)
-            on(slider_self_update)
-            on(on_roughness_change)
-            --
-            @FeathersButton {
-                @caption: bsn! { @caption("Toggle Hologram") },
-                @corners: RoundedCorners::All,
-            }
-            on(on_toggle_hologram)
-        ]
-    });
-}
-
-/// Feathers button observer: toggles [`SimTransport::paused`].
-fn on_play_pause(_ev: On<Activate>, mut transport: ResMut<SimTransport>) {
-    toggle_pause(&mut transport);
-}
-
-/// Feathers button observer: pauses and advances `FixedUpdate` by one tick.
-fn on_step_once(_ev: On<Activate>, mut transport: ResMut<SimTransport>) {
-    trigger_step(&mut transport);
-}
-
-/// Feathers slider observer: live-edits the hero cube's hot `SurfaceParams::roughness`.
-fn on_roughness_change(ev: On<ValueChange<f32>>, mut query: CubeQuery<&mut SurfaceParams>) {
-    for_each_target_cube(&mut query, |mut surf| surf.roughness = ev.value);
-}
-
-/// Feathers button observer: toggles `hologram.wesl` on the hero cube's cold `SurfaceAssets`.
-fn on_toggle_hologram(_ev: On<Activate>, mut query: CubeQuery<CubeSurfaceRow>) {
-    for_each_target_cube(&mut query, |(_, mut s, mut a)| {
-        toggle_hologram(&mut s, &mut a)
-    });
-}
-
-/// Toggles [`SimTransport::paused`] and logs the updated simulation transport state.
-fn toggle_pause(transport: &mut SimTransport) {
-    transport.paused = !transport.paused;
-    bevy::log::info!(paused = transport.paused, "sandbox transport toggled");
-}
-
-/// Pauses continuous simulation and arms [`SimTransport::step_once`] for one `FixedUpdate` tick.
-fn trigger_step(transport: &mut SimTransport) {
-    transport.paused = true;
-    transport.step_once = true;
-    bevy::log::info!("sandbox stepped +1 fixed tick");
-}
 
 /// Switches the hero cube between the custom `hologram.wesl` fragment shader (alpha-blended)
 /// and Bevy's default opaque PBR `StandardMaterial`.
@@ -350,48 +262,34 @@ fn toggle_hologram(surf: &mut SurfaceParams, assets: &mut SurfaceAssets) {
     bevy::log::info!(hologram_enabled = enable, "sandbox toggled hologram shader");
 }
 
-// ============================================================================
-// 3. Keyboard Shortcuts & FixedUpdate Simulation
-// ============================================================================
-
-/// Handles keyboard transport (`Space`, `.`), shader toggle (`H`), Kratu `once` trigger (`O`),
-/// and soft-reset (`R`).
+/// Handles sandbox-specific keyboard shortcuts: hologram shader toggle (`H`) and soft-reset (`R`,
+/// gated when VEd is collapsed so VEd's `R` script reload takes precedence while open).
 fn keyboard_shortcuts(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    mut transport: ResMut<SimTransport>,
+    ved_focus: Res<VedInputFocus>,
+    ved_state: Res<VedState>,
+    asset_server: Res<AssetServer>,
     mut cubes: CubeQuery<CubeSurfaceRow>,
-    sliders: Query<Entity, With<SliderValue>>,
 ) {
-    if keys.just_pressed(KeyCode::Space) {
-        toggle_pause(&mut transport);
-    }
-    if keys.just_pressed(KeyCode::Period) {
-        trigger_step(&mut transport);
+    if *ved_focus == VedInputFocus::VedTextInput {
+        return;
     }
     if keys.just_pressed(KeyCode::KeyH) {
         for_each_target_cube(&mut cubes, |(_, mut s, mut a)| {
             toggle_hologram(&mut s, &mut a)
         });
     }
-    #[cfg(feature = "kratu-jit")]
-    if keys.just_pressed(KeyCode::KeyO) {
-        commands.queue(|world: &mut World| {
-            let triggered = world.trigger_once_systems();
-            bevy::log::info!(count = triggered, "sandbox triggered Kratu once systems");
-        });
-    }
-    if keys.just_pressed(KeyCode::KeyR) {
-        reset_sandbox(&mut commands, &mut cubes, &sliders);
+    if keys.just_pressed(KeyCode::KeyR) && !ved_state.open {
+        reset_sandbox(&mut commands, &mut cubes);
+        #[cfg(feature = "kratu-jit")]
+        asset_server.reload("scripts/cube.kratu");
+        let _ = &asset_server;
     }
 }
 
-/// Restores default cube material/shader state and resets the HUD roughness slider.
-fn reset_sandbox(
-    commands: &mut Commands,
-    cubes: &mut CubeQuery<CubeSurfaceRow>,
-    sliders: &Query<Entity, With<SliderValue>>,
-) {
+/// Restores default cube material/shader state (or reloads `.kratu` assets if `"hero_cube"` is missing).
+fn reset_sandbox(commands: &mut Commands, cubes: &mut CubeQuery<CubeSurfaceRow>) {
     #[cfg(not(feature = "kratu-jit"))]
     for_each_target_cube(cubes, |(entity, _, _)| {
         commands.entity(entity).insert(cube_bundle());
@@ -410,11 +308,6 @@ fn reset_sandbox(
         }
     }
 
-    for slider_entity in sliders {
-        commands
-            .entity(slider_entity)
-            .insert(SliderValue(INITIAL_ROUGHNESS));
-    }
     bevy::log::info!("sandbox reset cube state and material");
 }
 

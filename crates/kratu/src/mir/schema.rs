@@ -28,7 +28,7 @@
 //! assert!(schema.components.iter().any(|c| c.name == "Transform" && c.size == 48 && c.align == 16));
 //! ```
 
-use crate::jit::HOST_QUAT_FROM_EULER_SYM;
+use crate::backend_types::HOST_QUAT_FROM_EULER_SYM;
 use crate::mir::{
     HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirField, MirType, compute_schema_hash,
 };

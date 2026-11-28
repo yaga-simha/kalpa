@@ -6,6 +6,8 @@ members = [
     "crates/kalpa_runtime",
     "crates/kratu",
     "crates/kratu_lsp",
+    "crates/kalpa_cli",
+    "crates/ved",
     "examples/sandbox",
 ]
 # Isolated only because Zed extensions compile to wasm32-wasip1/wasip2 & tree-sitter uses C/JS toolchains.
@@ -62,13 +64,13 @@ kalpa_abi = { path = "crates/kalpa_abi" }
 kalpa_sync = { path = "crates/kalpa_sync" }
 kalpa_runtime = { path = "crates/kalpa_runtime" }
 kratu = { path = "crates/kratu" }
+ved = { path = "crates/ved" }
 
 # Slim headless-UI-free Bevy 0.20.1 feature set (Vertex+Fragment PBR + built-in WESL via bevy_shader + Gizmos + States + live file_watcher;
 # ZERO UI/feathers/scene/egui in kalpa_runtime! `examples/sandbox` additively enables native `bevy_feathers` for its starter app UI.)
 bevy = { version = "0.20.1", default-features = false, features = [
     "std",
     "async_executor",
-    "multi_threaded",
     "bevy_asset",
     "bevy_camera",
     "bevy_color",
@@ -86,7 +88,6 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_state",
     "bevy_window",
     "bevy_winit",
-    "file_watcher",
     "png",
     "tonemapping_luts",
     "zstd_rust",
@@ -122,3 +123,8 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # Signed Mode Authenticity (Slice 4 only)
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 sha2 = "0.10"
+
+# Browser WebAssembly Host Support (already pinned in Cargo.lock via Bevy)
+wasm-bindgen = "0.2.130"
+js-sys = "0.3.107"
+getrandom = { version = "0.4", default-features = false, features = ["wasm_js"] }

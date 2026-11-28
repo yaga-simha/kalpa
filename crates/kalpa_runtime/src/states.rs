@@ -55,7 +55,7 @@ use std::collections::HashMap;
 use bevy::prelude::{Entity, Resource, World};
 use kalpa_abi::HandleId;
 
-use crate::types::KalpaDespawnOnExit;
+use crate::types::{DynamicStateInfo, KalpaDespawnOnExit};
 
 /// Sentinel stored in [`StateEntry::pod_slot`] whenever a state or substate is inactive.
 const INACTIVE_POD_VARIANT: u32 = u32::MAX;
@@ -96,6 +96,8 @@ impl TransitionLog {
 /// Internal runtime record for one dynamic state or substate machine.
 #[derive(Debug)]
 struct StateEntry {
+    name: String,
+    variant_names: Vec<String>,
     current_variant: Option<u32>,
     pending: Option<PendingTransition>,
     parent: Option<ParentCondition>,
@@ -177,6 +179,8 @@ impl DynamicStates {
         self.entries.insert(
             handle,
             StateEntry {
+                name: String::new(),
+                variant_names: Vec::new(),
                 current_variant: None,
                 pending,
                 parent: parent_cond,
@@ -185,6 +189,50 @@ impl DynamicStates {
                 pod_slot: Box::new(INACTIVE_POD_VARIANT),
             },
         );
+    }
+
+    /// Stores human-readable state and variant names on an existing state entry.
+    ///
+    /// When `variant_names` is empty, any previously recorded variant names are preserved.
+    pub fn set_state_metadata(
+        &mut self,
+        handle: HandleId,
+        name: impl Into<String>,
+        variant_names: Vec<String>,
+    ) {
+        let Some(entry) = self.entries.get_mut(&handle) else {
+            return;
+        };
+        let next_name = name.into();
+        if !next_name.is_empty() {
+            entry.name = next_name;
+        }
+        if !variant_names.is_empty() {
+            entry.variant_names = variant_names;
+        }
+    }
+
+    /// Returns all registered state and substate machines sorted deterministically by [`HandleId`].
+    pub fn list_states(&self) -> Vec<DynamicStateInfo> {
+        let mut out: Vec<DynamicStateInfo> = self
+            .entries
+            .iter()
+            .map(|(&handle, entry)| DynamicStateInfo {
+                handle,
+                name: if entry.name.is_empty() {
+                    format!("State({})", handle.0)
+                } else {
+                    entry.name.clone()
+                },
+                parent: entry.parent.map(|p| (p.state, p.variant)),
+                variant_count: entry.variant_count,
+                default_variant: entry.default_variant,
+                current_variant: entry.current_variant,
+                variant_names: entry.variant_names.clone(),
+            })
+            .collect();
+        out.sort_by_key(|s| s.handle.0);
+        out
     }
 
     /// Queues a transition for `handle` to execute on the next `StateTransition` pass.

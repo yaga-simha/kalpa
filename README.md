@@ -87,7 +87,32 @@ cargo build --release -p kratu --bin kratu-transpile
 
 Supports `--out-dir <DIR>` (batch/directory output), `--check`, `--deny-warnings`, `-q`/`--quiet`, `--no-std-schema`, `-h`/`--help`, and `-V`/`--version`. See [`docs/TRANSPILER_AND_JIT.md`](docs/TRANSPILER_AND_JIT.md#standalone-cli-kratu-transpile) for full usage and exit codes.
 
-### 5. Run Runtime & Transpiler Parity Tests
+### 5. Bootstrap a New Project with the `kalpa` CLI
+
+Install the `kalpa` CLI from the workspace or run it directly with Cargo to scaffold a new Bevy `0.20.1` + `KalpaPlugin` + Kratu project:
+
+```bash
+# Install `kalpa` globally into ~/.cargo/bin
+cargo install --path crates/kalpa_cli
+
+# Create a new 3D project (`3d`, `hud`, or `headless` templates)
+kalpa new my-game
+kalpa new my-hud-game --template hud
+kalpa new my-sim --template headless
+
+# Or initialize in an existing directory
+kalpa init --template 3d
+
+# Day-to-day workflow inside your project
+kalpa doctor
+kalpa run            # Runs with live `--features kratu-jit` hot-reload
+kalpa run --dylib    # Adds `--features dev-dylib` for fast incremental relinks
+kalpa fmt --check
+kalpa lint --deny-warnings
+kalpa transpile --out-dir src/generated
+```
+
+### 6. Run Runtime & Transpiler Parity Tests
 
 ```bash
 cargo test -p kalpa_sync

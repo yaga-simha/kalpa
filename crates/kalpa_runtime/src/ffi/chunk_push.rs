@@ -365,7 +365,10 @@ pub(crate) fn for_each_chunk_impl(
     }
 
     let total_rows: usize = matching_tables.iter().map(|(_, n)| *n).sum();
-    let run_par = (flags & FOR_EACH_PAR) != 0 && matching_tables.len() > 1 && total_rows >= 64;
+    let run_par = cfg!(not(target_arch = "wasm32"))
+        && (flags & FOR_EACH_PAR) != 0
+        && matching_tables.len() > 1
+        && total_rows >= 64;
 
     if !run_par {
         for (table_id, _) in matching_tables {
@@ -749,6 +752,8 @@ fn invoke_chunk_cb(
         last_run_tick: worker.shared.last_run.get(),
         this_run_tick: worker.shared.this_run.get(),
         flags,
+        #[cfg(target_pointer_width = "32")]
+        _wasm_pad: 0,
         dirty_col_mask: 0,
     };
     // SAFETY: `chunk` points to a valid host-initialized `ChunkView` for the duration of `cb`;

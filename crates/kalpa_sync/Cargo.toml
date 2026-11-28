@@ -10,5 +10,8 @@ description = "Shared UI-free Bevy 0.20 hot/cold PBR & WESL sync plugin (48B Sur
 kalpa_abi.workspace = true
 bevy.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { workspace = true, features = ["multi_threaded", "file_watcher"] }
+
 [lints]
 workspace = true

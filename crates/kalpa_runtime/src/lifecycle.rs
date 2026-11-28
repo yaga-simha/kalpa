@@ -83,8 +83,8 @@ use crate::ffi::{
 use crate::states::{DynamicStates, kalpa_state_transition_system};
 use crate::types::{
     EntityName, ExternalSetRegistry, FrameTime, InputSnapshot, KalpaAppExt, KalpaDynamicSet,
-    KalpaPlugin, LogRingBuffer, ModLifecycleFlush, OncePhase, ScheduleControl, SimTransport,
-    TransformLayoutRes,
+    KalpaInputSet, KalpaPlugin, LogRingBuffer, ModLifecycleFlush, OncePhase, ScheduleControl,
+    SimTransport, TransformLayoutRes,
 };
 
 /// Saved `Time<Virtual>` snapshot captured in `First` and restored in `FixedLast`.
@@ -246,7 +246,7 @@ impl Plugin for KalpaPlugin {
             .add_systems(First, refresh_virtual_frame_time)
             .add_systems(FixedFirst, refresh_fixed_frame_time)
             .add_systems(FixedLast, restore_virtual_frame_time)
-            .add_systems(PreUpdate, refresh_input_snapshot)
+            .add_systems(PreUpdate, refresh_input_snapshot.in_set(KalpaInputSet))
             .add_systems(PostUpdate, sync_entity_names)
             .add_systems(Last, clear_step_once)
             .configure_sets(FixedUpdate, KalpaDynamicSet.run_if(sim_should_run));

@@ -74,18 +74,23 @@
 //!
 //! See `KRATU_SPEC.md` and `CONTRACTS.md` at the workspace root for full language and ABI contracts.
 
+pub mod backend_types;
 pub mod diagnostic;
 pub mod fmt;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod jit;
 pub mod lint;
 pub mod mir;
 pub mod sema;
 pub mod syntax;
 pub mod transpile;
+pub mod wasm;
 
+pub use backend_types::{CompiledKratuWasm, KratuError, KratuModuleMeta};
 pub use diagnostic::{Diagnostic, Severity};
 pub use fmt::format_kratu;
-pub use jit::{CompiledKratuModule, KratuError, KratuModuleMeta};
+#[cfg(not(target_arch = "wasm32"))]
+pub use jit::CompiledKratuModule;
 pub use lint::lint_kratu;
 pub use mir::{
     HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirModule, standard_host_schema,
@@ -159,11 +164,21 @@ pub fn analyze(parse: &ParseOutput, schema: &HostSchema) -> Result<MirModule, Ve
 ///
 /// Returns a safe [`CompiledKratuModule`] whose `jit_module` is handed off to
 /// `kalpa_runtime::ffi::jit_loader` for pointer extraction and `ModLifecycleFlush` teardown.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn compile_jit(
     mir: &MirModule,
     host_api_syms: &[(&str, *const u8)],
 ) -> Result<CompiledKratuModule, KratuError> {
     jit::compile_jit(mir, host_api_syms)
+}
+
+/// Compiles an analyzed [`MirModule`] to a dynamic WebAssembly 2.0 byte image (`dylink.0`).
+///
+/// Shares linear memory (`env.memory`), indirect function table (`env.__indirect_function_table`),
+/// relocation globals (`__memory_base`, `__table_base`, `__stack_pointer`), and direct host
+/// math leaves with the Bevy `wasm32-unknown-unknown` host runtime.
+pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
+    wasm::compile_wasm(mir)
 }
 
 /// Transpiles an analyzed [`MirModule`] to standalone idiomatic Bevy `0.20.1` Rust.

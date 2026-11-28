@@ -656,6 +656,9 @@ pub struct ChunkView {
     pub this_run_tick: u32,
     /// Chunk metadata flags (e.g. [`QUERY_KIND_MESSAGE`]).
     pub flags: u32,
+    /// Explicit zero padding on 32-bit targets so `dirty_col_mask` is 8-byte aligned (`48 B`).
+    #[cfg(target_pointer_width = "32")]
+    pub _wasm_pad: u32,
     /// Reserved for pull-path dirty masks (Slot 2 push returns the dirty mask directly as `u64`).
     pub dirty_col_mask: u64,
 }
@@ -789,6 +792,9 @@ pub struct ComponentDesc {
     pub field_count: u16,
     /// Number of entries in `required_comps`.
     pub required_count: u16,
+    /// Explicit zero padding on 32-bit targets (`48 B`, align `8`).
+    #[cfg(target_pointer_width = "32")]
+    pub _wasm_pad: u32,
 }
 
 /// Dynamic state or substate machine descriptor (`48 B`, align `8`).
@@ -920,9 +926,12 @@ pub struct ObserverDesc {
     pub res_count: u32,
     /// Bitwise OR of `OBS_FLAG_*`.
     pub flags: u32,
+    /// Explicit zero padding on 32-bit targets (`48 B`, align `8`).
+    #[cfg(target_pointer_width = "32")]
+    pub _wasm_pad: u32,
 }
 
-/// Exported cross-module callable function descriptor (`32 B`, align `8`).
+/// Exported cross-module callable function descriptor (`32 B` on 64-bit, `24 B` on 32-bit, align `8`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ExportedFnDesc {
@@ -932,6 +941,9 @@ pub struct ExportedFnDesc {
     pub sig_hash: u64,
     /// Synchronous entry callback invoked by Slot 11 `call_exported`.
     pub func: Option<ExportedEntryFn>,
+    /// Explicit zero padding on 32-bit targets (`24 B`, align `8`).
+    #[cfg(target_pointer_width = "32")]
+    pub _wasm_pad: u32,
 }
 
 /// Top-level declarative module manifest passed to Slot 0 (`register_module`) (`88 B`, align `8`).
@@ -969,7 +981,8 @@ pub struct ModuleDesc {
     pub exports: *const ExportedFnDesc,
     /// Number of entries in `exports`.
     pub export_count: u32,
-    /// Explicit zero padding (`88 B`).
+    /// Explicit zero padding on 64-bit targets (`88 B`; `56 B` on 32-bit without padding).
+    #[cfg(target_pointer_width = "64")]
     pub _pad: u32,
 }
 
@@ -1098,6 +1111,7 @@ pub struct KalpaHostApi {
 // 8. Compile-Time Wire Layout Assertions (Zero Implicit Padding)
 // ============================================================================
 
+#[cfg(target_pointer_width = "64")]
 assert_abi_layouts!(
     StrView            : (16,  8) [ptr = 0, len = 8],
     InlineStr<32>      : (36,  4),
@@ -1120,6 +1134,31 @@ assert_abi_layouts!(
     ExportedFnDesc     : (32,  8) [name = 0, sig_hash = 16, func = 24],
     ModuleDesc         : (88,  8) [struct_size = 0, abi_version = 4, name = 8, components = 24, component_count = 32, state_count = 36, states = 40, systems = 48, system_count = 56, observer_count = 60, observers = 64, exports = 72, export_count = 80, _pad = 84],
     KalpaHostApi       : (112, 8) [struct_size = 0, abi_version = 4, register_module = 8, resolve_handle = 16, for_each_chunk = 24, iter_next_chunk = 32, res_ptr = 40, entity_get = 48, cmd_flush_or_grow = 56, mem_alloc = 64, mem_realloc = 72, mem_dealloc = 80, spawn_task = 88, call_exported = 96, log_or_fault = 104],
+);
+
+#[cfg(target_pointer_width = "32")]
+assert_abi_layouts!(
+    StrView            : (8,   4) [ptr = 0, len = 4],
+    InlineStr<32>      : (36,  4),
+    InlineStr<64>      : (68,  4) [len = 0, bytes = 4],
+    InlineStr<128>     : (132, 4),
+    HandleId           : (4,   4),
+    EntityBits         : (8,   8),
+    TransformLayout    : (24,  4) [size = 0, align = 4, translation_offset = 8, rotation_offset = 12, scale_offset = 16, _pad = 20],
+    ColView            : (20,  4) [ptr = 0, added_ticks = 4, changed_ticks = 8, stride = 12, flags = 16],
+    CmdBuf             : (12,  4) [ptr = 0, cursor = 4, cap = 8],
+    ChunkView          : (48,  8) [sys_ctx = 0, entities = 4, cols = 8, cmd_buf = 12, len = 16, col_count = 20, last_run_tick = 24, this_run_tick = 28, flags = 32, _wasm_pad = 36, dirty_col_mask = 40],
+    FieldDesc          : (32,  8) [name = 0, type_hash = 8, type_tag = 16, offset = 20, size = 24, align = 28],
+    ComponentDesc      : (48,  8) [name = 0, schema_hash = 8, fields = 16, default_bytes = 20, required_comps = 24, size = 28, align = 32, flags = 36, field_count = 40, required_count = 42, _wasm_pad = 44],
+    StateDesc          : (32,  4) [name = 0, parent_state = 8, parent_variant = 16, variant_count = 20, default_variant = 24, _pad = 28],
+    QueryTermDesc      : (8,   4) [component = 0, flags = 4],
+    QueryDesc          : (12,  4) [terms = 0, term_count = 4, flags = 8],
+    ResourceAccessDesc : (8,   4) [handle = 0, flags = 4],
+    SystemDesc         : (76,  4) [name = 0, schedule_name = 8, set_name = 16, before_set = 24, after_set = 32, entry_fn = 40, queries = 44, resources = 48, schedule_state_handle = 52, schedule_state_variant = 56, when_state_handle = 60, when_state_variant = 64, query_count = 68, res_count = 70, flags = 72],
+    ObserverDesc       : (48,  8) [name = 0, event_handle = 8, query_count = 12, target_entity = 16, entry_fn = 24, queries = 28, resources = 32, res_count = 36, flags = 40, _wasm_pad = 44],
+    ExportedFnDesc     : (24,  8) [name = 0, sig_hash = 8, func = 16, _wasm_pad = 20],
+    ModuleDesc         : (56,  4) [struct_size = 0, abi_version = 4, name = 8, components = 16, component_count = 20, state_count = 24, states = 28, systems = 32, system_count = 36, observer_count = 40, observers = 44, exports = 48, export_count = 52],
+    KalpaHostApi       : (60,  4) [struct_size = 0, abi_version = 4, register_module = 8, resolve_handle = 12, for_each_chunk = 16, iter_next_chunk = 20, res_ptr = 24, entity_get = 28, cmd_flush_or_grow = 32, mem_alloc = 36, mem_realloc = 40, mem_dealloc = 44, spawn_task = 48, call_exported = 52, log_or_fault = 56],
 );
 
 // ============================================================================

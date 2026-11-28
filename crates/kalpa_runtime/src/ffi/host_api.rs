@@ -421,6 +421,7 @@ fn commit_module_descs(
             let sh = reg.register_or_reuse_state(sname);
             if let Some(mut dyn_states) = world.get_resource_mut::<DynamicStates>() {
                 dyn_states.register_state(sh, parent, s.variant_count, s.default_variant);
+                dyn_states.set_state_metadata(sh, sname, Vec::new());
             }
         }
         let mut exported_handles = Vec::with_capacity(exports.len());

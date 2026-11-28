@@ -1,0 +1,17 @@
+[package]
+name = "kalpa_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bootstrap and developer workflow CLI for Kalpa + Kratu Bevy 0.20.1 projects (zero Bevy deps)"
+
+[dependencies]
+kratu.workspace = true
+
+[[bin]]
+name = "kalpa"
+path = "src/main.rs"
+
+[lints]
+workspace = true

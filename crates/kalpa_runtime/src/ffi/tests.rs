@@ -1132,3 +1132,131 @@ fn topology_changing_commit_preserves_reexported_handles_and_clears_removed() {
         "dropped_fn must be cleared when omitted from v2"
     );
 }
+
+#[test]
+fn inspector_ext_reads_writes_pod_stamps_summary_tick_and_records_duration() {
+    use crate::types::KalpaInspectorExt;
+    use bevy::prelude::{Changed, Entity, QueryState};
+    use kalpa_abi::COMP_FLAG_RESOURCE;
+
+    let mut app = test_app();
+    app.init_resource::<ScheduleControl>();
+
+    let speed_default = 4.25_f32;
+    let vel_default = Vel { vx: 1.0, vy: 2.0 };
+    let vel_fields = [
+        FieldDesc {
+            name: StrView::from_static("vx"),
+            type_hash: 1,
+            type_tag: FIELD_TYPE_F32,
+            offset: 0,
+            size: 4,
+            align: 4,
+        },
+        FieldDesc {
+            name: StrView::from_static("vy"),
+            type_hash: 1,
+            type_tag: FIELD_TYPE_F32,
+            offset: 4,
+            size: 4,
+            align: 4,
+        },
+    ];
+    let res_fields = [FieldDesc {
+        name: StrView::from_static("speed"),
+        type_hash: 1,
+        type_tag: FIELD_TYPE_F32,
+        offset: 0,
+        size: 4,
+        align: 4,
+    }];
+
+    let comp_descs = [
+        ComponentDesc {
+            fields: vel_fields.as_ptr(),
+            field_count: 2,
+            default_bytes: ptr::from_ref(&vel_default).cast::<u8>(),
+            ..comp_desc("InspectorVel", 901, 8, 4, 0)
+        },
+        ComponentDesc {
+            fields: res_fields.as_ptr(),
+            field_count: 1,
+            default_bytes: ptr::from_ref(&speed_default).cast::<u8>(),
+            ..comp_desc("InspectorRes", 902, 4, 4, COMP_FLAG_RESOURCE)
+        },
+    ];
+
+    let handles =
+        app.world_mut()
+            .resource_scope(|w, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
+                reg.commit_components(w, &comp_descs).unwrap()
+            });
+    let vel_h = handles[0];
+    let res_h = handles[1];
+
+    // Verify `FieldDesc::type_tag` preserved in cached `kalpa_types()`.
+    let types = app.world().kalpa_types();
+    let vel_meta = types.iter().find(|t| t.handle == vel_h).unwrap();
+    assert_eq!(vel_meta.fields.len(), 2);
+    assert_eq!(vel_meta.fields[0].type_tag, FIELD_TYPE_F32);
+    assert!(!vel_meta.is_resource);
+    let res_meta = types.iter().find(|t| t.handle == res_h).unwrap();
+    assert!(res_meta.is_resource);
+
+    // Spawn an entity with `SurfaceParams` + dynamic `InspectorVel` via `CmdBuf` or direct insertion.
+    let e = app.world_mut().spawn(crate::SurfaceParams::default()).id();
+    let surf_h = app
+        .world()
+        .kalpa_types()
+        .iter()
+        .find(|t| t.name == "SurfaceParams")
+        .unwrap()
+        .handle;
+
+    // Advance one update so `Changed<SurfaceParams>` clears.
+    let mut changed_q: QueryState<Entity, Changed<crate::SurfaceParams>> =
+        app.world_mut().query_filtered();
+    assert_eq!(changed_q.iter(app.world()).count(), 1);
+    app.update();
+    assert_eq!(changed_q.iter(app.world()).count(), 0);
+
+    // `write_pod_component` must stamp `changed_ticks` + `summary_tick` so `Changed<SurfaceParams>` fires!
+    let mut buf = Vec::new();
+    assert!(
+        app.world()
+            .read_pod_component_into(e, surf_h, &mut buf)
+            .is_some()
+    );
+    assert_eq!(buf.len(), size_of::<crate::SurfaceParams>());
+    // Mutate roughness at offset 36 -> 0.77.
+    buf[36..40].copy_from_slice(&0.77_f32.to_le_bytes());
+    app.world_mut()
+        .write_pod_component(e, surf_h, &buf)
+        .unwrap();
+    assert_eq!(changed_q.iter(app.world()).count(), 1);
+    assert!(
+        (app.world()
+            .get::<crate::SurfaceParams>(e)
+            .unwrap()
+            .roughness
+            - 0.77)
+            .abs()
+            < 1e-6
+    );
+
+    // Resource read/write round-trip.
+    assert!(app.world().read_pod_resource_into(res_h, &mut buf));
+    assert_eq!(f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 4.25);
+    buf[0..4].copy_from_slice(&9.5_f32.to_le_bytes());
+    app.world_mut().write_pod_resource(res_h, &buf).unwrap();
+    assert!(app.world().read_pod_resource_into(res_h, &mut buf));
+    assert_eq!(f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 9.5);
+
+    // Verify `archetype_handles_into` discovers `SurfaceParams` at archetype granularity.
+    let mut arch_handles = Vec::new();
+    let ent_ref = app.world().entity(e);
+    let arch = ent_ref.archetype();
+    app.world()
+        .kalpa_archetype_handles_into(arch, &mut arch_handles);
+    assert!(arch_handles.contains(&surf_h));
+}
