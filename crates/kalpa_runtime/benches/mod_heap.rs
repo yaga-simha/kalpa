@@ -140,10 +140,120 @@ fn bench_mod_heap_fragmentation_and_quota(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_native_global_alloc_vs_mod_heap(c: &mut Criterion) {
+    let mut group = c.benchmark_group("native_global_alloc_vs_mod_heap");
+
+    for &(size, align) in &[(64usize, 8usize), (256, 16), (4096, 16)] {
+        let layout = std::alloc::Layout::from_size_align(size, align).expect("valid layout");
+        group.bench_with_input(
+            BenchmarkId::new("native_single_alloc_dealloc", size),
+            &layout,
+            |b, &lo| {
+                b.iter(|| {
+                    // SAFETY: `lo` has non-zero size (`size >= 64`) and valid power-of-two alignment.
+                    let p = unsafe { std::alloc::alloc(black_box(lo)) };
+                    assert!(!p.is_null());
+                    black_box(p);
+                    // SAFETY: `p` was allocated above via `std::alloc::alloc` with identical `lo`.
+                    unsafe { std::alloc::dealloc(p, lo) };
+                });
+            },
+        );
+
+        let heap = ModHeap::new(DEFAULT_MOD_HEAP_LIMIT);
+        let warm = heap.alloc(size, align);
+        assert!(!warm.is_null());
+        // SAFETY: `warm` was just allocated by `heap` with `(size, align)`.
+        unsafe { heap.dealloc(warm, size, align) };
+
+        group.bench_with_input(
+            BenchmarkId::new("mod_heap_single_alloc_dealloc", size),
+            &(size, align),
+            |b, &(sz, al)| {
+                b.iter(|| {
+                    let p = heap.alloc(black_box(sz), black_box(al));
+                    black_box(p);
+                    // SAFETY: `p` was allocated above by `heap` with `(sz, al)`.
+                    unsafe { heap.dealloc(p, sz, al) };
+                });
+            },
+        );
+    }
+
+    let layout_256 = std::alloc::Layout::from_size_align(256, 16).expect("valid layout");
+    let mut native_ring = [std::ptr::null_mut::<u8>(); 256];
+    group.bench_function("native_ring_256x256B_churn", |b| {
+        b.iter(|| {
+            for slot in &mut native_ring {
+                // SAFETY: `layout_256` has non-zero size 256 and power-of-two align 16.
+                *slot = unsafe { std::alloc::alloc(layout_256) };
+                black_box(*slot);
+            }
+            for slot in &mut native_ring {
+                // SAFETY: Each `*slot` was allocated by `std::alloc::alloc(layout_256)` above.
+                unsafe { std::alloc::dealloc(*slot, layout_256) };
+                *slot = std::ptr::null_mut();
+            }
+        });
+    });
+
+    let heap = ModHeap::new(DEFAULT_MOD_HEAP_LIMIT);
+    let mut mod_ring = [std::ptr::null_mut::<u8>(); 256];
+    group.bench_function("mod_heap_ring_256x256B_churn", |b| {
+        b.iter(|| {
+            for slot in &mut mod_ring {
+                *slot = heap.alloc(256, 16);
+                black_box(*slot);
+            }
+            for slot in &mut mod_ring {
+                // SAFETY: Each `*slot` was allocated by `heap` with `(256, 16)` above.
+                unsafe { heap.dealloc(*slot, 256, 16) };
+                *slot = std::ptr::null_mut();
+            }
+        });
+    });
+
+    group.bench_function("native_drop_2MiB_1024_boxes", |b| {
+        b.iter_batched(
+            || {
+                let mut boxes: Vec<Box<[u8; 2048]>> = Vec::with_capacity(1024);
+                for _ in 0..1024 {
+                    boxes.push(Box::new([0u8; 2048]));
+                }
+                boxes
+            },
+            |boxes| {
+                drop(black_box(boxes));
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.bench_function("mod_heap_o1_slab_drop_2MiB_1024_allocs", |b| {
+        b.iter_batched(
+            || {
+                let heap = ModHeap::new(DEFAULT_MOD_HEAP_LIMIT);
+                for _ in 0..1024 {
+                    let p = heap.alloc(2048, 16);
+                    black_box(p);
+                }
+                heap
+            },
+            |heap| {
+                drop(black_box(heap));
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_mod_heap_alloc_free_churn,
     bench_mod_heap_o1_slab_drop,
-    bench_mod_heap_fragmentation_and_quota
+    bench_mod_heap_fragmentation_and_quota,
+    bench_native_global_alloc_vs_mod_heap
 );
 criterion_main!(benches);

@@ -60,5 +60,10 @@ name = "runtime_subsystems"
 harness = false
 required-features = ["kratu-jit"]
 
+[[bench]]
+name = "native_vs_jit"
+harness = false
+required-features = ["kratu-jit"]
+
 [lints]
 workspace = true

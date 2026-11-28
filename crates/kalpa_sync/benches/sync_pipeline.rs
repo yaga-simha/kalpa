@@ -264,10 +264,143 @@ fn bench_scene_sync_1000(c: &mut Criterion) {
     group.finish();
 }
 
+#[derive(Resource, Default)]
+struct BenchPhase {
+    val: f32,
+}
+
+fn native_animate_std_materials_sys(
+    mut phase: ResMut<BenchPhase>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    q: Query<&MeshMaterial3d<StandardMaterial>>,
+) {
+    phase.val = if phase.val < 0.5 { 0.75 } else { 0.25 };
+    let r = phase.val;
+    let c = Color::linear_rgba(r, 0.5, 1.0 - r, 1.0);
+    for handle in &q {
+        if let Some(mut mat) = mats.get_mut(&handle.0) {
+            mat.perceptual_roughness = r;
+            mat.base_color = c;
+        }
+    }
+}
+
+fn kalpa_animate_surface_params_sys(
+    mut phase: ResMut<BenchPhase>,
+    mut q: Query<&mut SurfaceParams>,
+) {
+    phase.val = if phase.val < 0.5 { 0.75 } else { 0.25 };
+    let r = phase.val;
+    let c = [r, 0.5, 1.0 - r, 1.0];
+    for mut s in &mut q {
+        s.roughness = r;
+        s.base_color = c;
+    }
+}
+
+fn bench_native_vs_kalpa_sync_materials(c: &mut Criterion) {
+    let mut group = c.benchmark_group("native_vs_kalpa_sync_materials");
+    group.sample_size(20);
+
+    for &count in &[1_000usize, 10_000] {
+        // 1a. Native Bevy Update directly mutating Assets<StandardMaterial> per entity.
+        let mut nat_anim = App::new();
+        nat_anim.insert_resource(Assets::<StandardMaterial>::default());
+        nat_anim.init_resource::<BenchPhase>();
+        nat_anim.add_systems(Update, native_animate_std_materials_sys);
+        let handles: Vec<MeshMaterial3d<StandardMaterial>> = {
+            let mut assets = nat_anim
+                .world_mut()
+                .resource_mut::<Assets<StandardMaterial>>();
+            (0..count)
+                .map(|_| MeshMaterial3d(assets.add(StandardMaterial::default())))
+                .collect()
+        };
+        nat_anim.world_mut().spawn_batch(handles);
+        nat_anim.update();
+
+        group.bench_with_input(
+            BenchmarkId::new("native_animated_standard_material", count),
+            &count,
+            |b, _| {
+                b.iter(|| {
+                    black_box(&mut nat_anim).update();
+                });
+            },
+        );
+
+        // 1b. KalpaSyncPlugin Update mutating 48B POD SurfaceParams + PostUpdate in-place sync.
+        let mut kalpa_anim = build_sync_app();
+        kalpa_anim.init_resource::<BenchPhase>();
+        let entities: Vec<Entity> = (0..count)
+            .map(|_| kalpa_anim.world_mut().spawn(SurfaceParams::default()).id())
+            .collect();
+        kalpa_anim.update();
+        // Fork once to OwnedMaterialHandle, then attach Update animation system.
+        for &e in &entities {
+            if let Some(mut s) = kalpa_anim.world_mut().get_mut::<SurfaceParams>(e) {
+                s.metallic = 0.5;
+            }
+        }
+        kalpa_anim.update();
+        kalpa_anim.add_systems(Update, kalpa_animate_surface_params_sys);
+
+        group.bench_with_input(
+            BenchmarkId::new("kalpa_sync_animated_surface_params", count),
+            &count,
+            |b, _| {
+                b.iter(|| {
+                    black_box(&mut kalpa_anim).update();
+                });
+            },
+        );
+
+        // 2a. Native static 0% changed no-op frame
+        let mut nat_noop = App::new();
+        nat_noop.insert_resource(Assets::<StandardMaterial>::default());
+        let noop_handles: Vec<MeshMaterial3d<StandardMaterial>> = {
+            let mut assets = nat_noop
+                .world_mut()
+                .resource_mut::<Assets<StandardMaterial>>();
+            let shared = assets.add(StandardMaterial::default());
+            (0..count).map(|_| MeshMaterial3d(shared.clone())).collect()
+        };
+        nat_noop.world_mut().spawn_batch(noop_handles);
+        nat_noop.update();
+        group.bench_with_input(
+            BenchmarkId::new("native_static_noop_0pct", count),
+            &count,
+            |b, _| {
+                b.iter(|| {
+                    black_box(&mut nat_noop).update();
+                });
+            },
+        );
+
+        // 2b. KalpaSyncPlugin static 0% changed no-op frame
+        let mut kalpa_noop = build_sync_app();
+        let batch: Vec<_> = (0..count).map(|_| SurfaceParams::default()).collect();
+        kalpa_noop.world_mut().spawn_batch(batch);
+        kalpa_noop.update();
+        group.bench_with_input(
+            BenchmarkId::new("kalpa_sync_static_noop_0pct", count),
+            &count,
+            |b, _| {
+                b.iter(|| {
+                    black_box(&mut kalpa_noop).update();
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_surface_material_key,
     bench_sync_surface_materials,
-    bench_scene_sync_1000
+    bench_scene_sync_1000,
+    bench_native_vs_kalpa_sync_materials
 );
 criterion_main!(benches);

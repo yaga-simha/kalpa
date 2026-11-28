@@ -151,6 +151,7 @@ crate_bench_cmds() {
         kalpa_runtime)
             echo "cargo bench -p kalpa_runtime --bench mod_heap"
             echo "cargo bench -p kalpa_runtime --features kratu-jit --bench runtime_kpis"
+            echo "cargo bench -p kalpa_runtime --features kratu-jit --bench native_vs_jit"
             echo "cargo bench -p kalpa_runtime --features kratu-jit,signed-mods --bench runtime_subsystems"
             ;;
         kratu)
