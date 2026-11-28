@@ -309,3 +309,188 @@ impl SurfaceMaterialCache {
         self.entries.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::render::render_resource::{FragmentState, VertexState};
+
+    #[test]
+    fn kalpa_shader_key_from_ext_captures_uuid_strong_and_flags() {
+        let mut shaders = Assets::<Shader>::default();
+        let uuid_handle = Handle::<Shader>::default();
+        let strong_handle = shaders.add(Shader::from_wgsl("", "test_vert.wgsl"));
+
+        let ext = KalpaShaderExt {
+            vert_shader: Some(strong_handle.clone()),
+            frag_shader: Some(uuid_handle.clone()),
+            cull_mode: 2,
+            shader_defs: 0xA5A5_5A5A,
+            ..Default::default()
+        };
+
+        let key = KalpaShaderKey::from(&ext);
+        assert_eq!(key.vert_shader, Some(strong_handle.id()));
+        assert_eq!(key.frag_shader, Some(uuid_handle.id()));
+        assert_eq!(key.cull_mode, 2);
+        assert_eq!(key.shader_defs, 0xA5A5_5A5A);
+
+        let empty_key = KalpaShaderKey::from(&KalpaShaderExt::default());
+        assert_eq!(empty_key.vert_shader, None);
+        assert_eq!(empty_key.frag_shader, None);
+        assert_eq!(empty_key.cull_mode, 0);
+        assert_eq!(empty_key.shader_defs, 0);
+    }
+
+    #[test]
+    fn resolve_shader_handle_distinguishes_uuid_and_indexed_lifetime() {
+        let uuid_id = Handle::<Shader>::default().id();
+        assert!(matches!(uuid_id, AssetId::Uuid { .. }));
+        let resolved_uuid = resolve_shader_handle(uuid_id).expect("uuid handle resolves");
+        assert_eq!(resolved_uuid.id(), uuid_id);
+
+        let shaders = Assets::<Shader>::default();
+        let strong = shaders.reserve_handle();
+        let index_id = strong.id();
+        assert!(matches!(index_id, AssetId::Index { .. }));
+
+        assert_eq!(register_shader_handle(Some(&strong)), Some(index_id));
+        let upgraded = resolve_shader_handle(index_id).expect("live indexed handle upgrades");
+        assert_eq!(upgraded.id(), index_id);
+
+        drop(upgraded);
+        drop(strong);
+
+        assert!(resolve_shader_handle(index_id).is_none());
+        assert!(!lock_shader_cache().contains_key(&index_id));
+    }
+
+    #[test]
+    fn weak_shader_cache_prunes_dead_entries_at_64_plus() {
+        let shaders = Assets::<Shader>::default();
+        let mut live_handles = Vec::with_capacity(65);
+        let mut dead_ids = Vec::with_capacity(65);
+        for _ in 0..65 {
+            let h = shaders.reserve_handle();
+            let id = register_shader_handle(Some(&h)).expect("registered");
+            dead_ids.push(id);
+            live_handles.push(h);
+        }
+
+        // Drop all 65 handles at once so the cache still holds >= 64 dead weak entries.
+        live_handles.clear();
+
+        let live = shaders.reserve_handle();
+        let live_id = register_shader_handle(Some(&live)).expect("live registered");
+
+        // Register a second handle; if `live` didn't already hit `>= 64`, this guarantees cleanup.
+        let trigger = shaders.reserve_handle();
+        let trigger_id = register_shader_handle(Some(&trigger)).expect("trigger registered");
+
+        {
+            let guard = lock_shader_cache();
+            for id in &dead_ids {
+                assert!(
+                    !guard.contains_key(id),
+                    "dropped weak shader handle should have been pruned"
+                );
+            }
+            assert!(guard.contains_key(&live_id));
+            assert!(guard.contains_key(&trigger_id));
+        }
+
+        assert!(resolve_shader_handle(live_id).is_some());
+        assert!(resolve_shader_handle(trigger_id).is_some());
+    }
+
+    #[test]
+    fn is_prepass_pipeline_handles_fragment_only_and_false_flags() {
+        let frag_only_prepass = RenderPipelineDescriptor {
+            label: Some("custom_forward_label".into()),
+            vertex: VertexState::default(),
+            fragment: Some(FragmentState {
+                shader_defs: vec![ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(is_prepass_pipeline(&frag_only_prepass));
+
+        let false_flag_desc = RenderPipelineDescriptor {
+            label: Some("custom_forward_label".into()),
+            vertex: VertexState {
+                shader_defs: vec![ShaderDefVal::Bool("PREPASS_PIPELINE".into(), false)],
+                ..Default::default()
+            },
+            fragment: Some(FragmentState {
+                shader_defs: vec![ShaderDefVal::Bool("PREPASS_PIPELINE".into(), false)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!is_prepass_pipeline(&false_flag_desc));
+
+        let minimal_no_frag = RenderPipelineDescriptor {
+            label: None,
+            vertex: VertexState::default(),
+            fragment: None,
+            ..Default::default()
+        };
+        assert!(!is_prepass_pipeline(&minimal_no_frag));
+    }
+
+    #[test]
+    fn cull_mode_from_u8_maps_all_variants() {
+        assert_eq!(cull_mode_from_u8(0), Some(Face::Back));
+        assert_eq!(cull_mode_from_u8(1), Some(Face::Front));
+        assert_eq!(cull_mode_from_u8(2), None);
+        assert_eq!(cull_mode_from_u8(255), Some(Face::Back));
+    }
+
+    #[test]
+    fn surface_material_cache_stale_overwrite_and_partial_prune() {
+        let mut assets = Assets::<AbstractMaterial>::default();
+        let mut cache = SurfaceMaterialCache::default();
+
+        let key1 =
+            SurfaceMaterialKey::from_components(&crate::SurfaceParams::default(), None, None);
+        let key2 = SurfaceMaterialKey::from_components(
+            &crate::SurfaceParams {
+                metallic: 1.0,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+
+        let h1 = cache.get_or_insert(key1.clone(), &mut assets, AbstractMaterial::default);
+        let h2 = cache.get_or_insert(key2, &mut assets, AbstractMaterial::default);
+        assert_eq!(cache.len(), 2);
+
+        // Drop only h2's underlying asset; h1 remains live.
+        let h2_id = h2.id();
+        drop(h2);
+        assets.remove(h2_id);
+
+        assert_eq!(cache.prune_stale(&assets), 1);
+        assert_eq!(cache.len(), 1);
+
+        let mut rebuilt = false;
+        let h1_cached = cache.get_or_insert(key1.clone(), &mut assets, || {
+            rebuilt = true;
+            AbstractMaterial::default()
+        });
+        assert!(!rebuilt);
+        assert_eq!(h1_cached.id(), h1.id());
+
+        // Drop h1 without calling prune_stale; get_or_insert must overwrite the stale AssetId cleanly.
+        let h1_id = h1.id();
+        drop(h1);
+        drop(h1_cached);
+        assets.remove(h1_id);
+
+        let h1_rebuilt = cache.get_or_insert(key1, &mut assets, AbstractMaterial::default);
+        assert_ne!(h1_rebuilt.id(), h1_id);
+        assert_eq!(cache.len(), 1);
+    }
+}
