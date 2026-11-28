@@ -1,0 +1,585 @@
+//! Deterministic `#[repr(C)]` POD layout solver, `Option<T>` niche sizing, and DoS bounds.
+//!
+//! Every Kratu `struct`, `component`, `resource`, `event`, and `message` is laid out as a
+//! compiler-independent C-ABI Plain Old Data (POD) struct so Cranelift JIT machine code,
+//! the Bevy host runtime (`kalpa_runtime`), and transpiled Rust agree on every byte offset.
+//!
+//! ## Compile-Time DoS Guards (`MAX_ARRAY_LEN` & `MAX_POD_BYTES`)
+//!
+//! Because Kratu compiles live scripts on save inside a running game editor, malicious or
+//! accidental declarations must never exhaust RAM or stall compilation:
+//! - Any single array dimension is capped at [`MAX_ARRAY_LEN`] (`65_536`).
+//! - Any POD type's total byte size is capped at [`MAX_POD_BYTES`] (`1 MiB`).
+//! - **ZST & DAG blowup guard:** A nested ZST array (`[[[u8; 0]; 65536]; 65536]`) has byte size
+//!   `0`, and a 21-level binary struct DAG (`D1 { a: D0, b: D0 }`, ..., `D21`) has `2^21` leaves.
+//!   [`checked_type_weight`] counts every leaf as at least `1`, memoizes named structs to run in
+//!   `O(types)` time, and rejects any type exceeding [`MAX_POD_BYTES`] with `E0104`.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use kalpa_abi::FIELD_TYPE_ARRAY;
+
+use super::SemaCtx;
+use super::builtins::{PrimitiveLookup, lookup_primitive_type};
+use super::const_eval::ConstVal;
+use super::cst::{
+    after_eq_lit_token, first_ident, first_ident_name_span, is_expr_kind, key_of, parse_int_u64,
+    token_span,
+};
+use crate::mir::types::{MirConst, MirField, MirType, align_up};
+use crate::syntax::{
+    SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,
+    tokens_non_trivia,
+};
+
+/// Maximum number of elements allowed in any single `[T; N]` array dimension.
+pub(crate) const MAX_ARRAY_LEN: u32 = 65_536;
+
+/// Maximum byte size (and maximum structural weight) allowed for any Kratu POD type (`1 MiB`).
+pub(crate) const MAX_POD_BYTES: u32 = 1_048_576;
+
+/// Reason an array type or literal exceeded Kratu's compile-time POD budget (`E0104`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArrayBudgetErr {
+    /// Element count exceeds [`MAX_ARRAY_LEN`] (or overflowed `u64`).
+    TooManyElements,
+    /// Total byte size or memoized structural weight exceeds [`MAX_POD_BYTES`].
+    TooManyBytes,
+}
+
+/// Computes the physical byte size of `Option<inner>` under Kratu's POD ABI (`None` on overflow).
+///
+/// Mirrors `MirType::option_niche_layout`:
+/// - `Option<Entity>` -> `8 B` (`0_u64 == EntityBits::INVALID` is `None`)
+/// - `Option<bool>`   -> `1 B` (`0 = false`, `1 = true`, `2 = None`)
+/// - `Option<Enum>`   -> `1 B` (`255 = None`; enums with `> 255` variants or `= 255` fail `E0105`)
+/// - Other `T`        -> `#[repr(C)] { is_some: u8, _pad, value: T }`, rounded up to `align(T)`.
+pub(crate) fn checked_pod_option_size(inner: &MirType) -> Option<u32> {
+    match inner {
+        MirType::Entity => Some(8),
+        MirType::Bool | MirType::Enum { .. } => Some(1),
+        _ => {
+            let (v_size, v_align) = inner.layout();
+            let align = u64::from(v_align.max(1));
+            let mask = align - 1;
+            let val_off = (1u64 + mask) & !mask;
+            let total = val_off.checked_add(u64::from(v_size))?.checked_add(mask)? & !mask;
+            u32::try_from(total).ok()
+        }
+    }
+}
+
+/// Computes a bounded structural weight for `ty`, returning `None` if it exceeds [`MAX_POD_BYTES`].
+///
+/// Every non-padding leaf counts as at least `1` so zero-sized arrays cannot bypass the size cap,
+/// and named `MirType::Struct` entries are memoized by `(name, size, field_count)` so exponential
+/// binary struct DAGs reject in microseconds.
+pub(crate) fn checked_type_weight(ty: &MirType) -> Option<u64> {
+    checked_type_weight_memo(ty, &mut HashMap::new())
+}
+
+fn checked_type_weight_memo<'a>(
+    ty: &'a MirType,
+    memo: &mut HashMap<(&'a str, u32, usize), u64>,
+) -> Option<u64> {
+    let cap = u64::from(MAX_POD_BYTES);
+    let weight = match ty {
+        MirType::Array(elem, len) => checked_type_weight_memo(elem, memo)?
+            .max(1)
+            .checked_mul(u64::from(*len))?,
+        MirType::Struct {
+            name, size, fields, ..
+        } => {
+            let key = (name.as_str(), *size, fields.len());
+            if !name.is_empty()
+                && let Some(&cached) = memo.get(&key)
+            {
+                return Some(cached);
+            }
+            let mut sum = 0u64;
+            for f in fields.iter().filter(|f| !f.is_padding) {
+                sum = sum.checked_add(checked_type_weight_memo(&f.ty, memo)?.max(1))?;
+                if sum > cap {
+                    return None;
+                }
+            }
+            let res = sum.max(u64::from(*size)).max(1);
+            if !name.is_empty() && res <= cap {
+                memo.insert(key, res);
+            }
+            res
+        }
+        MirType::Option(inner) => checked_type_weight_memo(inner, memo)?
+            .max(u64::from(checked_pod_option_size(inner)?))
+            .max(1),
+        other => u64::from(other.size()).max(1),
+    };
+    (weight <= cap).then_some(weight)
+}
+
+/// Validates that `[elem; raw_len]` fits within both [`MAX_ARRAY_LEN`] and [`MAX_POD_BYTES`].
+pub(super) fn check_array_pod_budget(elem: &MirType, raw_len: u64) -> Result<u32, ArrayBudgetErr> {
+    if raw_len > u64::from(MAX_ARRAY_LEN) {
+        return Err(ArrayBudgetErr::TooManyElements);
+    }
+    let cap = u64::from(MAX_POD_BYTES);
+    let bytes_ok = u64::from(elem.size())
+        .checked_mul(raw_len)
+        .is_some_and(|b| b <= cap);
+    let weight_ok = checked_type_weight(elem)
+        .and_then(|w| w.max(1).checked_mul(raw_len))
+        .is_some_and(|w| w <= cap);
+    if !bytes_ok || !weight_ok {
+        return Err(ArrayBudgetErr::TooManyBytes);
+    }
+    Ok(raw_len as u32)
+}
+
+/// Returns `true` if `Option<inner>` fits within [`MAX_POD_BYTES`] in both byte size and weight.
+pub(super) fn option_fits_pod_budget(inner: &MirType) -> bool {
+    checked_pod_option_size(inner).is_some_and(|sz| sz <= MAX_POD_BYTES)
+        && checked_type_weight(inner).is_some_and(|w| w <= u64::from(MAX_POD_BYTES))
+}
+
+fn make_padding_field(pad_idx: u32, offset: u32, pad_len: u32) -> MirField {
+    let pad_ty = MirType::Array(Box::new(MirType::U8), pad_len);
+    MirField {
+        name: format!("_kalpa_pad_{pad_idx}"),
+        type_hash: pad_ty.type_hash(),
+        type_tag: FIELD_TYPE_ARRAY,
+        ty: pad_ty,
+        offset,
+        size: pad_len,
+        align: 1,
+        is_padding: true,
+    }
+}
+
+impl SemaCtx<'_> {
+    /// Solves the deterministic `#[repr(C)]` POD layout and `default_bytes` image for a `FieldBlock`.
+    ///
+    /// Returns `(total_size, max_align, solved_fields, default_bytes)` with explicit `_kalpa_pad_N`
+    /// fields inserted for every alignment gap (and `E0104` emitted when `@no_pad` forbids gaps).
+    pub(super) fn solve_field_block(
+        &mut self,
+        owner: &SyntaxNode,
+        no_pad: bool,
+    ) -> (u32, u32, Vec<MirField>, Vec<u8>) {
+        let Some(fb) = first_child(owner, SyntaxKind::FieldBlock) else {
+            return (0, 1, Vec::new(), Vec::new());
+        };
+        let (mut offset, mut total_weight, mut max_align, mut pad_idx) = (0u32, 0u64, 1u32, 0u32);
+        let (mut fields, mut defaults, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+
+        for fd in children_of(&fb, SyntaxKind::FieldDecl) {
+            let Some(ftok) = first_ident(&fd) else {
+                continue;
+            };
+            let fname = ftok.text().to_owned();
+            if !seen.insert(fname.clone()) {
+                self.err(
+                    "E0303",
+                    span_of(&fd),
+                    format!("duplicate field `{fname}`"),
+                    "duplicate field name",
+                );
+            }
+            let Some(ty_n) = first_child(&fd, SyntaxKind::Type) else {
+                continue;
+            };
+            let ty = self.resolve_type_node(&ty_n, true);
+            if matches!(ty, MirType::Unit | MirType::Usize) {
+                let msg = format!(
+                    "non-POD type `{}` cannot be stored in fields",
+                    ty.canonical_name()
+                );
+                self.err_help(
+                    "E0103",
+                    span_of(&ty_n),
+                    msg,
+                    "banned in stored POD",
+                    "use `u32` or `u64` instead",
+                );
+            }
+
+            let (f_size, f_align) = ty.layout();
+            max_align = max_align.max(f_align);
+            let aligned = align_up(offset, f_align);
+            if aligned > offset {
+                let pad_len = aligned - offset;
+                if no_pad {
+                    let msg = format!(
+                        "`@no_pad` forbids {pad_len}-byte alignment padding before `{fname}`"
+                    );
+                    self.err_help(
+                        "E0104",
+                        span_of(&fd),
+                        msg,
+                        "implicit alignment gap",
+                        "reorder fields largest-alignment-first or drop `@no_pad`",
+                    );
+                }
+                fields.push(make_padding_field(pad_idx, offset, pad_len));
+                pad_idx += 1;
+            }
+            offset = aligned;
+
+            let next_offset = offset.checked_add(f_size);
+            let next_weight = checked_type_weight(&ty)
+                .map(|w| w.max(1))
+                .and_then(|w| total_weight.checked_add(w));
+            if offset > MAX_POD_BYTES
+                || next_offset.is_none_or(|e| e > MAX_POD_BYTES)
+                || next_weight.is_none_or(|w| w > u64::from(MAX_POD_BYTES))
+            {
+                let msg = format!("POD type size exceeds maximum of {MAX_POD_BYTES} bytes");
+                self.err(
+                    "E0104",
+                    span_of(&fb),
+                    msg,
+                    "POD size exceeds compile-time limit",
+                );
+                return (0, max_align, Vec::new(), Vec::new());
+            }
+            total_weight = next_weight.unwrap_or(u64::from(MAX_POD_BYTES));
+
+            let def_val = self.eval_field_default(&fd, &fname, &ty);
+            defaults.push((offset, ty.clone(), def_val));
+            fields.push(MirField {
+                name: fname,
+                type_hash: ty.type_hash(),
+                type_tag: ty.abi_field_tag().unwrap_or(0),
+                ty,
+                offset,
+                size: f_size,
+                align: f_align,
+                is_padding: false,
+            });
+            offset = next_offset.unwrap_or(MAX_POD_BYTES);
+        }
+
+        let total_size = if fields.is_empty() {
+            0
+        } else {
+            align_up(offset, max_align)
+        };
+        if total_size > MAX_POD_BYTES {
+            let msg = format!(
+                "POD type size ({total_size} bytes) exceeds maximum of {MAX_POD_BYTES} bytes"
+            );
+            self.err(
+                "E0104",
+                span_of(&fb),
+                msg,
+                "POD size exceeds compile-time limit",
+            );
+            return (0, max_align, Vec::new(), Vec::new());
+        }
+        if total_size > offset {
+            let pad_len = total_size - offset;
+            if no_pad {
+                let msg = format!("`@no_pad` forbids {pad_len}-byte tail padding");
+                self.err_help(
+                    "E0104",
+                    span_of(&fb),
+                    msg,
+                    "tail alignment gap",
+                    "reorder fields or add explicit padding field",
+                );
+            }
+            fields.push(make_padding_field(pad_idx, offset, pad_len));
+        }
+
+        let mut default_bytes = vec![0u8; total_size as usize];
+        for (off, ty, cval) in defaults {
+            self.write_const_val_bytes(&mut default_bytes, off as usize, &ty, &cval);
+        }
+        (total_size, max_align, fields, default_bytes)
+    }
+
+    fn eval_field_default(&mut self, fd: &SyntaxNode, fname: &str, ty: &MirType) -> ConstVal {
+        if !has_token(fd, SyntaxKind::Eq) {
+            return self.default_const_val_for_type(ty);
+        }
+        // Snapshot diag count so we only emit generic `E0102` when no deeper error already fired.
+        let prev = self.diags.len();
+        let evaluated = if let Some(def_expr) = fd.children().find(|c| is_expr_kind(c.kind())) {
+            self.eval_const_val(&def_expr, ty)
+        } else if let Some(tok) = after_eq_lit_token(fd) {
+            self.eval_const_token(&tok, ty).map(ConstVal::Scalar)
+        } else {
+            None
+        };
+        evaluated.unwrap_or_else(|| {
+            if self.diags.len() == prev {
+                let msg = format!(
+                    "cannot evaluate constant default for field `{fname}` of type `{}`",
+                    ty.canonical_name()
+                );
+                self.err("E0102", span_of(fd), msg, "invalid constant initializer");
+            }
+            self.default_const_val_for_type(ty)
+        })
+    }
+
+    /// Validates that `Option<inner>` fits within [`MAX_POD_BYTES`], emitting `E0104` on violation.
+    pub(super) fn check_option_budget(&mut self, inner: &MirType, span: Range<usize>) -> bool {
+        if option_fits_pod_budget(inner) {
+            return true;
+        }
+        let msg = format!(
+            "`Option<{}>` exceeds maximum POD size of {MAX_POD_BYTES} bytes",
+            inner.canonical_name()
+        );
+        self.err("E0104", span, msg, "POD size exceeds compile-time limit");
+        false
+    }
+
+    /// Resolves a `Type` CST node into its [`MirType`], enforcing POD rules when `stored` is `true`.
+    pub(crate) fn resolve_type_node(&mut self, node: &SyntaxNode, stored: bool) -> MirType {
+        if let Some(arr) = first_child(node, SyntaxKind::ArrayType) {
+            return self.resolve_array_type(&arr, stored);
+        }
+        if let Some(opt) = first_child(node, SyntaxKind::OptionType) {
+            return self.resolve_option_type(&opt, stored);
+        }
+        if let Some(istr) = first_child(node, SyntaxKind::InlineStrType) {
+            return self.resolve_inline_str_type(&istr);
+        }
+        if has_token(node, SyntaxKind::LParen) {
+            return MirType::Unit;
+        }
+        let Some(p) = first_child(node, SyntaxKind::Path) else {
+            return MirType::Unit;
+        };
+        let name = path_text(&p);
+        match lookup_primitive_type(&name, stored) {
+            PrimitiveLookup::Known(ty) => ty,
+            PrimitiveLookup::ForbiddenNonPod => {
+                let msg = format!("non-POD type `{name}` is forbidden in Kratu POD schemas");
+                let help = "use `InlineStr<N>`, `[T; N]`, `u32`/`u64`, or `u8` instead";
+                self.err_help("E0103", span_of(&p), msg, "non-POD wire type", help);
+                MirType::U32
+            }
+            PrimitiveLookup::Unknown => {
+                if let Some(ty) = self
+                    .structs
+                    .get(&name)
+                    .or_else(|| self.enums.get(&name))
+                    .cloned()
+                {
+                    self.used_items.insert(name);
+                    ty
+                } else {
+                    self.err_unknown(span_of(&p), "type", &name);
+                    MirType::Unit
+                }
+            }
+        }
+    }
+
+    fn resolve_array_type(&mut self, arr: &SyntaxNode, stored: bool) -> MirType {
+        let elem = first_child(arr, SyntaxKind::Type)
+            .map_or(MirType::Unit, |t| self.resolve_type_node(&t, stored));
+        let mut overflow = false;
+        let raw_len = if let Some(tok) = tokens_non_trivia(arr)
+            .into_iter()
+            .find(|t| t.kind() == SyntaxKind::IntLit)
+        {
+            match parse_int_u64(tok.text()) {
+                Some((_, Some("_f32" | "_f64"))) => {
+                    self.err(
+                        "E0102",
+                        span_of(arr),
+                        "array length must be an integer constant",
+                        "expected integer constant",
+                    );
+                    0
+                }
+                Some((v, _)) => v,
+                None => {
+                    overflow = true;
+                    0
+                }
+            }
+        } else if let Some(p) = first_child(arr, SyntaxKind::Path) {
+            self.resolve_array_len_const(&p)
+        } else {
+            0
+        };
+
+        let budget = if overflow {
+            Err(ArrayBudgetErr::TooManyElements)
+        } else {
+            check_array_pod_budget(&elem, raw_len)
+        };
+        let len = match budget {
+            Ok(n) => n,
+            Err(ArrayBudgetErr::TooManyElements) => {
+                let msg = format!("array length exceeds maximum of {MAX_ARRAY_LEN} elements");
+                self.err(
+                    "E0104",
+                    span_of(arr),
+                    msg,
+                    "array exceeds compile-time element limit",
+                );
+                0
+            }
+            Err(ArrayBudgetErr::TooManyBytes) => {
+                let msg = format!("array byte size exceeds maximum of {MAX_POD_BYTES} bytes");
+                self.err(
+                    "E0104",
+                    span_of(arr),
+                    msg,
+                    "array exceeds compile-time POD size limit",
+                );
+                0
+            }
+        };
+        MirType::Array(Box::new(elem), len)
+    }
+
+    fn resolve_array_len_const(&mut self, p: &SyntaxNode) -> u64 {
+        let cname = path_text(p);
+        let Some((_, cval, _)) = self.consts.get(&cname).cloned() else {
+            let msg = format!("unknown constant `{cname}` for array length");
+            self.err("E0101", span_of(p), msg, "undeclared constant");
+            return 0;
+        };
+        self.used_items.insert(cname);
+        match cval {
+            MirConst::U32(n) => u64::from(n),
+            MirConst::I32(n) if n >= 0 => n as u64,
+            MirConst::U64(n) => n,
+            MirConst::I64(n) if n >= 0 => n as u64,
+            _ => {
+                self.err(
+                    "E0102",
+                    span_of(p),
+                    "array length must be an integer constant",
+                    "expected integer constant",
+                );
+                0
+            }
+        }
+    }
+
+    fn resolve_option_type(&mut self, opt: &SyntaxNode, stored: bool) -> MirType {
+        let inner = first_child(opt, SyntaxKind::Type)
+            .map_or(MirType::Unit, |t| self.resolve_type_node(&t, stored));
+        if let MirType::Enum {
+            ref name,
+            ref variants,
+        } = inner
+            && (variants.len() > 255 || variants.iter().any(|(_, d)| *d == 255))
+        {
+            let msg = format!("`Option<{name}>` reserves discriminant 255 for `None`");
+            let help = "keep variants <= 255 and avoid explicit discriminant `255`";
+            self.err_help(
+                "E0105",
+                span_of(opt),
+                msg,
+                "enum has >255 variants or discriminant 255",
+                help,
+            );
+        }
+        if !self.check_option_budget(&inner, span_of(opt)) {
+            return MirType::Option(Box::new(MirType::Unit));
+        }
+        MirType::Option(Box::new(inner))
+    }
+
+    fn resolve_inline_str_type(&mut self, istr: &SyntaxNode) -> MirType {
+        let int_tok = tokens_non_trivia(istr)
+            .into_iter()
+            .find(|t| t.kind() == SyntaxKind::IntLit);
+        let parsed = int_tok.as_ref().and_then(|t| parse_int_u64(t.text()));
+        let raw_cap = parsed.map_or(0, |(v, _)| v);
+        let overflow = int_tok.is_some() && parsed.is_none();
+        // `InlineStr<N>` layout is `{ len: u32, data: [u8; N] }` (align 4).
+        let cap = if overflow
+            || raw_cap == 0
+            || !raw_cap.is_multiple_of(4)
+            || raw_cap > u64::from(MAX_POD_BYTES - 4)
+        {
+            let msg = format!(
+                "`InlineStr<{raw_cap}>` capacity must be a positive multiple of 4 (<= {} bytes)",
+                MAX_POD_BYTES - 4
+            );
+            let help = "use a multiple of 4 such as `InlineStr<32>` or `InlineStr<64>`";
+            self.err_help(
+                "E0104",
+                span_of(istr),
+                msg,
+                "invalid `InlineStr` capacity",
+                help,
+            );
+            0
+        } else {
+            raw_cap as u32
+        };
+        MirType::InlineStr(cap)
+    }
+
+    /// Evaluates a top-level `const NAME: Type = Expr;` declaration.
+    pub(super) fn collect_const(&mut self, node: &SyntaxNode) {
+        let Some((name, sp)) = first_ident_name_span(node) else {
+            return;
+        };
+        if !self.register_top_name(&name, sp.clone()) {
+            return;
+        }
+        let Some(ty_n) = first_child(node, SyntaxKind::Type) else {
+            return;
+        };
+        let ty = self.resolve_type_node(&ty_n, true);
+        let prev = self.diags.len();
+
+        let (evaluated, err_span, err_msg, err_label) =
+            if let Some(expr_n) = node.children().find(|c| is_expr_kind(c.kind())) {
+                let res = self.eval_const_val(&expr_n, &ty);
+                if let Some(ref cval) = res {
+                    self.expr_types.insert(key_of(&expr_n), ty.clone());
+                    if let ConstVal::Scalar(ref mc) = *cval {
+                        self.expr_consts.insert(key_of(&expr_n), mc.clone());
+                    }
+                }
+                let msg = format!(
+                    "cannot evaluate constant `{name}` of type `{}`",
+                    ty.canonical_name()
+                );
+                (
+                    res,
+                    span_of(&expr_n),
+                    msg,
+                    "expected compile-time constant matching declared type",
+                )
+            } else if let Some(tok) = after_eq_lit_token(node) {
+                let msg = format!(
+                    "constant `{name}` initializer does not match type `{}`",
+                    ty.canonical_name()
+                );
+                (
+                    self.eval_const_token(&tok, &ty).map(ConstVal::Scalar),
+                    token_span(&tok),
+                    msg,
+                    "constant type mismatch",
+                )
+            } else {
+                return;
+            };
+
+        let val = evaluated.unwrap_or_else(|| {
+            if self.diags.len() == prev {
+                self.err("E0102", err_span, err_msg, err_label);
+            }
+            self.default_const_val_for_type(&ty)
+        });
+        if let ConstVal::Scalar(ref mc) = val {
+            self.consts
+                .insert(name.clone(), (ty.clone(), mc.clone(), sp.clone()));
+        }
+        self.const_vals.insert(name, (ty, val, sp));
+    }
+}

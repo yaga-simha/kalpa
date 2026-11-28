@@ -1,0 +1,338 @@
+//! Lightweight CST query helpers, span keys, and literal decoders shared by `sema` and `mir::lower`.
+//!
+//! Kratu parses source code into a lossless `rowan` concrete syntax tree (CST) that keeps all
+//! whitespace, comments, and `@meta(...)` attributes intact. Instead of mutating the CST or
+//! allocating a duplicate AST, semantic analysis records resolved types, call targets, and
+//! constant values in side-tables keyed by [`SpanKey`] (for nodes) or `(u32, u32)` (for tokens).
+//!
+//! This module gathers the small extraction helpers that both `sema` and `mir::lower` use to
+//! navigate those CST nodes cleanly without repeating `children_with_tokens()` boilerplate.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use crate::mir::types::MirField;
+use crate::syntax::{
+    SyntaxKind, SyntaxNode, SyntaxToken, children_of, path_text, span_of, tokens_non_trivia,
+};
+
+/// Compact identity key for a CST node: `(SyntaxKind as u16, start_byte, end_byte)`.
+///
+/// Using the syntax kind alongside the byte range disambiguates wrapper nodes that share the
+/// exact same source span (for example, a single-identifier `Path` inside a `LetStmt` or `Block`).
+pub(crate) type SpanKey = (u16, u32, u32);
+
+/// Returns the side-table [`SpanKey`] for `node`.
+pub(crate) fn key_of(node: &SyntaxNode) -> SpanKey {
+    let r = node.text_range();
+    (node.kind() as u16, u32::from(r.start()), u32::from(r.end()))
+}
+
+/// Returns the `(start_byte, end_byte)` side-table key for a CST leaf token.
+pub(crate) fn token_key(tok: &SyntaxToken) -> (u32, u32) {
+    let r = tok.text_range();
+    (u32::from(r.start()), u32::from(r.end()))
+}
+
+/// Converts a CST token's `rowan::TextRange` into a UTF-8 byte `Range<usize>` for diagnostics.
+pub(super) fn token_span(tok: &SyntaxToken) -> Range<usize> {
+    let r = tok.text_range();
+    usize::from(r.start())..usize::from(r.end())
+}
+
+/// A direct expression child inside a CST node: either a composite expression node or a bare literal token.
+///
+/// Kratu's parser keeps scalar literals (`42`, `1.5`, `"hi"`, `true`, `false`) directly as tokens
+/// rather than wrapping every literal in a single-child node. `ExprRef` lets type-checking,
+/// constant evaluation, and MIR lowering treat both uniformly.
+#[derive(Clone, Debug)]
+pub(crate) enum ExprRef {
+    /// Composite expression node (e.g. `BinaryExpr`, `CallExpr`, `Path`, `IfExpr`).
+    Node(SyntaxNode),
+    /// Bare literal token (`IntLit`, `FloatLit`, `StringLit`, `KwTrue`, `KwFalse`).
+    Tok(SyntaxToken),
+}
+
+impl ExprRef {
+    /// Returns the UTF-8 source byte span of this expression or literal token.
+    pub(crate) fn span(&self) -> Range<usize> {
+        match self {
+            Self::Node(n) => span_of(n),
+            Self::Tok(t) => token_span(t),
+        }
+    }
+}
+
+/// Returns `true` for bare literal tokens that act as leaf expressions in the CST.
+pub(super) fn is_lit_token(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::IntLit
+            | SyntaxKind::FloatLit
+            | SyntaxKind::StringLit
+            | SyntaxKind::KwTrue
+            | SyntaxKind::KwFalse
+    )
+}
+
+/// Returns `true` for composite CST node kinds that represent Kratu expressions.
+pub(crate) fn is_expr_kind(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::Path
+            | SyntaxKind::ParenExpr
+            | SyntaxKind::ArrayExpr
+            | SyntaxKind::UnaryExpr
+            | SyntaxKind::BinaryExpr
+            | SyntaxKind::CastExpr
+            | SyntaxKind::CallExpr
+            | SyntaxKind::FieldExpr
+            | SyntaxKind::IndexExpr
+            | SyntaxKind::StructLitExpr
+            | SyntaxKind::InStateExpr
+            | SyntaxKind::SomeExpr
+            | SyntaxKind::IfExpr
+            | SyntaxKind::MatchExpr
+            | SyntaxKind::Block
+            | SyntaxKind::ChainExpr
+    )
+}
+
+/// Collects all direct expression children (composite nodes and bare literal tokens) of `node`.
+pub(crate) fn expr_children(node: &SyntaxNode) -> Vec<ExprRef> {
+    node.children_with_tokens()
+        .filter_map(|e| match e {
+            rowan::NodeOrToken::Node(n) if is_expr_kind(n.kind()) => Some(ExprRef::Node(n)),
+            rowan::NodeOrToken::Token(t) if is_lit_token(t.kind()) => Some(ExprRef::Tok(t)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Collects direct expression children of `node` that appear after its first `(` token.
+///
+/// Used by statements like `remove<A, B>(entity)` and `add_relation<Rel>(src, dst)` where
+/// type paths before `(` must not be confused with value expressions inside `(...)`.
+pub(crate) fn expr_children_after_lparen(node: &SyntaxNode) -> Vec<ExprRef> {
+    let mut after_lp = false;
+    node.children_with_tokens()
+        .filter_map(|e| match e {
+            rowan::NodeOrToken::Token(ref t) if t.kind() == SyntaxKind::LParen => {
+                after_lp = true;
+                None
+            }
+            rowan::NodeOrToken::Node(n) if after_lp && is_expr_kind(n.kind()) => {
+                Some(ExprRef::Node(n))
+            }
+            rowan::NodeOrToken::Token(t) if after_lp && is_lit_token(t.kind()) => {
+                Some(ExprRef::Tok(t))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Collects direct `Path` children of `node` that appear before its first `(` token.
+pub(crate) fn paths_before_lparen(node: &SyntaxNode) -> Vec<SyntaxNode> {
+    node.children_with_tokens()
+        .take_while(
+            |e| !matches!(e, rowan::NodeOrToken::Token(t) if t.kind() == SyntaxKind::LParen),
+        )
+        .filter_map(|e| match e {
+            rowan::NodeOrToken::Node(n) if n.kind() == SyntaxKind::Path => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Extracts the bound identifier token inside a `Pattern` node (e.g. `x` in `Some(x)`).
+pub(crate) fn pattern_binding_token(pat: &SyntaxNode) -> Option<SyntaxToken> {
+    pat.descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::Ident && t.text() != "Some")
+        .last()
+}
+
+/// Returns the first direct `Ident` token of `node`, if any.
+pub(super) fn first_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
+    tokens_non_trivia(node)
+        .into_iter()
+        .find(|t| t.kind() == SyntaxKind::Ident)
+}
+
+/// Returns `(name, byte_span)` for the first direct `Ident` token of `node`.
+pub(super) fn first_ident_name_span(node: &SyntaxNode) -> Option<(String, Range<usize>)> {
+    first_ident(node).map(|t| (t.text().to_owned(), token_span(&t)))
+}
+
+/// Returns the last direct `Ident` token of `node` (e.g. the field/method name in `base.field`).
+pub(super) fn last_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
+    tokens_non_trivia(node)
+        .into_iter()
+        .rev()
+        .find(|t| t.kind() == SyntaxKind::Ident)
+}
+
+/// Returns the first bare literal token occurring after `=` inside a `FieldDecl` or `ConstDecl`.
+pub(super) fn after_eq_lit_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+    tokens_non_trivia(node)
+        .into_iter()
+        .skip_while(|t| t.kind() != SyntaxKind::Eq)
+        .skip(1)
+        .find(|t| is_lit_token(t.kind()))
+}
+
+/// Returns `true` if `node` carries an attribute `@<name>` (e.g. `@no_pad`, `@sparse`, `@par`).
+pub(crate) fn has_attr(node: &SyntaxNode, name: &str) -> bool {
+    children_of(node, SyntaxKind::Attr)
+        .into_iter()
+        .any(|a| attr_name(&a) == name)
+}
+
+/// Returns the attribute identifier name (without `@`) of an `Attr` CST node.
+pub(crate) fn attr_name(attr: &SyntaxNode) -> String {
+    first_ident(attr).map_or_else(String::new, |t| t.text().to_owned())
+}
+
+/// Finds a non-padding user field by name inside a solved `MirField` slice.
+pub(super) fn find_field<'a>(fields: &'a [MirField], name: &str) -> Option<&'a MirField> {
+    fields.iter().find(|f| !f.is_padding && f.name == name)
+}
+
+/// Returns `true` if a `Type` CST node mentions any type name in `names`.
+///
+/// Used in Pass 2 to defer struct-typed `const` declarations until after `struct` layouts are solved,
+/// while resolving primitive `const`s first so `[T; N]` array fields can reference them.
+pub(super) fn type_mentions_any(ty_node: &SyntaxNode, names: &HashSet<String>) -> bool {
+    !names.is_empty()
+        && ty_node
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::Path)
+            .any(|p| names.contains(&path_text(&p)))
+}
+
+/// Extracts the operator token kind from a `BinaryExpr` CST node.
+pub(crate) fn binary_op_kind(node: &SyntaxNode) -> Option<SyntaxKind> {
+    tokens_non_trivia(node)
+        .into_iter()
+        .map(|t| t.kind())
+        .find(|k| {
+            matches!(
+                k,
+                SyntaxKind::Plus
+                    | SyntaxKind::Minus
+                    | SyntaxKind::Star
+                    | SyntaxKind::Slash
+                    | SyntaxKind::Percent
+                    | SyntaxKind::EqEq
+                    | SyntaxKind::Ne
+                    | SyntaxKind::Lt
+                    | SyntaxKind::Le
+                    | SyntaxKind::Gt
+                    | SyntaxKind::Ge
+                    | SyntaxKind::AndAnd
+                    | SyntaxKind::OrOr
+                    | SyntaxKind::Amp
+                    | SyntaxKind::Pipe
+                    | SyntaxKind::Caret
+                    | SyntaxKind::Shl
+                    | SyntaxKind::Shr
+            )
+        })
+}
+
+/// Parses a Kratu integer literal (`42`, `0xDEAD_BEEF_u32`, `0b1010`, `0o755`, `10_f32`)
+/// into `(magnitude, optional_type_suffix)`.
+///
+/// Returns `None` if the literal overflows `u64` or contains invalid digits for its radix.
+pub(crate) fn parse_int_u64(raw: &str) -> Option<(u64, Option<&str>)> {
+    let (body, suf) = split_numeric_suffix(
+        raw,
+        &[
+            "_u8", "_u16", "_u32", "_u64", "_i8", "_i16", "_i32", "_i64", "_f32", "_f64",
+        ],
+    );
+    let clean: String = body.chars().filter(|&c| c != '_').collect();
+    let val = if let Some(h) = clean.strip_prefix("0x") {
+        u64::from_str_radix(h, 16).ok()?
+    } else if let Some(b) = clean.strip_prefix("0b") {
+        u64::from_str_radix(b, 2).ok()?
+    } else if let Some(o) = clean.strip_prefix("0o") {
+        u64::from_str_radix(o, 8).ok()?
+    } else {
+        clean.parse::<u64>().ok()?
+    };
+    Some((val, suf))
+}
+
+/// Parses a Kratu floating-point literal (`1.5`, `3.14_f64`, `1_000.0_f32`) into `(value, suffix)`.
+pub(crate) fn parse_float_f64(raw: &str) -> Option<(f64, Option<&str>)> {
+    let (body, suf) = split_numeric_suffix(raw, &["_f32", "_f64"]);
+    let clean: String = body.chars().filter(|&c| c != '_').collect();
+    Some((clean.parse::<f64>().ok()?, suf))
+}
+
+/// Splits an optional trailing Kratu type suffix (`_u32`, `_f64`, ...) off a numeric literal.
+fn split_numeric_suffix<'a>(raw: &'a str, allowed: &[&str]) -> (&'a str, Option<&'a str>) {
+    if let Some(idx) = raw.rfind('_') {
+        let candidate = &raw[idx..];
+        if allowed.contains(&candidate) {
+            return (&raw[..idx], Some(candidate));
+        }
+    }
+    (raw, None)
+}
+
+/// Removes surrounding quotes and decodes standard escape sequences (`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`).
+pub(crate) fn unescape_str(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some(o) => out.push(o),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Returns `true` if `ex` is composed solely of unsuffixed numeric literals, parentheses,
+/// unary operators, and binary operators.
+///
+/// This enables ergonomic numeric inference such as `1 + count_u32` or `0.5 * time_f64`:
+/// when the left-hand side has no explicit suffix and defaults to `i32`/`f32`, the checker
+/// re-checks it with the concrete integer/`f64` type of the right-hand side.
+pub(crate) fn is_unsuffixed_num_expr(ex: &ExprRef) -> bool {
+    match ex {
+        ExprRef::Tok(t) => match t.kind() {
+            SyntaxKind::IntLit => parse_int_u64(t.text()).is_some_and(|(_, s)| s.is_none()),
+            SyntaxKind::FloatLit => parse_float_f64(t.text()).is_some_and(|(_, s)| s.is_none()),
+            _ => false,
+        },
+        ExprRef::Node(n) => match n.kind() {
+            SyntaxKind::ParenExpr | SyntaxKind::UnaryExpr => {
+                expr_children(n).first().is_some_and(is_unsuffixed_num_expr)
+            }
+            SyntaxKind::BinaryExpr => {
+                let ch = expr_children(n);
+                ch.len() >= 2 && is_unsuffixed_num_expr(&ch[0]) && is_unsuffixed_num_expr(&ch[1])
+            }
+            _ => false,
+        },
+    }
+}
