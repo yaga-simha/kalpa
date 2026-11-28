@@ -1,0 +1,283 @@
+@meta(title: "Orbital Spire TD", color: "#f59e0b")
+module games::orbital_td;
+
+extern resource FrameTime, InputSnapshot;
+extern component Transform, SurfaceParams, ShaderUniforms, SurfaceAssets, MeshSource, LightParams, CameraParams, EntityName;
+extern fn math::quat_from_euler(v: vec3) -> quat;
+
+const TWD_FIRE_MULT: f32 = 1.0; // @hotpatch-anchor
+
+state TwdState { @default BuildPhase, WaveActive, Victory, Defeat }
+tag TwdPad, TwdCursor, TwdCore, TwdDead, TwdFloor;
+
+component TwdTurret require(Transform) { kind: u8 = 0, level: u8 = 1, cd: f32 = 0.0, range: f32 = 5.5, pad_idx: u32 = 0 }
+component TwdCreep require(Transform) { wp: u32 = 0, t: f32 = 0.0, hp: f32 = 60.0, max_hp: f32 = 60.0, speed: f32 = 2.4, freeze_t: f32 = 0.0 }
+
+resource TwdGame {
+    cursor: u32 = 0, gold: i32 = 180, lives: i32 = 10, wave: u32 = 1, kills: u32 = 0, skin: u32 = 0,
+    pad_used: [u8; 8] = [0_u8; 8],
+}
+
+resource TwdCreepCache {
+    count: u32 = 0, pos: [vec3; 12] = [vec3::ZERO; 12], alive: [u8; 12] = [0_u8; 12], entities: [Entity; 12],
+}
+
+entity event TwdZap { dmg: f32, freeze: f32 }
+
+fsm TwdCreepAi for entity require(Transform, TwdCreep) query(creep: &TwdCreep) {
+    @default Marching, Frozen, Breached,
+    transition Marching -> Frozen when |c| c.creep.freeze_t > 0.0;
+    transition Frozen -> Marching when |c| c.creep.freeze_t <= 0.0;
+    transition Marching -> Breached when |c| c.creep.wp >= 5_u32;
+}
+
+fn twd_wp_pos(wp: u32) -> vec3 {
+    match wp {
+        0_u32 => vec3(-8.0, 0.45, -5.0), 1_u32 => vec3(-2.5, 0.45, -5.0),
+        2_u32 => vec3(-2.5, 0.45, 2.5),  3_u32 => vec3(3.0, 0.45, 2.5),
+        4_u32 => vec3(3.0, 0.45, -4.0),  _ => vec3(7.5, 0.45, 0.0),
+    }
+}
+
+fn twd_pad_pos(idx: u32) -> vec3 {
+    match idx {
+        0_u32 => vec3(-5.2, 0.18, -2.5), 1_u32 => vec3(-5.2, 0.18, 2.5),
+        2_u32 => vec3(-0.2, 0.18, -2.5), 3_u32 => vec3(-0.2, 0.18, 0.2),
+        4_u32 => vec3(0.4, 0.18, 4.8),   5_u32 => vec3(5.2, 0.18, 0.2),
+        6_u32 => vec3(5.2, 0.18, -2.5),  _ => vec3(5.2, 0.18, 3.6),
+    }
+}
+
+sys twd_setup(game: &mut TwdGame, cache: &mut TwdCreepCache) {
+    game.cursor = 0; game.gold = 180; game.lives = 10; game.wave = 1; game.kills = 0; game.skin = 0;
+    game.pad_used = [0_u8; 8]; cache.count = 0; cache.alive = [0_u8; 12];
+    set_state(TwdState::BuildPhase);
+    spawn { EntityName("twd_cam"), Transform { translation: vec3(0.0, 14.5, 13.5), rotation: math::quat_from_euler(vec3(-0.82, 0.0, 0.0)) }, CameraParams { clear_color: vec4(0.02, 0.03, 0.06, 1.0), fov_deg: 46.0 } };
+    spawn { EntityName("twd_sun"), Transform { rotation: math::quat_from_euler(vec3(-0.95, 0.35, 0.0)) }, LightParams { color: vec4(1.0, 0.96, 0.88, 1.0), intensity: 9500.0, range: 0.0, shadows_enabled: 1, kind: 1 } };
+    spawn {
+        EntityName("twd_floor"), TwdFloor, Transform { translation: vec3(0.0, -0.05, 0.0) },
+        MeshSource { kind: 2, dims: vec4(20.0, 0.0, 14.0, 0.0) },
+        SurfaceParams { base_color: vec4(1.0, 1.0, 1.0, 1.0), roughness: 0.5 },
+        ShaderUniforms { params: [vec4(0.0, 0.8, 0.0, 0.04), vec4(0.15, 0.75, 0.95, 1.0), vec4(0.03, 0.04, 0.08, 1.0), vec4(7.5, 0.0, 2.0, 0.5), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/neon_grid.wesl", tex_paths: ["", "", "", ""] },
+    };
+    spawn {
+        EntityName("twd_core"), TwdCore, Transform { translation: vec3(7.5, 1.1, 0.0) },
+        MeshSource { kind: 1, dims: vec4(0.85, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.3, 0.9, 1.0, 1.0), metallic: 0.2, roughness: 0.2 },
+        ShaderUniforms { params: [vec4(0.0, 2.5, 1.2, 0.0), vec4(0.1, 0.75, 1.0, 1.0), vec4(0.95, 0.95, 1.0, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/plasma_core.wesl", tex_paths: ["", "", "", ""] },
+        children [ spawn { Transform { translation: vec3(0.0, 1.5, 0.0) }, LightParams { color: vec4(0.2, 0.85, 1.0, 1.0), intensity: 450000.0, range: 16.0, shadows_enabled: 0, kind: 0 } } ],
+    };
+    spawn {
+        EntityName("twd_cursor"), TwdCursor, Transform { translation: twd_pad_pos(0_u32) + vec3(0.0, 0.35, 0.0) },
+        MeshSource { kind: 0, dims: vec4(1.45, 0.14, 1.45, 0.0) },
+        SurfaceParams { base_color: vec4(1.0, 0.9, 0.2, 1.0), emissive: vec4(0.4, 0.35, 0.05, 1.0), unlit: 1 },
+    };
+    spawn_batch(0..8, |i| {
+        TwdPad, Transform { translation: twd_pad_pos(i) }, MeshSource { kind: 0, dims: vec4(1.2, 0.22, 1.2, 0.0) },
+        SurfaceParams { base_color: vec4(0.55, 0.65, 0.8, 1.0), metallic: 0.6, roughness: 0.3 },
+        ShaderUniforms { params: [vec4(0.0, 2.2, 0.0, 0.0), vec4(0.8, 0.85, 0.95, 1.0), vec4(0.2, 0.8, 1.0, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: ["textures/twd_metal.png", "", "", ""] },
+    });
+}
+
+sys twd_spawn_wave(game: &TwdGame) {
+    let hp = 55.0 + (game.wave as f32) * 35.0;
+    let spd = 2.3 + (game.wave as f32) * 0.35;
+    spawn_batch(0..8, |i| {
+        TwdCreep { wp: 0_u32, t: -(i as f32) * 0.5, hp: hp, max_hp: hp, speed: spd, freeze_t: 0.0 },
+        TwdCreepAi::Marching,
+        Transform { translation: twd_wp_pos(0_u32) },
+        MeshSource { kind: 1, dims: vec4(0.42, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(1.0, 0.3, 0.25, 1.0), roughness: 0.3 },
+        ShaderUniforms { params: [vec4(0.0, 2.4, 0.0, 0.0), vec4(1.0, 0.3, 0.25, 1.0), vec4(1.0, 0.75, 0.2, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: ["textures/twd_metal.png", "", "", ""] },
+    });
+    info!("Orbital TD Wave {} launched! Gold: {}, Lives: {}", game.wave, game.gold, game.lives);
+}
+
+sys twd_input(input: &InputSnapshot, game: &mut TwdGame) {
+    if in_state(TwdState::Victory) || in_state(TwdState::Defeat) {
+        if input.just_pressed(Key::Enter) {
+            query(e: Entity).with<TwdCreep>().for_each(|c| { despawn(c.e); });
+            query(e: Entity).with<TwdTurret>().for_each(|c| { despawn(c.e); });
+            game.gold = 180; game.lives = 10; game.wave = 1; game.kills = 0; game.pad_used = [0_u8; 8];
+            set_state(TwdState::BuildPhase);
+            info!("Orbital TD reset!");
+        }
+        return;
+    }
+
+    if input.just_pressed(Key::A) || input.just_pressed(Key::Left) || input.just_pressed(Key::W) || input.just_pressed(Key::Up) {
+        game.cursor = (game.cursor + 7_u32) % 8_u32;
+    }
+    if input.just_pressed(Key::D) || input.just_pressed(Key::Right) || input.just_pressed(Key::S) || input.just_pressed(Key::Down) {
+        game.cursor = (game.cursor + 1_u32) % 8_u32;
+    }
+    let idx = game.cursor;
+    let cpos = twd_pad_pos(idx) + vec3(0.0, 0.35, 0.0);
+    query(tf: &mut Transform).with<TwdCursor>().update(|c| { c.tf.translation = cpos; });
+
+    let place_laser = input.just_pressed(Key::Digit1) || input.just_pressed(Key::Enter);
+    let place_mortar = input.just_pressed(Key::Digit2);
+    if (place_laser || place_mortar) && game.pad_used[idx] == 0_u8 {
+        let kind = if place_mortar { 1_u8 } else { 0_u8 };
+        let cost = if kind == 1_u8 { 75 } else { 50 };
+        if game.gold >= cost {
+            game.gold -= cost;
+            game.pad_used[idx] = 1_u8;
+            let ppos = twd_pad_pos(idx) + vec3(0.0, 0.72, 0.0);
+            let skin_idx = game.skin;
+            spawn {
+                TwdTurret { kind: kind, level: 1_u8, cd: 0.0, range: if kind == 1_u8 { 6.5 } else { 5.5 }, pad_idx: idx },
+                Transform { translation: ppos },
+                MeshSource { kind: 3, dims: if kind == 1_u8 { vec4(0.45, 0.95, 0.0, 0.0) } else { vec4(0.3, 1.25, 0.0, 0.0) } },
+                SurfaceParams { base_color: if kind == 1_u8 { vec4(0.75, 0.4, 1.0, 1.0) } else { vec4(0.25, 0.9, 1.0, 1.0) }, metallic: 0.7, roughness: 0.25 },
+                ShaderUniforms { params: [vec4(0.0, 2.5, 0.0, 0.0), vec4(1.0, 1.0, 1.0, 1.0), vec4(0.25, 0.9, 1.0, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+                SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: [if skin_idx == 1_u32 { "textures/twd_gold.png" } else { "textures/twd_metal.png" }, "", "", ""] },
+            };
+            info!("Built turret {} at pad {} (gold {})", kind, idx, game.gold);
+        }
+    }
+    if input.just_pressed(Key::U) && game.gold >= 60 {
+        let mut upgraded = false;
+        query(tur: &mut TwdTurret, tf: &mut Transform, surf: &mut SurfaceParams).update(|c| {
+            if c.tur.pad_idx == idx && c.tur.level < 3_u8 {
+                c.tur.level += 1_u8; c.tur.range += 1.0;
+                c.tf.scale = vec3(1.0, 1.0 + (c.tur.level as f32 - 1.0) * 0.28, 1.0);
+                c.surf.base_color = vec4(1.0, 0.82, 0.25, 1.0);
+                upgraded = true;
+            }
+        });
+        if upgraded { game.gold -= 60; info!("Upgraded turret at pad {}! Gold: {}", idx, game.gold); }
+    }
+    if input.just_pressed(Key::Space) && in_state(TwdState::BuildPhase) { set_state(TwdState::WaveActive); }
+    if input.just_pressed(Key::T) {
+        game.skin = 1_u32 - game.skin;
+        let next_skin = game.skin;
+        query(sa: &mut SurfaceAssets).with<TwdTurret>().update(|c| {
+            if next_skin == 0_u32 { c.sa.tex_paths[0] = "textures/twd_metal.png"; } else { c.sa.tex_paths[0] = "textures/twd_gold.png"; }
+        });
+        query(sa: &mut SurfaceAssets).with<TwdPad>().update(|c| {
+            if next_skin == 0_u32 { c.sa.tex_paths[0] = "textures/twd_metal.png"; } else { c.sa.tex_paths[0] = "textures/twd_gold.png"; }
+        });
+        info!("Orbital TD turret skin toggled to {}", game.skin);
+    }
+}
+
+sys twd_animate_world(time: &FrameTime) {
+    let t = time.elapsed as f32;
+    query(tf: &mut Transform, uni: &mut ShaderUniforms).with<TwdCore>().update(|c| {
+        c.tf.rotation = math::quat_from_euler(vec3(0.0, t * 1.1, 0.0));
+        c.tf.translation.y = 1.1 + sin(t * 2.4) * 0.16;
+        c.uni.params[0] = vec4(t, 2.5, 1.2, 0.0);
+    });
+    query(uni: &mut ShaderUniforms).with<TwdFloor>().update(|c| { c.uni.params[0] = vec4(t, 0.8, 0.0, 0.04); });
+}
+
+sys twd_move_creeps(time: &FrameTime, game: &mut TwdGame) {
+    let dt = time.fixed_dt;
+    let mut lost_lives = 0;
+    query(e: Entity, cr: &mut TwdCreep, tf: &mut Transform, surf: &mut SurfaceParams)
+        .without<TwdDead>()
+        .update(|c| {
+            if c.cr.wp >= 5_u32 {
+                lost_lives += 1;
+                insert(c.e, { TwdDead });
+            } else {
+                c.cr.freeze_t = max(0.0, c.cr.freeze_t - dt);
+                let mult = if c.cr.freeze_t > 0.0 { 0.42 } else { 1.0 };
+                c.cr.t += c.cr.speed * mult * dt * 0.22;
+                if c.cr.t >= 1.0 { c.cr.t -= 1.0; c.cr.wp += 1_u32; }
+                c.tf.translation = mix(twd_wp_pos(c.cr.wp), twd_wp_pos(c.cr.wp + 1_u32), clamp(c.cr.t, 0.0, 1.0));
+                c.surf.base_color = if c.cr.freeze_t > 0.0 { vec4(0.35, 0.85, 1.0, 1.0) } else { vec4(1.0, 0.3, 0.25, 1.0) };
+            }
+        });
+    if lost_lives > 0 { game.lives = max(0, game.lives - lost_lives); warn!("Core breached! Lives: {}", game.lives); }
+}
+
+sys twd_cache_creeps(cache: &mut TwdCreepCache) {
+    cache.count = 0_u32;
+    cache.alive = [0_u8; 12];
+    query(e: Entity, tf: &Transform, cr: &TwdCreep).without<TwdDead>().for_each(|c| {
+        if cache.count < 12_u32 && c.cr.t >= 0.0 {
+            let idx = cache.count;
+            cache.entities[idx] = c.e; cache.pos[idx] = c.tf.translation; cache.alive[idx] = 1_u8;
+            cache.count += 1_u32;
+        }
+    });
+}
+
+sys twd_fire_turrets(time: &FrameTime, cache: &TwdCreepCache) {
+    let dt = time.fixed_dt;
+    let cnt = cache.count;
+    query(tur: &mut TwdTurret, tf: &Transform).update(|c| {
+        c.tur.cd = max(0.0, c.tur.cd - dt * TWD_FIRE_MULT);
+        if c.tur.cd <= 0.0 && cnt > 0_u32 {
+            let mut best_idx: i32 = -1;
+            let mut best_d = c.tur.range;
+            for i in 0..12 {
+                if (i as u32) < cnt && cache.alive[i] == 1_u8 {
+                    let d = length(cache.pos[i] - c.tf.translation);
+                    if d < best_d { best_d = d; best_idx = i; }
+                }
+            }
+            if best_idx >= 0 {
+                let target = cache.entities[best_idx as u32];
+                let tpos = cache.pos[best_idx as u32];
+                let lvl = c.tur.level as f32;
+                if c.tur.kind == 1_u8 {
+                    c.tur.cd = 0.85;
+                    trigger(target, TwdZap { dmg: 24.0 * lvl, freeze: 1.5 });
+                    debug::gizmo_line(c.tf.translation + vec3(0.0, 0.55, 0.0), tpos, vec4(0.75, 0.4, 1.0, 1.0));
+                } else {
+                    c.tur.cd = 0.42;
+                    trigger(target, TwdZap { dmg: 18.0 * lvl, freeze: 0.0 });
+                    debug::gizmo_line(c.tf.translation + vec3(0.0, 0.7, 0.0), tpos, vec4(0.2, 0.95, 1.0, 1.0));
+                }
+            }
+        }
+    });
+}
+
+on TwdZap(ev, target: Entity, game: &mut TwdGame) {
+    query(cr: &mut TwdCreep).without<TwdDead>().entity(target).update(|c| {
+        c.cr.hp -= ev.dmg;
+        if ev.freeze > 0.0 { c.cr.freeze_t = max(c.cr.freeze_t, ev.freeze); }
+        if c.cr.hp <= 0.0 { insert(target, { TwdDead }); game.gold += 25; game.kills += 1_u32; }
+    });
+}
+
+sys twd_reap_and_check(game: &mut TwdGame) {
+    query(e: Entity).with<TwdDead>().for_each(|c| { despawn(c.e); });
+    let alive = query(cr: &TwdCreep).without<TwdDead>().count();
+    if game.lives <= 0 {
+        set_state(TwdState::Defeat);
+        warn!("Orbital TD Defeat on Wave {}!", game.wave);
+    } else if alive == 0 {
+        if game.wave >= 3_u32 {
+            set_state(TwdState::Victory);
+            info!("Orbital TD Victory! Kills: {}, Gold: {}", game.kills, game.gold);
+        } else {
+            game.wave += 1_u32;
+            set_state(TwdState::BuildPhase);
+            info!("Wave cleared! Press Space for Wave {} (Gold {})", game.wave, game.gold);
+        }
+    }
+}
+
+sys twd_verify(game: &TwdGame) {
+    let pads = query(tf: &Transform).with<TwdPad>().count();
+    assert!(pads == 8, "Expected 8 Orbital TD build pads");
+    assert!(game.lives >= 0, "Lives cannot be negative");
+    info!("twd_verify passed: {} pads, wave {}, gold {}", pads, game.wave, game.gold);
+}
+
+schedule Startup { twd_setup }
+schedule OnEnter(TwdState::WaveActive) { twd_spawn_wave }
+schedule Update { twd_input, twd_animate_world }
+schedule FixedUpdate when in_state(TwdState::WaveActive) {
+    chain TwdWaveTick { TwdCreepAi, twd_move_creeps, twd_cache_creeps, twd_fire_turrets, twd_reap_and_check }
+}
+schedule FixedUpdate { once twd_verify }

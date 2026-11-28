@@ -1,0 +1,255 @@
+@meta(title: "Marble Labyrinth 3D", color: "#a855f7")
+module games::marble_labyrinth;
+
+extern resource FrameTime, InputSnapshot;
+extern component Transform, SurfaceParams, ShaderUniforms, SurfaceAssets, MeshSource, LightParams, CameraParams, EntityName;
+extern fn math::quat_from_euler(v: vec3) -> quat;
+
+const MRB_BOUNCE: f32 = 0.45; // @hotpatch-anchor
+const MRB_TILE_STEP: f32 = 1.8;
+
+state MrbState { @default Rolling, Won, Fell }
+tag MrbBall, MrbTile, MrbPortal;
+
+component MrbBumper require(Transform) { idx: u32 = 0, phase: f32 = 0.0 }
+component MrbGem require(Transform) { idx: u32 = 0, collected: bool = false }
+
+resource MrbArenaCache {
+    pos: vec3 = vec3(-6.3, 0.55, -6.3),
+    vel: vec3 = vec3::ZERO,
+    rot: vec3 = vec3::ZERO,
+    gems_got: u32 = 0,
+    score: u32 = 0,
+    skin: u32 = 0,
+    bumper_pos: [vec3; 6] = [vec3::ZERO; 6],
+    gem_pos: [vec3; 8] = [vec3::ZERO; 8],
+    gem_alive: [u8; 8] = [1_u8; 8],
+    gem_hit: [u8; 8] = [0_u8; 8],
+}
+
+fn mrb_tile_pos(gx: i32, gz: i32) -> vec3 {
+    vec3((gx as f32 - 4.5) * MRB_TILE_STEP, 0.0, (gz as f32 - 4.5) * MRB_TILE_STEP)
+}
+
+fn mrb_is_wall(gx: i32, gz: i32) -> bool {
+    gx == 0 || gx == 9 || gz == 0 || gz == 9 || (gx == 4 && gz >= 2 && gz <= 5) || (gx == 6 && gz >= 4 && gz <= 7)
+}
+
+fn mrb_is_pit(gx: i32, gz: i32) -> bool {
+    (gx == 3 && gz == 3) || (gx == 3 && gz == 6) || (gx == 5 && gz == 4) || (gx == 7 && gz == 2)
+}
+
+fn mrb_bumper_pos(idx: i32) -> vec3 {
+    match idx {
+        0 => mrb_tile_pos(2, 2) + vec3(0.0, 0.72, 0.0), 1 => mrb_tile_pos(2, 7) + vec3(0.0, 0.72, 0.0),
+        2 => mrb_tile_pos(5, 2) + vec3(0.0, 0.72, 0.0), 3 => mrb_tile_pos(5, 7) + vec3(0.0, 0.72, 0.0),
+        4 => mrb_tile_pos(7, 5) + vec3(0.0, 0.72, 0.0), _ => mrb_tile_pos(8, 3) + vec3(0.0, 0.72, 0.0),
+    }
+}
+
+fn mrb_gem_pos(idx: i32) -> vec3 {
+    match idx {
+        0 => mrb_tile_pos(1, 5) + vec3(0.0, 0.65, 0.0), 1 => mrb_tile_pos(2, 4) + vec3(0.0, 0.65, 0.0),
+        2 => mrb_tile_pos(3, 8) + vec3(0.0, 0.65, 0.0), 3 => mrb_tile_pos(5, 1) + vec3(0.0, 0.65, 0.0),
+        4 => mrb_tile_pos(5, 6) + vec3(0.0, 0.65, 0.0), 5 => mrb_tile_pos(7, 1) + vec3(0.0, 0.65, 0.0),
+        6 => mrb_tile_pos(7, 7) + vec3(0.0, 0.65, 0.0), _ => mrb_tile_pos(8, 6) + vec3(0.0, 0.65, 0.0),
+    }
+}
+
+sys mrb_setup(cache: &mut MrbArenaCache) {
+    cache.pos = mrb_tile_pos(1, 1) + vec3(0.0, 0.55, 0.0);
+    cache.vel = vec3::ZERO; cache.rot = vec3::ZERO; cache.gems_got = 0_u32; cache.score = 0_u32; cache.skin = 0_u32;
+    cache.gem_alive = [1_u8; 8]; cache.gem_hit = [0_u8; 8];
+    set_state(MrbState::Rolling);
+
+    spawn {
+        EntityName("mrb_cam"),
+        Transform { translation: vec3(0.0, 17.5, 14.0), rotation: math::quat_from_euler(vec3(-0.88, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.02, 0.02, 0.05, 1.0), fov_deg: 46.0 },
+    };
+    spawn {
+        EntityName("mrb_sun"),
+        Transform { rotation: math::quat_from_euler(vec3(-0.95, 0.4, 0.0)) },
+        LightParams { color: vec4(0.95, 0.96, 1.0, 1.0), intensity: 9500.0, range: 0.0, shadows_enabled: 1, kind: 1 },
+    };
+    spawn {
+        EntityName("mrb_player"), MrbBall,
+        Transform { translation: cache.pos },
+        MeshSource { kind: 1, dims: vec4(0.46, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.85, 0.94, 1.0, 1.0), metallic: 0.85, roughness: 0.15 },
+        ShaderUniforms { params: [vec4(0.0, 2.5, 0.0, 0.0), vec4(1.0, 1.0, 1.0, 1.0), vec4(0.25, 0.9, 1.0, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: ["textures/mrb_chrome.png", "", "", ""] },
+        children [
+            spawn {
+                EntityName("mrb_spec_light"),
+                Transform { translation: vec3(0.0, 1.9, 0.0) },
+                LightParams { color: vec4(0.35, 0.88, 1.0, 1.0), intensity: 320000.0, range: 13.0, shadows_enabled: 0, kind: 0 },
+            },
+        ],
+    };
+    spawn {
+        EntityName("mrb_portal"), MrbPortal,
+        Transform { translation: mrb_tile_pos(8, 8) + vec3(0.0, 0.45, 0.0) },
+        MeshSource { kind: 3, dims: vec4(0.75, 0.35, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.2, 1.0, 0.75, 1.0), roughness: 0.2 },
+        ShaderUniforms { params: [vec4(0.0, 2.8, 1.3, 0.0), vec4(0.15, 0.95, 0.65, 1.0), vec4(0.4, 0.95, 1.0, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/plasma_core.wesl", tex_paths: ["", "", "", ""] },
+    };
+    spawn_batch(0..100, |i| {
+        MrbTile,
+        Transform { translation: mrb_tile_pos((i % 10_u32) as i32, (i / 10_u32) as i32) + vec3(0.0, if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { 0.62 } else if mrb_is_pit((i % 10_u32) as i32, (i / 10_u32) as i32) { -2.4 } else { 0.0 }, 0.0) },
+        MeshSource { kind: 0, dims: if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(1.76, 1.25, 1.76, 0.0) } else { vec4(1.74, 0.22, 1.74, 0.0) } },
+        SurfaceParams { base_color: if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.24, 0.28, 0.42, 1.0) } else if mrb_is_pit((i % 10_u32) as i32, (i / 10_u32) as i32) { vec4(0.65, 0.08, 0.14, 1.0) } else { vec4(1.0, 1.0, 1.0, 1.0) }, roughness: 0.45 },
+        ShaderUniforms { params: [vec4(0.0, 0.56, 0.0, 0.05), vec4(0.2, 0.75, 1.0, 1.0), vec4(0.04, 0.04, 0.1, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: if mrb_is_wall((i % 10_u32) as i32, (i / 10_u32) as i32) { "shaders/toon_rim.wesl" } else { "shaders/neon_grid.wesl" }, tex_paths: ["", "", "", ""] },
+    });
+    spawn_batch(0..6, |i| {
+        MrbBumper { idx: i, phase: (i as f32) * 0.9 },
+        Transform { translation: mrb_bumper_pos(i as i32) },
+        MeshSource { kind: 3, dims: vec4(0.48, 1.35, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(1.0, 0.35, 0.45, 1.0), metallic: 0.4, roughness: 0.25 },
+        ShaderUniforms { params: [vec4(0.0, 2.5, 0.0, 0.0), vec4(1.0, 0.35, 0.45, 1.0), vec4(1.0, 0.85, 0.25, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: ["", "", "", ""] },
+    });
+    spawn_batch(0..8, |i| {
+        MrbGem { idx: i, collected: false },
+        Transform { translation: mrb_gem_pos(i as i32) },
+        MeshSource { kind: 0, dims: vec4(0.36, 0.36, 0.36, 0.0) },
+        SurfaceParams { base_color: vec4(0.3, 0.95, 1.0, 1.0), roughness: 0.2 },
+        ShaderUniforms { params: [vec4(0.0, 3.0, 1.2, 0.0), vec4(0.2, 0.95, 1.0, 1.0), vec4(1.0, 0.9, 0.3, 1.0), vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO, vec4::ZERO] },
+        SurfaceAssets { frag_shader: "shaders/plasma_core.wesl", tex_paths: ["", "", "", ""] },
+    });
+}
+
+sys mrb_input(input: &InputSnapshot, cache: &mut MrbArenaCache) {
+    if !in_state(MrbState::Rolling) {
+        if input.just_pressed(Key::Enter) {
+            cache.pos = mrb_tile_pos(1, 1) + vec3(0.0, 0.55, 0.0);
+            cache.vel = vec3::ZERO; cache.rot = vec3::ZERO; cache.gems_got = 0_u32; cache.score = 0_u32;
+            cache.gem_alive = [1_u8; 8]; cache.gem_hit = [0_u8; 8];
+            query(gem: &mut MrbGem, tf: &mut Transform).update(|c| { c.gem.collected = false; c.tf.scale = vec3::ONE; });
+            query(tf: &mut Transform).with<MrbBall>().update(|c| { c.tf.translation = cache.pos; });
+            set_state(MrbState::Rolling);
+            info!("Marble Labyrinth restarted!");
+        }
+        return;
+    }
+
+    if input.just_pressed(Key::T) {
+        cache.skin = 1_u32 - cache.skin;
+        let next_skin = cache.skin;
+        query(sa: &mut SurfaceAssets, surf: &mut SurfaceParams).with<MrbBall>().update(|c| {
+            if next_skin == 0_u32 {
+                c.sa.frag_shader = "shaders/toon_rim.wesl";
+                c.sa.tex_paths[0] = "textures/mrb_chrome.png";
+                c.surf.base_color = vec4(0.85, 0.94, 1.0, 1.0);
+            } else {
+                c.sa.frag_shader = "shaders/plasma_core.wesl";
+                c.sa.tex_paths[0] = "textures/mrb_magma.png";
+                c.surf.base_color = vec4(1.0, 0.45, 0.15, 1.0);
+            }
+        });
+        info!("Marble skin toggled to {}", cache.skin);
+    }
+}
+
+sys mrb_cache_arena(time: &FrameTime, cache: &mut MrbArenaCache) {
+    let t = time.elapsed as f32;
+    query(bmp: &mut MrbBumper, tf: &mut Transform).update(|c| {
+        c.tf.rotation = math::quat_from_euler(vec3(0.0, t * 2.6 + c.bmp.phase, 0.0));
+        if c.bmp.idx < 6_u32 { cache.bumper_pos[c.bmp.idx] = c.tf.translation; }
+    });
+    query(gem: &mut MrbGem, tf: &mut Transform, uni: &mut ShaderUniforms).update(|c| {
+        if c.gem.idx < 8_u32 {
+            if cache.gem_hit[c.gem.idx] == 1_u8 && !c.gem.collected {
+                c.gem.collected = true; c.tf.scale = vec3(0.01, 0.01, 0.01);
+            }
+            cache.gem_pos[c.gem.idx] = c.tf.translation;
+            cache.gem_alive[c.gem.idx] = if c.gem.collected { 0_u8 } else { 1_u8 };
+        }
+        c.tf.rotation = math::quat_from_euler(vec3(0.6, t * 2.2, 0.4));
+        c.uni.params[0] = vec4(t, 3.0, 1.2, 0.0);
+    });
+    query(tf: &mut Transform, uni: &mut ShaderUniforms).with<MrbPortal>().update(|c| {
+        c.tf.rotation = math::quat_from_euler(vec3(0.0, t * 1.8, 0.0));
+        c.uni.params[0] = vec4(t, 2.8, 1.3, 0.0);
+    });
+}
+
+sys mrb_step_marble(time: &FrameTime, input: &InputSnapshot, cache: &mut MrbArenaCache) {
+    let dt = time.fixed_dt;
+    let t = time.elapsed as f32;
+    let mut ax: f32 = 0.0;
+    let mut az: f32 = 0.0;
+    if input.is_pressed(Key::A) || input.is_pressed(Key::Left) { ax -= 16.0; }
+    if input.is_pressed(Key::D) || input.is_pressed(Key::Right) { ax += 16.0; }
+    if input.is_pressed(Key::W) || input.is_pressed(Key::Up) { az -= 16.0; }
+    if input.is_pressed(Key::S) || input.is_pressed(Key::Down) { az += 16.0; }
+    if input.just_pressed(Key::Space) && cache.pos.y <= 0.6 { cache.vel.y = 7.8; }
+
+    cache.vel.x = (cache.vel.x + ax * dt) * max(0.0, 1.0 - 2.2 * dt);
+    cache.vel.z = (cache.vel.z + az * dt) * max(0.0, 1.0 - 2.2 * dt);
+    cache.vel.y -= 22.0 * dt;
+
+    let next_x = cache.pos.x + cache.vel.x * dt;
+    let next_z = cache.pos.z + cache.vel.z * dt;
+    let gx_try = clamp(((next_x / MRB_TILE_STEP) + 5.0) as i32, 0, 9);
+    let gz_cur = clamp(((cache.pos.z / MRB_TILE_STEP) + 5.0) as i32, 0, 9);
+    if mrb_is_wall(gx_try, gz_cur) && cache.pos.y < 1.2 { cache.vel.x = -cache.vel.x * MRB_BOUNCE; } else { cache.pos.x = next_x; }
+    let gx_cur = clamp(((cache.pos.x / MRB_TILE_STEP) + 5.0) as i32, 0, 9);
+    let gz_try = clamp(((next_z / MRB_TILE_STEP) + 5.0) as i32, 0, 9);
+    if mrb_is_wall(gx_cur, gz_try) && cache.pos.y < 1.2 { cache.vel.z = -cache.vel.z * MRB_BOUNCE; } else { cache.pos.z = next_z; }
+
+    cache.pos.y += cache.vel.y * dt;
+    if !mrb_is_pit(gx_cur, gz_cur) && cache.pos.y <= 0.55 && cache.vel.y <= 0.0 {
+        cache.pos.y = 0.55; cache.vel.y = 0.0;
+    }
+
+    for i in 0..6 {
+        let delta = vec2(cache.pos.x - cache.bumper_pos[i].x, cache.pos.z - cache.bumper_pos[i].z);
+        if length(delta) < 0.94 && cache.pos.y < 1.35 {
+            let n = normalize(delta);
+            let push = (1.0 + MRB_BOUNCE) * max(length(vec2(cache.vel.x, cache.vel.z)), 5.5);
+            cache.vel.x = n.x * push; cache.vel.z = n.y * push;
+            cache.pos.x = cache.bumper_pos[i].x + n.x * 0.96; cache.pos.z = cache.bumper_pos[i].z + n.y * 0.96;
+            cache.score += 10_u32;
+        }
+    }
+
+    for i in 0..8 {
+        if cache.gem_alive[i] == 1_u8 && cache.gem_hit[i] == 0_u8 && length(cache.pos - cache.gem_pos[i]) < 0.9 {
+            cache.gem_hit[i] = 1_u8; cache.gems_got += 1_u32; cache.score += 100_u32;
+            info!("Gem collected ({}/8)! Score: {}", cache.gems_got, cache.score);
+        }
+    }
+
+    cache.rot += vec3(cache.vel.z, 0.0, -cache.vel.x) * dt * 2.1;
+    let p = cache.pos;
+    let r = cache.rot;
+    query(tf: &mut Transform, uni: &mut ShaderUniforms).with<MrbBall>().update(|c| {
+        c.tf.translation = p; c.tf.rotation = math::quat_from_euler(r); c.uni.params[0] = vec4(t, 2.5, 0.0, 0.0);
+    });
+
+    if cache.pos.y < -3.0 {
+        warn!("Marble fell into abyss! Score: {}", cache.score);
+        set_state(MrbState::Fell);
+    } else if length(cache.pos - (mrb_tile_pos(8, 8) + vec3(0.0, 0.55, 0.0))) < 1.05 {
+        cache.score += 500_u32;
+        info!("Goal Portal reached! Gems: {}/8, Score: {}", cache.gems_got, cache.score);
+        set_state(MrbState::Won);
+    }
+}
+
+sys mrb_verify(cache: &MrbArenaCache) {
+    let tiles = query(tf: &Transform).with<MrbTile>().count();
+    assert!(tiles == 100, "Expected 10x10 (100) labyrinth tiles");
+    assert!(cache.gems_got <= 8_u32, "Gem count out of bounds");
+    info!("mrb_verify passed: {} tiles, gems {}/8, score {}", tiles, cache.gems_got, cache.score);
+}
+
+schedule Startup { mrb_setup }
+schedule Update { mrb_input }
+schedule FixedUpdate when in_state(MrbState::Rolling) {
+    chain MrbTick { mrb_cache_arena, mrb_step_marble }
+}
+schedule FixedUpdate { once mrb_verify }
