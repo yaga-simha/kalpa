@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use kratu::lint::{ALL_LINTS, LintConfig, LintLevel, find_lint_rule, lint_kratu};
 use kratu::{HostSchema, Severity};
@@ -215,6 +215,7 @@ pub fn cmd_run(args: Vec<String>) -> Result<(), u8> {
 }
 
 /// Runs `kalpa fmt`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn cmd_fmt(args: Vec<String>) -> Result<(), u8> {
     let mut inputs = Vec::new();
     let mut check = false;
@@ -288,6 +289,7 @@ pub fn cmd_fmt(args: Vec<String>) -> Result<(), u8> {
 }
 
 /// Runs `kalpa lint`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn cmd_lint(args: Vec<String>) -> Result<(), u8> {
     let mut inputs = Vec::new();
     let mut config = LintConfig::default();
@@ -427,6 +429,7 @@ pub fn cmd_lint(args: Vec<String>) -> Result<(), u8> {
 }
 
 /// Runs `kalpa transpile`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn cmd_transpile(args: Vec<String>) -> Result<(), u8> {
     let mut inputs = Vec::new();
     let mut output: Option<PathBuf> = None;
@@ -578,8 +581,9 @@ pub fn cmd_transpile(args: Vec<String>) -> Result<(), u8> {
     };
 
     let mut had_error = false;
+    let mut batch_out_paths = Vec::new();
     for input in &resolved {
-        if process_transpile_input(
+        match process_transpile_input(
             input,
             output.as_deref(),
             out_dir.as_deref(),
@@ -588,17 +592,22 @@ pub fn cmd_transpile(args: Vec<String>) -> Result<(), u8> {
             quiet,
             no_fmt,
             &schema,
-        )
-        .is_err()
-        {
-            had_error = true;
+        ) {
+            Ok(Some(written_path)) => batch_out_paths.push(written_path),
+            Ok(None) => {}
+            Err(()) => had_error = true,
         }
+    }
+
+    if !check && !no_fmt && out_dir.is_some() && !batch_out_paths.is_empty() {
+        format_rust_batch(&batch_out_paths);
     }
 
     if had_error { Err(1) } else { Ok(()) }
 }
 
 /// Recursively collects all `*.kratu` files under `dir`, skipping `target` and `.git`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn collect_kratu_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), u8> {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -706,6 +715,7 @@ fn read_input_source(input: &InputSource) -> Result<(String, String), ()> {
     }
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn process_fmt_input(input: &InputSource, mode: FmtMode) -> Result<bool, ()> {
     let (label, source) = read_input_source(input)?;
     let formatted = match kratu::fmt::format_kratu(&source) {
@@ -833,6 +843,7 @@ fn apply_lint_override(config: &mut LintConfig, raw: &str, level: LintLevel) -> 
     Ok(())
 }
 
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn process_lint_input(
     input: &InputSource,
     config: &LintConfig,
@@ -857,6 +868,7 @@ fn process_lint_input(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn process_transpile_input(
     input: &InputSource,
     output: Option<&Path>,
@@ -866,19 +878,25 @@ fn process_transpile_input(
     quiet: bool,
     no_fmt: bool,
     schema: &HostSchema,
-) -> Result<(), ()> {
+) -> Result<Option<PathBuf>, ()> {
     let (label, source) = read_input_source(input)?;
     let parsed = kratu::parse(&source);
-    let mut warnings: Vec<kratu::Diagnostic> = parsed
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Warning)
-        .cloned()
-        .collect();
+    let mut warnings: Vec<kratu::Diagnostic> = if parsed.diagnostics.is_empty() {
+        Vec::new()
+    } else {
+        parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .cloned()
+            .collect()
+    };
 
     let mir = match kratu::sema::analyze_with_warnings(&parsed, schema) {
         Ok((mir, sema_warnings)) => {
-            warnings.extend(sema_warnings);
+            if !sema_warnings.is_empty() {
+                warnings.extend(sema_warnings);
+            }
             mir
         }
         Err(diagnostics) => {
@@ -895,7 +913,9 @@ fn process_transpile_input(
         }
     }
 
-    let generated = if no_fmt {
+    // `--check` discards generated source, and `--out-dir` batches one `rustfmt` call after all
+    // files are written, so skip per-file `rustfmt` subprocesses in both modes.
+    let generated = if check || no_fmt || out_dir.is_some() {
         kratu::transpile::transpile_rust_unformatted(&mir)
     } else {
         kratu::transpile_rust(&mir)
@@ -913,11 +933,12 @@ fn process_transpile_input(
     }
 
     if check {
-        return Ok(());
+        return Ok(None);
     }
 
     if let Some(out_path) = output {
-        write_output_file(out_path, &generated)
+        write_output_file(out_path, &generated)?;
+        Ok(None)
     } else if let Some(dir) = out_dir {
         let out_path = match input {
             InputSource::File(in_path) => match in_path.file_stem().and_then(|s| s.to_str()) {
@@ -932,15 +953,29 @@ fn process_transpile_input(
             },
             InputSource::Stdin => dir.join("stdin.rs"),
         };
-        write_output_file(&out_path, &generated)
+        write_output_file(&out_path, &generated)?;
+        Ok(Some(out_path))
     } else {
         let mut stdout = io::stdout().lock();
         if let Err(err) = stdout.write_all(generated.as_bytes()) {
             eprintln!("error: failed to write generated Rust to stdout: {err}");
             return Err(());
         }
-        Ok(())
+        Ok(None)
     }
+}
+
+/// Formats a batch of generated `.rs` files in a single `rustfmt` subprocess, falling back
+/// cleanly to the already-written unformatted files if `rustfmt` is unavailable or fails.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn format_rust_batch(paths: &[PathBuf]) {
+    let _ = Command::new("rustfmt")
+        .args(["--edition", "2024"])
+        .args(paths)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn write_output_file(path: &Path, content: &str) -> Result<(), ()> {

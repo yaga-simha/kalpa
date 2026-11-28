@@ -14,6 +14,7 @@ use crate::scaffold::{
 };
 
 /// Renders every file belonging to the requested template.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn render_template_files(opts: &ScaffoldOptions) -> Vec<GeneratedFile> {
     let mod_ident = to_kratu_module_ident(&opts.name);
     let mut files = vec![
@@ -201,7 +202,7 @@ fn render_cargo_toml(opts: &ScaffoldOptions) -> String {
         ],
     };
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(1536);
     let _ = writeln!(out, "[package]");
     let _ = writeln!(out, "name = \"{name}\"");
     let _ = writeln!(out, "version = \"0.1.0\"");
@@ -266,7 +267,7 @@ fn render_cargo_toml(opts: &ScaffoldOptions) -> String {
 }
 
 fn render_readme(opts: &ScaffoldOptions) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(768);
     let _ = writeln!(out, "# {}", opts.name);
     let _ = writeln!(out);
     let _ = writeln!(
@@ -917,7 +918,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 "#;
 
 fn render_main_kratu(template: TemplateKind, mod_ident: &str) -> String {
-    let raw = match template {
+    match template {
         TemplateKind::ThreeD => format!(
             r#"module {mod_ident}::main;
 
@@ -960,12 +961,12 @@ sys setup_scene {{
         ],
     }};
 
-    spawn_batch(0..8, |i| {{
-        Pillar,
-        Transform {{ translation: vec3((i as f32 - 3.5) * 1.4, 0.5, -4.0) }},
-        MeshSource {{ kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) }},
-        SurfaceParams {{ base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 }},
-    }});
+    spawn_batch(0..8, | i | {{
+            Pillar,
+            Transform {{ translation: vec3((i as f32 - 3.5) * 1.4, 0.5, -4.0) }},
+            MeshSource {{ kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) }},
+            SurfaceParams {{ base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 }},
+        }});
 }}
 
 @par
@@ -1052,12 +1053,12 @@ sys setup_scene {{
         ],
     }};
 
-    spawn_batch(0..8, |i| {{
-        Pillar,
-        Transform {{ translation: vec3((i as f32 - 3.5) * 1.4, 0.5, -4.0) }},
-        MeshSource {{ kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) }},
-        SurfaceParams {{ base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 }},
-    }});
+    spawn_batch(0..8, | i | {{
+            Pillar,
+            Transform {{ translation: vec3((i as f32 - 3.5) * 1.4, 0.5, -4.0) }},
+            MeshSource {{ kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) }},
+            SurfaceParams {{ base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 }},
+        }});
 }}
 
 @par
@@ -1115,17 +1116,17 @@ resource SimState {{
 }}
 
 sys setup_agents {{
-    spawn_batch(0..16, |i| {{
-        Agent {{ pos: vec3(i as f32, 0.0, 0.0), vel: vec3(0.5, 0.0, 0.25) }},
-    }});
+    spawn_batch(0..16, | i | {{
+            Agent {{ pos: vec3(i as f32, 0.0, 0.0), vel: vec3(0.5, 0.0, 0.25) }},
+        }});
 }}
 
 @par
 sys step_agents(time: &FrameTime) {{
     let dt = time.fixed_dt;
     query(a: &mut Agent).update(|c| {{
-        c.a.pos += c.a.vel * dt;
-    }});
+            c.a.pos += c.a.vel * dt;
+        }});
 }}
 
 sys track_ticks(sim: &mut SimState) {{
@@ -1158,8 +1159,7 @@ schedule FixedUpdate {{
 }}
 "#
         ),
-    };
-    kratu::fmt::format_kratu(&raw).unwrap_or(raw)
+    }
 }
 
 #[cfg(test)]

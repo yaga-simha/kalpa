@@ -10,6 +10,11 @@ description = "Lightweight synchronous LSP for Kratu (zero tokio, zero salsa, ze
 name = "kratu-lsp"
 path = "src/main.rs"
 
+[features]
+default = []
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
+
 [dependencies]
 kratu.workspace = true
 kalpa_abi.workspace = true
@@ -17,6 +22,7 @@ lsp-server.workspace = true
 lsp-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hotpath = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

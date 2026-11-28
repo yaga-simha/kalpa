@@ -29,6 +29,8 @@
 //! let (mir, warnings) = kratu::sema::analyze_with_warnings(&parsed, &schema)?;
 //! ```
 
+use std::sync::OnceLock;
+
 use kratu::mir::*;
 
 /// Constructs a [`HostTypeSchema`] entry and computes its deterministic [`compute_schema_hash`].
@@ -73,25 +75,27 @@ fn write_f32s(b: &mut [u8], o: usize, vs: &[f32]) {
     }
 }
 
-/// Returns the static built-in Kalpa [`HostSchema`] for Kratu host types and extern fns.
+static DEFAULT_HOST_SCHEMA: OnceLock<HostSchema> = OnceLock::new();
+
+/// Returns a shared `'static` reference to the cached built-in Kalpa [`HostSchema`].
 ///
-/// # Intent
-/// Centralizes the host ECS vocabulary recognized by `kratu-lsp` when analyzing `.kratu` scripts
-/// that use `extern component`, `extern resource`, `extern message`, and `extern fn`.
+/// Constructing the schema (including layout hashes and `default_bytes`) happens at most once
+/// per process via [`OnceLock`], so every [`crate::LspState::new`] reuses the same instance
+/// with zero heap allocation.
+pub fn cached_host_schema() -> &'static HostSchema {
+    DEFAULT_HOST_SCHEMA.get_or_init(build_default_host_schema)
+}
+
+/// Returns a cloned copy of the cached built-in Kalpa [`HostSchema`] for Kratu host types and
+/// extern fns.
 ///
-/// # How It Delivers
-/// Populates:
-/// - **Components:** `Transform`, `GlobalTransform`, `SurfaceParams`, `ShaderUniforms`,
-///   `SurfaceAssets`, `MeshSource`, `LightParams`, `CameraParams`, `EntityName`,
-///   `DespawnOnExit`, and `ChildOf`.
-/// - **Resources:** `FrameTime`, `InputSnapshot`, and `TransformLayout`.
-/// - **Messages:** `AppExit`.
-/// - **Extern functions:** `math::quat_from_euler` (`host_quat_from_euler`).
-///
-/// # Outcomes
-/// Returns a complete [`HostSchema`] ready for `kratu::sema::analyze_with_warnings`, hover
-/// inspection, and completion generation.
+/// Prefer [`cached_host_schema`] on hot paths to avoid cloning.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn default_host_schema() -> HostSchema {
+    cached_host_schema().clone()
+}
+
+fn build_default_host_schema() -> HostSchema {
     use MirType::*;
     let ef = HostFnSig {
         path: "math::quat_from_euler".into(),

@@ -54,12 +54,13 @@ use docs::{
 use kratu::{Severity, mir::*};
 use lsp_server::{Connection, Message, Notification, Response};
 use lsp_types::{CompletionItemKind as K, Position};
-use schema::default_host_schema;
-use serde_json::{Value, from_value, json};
+use schema::cached_host_schema;
+use serde_json::{Value, json};
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     ops::Range,
+    sync::OnceLock,
 };
 
 /// Runs the synchronous LSP message loop over `conn` until a `shutdown` request arrives.
@@ -132,17 +133,35 @@ struct Decl {
     doc: Option<String>,
 }
 
-/// Cached per-URI document buffer, line-start index, latest valid MIR, and lazy [`Decl`] table.
+/// Cached per-URI document buffer, line-start index, latest valid MIR, declaration table, and
+/// lazily serialized `documentSymbol` JSON payload.
 struct DocumentState {
     text: String,
     line_starts: Vec<usize>,
     mir: Option<MirModule>,
-    decls: OnceCell<Vec<Decl>>,
+    decls: Vec<Decl>,
+    symbols_json: OnceCell<Value>,
 }
 impl DocumentState {
-    /// Returns the lazily scanned top-level declarations for this document.
+    /// Returns the top-level declarations cached during [`LspState::upsert`].
     fn decls(&self) -> &[Decl] {
-        self.decls.get_or_init(|| scan_decls(&self.text))
+        &self.decls
+    }
+    /// Returns the cached LSP `documentSymbol` JSON array, building it once from [`Self::decls`].
+    fn symbols_value(&self) -> &Value {
+        self.symbols_json.get_or_init(|| {
+            let mut items = Vec::with_capacity(self.decls.len());
+            for d in &self.decls {
+                items.push(json!({
+                    "name": d.name,
+                    "detail": d.kind,
+                    "kind": d.symbol_kind,
+                    "range": span_to_range(&self.line_starts, &self.text, &d.full_span),
+                    "selectionRange": span_to_range(&self.line_starts, &self.text, &d.name_span),
+                }));
+            }
+            Value::Array(items)
+        })
     }
     /// Looks up the extracted user doc comment attached to declaration `name`, if any.
     fn user_doc(&self, name: &str) -> Option<&str> {
@@ -199,9 +218,9 @@ fn position_to_byte(line_starts: &[usize], text: &str, pos: Position) -> usize {
     line_starts[ln] + sl.len()
 }
 
-/// Mutable server state holding the static [`HostSchema`] and open per-URI [`DocumentState`] entries.
+/// Mutable server state holding the shared [`HostSchema`] and open per-URI [`DocumentState`] entries.
 pub struct LspState {
-    schema: HostSchema,
+    schema: &'static HostSchema,
     docs: HashMap<String, DocumentState>,
 }
 
@@ -212,10 +231,11 @@ impl Default for LspState {
 }
 
 impl LspState {
-    /// Initializes server state with [`default_host_schema`] and an empty open-document map.
+    /// Initializes server state with [`cached_host_schema`] and an empty open-document map.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn new() -> Self {
         Self {
-            schema: default_host_schema(),
+            schema: cached_host_schema(),
             docs: HashMap::new(),
         }
     }
@@ -239,29 +259,45 @@ impl LspState {
     ///
     /// # How It Delivers
     /// Builds a line-start offset index, runs `kratu::parse` + `kratu::sema::analyze_with_warnings`,
-    /// preserves the prior `MirModule` if semantic analysis returns `Err`, and stores the updated
-    /// [`DocumentState`] with an uninitialized [`OnceCell`] declaration scan.
+    /// scans and caches declaration spans via [`scan_decls`], preserves the prior `MirModule` if
+    /// semantic analysis returns `Err`, and stores the updated [`DocumentState`].
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn upsert(&mut self, uri: String, text: String) -> Vec<Value> {
-        let mut line_starts = vec![0];
-        text.match_indices('\n')
-            .for_each(|(i, _)| line_starts.push(i + 1));
+        let mut line_starts = Vec::with_capacity(text.len() / 32 + 8);
+        line_starts.push(0);
+        for (i, b) in text.as_bytes().iter().enumerate() {
+            if *b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
         let parsed = kratu::parse(&text);
         let prev = self.docs.get_mut(&uri).and_then(|d| d.mir.take());
-        let (mir, raw) = match kratu::sema::analyze_with_warnings(&parsed, &self.schema) {
-            Ok((m, w)) => (Some(m), [parsed.diagnostics, w].concat()),
+        let (mir, raw) = match kratu::sema::analyze_with_warnings(&parsed, self.schema) {
+            Ok((m, w)) => {
+                let mut diags = parsed.diagnostics;
+                if !w.is_empty() {
+                    diags.extend(w);
+                }
+                (Some(m), diags)
+            }
             Err(e) => (prev, e),
         };
-        let diags = raw
-            .iter()
-            .map(|d| diagnostic_to_json(&uri, &line_starts, &text, d))
-            .collect();
+        let diags = if raw.is_empty() {
+            Vec::new()
+        } else {
+            raw.iter()
+                .map(|d| diagnostic_to_json(&uri, &line_starts, &text, d))
+                .collect()
+        };
+        let decls = scan_decls(&text);
         self.docs.insert(
             uri,
             DocumentState {
                 text,
                 line_starts,
                 mir,
-                decls: OnceCell::new(),
+                decls,
+                symbols_json: OnceCell::new(),
             },
         );
         diags
@@ -297,40 +333,32 @@ impl LspState {
     ///
     /// Returns `None` (mapped to JSON `null` by [`run_server`]) when the method is unknown,
     /// parameters are malformed, the URI is not open, or no target symbol exists.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn handle_request(&self, method: &str, params: &Value) -> Option<Value> {
         let method = method.strip_prefix("textDocument/")?;
         let uri = params["textDocument"]["uri"].as_str()?;
         let doc = self.docs.get(uri)?;
         if method == "documentSymbol" {
-            let mk = |d: &Decl| {
-                json!({
-                    "name": d.name,
-                    "detail": d.kind,
-                    "kind": d.symbol_kind,
-                    "range": span_to_range(&doc.line_starts, &doc.text, &d.full_span),
-                    "selectionRange": span_to_range(&doc.line_starts, &doc.text, &d.name_span),
-                })
-            };
-            return Some(Value::Array(doc.decls().iter().map(mk).collect()));
+            return Some(document_symbols_value(doc));
         }
-        let pos: Position = from_value(params["position"].clone()).ok()?;
+        let pos_val = &params["position"];
+        let pos = Position::new(
+            u32::try_from(pos_val["line"].as_u64()?).ok()?,
+            u32::try_from(pos_val["character"].as_u64()?).ok()?,
+        );
         let byte = position_to_byte(&doc.line_starts, &doc.text, pos);
         if method == "completion" {
             return Some(Value::Array(self.complete(doc, byte)?));
         }
         let tok = hover_token(&doc.text, byte)?;
         if method == "hover" {
-            let v = hover_md(&self.schema, doc, &tok)?;
+            let v = hover_md(self.schema, doc, &tok)?;
             return Some(json!({"contents": {"kind": "markdown", "value": v}}));
         }
-        let q = tok.qual.as_ref().map(|(s, _)| s.as_str());
-        let d = doc
-            .decls()
-            .iter()
-            .find(|d| d.name == tok.word || q == Some(d.name.as_str()))?;
-        (method == "definition").then(
-            || json!({"uri": uri, "range": span_to_range(&doc.line_starts, &doc.text, &d.name_span)}),
-        )
+        if method == "definition" {
+            return definition_value(uri, doc, &tok);
+        }
+        None
     }
 
     /// Produces context-aware completion items at `byte` inside `doc`.
@@ -343,6 +371,7 @@ impl LspState {
     ///   constants, or any local `state`/`substate`/`fsm`/`enum` found in `doc.decls()`.
     /// - Otherwise: suggests host types, extern fns, user declarations, local bindings/params,
     ///   intrinsics, built-ins, and language keywords.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn complete(&self, doc: &DocumentState, byte: usize) -> Option<Vec<Value>> {
         let before_cursor = doc.text.get(..byte)?;
         let before_ident = before_cursor.trim_end_matches(is_ident_char);
@@ -353,19 +382,13 @@ impl LspState {
                 self.push_dot_member_completions(&mut out, doc, byte, rest, receiver);
             }
             if out.is_empty() {
-                let items = FLUENT_METHODS.split(';').filter_map(|p| p.split_once('\t'));
-                out.extend(items.map(|(l, d)| completion_item(l, K::METHOD, d)));
+                out.extend(cached_fluent_completions().iter().cloned());
             }
         } else if let Some(rest) = before_ident.strip_suffix("::") {
             match tail_id(rest) {
-                "Key" => push_csv_completions(&mut out, KEY_VARIANTS, K::ENUM_MEMBER, "Key"),
-                "MouseButton" => push_csv_completions(
-                    &mut out,
-                    MOUSE_BUTTON_VARIANTS,
-                    K::ENUM_MEMBER,
-                    "MouseButton",
-                ),
-                "debug" => push_csv_completions(&mut out, DEBUG_GIZMO_FNS, K::FUNCTION, "gizmo"),
+                "Key" => out.extend(cached_key_completions().iter().cloned()),
+                "MouseButton" => out.extend(cached_mouse_button_completions().iter().cloned()),
+                "debug" => out.extend(cached_debug_gizmo_completions().iter().cloned()),
                 "math" => {
                     push_csv_completions(&mut out, "quat_from_euler", K::FUNCTION, "extern fn")
                 }
@@ -386,20 +409,12 @@ impl LspState {
                 }
             }
         } else {
-            let s = &self.schema;
-            let host_types = s.components.iter().chain(&s.resources).chain(&s.messages);
-            out.extend(host_types.map(|t| completion_item(&t.name, K::STRUCT, "host type")));
-            out.extend(
-                s.extern_fns
-                    .iter()
-                    .map(|f| completion_item(&f.path, K::FUNCTION, "extern fn")),
-            );
+            let base = cached_general_static_completions(self.schema);
+            out.reserve(base.len() + doc.decls().len() + 8);
+            out.extend(base.iter().cloned());
             let decls = doc.decls().iter().filter(|d| d.kind != "module");
             out.extend(decls.map(|d| completion_item(&d.name, K::VARIABLE, d.kind)));
             push_local_bindings(&mut out, doc, byte, before_cursor);
-            push_csv_completions(&mut out, MATH_INTRINSICS, K::FUNCTION, "math intrinsic");
-            push_csv_completions(&mut out, BUILTIN_SNIPPETS, K::CONSTANT, "built-in");
-            push_csv_completions(&mut out, KEYWORD_ITEMS, K::KEYWORD, "keyword");
         }
         Some(out)
     }
@@ -439,7 +454,7 @@ impl LspState {
                     "GlobalTransform method",
                 );
             }
-            push_type_field_completions(out, doc.mir.as_ref(), &self.schema, tn);
+            push_type_field_completions(out, doc.mir.as_ref(), self.schema, tn);
             return;
         }
 
@@ -449,16 +464,34 @@ impl LspState {
             && let Some(m) = &doc.mir
         {
             let mut seen = HashSet::new();
-            let queries = enclosing_queries(m, enclosing_name);
-            for term in queries.into_iter().flat_map(|q| &q.terms) {
-                if let Some(binding) = &term.binding
-                    && seen.insert(binding.as_str())
-                {
-                    out.push(completion_item(binding, K::FIELD, &term.comp_name));
+            visit_enclosing_queries(m, enclosing_name, |q| {
+                for term in &q.terms {
+                    if let Some(binding) = &term.binding
+                        && seen.insert(binding.as_str())
+                    {
+                        out.push(completion_item(binding, K::FIELD, &term.comp_name));
+                    }
                 }
-            }
+            });
         }
     }
+}
+
+/// Builds or returns the cached LSP `textDocument/documentSymbol` JSON payload for `doc`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn document_symbols_value(doc: &DocumentState) -> Value {
+    doc.symbols_value().clone()
+}
+
+/// Resolves the LSP `textDocument/definition` JSON location for `tok` in `doc`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn definition_value(uri: &str, doc: &DocumentState, tok: &HoverToken<'_>) -> Option<Value> {
+    let q = tok.qual.map(|(s, _)| s);
+    let d = doc
+        .decls()
+        .iter()
+        .find(|d| d.name == tok.word || q == Some(d.name.as_str()))?;
+    Some(json!({"uri": uri, "range": span_to_range(&doc.line_starts, &doc.text, &d.name_span)}))
 }
 
 /// Returns the nearest enclosing `sys`, `on`, or `fn` declaration starting before `byte`.
@@ -469,21 +502,96 @@ fn enclosing_callable(doc: &DocumentState, byte: usize) -> Option<&Decl> {
         .max_by_key(|d| d.full_span.start)
 }
 
-/// Returns query slices for `enclosing_name`, or all system/observer queries as a fallback.
-fn enclosing_queries<'a>(m: &'a MirModule, enclosing_name: Option<&str>) -> Vec<&'a MirQueryChain> {
+/// Visits query chains for `enclosing_name`, or all system/observer queries as a fallback,
+/// without allocating a temporary `Vec`.
+fn visit_enclosing_queries<'a>(
+    m: &'a MirModule,
+    enclosing_name: Option<&str>,
+    mut f: impl FnMut(&'a MirQueryChain),
+) {
     if let Some(name) = enclosing_name {
         if let Some(s) = m.systems.iter().find(|s| s.name == name) {
-            return s.queries.iter().collect();
+            for q in &s.queries {
+                f(q);
+            }
+            return;
         }
         if let Some(o) = m.observers.iter().find(|o| o.name == name) {
-            return o.queries.iter().collect();
+            for q in &o.queries {
+                f(q);
+            }
+            return;
         }
     }
-    m.systems
+    for q in m
+        .systems
         .iter()
         .flat_map(|s| &s.queries)
         .chain(m.observers.iter().flat_map(|o| &o.queries))
-        .collect()
+    {
+        f(q);
+    }
+}
+
+fn cached_fluent_completions() -> &'static Vec<Value> {
+    static CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        FLUENT_METHODS
+            .split(';')
+            .filter_map(|p| p.split_once('\t'))
+            .map(|(l, d)| completion_item(l, K::METHOD, d))
+            .collect()
+    })
+}
+
+fn cached_key_completions() -> &'static Vec<Value> {
+    static CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = Vec::new();
+        push_csv_completions(&mut out, KEY_VARIANTS, K::ENUM_MEMBER, "Key");
+        out
+    })
+}
+
+fn cached_mouse_button_completions() -> &'static Vec<Value> {
+    static CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = Vec::new();
+        push_csv_completions(
+            &mut out,
+            MOUSE_BUTTON_VARIANTS,
+            K::ENUM_MEMBER,
+            "MouseButton",
+        );
+        out
+    })
+}
+
+fn cached_debug_gizmo_completions() -> &'static Vec<Value> {
+    static CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = Vec::new();
+        push_csv_completions(&mut out, DEBUG_GIZMO_FNS, K::FUNCTION, "gizmo");
+        out
+    })
+}
+
+fn cached_general_static_completions(s: &HostSchema) -> &'static Vec<Value> {
+    static CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = Vec::with_capacity(64);
+        let host_types = s.components.iter().chain(&s.resources).chain(&s.messages);
+        out.extend(host_types.map(|t| completion_item(&t.name, K::STRUCT, "host type")));
+        out.extend(
+            s.extern_fns
+                .iter()
+                .map(|f| completion_item(&f.path, K::FUNCTION, "extern fn")),
+        );
+        push_csv_completions(&mut out, MATH_INTRINSICS, K::FUNCTION, "math intrinsic");
+        push_csv_completions(&mut out, BUILTIN_SNIPPETS, K::CONSTANT, "built-in");
+        push_csv_completions(&mut out, KEYWORD_ITEMS, K::KEYWORD, "keyword");
+        out
+    })
 }
 
 /// Resolves a variable/binding identifier `receiver` to its type name inside `MirModule`.
@@ -677,6 +785,7 @@ fn push_local_bindings(
 }
 
 /// Translates a `kratu::Diagnostic` (message, label, help hint, secondary span) into LSP JSON.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn diagnostic_to_json(
     uri: &str,
     line_starts: &[usize],
@@ -700,21 +809,21 @@ fn diagnostic_to_json(
 }
 
 /// Token and immediate syntactic context surrounding a cursor offset for hover/definition lookup.
-struct HoverToken {
+struct HoverToken<'a> {
     /// Identifier or keyword under the cursor.
-    word: String,
+    word: &'a str,
     /// `true` when preceded by a single `.` (member/method access, not `..`).
     is_dot: bool,
     /// Optional qualifier preceding `.` (`is_dot = true`) or `::` (`is_dot = false`).
-    qual: Option<(String, bool)>, // (qualifier, is_dot)
+    qual: Option<(&'a str, bool)>, // (qualifier, is_dot)
     /// `true` when immediately preceded by `@` (attribute annotation).
     is_attr: bool,
     /// `true` when immediately followed by `!` (built-in macro call).
     is_macro: bool,
     /// Preceding identifier token (used to disambiguate `entity event`, `on add<...>`, `once pre`).
-    prev_word: Option<String>,
+    prev_word: Option<&'a str>,
     /// Following identifier token (used for `entity event`, `transition`, `set`, `chain`, etc.).
-    next_word: Option<String>,
+    next_word: Option<&'a str>,
     /// First non-whitespace non-identifier delimiter byte following `word` (e.g., `(`, `<`, `[`).
     next_delim: Option<u8>,
 }
@@ -724,7 +833,8 @@ struct HoverToken {
 /// # Constraints & Order of Operations
 /// Calls [`code_context_start`] first so identifiers appearing inside `//` comments, `/* ... */`
 /// block comments, or `"..."` string literals never trigger misleading code hover tooltips.
-fn hover_token(t: &str, byte: usize) -> Option<HoverToken> {
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn hover_token(t: &str, byte: usize) -> Option<HoverToken<'_>> {
     let ctx_start = code_context_start(t, byte)?;
     let (b, mut st) = (t.as_bytes(), byte.min(t.len()));
     if st < b.len() && b[st] == b'@' && b.get(st + 1).is_some_and(|&c| is_ident_byte(c)) {
@@ -746,10 +856,10 @@ fn hover_token(t: &str, byte: usize) -> Option<HoverToken> {
     let is_dot = bef.ends_with('.') && !bef.ends_with("..");
     let qual = if let Some(r) = bef.strip_suffix('.').filter(|_| is_dot) {
         let q = tail_id(r.trim_end());
-        (!q.is_empty()).then(|| (q.to_owned(), true))
+        (!q.is_empty()).then_some((q, true))
     } else if let Some(r) = bef.strip_suffix("::") {
         let q = tail_id(r.trim_end());
-        (!q.is_empty()).then(|| (q.to_owned(), false))
+        (!q.is_empty()).then_some((q, false))
     } else {
         None
     };
@@ -757,7 +867,7 @@ fn hover_token(t: &str, byte: usize) -> Option<HoverToken> {
         let pb = bef.as_bytes();
         if pb.last().is_some_and(|&c| is_ident_byte(c)) {
             let p = tail_id(bef);
-            (!p.is_empty()).then(|| p.to_owned())
+            (!p.is_empty()).then_some(p)
         } else {
             None
         }
@@ -766,10 +876,10 @@ fn hover_token(t: &str, byte: usize) -> Option<HoverToken> {
     let next_delim = aft.bytes().next().filter(|c| !is_ident_byte(*c));
     let next_word = {
         let n_end = aft.bytes().take_while(|&c| is_ident_byte(c)).count();
-        (n_end > 0).then(|| aft[..n_end].to_owned())
+        (n_end > 0).then_some(&aft[..n_end])
     };
     Some(HoverToken {
-        word: t[st..en].into(),
+        word: &t[st..en],
         is_dot,
         qual,
         is_attr,
@@ -787,6 +897,13 @@ fn code_context_start(t: &str, byte: usize) -> Option<usize> {
     let target = byte.min(b.len());
     let (mut i, mut ctx) = (0usize, 0usize);
     while i < target {
+        let Some(rel) = b[i..target]
+            .iter()
+            .position(|&c| c == b'/' || c == b'"' || c >= 0x80)
+        else {
+            break;
+        };
+        i += rel;
         if b[i..].starts_with(b"//") {
             let nl = t[i..].find('\n').map_or(b.len(), |n| i + n);
             if target <= nl {
@@ -853,11 +970,12 @@ fn attach_user_doc(base: String, user_doc: Option<&str>) -> String {
 /// 5. User-defined and host ECS types ([`type_hover_md`]), system resource parameters, query
 ///    bindings, helper functions, and systems.
 /// 6. Fallback live-buffer declarations ([`fallback_decl_hover`]) and built-in symbols.
-fn hover_md(schema: &HostSchema, doc: &DocumentState, tok: &HoverToken) -> Option<String> {
-    let w = tok.word.as_str();
-    let qual = tok.qual.as_ref().map(|(q, dot)| (q.as_str(), *dot));
-    let prev = tok.prev_word.as_deref();
-    let next = tok.next_word.as_deref();
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn hover_md(schema: &HostSchema, doc: &DocumentState, tok: &HoverToken<'_>) -> Option<String> {
+    let w = tok.word;
+    let qual = tok.qual;
+    let prev = tok.prev_word;
+    let next = tok.next_word;
 
     if tok.is_attr {
         return attr_doc(w);
@@ -1762,69 +1880,107 @@ fn extract_doc_comment(t: &str, decl_start: usize) -> Option<String> {
     Some(lines_rev.join("\n"))
 }
 
+/// Streaming 1-token lookahead cursor for [`scan_decls`] (zero intermediate `Vec` allocation).
+struct TokenCursor<'a> {
+    text: &'a str,
+    pos: usize,
+    peeked: Option<(&'a str, ByteSpan)>,
+}
+
+impl<'a> TokenCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pos: 0,
+            peeked: None,
+        }
+    }
+
+    fn scan_next(&mut self) -> Option<(&'a str, ByteSpan)> {
+        let b = self.text.as_bytes();
+        while self.pos < b.len() {
+            let s = self.pos;
+            let r = &self.text[s..];
+            let c = b[s];
+            self.pos += 1;
+            if c.is_ascii_whitespace() {
+                continue;
+            } else if r.starts_with("//") {
+                self.pos = s + r.find('\n').unwrap_or(r.len());
+                continue;
+            } else if r.starts_with("/*") {
+                let mut depth = 1u32;
+                self.pos += 1;
+                while self.pos < b.len() && depth > 0 {
+                    if b[self.pos..].starts_with(b"/*") {
+                        depth += 1;
+                        self.pos += 2;
+                    } else if b[self.pos..].starts_with(b"*/") {
+                        depth -= 1;
+                        self.pos += 2;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                continue;
+            } else if c == b'"' {
+                while self.pos < b.len() && b[self.pos] != b'"' {
+                    if b[self.pos] == b'\\' && self.pos + 1 < b.len() {
+                        self.pos += 2;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                self.pos = (self.pos + 1).min(b.len());
+            } else if is_ident_byte(c) {
+                while b.get(self.pos).is_some_and(|&x| is_ident_byte(x)) {
+                    self.pos += 1;
+                }
+            } else if c >= 0x80 {
+                while self.pos < b.len() && (b[self.pos] & 0xC0) == 0x80 {
+                    self.pos += 1;
+                }
+            }
+            return Some((&self.text[s..self.pos], s..self.pos));
+        }
+        None
+    }
+
+    fn next_tok(&mut self) -> Option<(&'a str, ByteSpan)> {
+        if let Some(tok) = self.peeked.take() {
+            Some(tok)
+        } else {
+            self.scan_next()
+        }
+    }
+
+    fn peek_word(&mut self) -> Option<&'a str> {
+        if self.peeked.is_none() {
+            self.peeked = self.scan_next();
+        }
+        self.peeked.as_ref().map(|(w, _)| *w)
+    }
+}
+
 /// Scans raw Kratu source `t` into top-level [`Decl`] records for document symbols,
 /// go-to-definition, variant completion, and leading `///` doc comments.
 ///
 /// # Constraints & Order of Operations
-/// Operates purely lexically (skipping comments, nested `/* ... */` blocks, string literals, and
-/// `extern` declarations) so symbol outlines and navigation keep working even when the buffer
-/// fails to parse or type-check, and never slices across multi-byte UTF-8 boundaries.
+/// Operates purely lexically via [`TokenCursor`] (skipping comments, nested `/* ... */` blocks,
+/// string literals, and `extern` declarations) so symbol outlines and navigation keep working
+/// even when the buffer fails to parse or type-check, and never slices across multi-byte UTF-8
+/// boundaries.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn scan_decls(t: &str) -> Vec<Decl> {
-    let (mut ts, mut i, b) = (Vec::new(), 0usize, t.as_bytes());
-    while i < b.len() {
-        let (r, s, c) = (&t[i..], i, b[i]);
-        i += 1;
-        if c.is_ascii_whitespace() {
-            continue;
-        } else if r.starts_with("//") {
-            i = s + r.find('\n').unwrap_or(r.len());
-            continue;
-        } else if r.starts_with("/*") {
-            let mut depth = 1u32;
-            i += 1;
-            while i < b.len() && depth > 0 {
-                if b[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if b[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        } else if c == b'"' {
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            i = (i + 1).min(b.len());
-        } else if is_ident_byte(c) {
-            while b.get(i).is_some_and(|&x| is_ident_byte(x)) {
-                i += 1;
-            }
-        } else if c >= 0x80 {
-            while i < b.len() && (b[i] & 0xC0) == 0x80 {
-                i += 1;
-            }
-        }
-        ts.push((&t[s..i], s..i));
-    }
-    let (mut out, mut j, mut attr_start) = (Vec::<Decl>::new(), 0usize, None::<usize>);
-    let tok = |k: usize| ts.get(k).map(|x| x.0);
-    while let Some(&(w, ref sp)) = ts.get(j) {
-        j += 1;
+    let mut cur = TokenCursor::new(t);
+    let (mut out, mut attr_start) = (Vec::<Decl>::new(), None::<usize>);
+    while let Some((w, sp)) = cur.next_tok() {
         if w == "@" {
             attr_start.get_or_insert(sp.start);
-            j += 1;
-            if tok(j) == Some("(") {
+            let _ = cur.next_tok();
+            if cur.peek_word() == Some("(") {
                 let mut pr = 0i32;
-                while let Some(&(x, _)) = ts.get(j) {
-                    j += 1;
+                while let Some((x, _)) = cur.next_tok() {
                     pr += i32::from(x == "(") - i32::from(x == ")");
                     if pr <= 0 {
                         break;
@@ -1832,20 +1988,26 @@ fn scan_decls(t: &str) -> Vec<Decl> {
                 }
             }
         } else if w == "extern" {
-            while j < ts.len() && ts[j].0 != ";" {
-                j += 1;
+            while let Some((x, _)) = cur.next_tok() {
+                if x == ";" {
+                    break;
+                }
             }
             attr_start = None;
-            j += 1;
-        } else if let Some((k, symbol_kind)) = decl_kind(w, tok(j)) {
-            j += usize::from(k == "entity event");
+        } else if let Some((k, symbol_kind)) = decl_kind(w, cur.peek_word()) {
+            if k == "entity event" {
+                let _ = cur.next_tok();
+            }
             let ks = attr_start.take().unwrap_or(sp.start);
             let doc_comment = extract_doc_comment(t, ks);
             let st = out.len();
-            j += usize::from(k == "on" && matches!(tok(j), Some("add" | "remove")));
-            j += usize::from(k == "on" && matches!(tok(j), Some("(" | "<")));
-            while let Some(&(n, ref nsp)) = ts.get(j) {
-                j += 1;
+            if k == "on" && matches!(cur.peek_word(), Some("add" | "remove")) {
+                let _ = cur.next_tok();
+            }
+            if k == "on" && matches!(cur.peek_word(), Some("(" | "<")) {
+                let _ = cur.next_tok();
+            }
+            while let Some((n, nsp)) = cur.next_tok() {
                 out.push(Decl {
                     kind: k,
                     symbol_kind,
@@ -1855,16 +2017,15 @@ fn scan_decls(t: &str) -> Vec<Decl> {
                     variants: vec![],
                     doc: doc_comment.clone(),
                 });
-                if k != "tag" || tok(j) != Some(",") {
+                if k != "tag" || cur.peek_word() != Some(",") {
                     break;
                 }
-                j += 1;
+                let _ = cur.next_tok();
             }
             let is_en = matches!(k, "state" | "substate" | "fsm" | "enum");
             let (mut br, mut en, mut def) = (0i32, is_en, false);
             let mut end_byte = sp.end;
-            while let Some(&(x, ref xsp)) = ts.get(j) {
-                j += 1;
+            while let Some((x, xsp)) = cur.next_tok() {
                 br += i32::from(x == "{") - i32::from(x == "}");
                 if br == 0 && (x == ";" || x == "}") {
                     end_byte = xsp.end;
@@ -1872,8 +2033,10 @@ fn scan_decls(t: &str) -> Vec<Decl> {
                 } else if br == 1 && en && x == "transition" {
                     en = false;
                 } else if br == 1 && en && x == "@" {
-                    def = tok(j) == Some("default");
-                    j += usize::from(def);
+                    def = cur.peek_word() == Some("default");
+                    if def {
+                        let _ = cur.next_tok();
+                    }
                 } else if br == 1
                     && en
                     && x.as_bytes()

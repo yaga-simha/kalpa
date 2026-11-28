@@ -3697,6 +3697,7 @@ name = "kalpa_cli"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "hotpath",
  "kratu",
 ]
 
@@ -3777,6 +3778,7 @@ name = "kratu_lsp"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "hotpath",
  "kalpa_abi",
  "kratu",
  "lsp-server",

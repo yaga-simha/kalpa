@@ -261,6 +261,7 @@ pub fn infer_package_name_from_dir(dir: &Path) -> Result<String, String> {
 }
 
 /// Plans all files to be created for `opts` without touching the filesystem.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn plan_project_files(opts: &ScaffoldOptions) -> Result<Vec<GeneratedFile>, String> {
     validate_package_name(&opts.name)?;
     if let KalpaDepSource::Path(path) = &opts.dep_source
@@ -276,6 +277,7 @@ pub fn plan_project_files(opts: &ScaffoldOptions) -> Result<Vec<GeneratedFile>, 
 }
 
 /// Materializes a new Kalpa + Kratu project on disk and optionally initializes git.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn scaffold_project(opts: &ScaffoldOptions) -> Result<Vec<PathBuf>, String> {
     let planned = plan_project_files(opts)?;
 

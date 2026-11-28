@@ -6,8 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 description = "Bootstrap and developer workflow CLI for Kalpa + Kratu Bevy 0.20.1 projects (zero Bevy deps)"
 
+[features]
+default = []
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
+
 [dependencies]
 kratu.workspace = true
+hotpath = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
