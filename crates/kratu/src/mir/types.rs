@@ -1,0 +1,1896 @@
+//! Frozen Host Schema and Mid-Level Intermediate Representation (MIR) types.
+//!
+//! Shared as the single source of truth across `kratu-frontend`, `kratu-jit`,
+//! `kratu-transpile`, and `kalpa_runtime`.
+
+use kalpa_abi::{
+    FIELD_TYPE_ARRAY, FIELD_TYPE_BOOL, FIELD_TYPE_ENTITY, FIELD_TYPE_ENUM, FIELD_TYPE_F32,
+    FIELD_TYPE_F64, FIELD_TYPE_I8, FIELD_TYPE_I16, FIELD_TYPE_I32, FIELD_TYPE_I64,
+    FIELD_TYPE_INLINE_STR, FIELD_TYPE_MAT4, FIELD_TYPE_OPTION, FIELD_TYPE_QUAT, FIELD_TYPE_STRUCT,
+    FIELD_TYPE_U8, FIELD_TYPE_U16, FIELD_TYPE_U32, FIELD_TYPE_U64, FIELD_TYPE_VEC2,
+    FIELD_TYPE_VEC3, FIELD_TYPE_VEC4,
+};
+
+/// FNV-1a 64-bit hash helper for canonical `type_hash` and `schema_hash` computation.
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+        i += 1;
+    }
+    hash
+}
+
+/// Rounds `offset` up to the next multiple of `align` (power of two).
+pub const fn align_up(offset: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return offset;
+    }
+    let mask = align - 1;
+    (offset + mask) & !mask
+}
+
+/// Computes canonical 64-bit `ComponentDesc::schema_hash` from layout, flags, and fields.
+pub fn compute_schema_hash(
+    canonical_name: &str,
+    size: u32,
+    align: u32,
+    flags: u32,
+    fields: &[MirField],
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mix_bytes = |h: &mut u64, data: &[u8]| {
+        for &b in data {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3_u64);
+        }
+    };
+    mix_bytes(&mut h, canonical_name.as_bytes());
+    mix_bytes(&mut h, &size.to_le_bytes());
+    mix_bytes(&mut h, &align.to_le_bytes());
+    mix_bytes(&mut h, &flags.to_le_bytes());
+    for f in fields {
+        if f.is_padding {
+            continue;
+        }
+        mix_bytes(&mut h, f.name.as_bytes());
+        mix_bytes(&mut h, &f.type_hash.to_le_bytes());
+        mix_bytes(&mut h, &f.offset.to_le_bytes());
+        mix_bytes(&mut h, &f.size.to_le_bytes());
+    }
+    h
+}
+
+/// Maps a Kratu `Key::*` variant name to its bit index in `InputSnapshot::keys_down` / `keys_just_pressed`.
+pub fn kratu_key_bit(name: &str) -> Option<u32> {
+    let idx = match name {
+        "A" => 0,
+        "B" => 1,
+        "C" => 2,
+        "D" => 3,
+        "E" => 4,
+        "F" => 5,
+        "G" => 6,
+        "H" => 7,
+        "I" => 8,
+        "J" => 9,
+        "K" => 10,
+        "L" => 11,
+        "M" => 12,
+        "N" => 13,
+        "O" => 14,
+        "P" => 15,
+        "Q" => 16,
+        "R" => 17,
+        "S" => 18,
+        "T" => 19,
+        "U" => 20,
+        "V" => 21,
+        "W" => 22,
+        "X" => 23,
+        "Y" => 24,
+        "Z" => 25,
+        "Digit0" => 26,
+        "Digit1" => 27,
+        "Digit2" => 28,
+        "Digit3" => 29,
+        "Digit4" => 30,
+        "Digit5" => 31,
+        "Digit6" => 32,
+        "Digit7" => 33,
+        "Digit8" => 34,
+        "Digit9" => 35,
+        "Up" | "ArrowUp" => 36,
+        "Down" | "ArrowDown" => 37,
+        "Left" | "ArrowLeft" => 38,
+        "Right" | "ArrowRight" => 39,
+        "Space" => 40,
+        "Enter" => 41,
+        "Escape" => 42,
+        "Backspace" => 43,
+        "Tab" => 44,
+        "ShiftLeft" => 45,
+        "ShiftRight" => 46,
+        "ControlLeft" => 47,
+        "ControlRight" => 48,
+        "AltLeft" => 49,
+        "AltRight" => 50,
+        "SuperLeft" => 51,
+        "SuperRight" => 52,
+        "F1" => 53,
+        "F2" => 54,
+        "F3" => 55,
+        "F4" => 56,
+        "F5" => 57,
+        "F6" => 58,
+        "F7" => 59,
+        "F8" => 60,
+        "F9" => 61,
+        "F10" => 62,
+        "F11" => 63,
+        "F12" => 64,
+        "Minus" => 65,
+        "Equal" => 66,
+        "BracketLeft" => 67,
+        "BracketRight" => 68,
+        "Backslash" => 69,
+        "Semicolon" => 70,
+        "Quote" => 71,
+        "Backquote" => 72,
+        "Comma" => 73,
+        "Period" => 74,
+        "Slash" => 75,
+        "Delete" => 76,
+        "Home" => 77,
+        "End" => 78,
+        "PageUp" => 79,
+        "PageDown" => 80,
+        "CapsLock" => 81,
+        _ => return None,
+    };
+    Some(idx)
+}
+
+/// Maps a Kratu `MouseButton::*` variant name to its bit index in `InputSnapshot::mouse_buttons`.
+pub fn kratu_mouse_button_bit(name: &str) -> Option<u32> {
+    match name {
+        "Left" => Some(0),
+        "Right" => Some(1),
+        "Middle" => Some(2),
+        "Back" => Some(3),
+        "Forward" => Some(4),
+        _ => None,
+    }
+}
+
+/// Host-provided schema registry passed to [`crate::analyze`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostSchema {
+    /// Host components (`Transform`, `GlobalTransform`, `SurfaceParams`, `DespawnOnExit`, `ChildOf`, etc.).
+    pub components: Vec<HostTypeSchema>,
+    /// Host resources (`FrameTime`, `InputSnapshot`, `TransformLayout`).
+    pub resources: Vec<HostTypeSchema>,
+    /// Host events (`extern event` / `extern entity event`).
+    pub events: Vec<HostTypeSchema>,
+    /// Host messages (`AppExit`, etc.).
+    pub messages: Vec<HostTypeSchema>,
+    /// Host pure leaf functions (`math::quat_from_euler`, `noise::fbm3`, etc.).
+    pub extern_fns: Vec<HostFnSig>,
+    /// Host external system paths (`host::sync_bounds`, etc.).
+    pub extern_systems: Vec<String>,
+    /// Host external `SystemSet` paths (`host::PhysicsSet`, etc.).
+    pub extern_sets: Vec<String>,
+}
+
+/// Schema descriptor for a host-provided POD component, resource, event, or message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostTypeSchema {
+    /// Canonical type name as referenced in Kratu source (e.g. `"Transform"`).
+    pub name: String,
+    /// 64-bit FNV-1a schema hash (`0` skips hash check during `resolve_handle`).
+    pub schema_hash: u64,
+    /// Total byte size.
+    pub size: u32,
+    /// Byte alignment.
+    pub align: u32,
+    /// True for read-only host types (`GlobalTransform`, `FrameTime`, `InputSnapshot`, `TransformLayout`, `ChildOf`).
+    pub readonly: bool,
+    /// POD fields in declaration/layout order.
+    pub fields: Vec<HostFieldSchema>,
+    /// Exact default byte image (`size` bytes) for partial struct literal initialization.
+    pub default_bytes: Vec<u8>,
+}
+
+/// Field descriptor inside a [`HostTypeSchema`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFieldSchema {
+    /// Field name.
+    pub name: String,
+    /// Kratu field type.
+    pub ty: MirType,
+    /// Byte offset (`offset_of!`).
+    pub offset: u32,
+    /// Field byte size.
+    pub size: u32,
+    /// Field byte alignment.
+    pub align: u32,
+    /// True if field-level mutation is forbidden.
+    pub readonly: bool,
+}
+
+/// Canonical signature for a direct-linked C ABI pure leaf `extern fn`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFnSig {
+    /// Kratu path (e.g. `"math::quat_from_euler"`).
+    pub path: String,
+    /// Linker symbol name in `host_api_syms` (e.g. `"host_quat_from_euler"`).
+    pub symbol: String,
+    /// Canonical parameter types.
+    pub params: Vec<MirType>,
+    /// Canonical return type (`MirType::Unit` for void).
+    pub ret: MirType,
+}
+
+/// Physical POD ABI layout for `Option<T>` inside Kratu JIT.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OptionLayout {
+    /// `Option<Entity>`: `8 B / 8 B`, `0_u64` (`EntityBits::INVALID`) == `None`.
+    EntityNiche,
+    /// `Option<bool>`: `1 B / 1 B`, `0 = false`, `1 = true`, `2 = None`.
+    BoolNiche,
+    /// `Option<Enum>`: `1 B / 1 B`, `255 = None` (`<= 255` variants).
+    EnumNiche,
+    /// `#[repr(C)] PodOption<T> { is_some: u8, _pad, value: T }`.
+    PodTag {
+        /// Total `PodOption<T>` size in bytes.
+        size: u32,
+        /// Total `PodOption<T>` alignment in bytes.
+        align: u32,
+        /// Byte offset of `value: T`.
+        value_offset: u32,
+    },
+}
+
+/// Kratu POD & local MIR type system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirType {
+    /// Unit `()`.
+    Unit,
+    /// `bool` (`1 B`, `0` or `1` across ABI).
+    Bool,
+    /// Unsigned 8-bit integer.
+    U8,
+    /// Signed 8-bit integer.
+    I8,
+    /// Unsigned 16-bit integer.
+    U16,
+    /// Signed 16-bit integer.
+    I16,
+    /// Unsigned 32-bit integer.
+    U32,
+    /// Signed 32-bit integer.
+    I32,
+    /// Unsigned 64-bit integer.
+    U64,
+    /// Signed 64-bit integer.
+    I64,
+    /// Pointer-sized unsigned count (query result locals only; banned in stored POD).
+    Usize,
+    /// 32-bit float.
+    F32,
+    /// 64-bit float.
+    F64,
+    /// `glam::Vec2` (`8 B / 4 B`).
+    Vec2,
+    /// `glam::Vec3` (`12 B / 4 B`).
+    Vec3,
+    /// `glam::Vec4` (`16 B / 16 B`).
+    Vec4,
+    /// `glam::Quat` (`16 B / 16 B`).
+    Quat,
+    /// `glam::Mat4` (`64 B / 16 B`, column-major).
+    Mat4,
+    /// `kalpa_abi::EntityBits` (`8 B / 8 B`, `0` = invalid).
+    Entity,
+    /// `kalpa_abi::InlineStr<N>` (`4 + N B / 4 B`, `N % 4 == 0`).
+    InlineStr(u32),
+    /// Fixed-size inline array `[T; N]`.
+    Array(Box<MirType>, u32),
+    /// Solved `#[repr(C)]` POD struct.
+    Struct {
+        /// Canonical struct name.
+        name: String,
+        /// Solved byte size.
+        size: u32,
+        /// Solved byte alignment.
+        align: u32,
+        /// Solved fields (including `_kalpa_pad_N`).
+        fields: Vec<MirField>,
+    },
+    /// `#[repr(u8)]` POD unit enum.
+    Enum {
+        /// Canonical enum name.
+        name: String,
+        /// `(variant_name, discriminant)` pairs.
+        variants: Vec<(String, u8)>,
+    },
+    /// POD `Option<T>` using Kratu niche or `PodOption<T>` representation.
+    Option(Box<MirType>),
+}
+
+impl MirType {
+    /// Returns `(size, align)` in bytes under Kratu's `#[repr(C)]` POD ABI.
+    pub fn layout(&self) -> (u32, u32) {
+        match self {
+            Self::Unit => (0, 1),
+            Self::Bool | Self::U8 | Self::I8 | Self::Enum { .. } => (1, 1),
+            Self::U16 | Self::I16 => (2, 2),
+            Self::U32 | Self::I32 | Self::F32 => (4, 4),
+            Self::U64 | Self::I64 | Self::F64 | Self::Entity | Self::Usize => (8, 8),
+            Self::Vec2 => (8, 4),
+            Self::Vec3 => (12, 4),
+            Self::Vec4 | Self::Quat => (16, 16),
+            Self::Mat4 => (64, 16),
+            Self::InlineStr(n) => (4 + *n, 4),
+            Self::Array(elem, len) => {
+                let (es, ea) = elem.layout();
+                (es.saturating_mul(*len), ea)
+            }
+            Self::Struct { size, align, .. } => (*size, *align),
+            Self::Option(inner) => match Self::option_niche_layout(inner) {
+                OptionLayout::EntityNiche => (8, 8),
+                OptionLayout::BoolNiche | OptionLayout::EnumNiche => (1, 1),
+                OptionLayout::PodTag { size, align, .. } => (size, align),
+            },
+        }
+    }
+
+    /// Byte size under Kratu's POD ABI.
+    pub fn size(&self) -> u32 {
+        self.layout().0
+    }
+
+    /// Byte alignment under Kratu's POD ABI.
+    pub fn align(&self) -> u32 {
+        self.layout().1
+    }
+
+    /// Returns the physical [`OptionLayout`] when `self` is `MirType::Option(_)`.
+    pub fn option_layout(&self) -> Option<OptionLayout> {
+        match self {
+            Self::Option(inner) => Some(Self::option_niche_layout(inner)),
+            _ => None,
+        }
+    }
+
+    /// Returns the physical [`OptionLayout`] for `Option<inner>`.
+    ///
+    /// Phase 1 invariant: `sema` MUST reject `Option<E>` with `E0105` if enum `E`
+    /// has `> 255` variants or any variant with discriminant `255` (reserved for `None`).
+    pub fn option_niche_layout(inner: &MirType) -> OptionLayout {
+        match inner {
+            Self::Entity => OptionLayout::EntityNiche,
+            Self::Bool => OptionLayout::BoolNiche,
+            Self::Enum { .. } => OptionLayout::EnumNiche,
+            _ => {
+                let (size, align, value_offset) = Self::pod_option_layout(inner);
+                OptionLayout::PodTag {
+                    size,
+                    align,
+                    value_offset,
+                }
+            }
+        }
+    }
+
+    /// Computes `(size, align, value_offset)` for `#[repr(C)] PodOption<inner> { is_some: u8, _pad, value: inner }`.
+    pub fn pod_option_layout(inner: &MirType) -> (u32, u32, u32) {
+        let (v_size, v_align) = inner.layout();
+        let align = v_align.max(1);
+        let value_offset = align_up(1, align);
+        let size = align_up(value_offset.saturating_add(v_size), align);
+        (size, align, value_offset)
+    }
+
+    /// Maps this type to `kalpa_abi::FIELD_TYPE_*` (`0..=21`), or `None` for non-POD (`Unit`/`Usize`).
+    pub fn abi_field_tag(&self) -> Option<u32> {
+        Some(match self {
+            Self::Bool => FIELD_TYPE_BOOL,
+            Self::U8 => FIELD_TYPE_U8,
+            Self::I8 => FIELD_TYPE_I8,
+            Self::U16 => FIELD_TYPE_U16,
+            Self::I16 => FIELD_TYPE_I16,
+            Self::U32 => FIELD_TYPE_U32,
+            Self::I32 => FIELD_TYPE_I32,
+            Self::U64 => FIELD_TYPE_U64,
+            Self::I64 => FIELD_TYPE_I64,
+            Self::F32 => FIELD_TYPE_F32,
+            Self::F64 => FIELD_TYPE_F64,
+            Self::Vec2 => FIELD_TYPE_VEC2,
+            Self::Vec3 => FIELD_TYPE_VEC3,
+            Self::Vec4 => FIELD_TYPE_VEC4,
+            Self::Quat => FIELD_TYPE_QUAT,
+            Self::Mat4 => FIELD_TYPE_MAT4,
+            Self::Entity => FIELD_TYPE_ENTITY,
+            Self::InlineStr(_) => FIELD_TYPE_INLINE_STR,
+            Self::Array(_, _) => FIELD_TYPE_ARRAY,
+            Self::Struct { .. } => FIELD_TYPE_STRUCT,
+            Self::Enum { .. } => FIELD_TYPE_ENUM,
+            Self::Option(_) => FIELD_TYPE_OPTION,
+            Self::Unit | Self::Usize => return None,
+        })
+    }
+
+    /// Canonical recursive type string used for `FieldDesc::type_hash`.
+    pub fn canonical_name(&self) -> String {
+        match self {
+            Self::Unit => "()".into(),
+            Self::Bool => "bool".into(),
+            Self::U8 => "u8".into(),
+            Self::I8 => "i8".into(),
+            Self::U16 => "u16".into(),
+            Self::I16 => "i16".into(),
+            Self::U32 => "u32".into(),
+            Self::I32 => "i32".into(),
+            Self::U64 => "u64".into(),
+            Self::I64 => "i64".into(),
+            Self::Usize => "usize".into(),
+            Self::F32 => "f32".into(),
+            Self::F64 => "f64".into(),
+            Self::Vec2 => "vec2".into(),
+            Self::Vec3 => "vec3".into(),
+            Self::Vec4 => "vec4".into(),
+            Self::Quat => "quat".into(),
+            Self::Mat4 => "mat4".into(),
+            Self::Entity => "Entity".into(),
+            Self::InlineStr(n) => format!("InlineStr<{n}>"),
+            Self::Array(elem, n) => format!("[{};{n}]", elem.canonical_name()),
+            Self::Struct { name, .. } | Self::Enum { name, .. } => name.clone(),
+            Self::Option(inner) => format!("Option<{}>", inner.canonical_name()),
+        }
+    }
+
+    /// Canonical FNV-1a 64-bit `FieldDesc::type_hash`.
+    pub fn type_hash(&self) -> u64 {
+        fnv1a_64(self.canonical_name().as_bytes())
+    }
+
+    /// True for signed integer types.
+    pub fn is_signed_int(&self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    /// True for unsigned integer types.
+    pub fn is_unsigned_int(&self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::Usize
+        )
+    }
+
+    /// True for integer types.
+    pub fn is_int(&self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    /// True for floating-point types.
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+}
+
+/// Compilation profile controlling stripping of dev-only `.probe()` and `debug::gizmo_*`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BuildProfile {
+    /// Live development JIT (`probe` and `DebugGizmo` retained).
+    #[default]
+    Dev,
+    /// Release or Rust graduation (`probe` and `DebugGizmo` stripped).
+    Release,
+}
+
+/// Complete lowered and optimized Kratu module IR.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MirModule {
+    /// Canonical module name (`module a::b;`).
+    pub name: String,
+    /// Imported `.kratu` module paths (`use a::b;`).
+    pub imports: Vec<String>,
+    /// Local and extern components & tags (including desugared `fsm` enum components).
+    pub components: Vec<MirComponent>,
+    /// Local and extern singleton resources.
+    pub resources: Vec<MirResource>,
+    /// World `state` and `substate` declarations.
+    pub states: Vec<MirState>,
+    /// Declared relationship names (`relation Foo;`).
+    ///
+    /// User-declared Kratu `relation`s register via Slot 0 as
+    /// `ComponentDesc { size: 8, align: 8, flags: COMP_FLAG_RELATION }`
+    /// (8 B `EntityBits` target payload) and resolve via `RESOLVE_KIND_REL`.
+    pub relations: Vec<String>,
+    /// Declared global and entity events.
+    pub events: Vec<MirEvent>,
+    /// Local and extern message schemas.
+    pub messages: Vec<MirComponent>,
+    /// Pure non-recursive module-local helper functions (`fn`).
+    pub helper_fns: Vec<MirHelperFn>,
+    /// Extern pure leaf functions referenced via `extern fn`.
+    pub extern_fns: Vec<HostFnSig>,
+    /// Schedule-independent systems (including desugared `fsm` transition systems).
+    pub systems: Vec<MirSystem>,
+    /// Decoupled schedule wiring entries (`Startup`, `Update`, `FixedUpdate`, `OnEnter`, `OnExit`, `once`).
+    pub schedules: Vec<MirScheduleEntry>,
+    /// Immediate observers (`on add<C>`, `on remove<C>`, `on Event`).
+    pub observers: Vec<MirObserver>,
+}
+
+/// Solved POD field in a struct, component, resource, event, or message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirField {
+    /// Field name (or `_kalpa_pad_N` for compiler padding).
+    pub name: String,
+    /// Field MIR type.
+    pub ty: MirType,
+    /// Byte offset.
+    pub offset: u32,
+    /// Byte size.
+    pub size: u32,
+    /// Byte alignment.
+    pub align: u32,
+    /// Canonical 64-bit FNV-1a type hash.
+    pub type_hash: u64,
+    /// `kalpa_abi::FIELD_TYPE_*` tag (`0..=21`).
+    pub type_tag: u32,
+    /// True if compiler-inserted `_kalpa_pad_N` zero padding.
+    pub is_padding: bool,
+}
+
+/// Component, tag, or message declaration in MIR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirComponent {
+    /// Component or message name.
+    pub name: String,
+    /// True if imported via `extern component` / `extern message`.
+    pub is_extern: bool,
+    /// Total byte size (`0` for tags).
+    pub size: u32,
+    /// Byte alignment (`1` for tags).
+    pub align: u32,
+    /// `kalpa_abi::COMP_FLAG_*` flags.
+    pub flags: u32,
+    /// 64-bit FNV-1a `schema_hash` (`0` for unpinned extern types).
+    pub schema_hash: u64,
+    /// Solved POD fields.
+    pub fields: Vec<MirField>,
+    /// Default byte image (`size` bytes, or empty if ZST/all-zero).
+    pub default_bytes: Vec<u8>,
+    /// Required component names (`require(...)`).
+    pub required_comps: Vec<String>,
+}
+
+/// Singleton POD resource declaration in MIR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirResource {
+    /// Resource name.
+    pub name: String,
+    /// True if imported via `extern resource`.
+    pub is_extern: bool,
+    /// True if immutable (`FrameTime`, `InputSnapshot`, `TransformLayout`).
+    pub readonly: bool,
+    /// Total byte size.
+    pub size: u32,
+    /// Byte alignment.
+    pub align: u32,
+    /// 64-bit FNV-1a `schema_hash`.
+    pub schema_hash: u64,
+    /// Solved POD fields.
+    pub fields: Vec<MirField>,
+    /// Default byte image (`size` bytes).
+    pub default_bytes: Vec<u8>,
+}
+
+/// World `state` or `substate` declaration in MIR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirState {
+    /// State name.
+    pub name: String,
+    /// Optional `(parent_state_name, parent_variant_index)` for `substate`.
+    pub parent: Option<(String, u32)>,
+    /// Variant names in declaration order.
+    pub variants: Vec<String>,
+    /// Default variant index (`@default` or `0`).
+    pub default_variant: u32,
+}
+
+/// Global `event` or targeted `entity event` declaration in MIR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirEvent {
+    /// Event name.
+    pub name: String,
+    /// True if imported via `extern`.
+    pub is_extern: bool,
+    /// True for `entity event`, false for global `event`.
+    pub is_entity_event: bool,
+    /// Total byte size (`0` for tag-like events).
+    pub size: u32,
+    /// Byte alignment (`1` for ZST).
+    pub align: u32,
+    /// 64-bit FNV-1a `schema_hash`.
+    pub schema_hash: u64,
+    /// Solved POD fields.
+    pub fields: Vec<MirField>,
+    /// Default byte image.
+    pub default_bytes: Vec<u8>,
+}
+
+/// Pure non-recursive module-local helper function (`fn`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirHelperFn {
+    /// Function name.
+    pub name: String,
+    /// Parameter `(name, type)` list.
+    pub params: Vec<(String, MirType)>,
+    /// Return type (`MirType::Unit` for void).
+    pub ret: MirType,
+    /// Function body statements.
+    pub body: Vec<MirStmt>,
+}
+
+/// Explicit singleton resource parameter declared on a `sys`, `on`, or `fsm` header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirResParam {
+    /// Local binding name (e.g. `"time"`).
+    pub name: String,
+    /// Resource name (e.g. `"FrameTime"`).
+    pub res_name: String,
+    /// True for `&mut Res`, false for `&Res`.
+    pub mutable: bool,
+    /// True if `extern resource`.
+    pub is_extern: bool,
+    /// Resource byte size.
+    pub size: u32,
+    /// Resource byte alignment.
+    pub align: u32,
+    /// Resource fields for offset resolution.
+    pub fields: Vec<MirField>,
+}
+
+/// Schedule-independent ECS system lowered into MIR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirSystem {
+    /// System name.
+    pub name: String,
+    /// True if safe for `FOR_EACH_PAR` / `@par`.
+    pub is_par: bool,
+    /// Explicit header resource parameters (indexed `0..res_count` for Slot 4 `res_ptr`).
+    pub params: Vec<MirResParam>,
+    /// Flat list of queries used in `body`, ordered by `MirQueryChain::query_idx`.
+    ///
+    /// Phase 1 invariant: MIR Passes 1–4 MUST keep `MirSystem::queries[q.query_idx]`
+    /// and any embedded `MirStmt::QueryChain` / `MirExpr::QueryExpr` in `body` synchronized.
+    pub queries: Vec<MirQueryChain>,
+    /// System body statements.
+    pub body: Vec<MirStmt>,
+}
+
+/// One-shot execution phase (`OncePre` or `OncePost`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MirOncePhase {
+    /// Permanent `OncePre` anchor (runs before `KalpaDynamicSet`).
+    Pre,
+    /// Permanent `OncePost` anchor (runs after `KalpaDynamicSet`; default for `once`).
+    Post,
+}
+
+/// Decoupled schedule entry wiring a system into a Bevy schedule or state transition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirScheduleEntry {
+    /// Target system name (local `sys`/`fsm` or `extern sys`).
+    pub system: String,
+    /// True if `system` refers to an `extern sys` rather than a local `MirSystem`.
+    ///
+    /// Phase 1 invariant: `kratu-jit` skips emitting a `SystemDesc` for `is_extern_sys == true`
+    /// entries and expresses ordering via `before_set` / `after_set` on adjacent local systems.
+    pub is_extern_sys: bool,
+    /// Schedule name (`"Startup"`, `"PreUpdate"`, `"Update"`, `"FixedUpdate"`, `"PostUpdate"`, `"Last"`, `"OnEnter"`, `"OnExit"`).
+    pub schedule: String,
+    /// Optional `set` or `chain` group name.
+    pub set_name: Option<String>,
+    /// Optional `before(Set)` ordering constraint.
+    pub before_set: Option<String>,
+    /// Optional `after(Set)` ordering constraint.
+    pub after_set: Option<String>,
+    /// Target `(state_name, variant_idx)` when `schedule` is `"OnEnter"` or `"OnExit"`.
+    pub schedule_state: Option<(String, u32)>,
+    /// Optional `when in_state(State::Variant)` run condition.
+    pub when_state: Option<(String, u32)>,
+    /// Optional `once` / `once(pre)` phase.
+    pub once_phase: Option<MirOncePhase>,
+}
+
+/// Observer trigger category.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MirObserverKind {
+    /// Global `on Event(ev)` observer.
+    Global,
+    /// Entity-targeted `on EntityEvent(ev, target: Entity)` observer.
+    Entity,
+    /// Lifecycle `on add<C>(e: Entity)` observer.
+    OnAdd,
+    /// Lifecycle `on remove<C>(e: Entity)` observer.
+    OnRemove,
+}
+
+/// Immediate observer declaration in MIR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirObserver {
+    /// Unique observer symbol/name.
+    pub name: String,
+    /// Observer trigger kind.
+    pub kind: MirObserverKind,
+    /// Event name (`Global`/`Entity`) or component name (`OnAdd`/`OnRemove`).
+    pub target_name: String,
+    /// True if `target_name` is an `extern` event or component.
+    pub target_is_extern: bool,
+    /// Optional local binding name for the event payload (`ev`).
+    pub event_binding: Option<String>,
+    /// Optional local binding name for the target entity (`target` / `raider`).
+    pub target_binding: Option<String>,
+    /// Event payload type (`MirType::Unit` for lifecycle/ZST).
+    pub event_ty: MirType,
+    /// Explicit header resource parameters.
+    pub params: Vec<MirResParam>,
+    /// Flat list of queries used in `body`, ordered by `MirQueryChain::query_idx`.
+    ///
+    /// Phase 1 invariant: MIR Passes 1–4 MUST keep `MirObserver::queries[q.query_idx]`
+    /// and any embedded `MirStmt::QueryChain` / `MirExpr::QueryExpr` in `body` synchronized.
+    pub queries: Vec<MirQueryChain>,
+    /// Observer body statements.
+    pub body: Vec<MirStmt>,
+}
+
+/// Structured MIR statement.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MirStmt {
+    /// Local variable binding (`let [mut] name: ty = expr;`).
+    Let {
+        /// Local variable name.
+        name: String,
+        /// Variable type.
+        ty: MirType,
+        /// Mutability flag.
+        mutable: bool,
+        /// Initializer expression.
+        expr: MirExpr,
+    },
+    /// Assignment or compound assignment (`target op= expr;`).
+    Assign {
+        /// Destination l-value.
+        target: MirLValue,
+        /// Assignment operator.
+        op: AssignOp,
+        /// RHS expression.
+        expr: MirExpr,
+    },
+    /// Standalone declarative `spawn { ... } children [...]` (`CmdOpcode::Spawn`).
+    Spawn(MirSpawn),
+    /// Bounded `spawn_batch(start..end, |var| ...)` (`CmdOpcode::SpawnBatch`).
+    SpawnBatch {
+        /// Loop induction variable name (`|i|`).
+        var: String,
+        /// Range start expression.
+        start: MirExpr,
+        /// Range end expression.
+        end: MirExpr,
+        /// True for `..=`, false for `..`.
+        inclusive: bool,
+        /// Spawned bundle template (may reference `var`).
+        item: MirSpawn,
+    },
+    /// `insert(entity, { ... });` (`CmdOpcode::Insert`).
+    Insert {
+        /// Target entity expression.
+        entity: MirExpr,
+        /// Components to insert.
+        comps: Vec<MirSpawnComp>,
+    },
+    /// `remove<A, B>(entity);` (`CmdOpcode::Remove`).
+    Remove {
+        /// Target entity expression.
+        entity: MirExpr,
+        /// Component names to remove.
+        comps: Vec<String>,
+    },
+    /// `despawn(entity);` (`CmdOpcode::Despawn`).
+    Despawn {
+        /// Target entity expression.
+        entity: MirExpr,
+    },
+    /// `set_state(State::Variant);` (`CmdOpcode::SetState`).
+    SetState {
+        /// Target state name.
+        state: String,
+        /// Target variant index.
+        variant: u32,
+    },
+    /// `add_relation<Rel>(src, dst);` (`CmdOpcode::AddRelation`).
+    AddRelation {
+        /// Relation component name.
+        rel: String,
+        /// Source entity expression.
+        src: MirExpr,
+        /// Target entity expression.
+        dst: MirExpr,
+    },
+    /// `remove_relation<Rel>(src, dst);` (`CmdOpcode::RemoveRelation`).
+    RemoveRelation {
+        /// Relation component name.
+        rel: String,
+        /// Source entity expression.
+        src: MirExpr,
+        /// Target entity expression.
+        dst: MirExpr,
+    },
+    /// `trigger([target,] Event { ... });` (`CmdOpcode::Trigger`).
+    Trigger {
+        /// `Some(entity)` for `entity event`, `None` for global `event`.
+        target: Option<MirExpr>,
+        /// Event name.
+        event: String,
+        /// Event payload expression.
+        payload: MirExpr,
+    },
+    /// `send(Message { ... });` (`CmdOpcode::SendMsg`).
+    SendMsg {
+        /// Message name.
+        message: String,
+        /// Message payload expression.
+        payload: MirExpr,
+    },
+    /// Fluent `query(...)` or `messages<M>()` cascade executed via Slot 2 `for_each_chunk`.
+    QueryChain(Box<MirQueryChain>),
+    /// Structured log macro (`trace!`/`debug!`/`info!`/`warn!`/`error!`) via Slot 12.
+    Log {
+        /// `kalpa_abi::LOG_LEVEL_*` (`0..=4`).
+        level: u8,
+        /// Format template with `{}` placeholders.
+        fmt: String,
+        /// Format arguments.
+        args: Vec<MirExpr>,
+    },
+    /// Non-crashing live assertion (`assert!(cond, "msg")`; logs `LOG_LEVEL_ERROR` on false).
+    Assert {
+        /// Boolean condition.
+        cond: MirExpr,
+        /// Failure message.
+        msg: String,
+    },
+    /// Dev-only gizmo command (`0=Line`, `1=Sphere`, `2=Aabb`; stripped in Release/Transpile).
+    DebugGizmo {
+        /// Gizmo kind (`0=Line`, `1=Sphere`, `2=Aabb`).
+        kind: u8,
+        /// Gizmo arguments (`(p0, p1, color)`, `(center, radius, color)`, `(min, max, color)`).
+        args: Vec<MirExpr>,
+    },
+    /// Conditional branch statement.
+    If {
+        /// Condition expression (`bool`).
+        cond: MirExpr,
+        /// True branch statements.
+        then_body: Vec<MirStmt>,
+        /// False branch statements.
+        else_body: Vec<MirStmt>,
+    },
+    /// Exhaustive `match` statement.
+    Match {
+        /// Scrutinee expression.
+        scrutinee: MirExpr,
+        /// Scrutinee type.
+        scrutinee_ty: MirType,
+        /// Match arms `(pattern, body)`.
+        arms: Vec<(MirPattern, Vec<MirStmt>)>,
+    },
+    /// Bounded `for var in start..[=]end` loop (fuel-guarded in JIT).
+    ForRange {
+        /// Loop variable name.
+        var: String,
+        /// Range start expression.
+        start: MirExpr,
+        /// Range end expression.
+        end: MirExpr,
+        /// True for `..=`, false for `..`.
+        inclusive: bool,
+        /// Loop body statements.
+        body: Vec<MirStmt>,
+    },
+    /// `break;` inside bounded `ForRange`.
+    Break,
+    /// `continue;` inside bounded `ForRange`.
+    Continue,
+    /// `return [expr];` from `sys`/`on`/`fn`.
+    Return(Option<MirExpr>),
+}
+
+/// Fused fluent `query(...)` or `messages<M>()` pipeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirQueryChain {
+    /// Index into `MirSystem::queries` / `MirObserver::queries` (`SystemDesc.queries[query_idx]`).
+    pub query_idx: u32,
+    /// True for `messages<M>()` (`QUERY_KIND_MESSAGE`), false for ECS `query(...)`.
+    pub is_message: bool,
+    /// Ordered query terms (including filter-only `with`/`without` terms).
+    pub terms: Vec<MirQueryTerm>,
+    /// Optional `.named(expr)` entity name filter.
+    pub named_target: Option<MirExpr>,
+    /// Optional `.entity(target)` single-entity fast-path (uses Slot 5 `entity_get`).
+    pub entity_target: Option<MirExpr>,
+    /// Optional `.filter(|c| expr)` predicate gating row execution and selective dirtying.
+    pub filter: Option<MirExpr>,
+    /// Optional `.probe("label")` dev telemetry label (stripped in Release/Transpile).
+    pub probe_label: Option<String>,
+    /// True when eligible for Slot 2 `FOR_EACH_PAR`.
+    pub parallel: bool,
+    /// Whether this query is tagged for Bevy `ParamSet` in Rust transpile (Pass 3).
+    pub needs_param_set: bool,
+    /// Terminal sink operation.
+    pub sink: MirSink,
+    /// Optional local binding receiving the sink result (e.g. `let n = query(...).update(...)`).
+    pub bind_result: Option<String>,
+}
+
+/// Access mode for a single [`MirQueryTerm`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MirQueryAccess {
+    /// `Entity` handle column (`ChunkView.entities`).
+    Entity,
+    /// `&T` dense or sparse read.
+    Read,
+    /// `&mut T` dense or sparse write.
+    Write,
+    /// `?&T` optional read.
+    OptRead,
+    /// `?&mut T` optional write.
+    OptWrite,
+    /// `.with<T>()` presence filter.
+    With,
+    /// `.without<T>()` exclusion filter.
+    Without,
+    /// `.changed<T>()` change-tick filter.
+    Changed,
+    /// `.added<T>()` added-tick filter.
+    Added,
+}
+
+/// Single term inside a [`MirQueryChain`].
+///
+/// Phase 1 invariant: `.changed<T>()` and `.added<T>()` MUST be emitted as separate
+/// filter terms (`MirQueryAccess::Changed` / `MirQueryAccess::Added`, without
+/// `COL_FLAG_UNTRACKED`) so Bevy `summary_tick` pre-filtering works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirQueryTerm {
+    /// Closure cursor field name (e.g. `Some("tf")` for `tf: &mut Transform`), or `None` for filters.
+    pub binding: Option<String>,
+    /// Component or message name (or `"Entity"` when `access == Entity`).
+    pub comp_name: String,
+    /// True if host-provided `extern` component/message.
+    pub is_extern: bool,
+    /// True for user-declared Kratu `relation R;` resolved via `RESOLVE_KIND_REL`
+    /// (registered as `ComponentDesc { size: 8, align: 8, flags: COMP_FLAG_RELATION }`);
+    /// false for built-in `ChildOf` or regular components resolved via `RESOLVE_KIND_COMP`.
+    pub is_relation: bool,
+    /// Access/filter mode.
+    pub access: MirQueryAccess,
+    /// Term value type (`MirType::Entity` for `Entity`).
+    pub ty: MirType,
+    /// True if `@sparse` storage (`COL_FLAG_SPARSE`).
+    pub sparse: bool,
+    /// Index in `QueryDesc.terms` (`None` for `Entity`).
+    pub term_idx: Option<u32>,
+    /// Index in `ChunkView.cols` and bit index `0..=62` in dirty mask (`None` for `Entity` / `With` / `Without`).
+    pub col_idx: Option<u32>,
+    /// True when `.entity(target)` writes to this column lazily via Slot 5 `entity_get(..., is_mut = 1)`.
+    pub lazy_mut: bool,
+}
+
+/// Terminal sink of a [`MirQueryChain`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum MirSink {
+    /// `.update(|c| { ... })` mutating matched rows (`selective_dirty_cols` lists written `col_idx` bits).
+    Update {
+        /// Body executed per matching row.
+        body: Vec<MirStmt>,
+        /// Column indices (`0..=62`) written on at least one path (stamped & returned in `dirty_mask`).
+        selective_dirty_cols: Vec<u32>,
+    },
+    /// `.for_each(|c| { ... })` read-only sequential row iteration emitting commands/logs.
+    ForEach {
+        /// Body executed per matching row.
+        body: Vec<MirStmt>,
+    },
+    /// `.spawn(|c| { ... })` coalesced batch spawn.
+    SpawnBatch {
+        /// Row closure parameter name.
+        var: String,
+        /// Spawned bundle template.
+        item: MirSpawn,
+    },
+    /// `.despawn()` terminal sink despawning matched entities.
+    Despawn,
+    /// `.trigger(|c| ...)` terminal sink triggering an event per matched row.
+    Trigger {
+        /// Event name.
+        event: String,
+        /// Event payload expression.
+        payload: MirExpr,
+        /// Optional target entity expression (`entity event`).
+        target: Option<MirExpr>,
+    },
+    /// `.send(|c| ...)` terminal sink sending a message per matched row.
+    SendMsg {
+        /// Message name.
+        message: String,
+        /// Message payload expression.
+        payload: MirExpr,
+    },
+    /// `.reduce(init, |acc, c| expr)` fold over matched rows.
+    Reduce {
+        /// Initial accumulator expression.
+        init: MirExpr,
+        /// Accumulator binding name.
+        acc_name: String,
+        /// Step expression producing the next accumulator value.
+        expr: MirExpr,
+    },
+    /// `.count()` returning `usize` count of matched rows.
+    Count,
+    /// `.any(|c| expr)` returning `bool` and setting `CHUNK_STOP` (`1 << 63`) on first match.
+    Any {
+        /// Predicate expression.
+        expr: MirExpr,
+    },
+}
+
+impl MirSink {
+    /// Returns the return [`MirType`] produced by this sink.
+    pub fn result_type(&self) -> MirType {
+        match self {
+            Self::Update { .. }
+            | Self::ForEach { .. }
+            | Self::SpawnBatch { .. }
+            | Self::Despawn
+            | Self::Trigger { .. }
+            | Self::SendMsg { .. }
+            | Self::Count => MirType::Usize,
+            Self::Reduce { init, .. } => init.ty(),
+            Self::Any { .. } => MirType::Bool,
+        }
+    }
+}
+
+/// Declarative entity spawn tree node (used by `Spawn` and `SpawnBatch`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirSpawn {
+    /// Components inserted onto the spawned entity.
+    pub comps: Vec<MirSpawnComp>,
+    /// Nested `children [ spawn ... ]` entities (`ChildOf` attached via parent `TempSlot`).
+    pub children: Vec<MirSpawn>,
+    /// 1-based `TempSlot` index assigned by Pass 4 when referenced by `children`.
+    pub temp_slot: Option<u32>,
+}
+
+/// Single component initializer inside `spawn { ... }` or `insert(e, { ... })`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirSpawnComp {
+    /// Canonical component name (e.g. `"Transform"`, `"Cube"`, `"DespawnOnExit"`).
+    pub comp_name: String,
+    /// True if host-provided `extern component`.
+    pub is_extern: bool,
+    /// Total byte size (`0` for tags).
+    pub size: u32,
+    /// Byte alignment (`1` for tags).
+    pub align: u32,
+    /// Default byte image copied before applying `field_writes` (never zero-filled for externs).
+    pub default_bytes: Vec<u8>,
+    /// Explicit field writes `(byte_offset, value_expr)` applied over `default_bytes`.
+    pub field_writes: Vec<(u32, MirExpr)>,
+}
+
+/// Assignable destination l-value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MirLValue {
+    /// Mutable local variable (`let mut x`).
+    Local {
+        /// Local variable name.
+        name: String,
+        /// Variable type.
+        ty: MirType,
+    },
+    /// Mutable query column binding (`c.tf`, `c.m`, unwrapped `shield` from `c.sh`).
+    ///
+    /// `query_idx` indexes into `MirSystem::queries` / `MirObserver::queries` so
+    /// outer and nested `.entity(...)` queries never collide on `term_idx`/`col_idx`.
+    QueryCol {
+        /// Index into `MirSystem::queries` / `MirObserver::queries`.
+        query_idx: u32,
+        /// Index in `QueryDesc.terms`.
+        term_idx: u32,
+        /// Index in `ChunkView.cols` / `dirty_mask`.
+        col_idx: u32,
+        /// True if optional column (`?&mut T`).
+        is_opt: bool,
+        /// True if `@sparse` column.
+        sparse: bool,
+        /// Column component type.
+        ty: MirType,
+    },
+    /// Mutable resource header parameter (`&mut Res`, Slot 4 `res_ptr(res_idx, 1)`).
+    Res {
+        /// Index in `SystemDesc.resources` / `ObserverDesc.resources`.
+        res_idx: u32,
+        /// Resource type.
+        ty: MirType,
+    },
+    /// Field projection at byte `offset` within `base`.
+    Field {
+        /// Base l-value.
+        base: Box<MirLValue>,
+        /// Byte offset of the field.
+        offset: u32,
+        /// Field type.
+        ty: MirType,
+    },
+    /// Bounds-guarded array element projection `base[index]`.
+    Index {
+        /// Base array l-value.
+        base: Box<MirLValue>,
+        /// Element index expression.
+        index: Box<MirExpr>,
+        /// Stride of one array element in bytes.
+        elem_size: u32,
+        /// Compile-time array length `N`.
+        len: u32,
+        /// Element type.
+        elem_ty: MirType,
+    },
+}
+
+/// Self-typed MIR expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MirExpr {
+    /// Compile-time constant literal.
+    Literal(MirConst),
+    /// Local variable or loop/closure scalar binding.
+    Local {
+        /// Binding name.
+        name: String,
+        /// Binding type.
+        ty: MirType,
+    },
+    /// Runtime `HandleId.0` (`u32`) of a declared `state` / `substate` (used for `DespawnOnExit`).
+    StateHandle(String),
+    /// Current query row `Entity` (`ChunkView.entities[row]` or `.entity(target)`).
+    ///
+    /// The `u32` payload is `query_idx`, indexing into `MirSystem::queries` /
+    /// `MirObserver::queries` so outer and nested `.entity(...)` queries never collide.
+    QueryEntity(u32),
+    /// Reads a query column (`&T`, `&mut T`, `?&T` inside `Some`, or `messages<M>()` item).
+    ///
+    /// `query_idx` indexes into `MirSystem::queries` / `MirObserver::queries` so
+    /// outer and nested `.entity(...)` queries never collide on `term_idx`/`col_idx`.
+    QueryColRead {
+        /// Index into `MirSystem::queries` / `MirObserver::queries`.
+        query_idx: u32,
+        /// Index in `QueryDesc.terms`.
+        term_idx: u32,
+        /// Index in `ChunkView.cols`.
+        col_idx: u32,
+        /// True if optional (`?&T`/`?&mut T`).
+        is_opt: bool,
+        /// True if `@sparse`.
+        sparse: bool,
+        /// Component or message type.
+        ty: MirType,
+    },
+    /// Checks whether an optional query column (`?&T` / `?&mut T`) is present on the current row.
+    ///
+    /// `query_idx` indexes into `MirSystem::queries` / `MirObserver::queries` so
+    /// outer and nested `.entity(...)` queries never collide on `term_idx`/`col_idx`.
+    QueryOptIsSome {
+        /// Index into `MirSystem::queries` / `MirObserver::queries`.
+        query_idx: u32,
+        /// Index in `QueryDesc.terms`.
+        term_idx: u32,
+        /// Index in `ChunkView.cols`.
+        col_idx: u32,
+        /// True if `@sparse`.
+        sparse: bool,
+    },
+    /// Reads a singleton header resource (`Slot 4 res_ptr`).
+    ResRead {
+        /// Index in `SystemDesc.resources` / `ObserverDesc.resources`.
+        res_idx: u32,
+        /// Resource type.
+        ty: MirType,
+    },
+    /// Reads the incoming event payload inside an `on Event(ev, ...)` observer.
+    EventPayload(MirType),
+    /// Reads the `target: Entity` parameter inside an observer.
+    EventTarget,
+    /// Evaluates `in_state(State::Variant)` (`bool`).
+    InState {
+        /// State name.
+        state: String,
+        /// Target variant index.
+        variant: u32,
+    },
+    /// POD field read at byte `offset`.
+    Field {
+        /// Base expression.
+        base: Box<MirExpr>,
+        /// Byte offset.
+        offset: u32,
+        /// Field type.
+        ty: MirType,
+    },
+    /// Bounds-guarded array indexing `base[index]`.
+    Index {
+        /// Base array expression.
+        base: Box<MirExpr>,
+        /// Index expression.
+        index: Box<MirExpr>,
+        /// Element byte size.
+        elem_size: u32,
+        /// Compile-time array length `N`.
+        len: u32,
+        /// Element type.
+        elem_ty: MirType,
+    },
+    /// Vector lane swizzle (`.x`, `.xy`, `.rgb`, etc.).
+    Swizzle {
+        /// Base vector expression.
+        base: Box<MirExpr>,
+        /// Number of lanes in `base` (`2`, `3`, or `4`).
+        src_lanes: u8,
+        /// Selected lane indices (`0..4`).
+        indices: Vec<u8>,
+        /// Resulting scalar or vector type.
+        ty: MirType,
+    },
+    /// Unary operation (`-`, `!`, `~`).
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand expression.
+        expr: Box<MirExpr>,
+        /// Result type.
+        ty: MirType,
+    },
+    /// Binary operation (`+`, `-`, `*`, `/`, `%`, comparisons, logical, bitwise).
+    Binary {
+        /// Operator.
+        op: BinOp,
+        /// Left-hand side.
+        lhs: Box<MirExpr>,
+        /// Right-hand side.
+        rhs: Box<MirExpr>,
+        /// Result type.
+        ty: MirType,
+    },
+    /// Explicit `expr as to` conversion (saturating float-to-int in JIT).
+    Cast {
+        /// Source expression.
+        expr: Box<MirExpr>,
+        /// Source type.
+        from: MirType,
+        /// Target type.
+        to: MirType,
+    },
+    /// Vector or quaternion constructor (`vec2`, `vec3`, `vec4`, `quat`).
+    ConstructVec {
+        /// Target vector type (`Vec2`, `Vec3`, `Vec4`, `Quat`).
+        ty: MirType,
+        /// Scalar `f32` lane expressions matching `ty` lane count (`2`, `3`, or `4`).
+        elems: Vec<MirExpr>,
+    },
+    /// `mat4` constructor (16 `f32` column-major elements).
+    ConstructMat {
+        /// 16 scalar `f32` expressions.
+        elems: Vec<MirExpr>,
+    },
+    /// Fixed array constructor (`[a, b, c]` or `[val; N]`).
+    ConstructArray {
+        /// Element type.
+        elem_ty: MirType,
+        /// Elements (or single element when `repeat == Some(n)`).
+        elems: Vec<MirExpr>,
+        /// `Some(n)` for repeat syntax `[val; N]`.
+        repeat: Option<u32>,
+    },
+    /// POD struct or component literal initialized from `default_bytes` + `field_writes`.
+    ConstructStruct {
+        /// Target `Struct` type.
+        ty: MirType,
+        /// Pre-filled default bytes.
+        default_bytes: Vec<u8>,
+        /// Explicit `(byte_offset, expr)` field writes.
+        field_writes: Vec<(u32, MirExpr)>,
+    },
+    /// `Some(expr)` POD `Option<T>` construction.
+    OptionSome {
+        /// Wrapped value expression.
+        expr: Box<MirExpr>,
+        /// Inner type `T`.
+        inner_ty: MirType,
+    },
+    /// `None` POD `Option<T>` construction.
+    OptionNone {
+        /// Inner type `T`.
+        inner_ty: MirType,
+    },
+    /// `Option<T>` method (`.is_some()`, `.is_none()`, `.unwrap_or(default)`).
+    OptionMethod {
+        /// Method kind.
+        kind: OptionMethodKind,
+        /// Receiver `Option<T>` expression.
+        expr: Box<MirExpr>,
+        /// Fallback expression for `UnwrapOr`.
+        default: Option<Box<MirExpr>>,
+        /// Inner type `T`.
+        inner_ty: MirType,
+    },
+    /// `InlineStr<N>` method (`.len()`, `.is_empty()`).
+    InlineStrMethod {
+        /// Method kind.
+        kind: InlineStrMethodKind,
+        /// Receiver `InlineStr<N>` expression.
+        expr: Box<MirExpr>,
+        /// Fixed capacity `N`.
+        cap: u32,
+    },
+    /// One of the 12 built-in pure math intrinsics.
+    MathIntrinsic {
+        /// Intrinsic kind.
+        kind: IntrinsicKind,
+        /// Argument expressions.
+        args: Vec<MirExpr>,
+        /// Return type.
+        ty: MirType,
+    },
+    /// Direct-linked pure leaf `extern fn` call.
+    ExternFnCall {
+        /// Kratu path (e.g. `"math::quat_from_euler"`).
+        path: String,
+        /// Linker symbol name (e.g. `"host_quat_from_euler"`).
+        symbol: String,
+        /// Parameter types.
+        params: Vec<MirType>,
+        /// Return type.
+        ret: MirType,
+        /// Call arguments.
+        args: Vec<MirExpr>,
+    },
+    /// Module-local pure helper `fn` call.
+    HelperFnCall {
+        /// Helper function name.
+        name: String,
+        /// Call arguments.
+        args: Vec<MirExpr>,
+        /// Return type.
+        ret: MirType,
+    },
+    /// `InputSnapshot` query method (`.is_pressed`, `.just_pressed`, `.mouse_pressed`).
+    InputMethod {
+        /// Index of `InputSnapshot` resource parameter (`res_idx`).
+        res_idx: u32,
+        /// Method kind.
+        kind: InputMethodKind,
+        /// Bit index (`kratu_key_bit` or `kratu_mouse_button_bit`).
+        code: u32,
+    },
+    /// `GlobalTransform` read-only method (`.translation()`, `.forward()`, `.right()`, `.up()`).
+    GlobalTransformMethod {
+        /// Receiver `GlobalTransform` expression.
+        expr: Box<MirExpr>,
+        /// Method kind.
+        kind: GlobalTransformMethodKind,
+    },
+    /// Conditional expression (`if cond { ... val } else { ... val }`).
+    IfExpr {
+        /// Boolean condition.
+        cond: Box<MirExpr>,
+        /// True branch statements.
+        then_body: Vec<MirStmt>,
+        /// True branch tail expression.
+        then_val: Option<Box<MirExpr>>,
+        /// False branch statements.
+        else_body: Vec<MirStmt>,
+        /// False branch tail expression.
+        else_val: Option<Box<MirExpr>>,
+        /// Result type.
+        ty: MirType,
+    },
+    /// Exhaustive `match` expression.
+    MatchExpr {
+        /// Scrutinee expression.
+        scrutinee: Box<MirExpr>,
+        /// Scrutinee type.
+        scrutinee_ty: MirType,
+        /// Match arms `(pattern, stmts, tail_expr)`.
+        arms: Vec<(MirPattern, Vec<MirStmt>, Option<Box<MirExpr>>)>,
+        /// Result type.
+        ty: MirType,
+    },
+    /// Value-returning fluent query or message chain (`.update`, `.for_each`, `.spawn`, `.despawn`, `.trigger`, `.send`, `.reduce`, `.count`, `.any`).
+    QueryExpr(Box<MirQueryChain>),
+}
+
+impl MirExpr {
+    /// Returns the resolved [`MirType`] of this expression.
+    pub fn ty(&self) -> MirType {
+        match self {
+            Self::Literal(c) => c.ty(),
+            Self::Local { ty, .. }
+            | Self::QueryColRead { ty, .. }
+            | Self::ResRead { ty, .. }
+            | Self::EventPayload(ty)
+            | Self::Field { ty, .. }
+            | Self::Swizzle { ty, .. }
+            | Self::Unary { ty, .. }
+            | Self::Binary { ty, .. }
+            | Self::Cast { to: ty, .. }
+            | Self::ConstructVec { ty, .. }
+            | Self::ConstructStruct { ty, .. }
+            | Self::MathIntrinsic { ty, .. }
+            | Self::IfExpr { ty, .. }
+            | Self::MatchExpr { ty, .. } => ty.clone(),
+            Self::StateHandle(_) => MirType::U32,
+            Self::QueryEntity(_) | Self::EventTarget => MirType::Entity,
+            Self::QueryOptIsSome { .. } | Self::InState { .. } | Self::InputMethod { .. } => {
+                MirType::Bool
+            }
+            Self::Index { elem_ty, .. } => elem_ty.clone(),
+            Self::ConstructMat { .. } => MirType::Mat4,
+            Self::ConstructArray {
+                elem_ty,
+                elems,
+                repeat,
+            } => MirType::Array(
+                Box::new(elem_ty.clone()),
+                repeat.unwrap_or(elems.len() as u32),
+            ),
+            Self::OptionSome { inner_ty, .. } | Self::OptionNone { inner_ty } => {
+                MirType::Option(Box::new(inner_ty.clone()))
+            }
+            Self::OptionMethod { kind, inner_ty, .. } => match kind {
+                OptionMethodKind::IsSome | OptionMethodKind::IsNone => MirType::Bool,
+                OptionMethodKind::UnwrapOr => inner_ty.clone(),
+            },
+            Self::InlineStrMethod { kind, .. } => match kind {
+                InlineStrMethodKind::Len => MirType::U32,
+                InlineStrMethodKind::IsEmpty => MirType::Bool,
+            },
+            Self::ExternFnCall { ret, .. } | Self::HelperFnCall { ret, .. } => ret.clone(),
+            Self::GlobalTransformMethod { .. } => MirType::Vec3,
+            Self::QueryExpr(q) => q.sink.result_type(),
+        }
+    }
+}
+
+/// Pattern in `match` arms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirPattern {
+    /// Wildcard `_`.
+    Wildcard,
+    /// Integer literal pattern.
+    Int(i64),
+    /// Boolean literal pattern.
+    Bool(bool),
+    /// `#[repr(u8)]` enum variant discriminant.
+    EnumVariant(u8),
+    /// `Option::None` pattern.
+    None,
+    /// `Option::Some(inner)` pattern with optional local binding name.
+    Some {
+        /// Optional local binding name (`Some(v)` -> `Some("v")`).
+        binding: Option<String>,
+        /// Nested inner pattern.
+        inner: Box<MirPattern>,
+    },
+}
+
+/// Compile-time constant value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MirConst {
+    /// Unit `()`.
+    Unit,
+    /// `bool`.
+    Bool(bool),
+    /// `u8`.
+    U8(u8),
+    /// `i8`.
+    I8(i8),
+    /// `u16`.
+    U16(u16),
+    /// `i16`.
+    I16(i16),
+    /// `u32`.
+    U32(u32),
+    /// `i32`.
+    I32(i32),
+    /// `u64`.
+    U64(u64),
+    /// `i64`.
+    I64(i64),
+    /// `usize`.
+    Usize(usize),
+    /// `f32`.
+    F32(f32),
+    /// `f64`.
+    F64(f64),
+    /// `vec2`.
+    Vec2([f32; 2]),
+    /// `vec3`.
+    Vec3([f32; 3]),
+    /// `vec4`.
+    Vec4([f32; 4]),
+    /// `quat` (`[x, y, z, w]`).
+    Quat([f32; 4]),
+    /// `mat4` (column-major 16 floats).
+    Mat4([f32; 16]),
+    /// UTF-8 string literal (for `InlineStr<N>` or `StrView`).
+    ///
+    /// Phase 1 invariant: `kratu-jit` MUST materialize string literals to the destination
+    /// `InlineStr<N>` capacity (zero-padded to `N`), never reading past a shorter literal's stack slot.
+    Str(String),
+    /// `#[repr(u8)]` enum variant discriminant.
+    EnumVariant {
+        /// Canonical enum name.
+        enum_name: String,
+        /// `u8` discriminant.
+        discriminant: u8,
+        /// Enum type definition.
+        ty: MirType,
+    },
+}
+
+impl MirConst {
+    /// Returns the [`MirType`] of this constant.
+    pub fn ty(&self) -> MirType {
+        match self {
+            Self::Unit => MirType::Unit,
+            Self::Bool(_) => MirType::Bool,
+            Self::U8(_) => MirType::U8,
+            Self::I8(_) => MirType::I8,
+            Self::U16(_) => MirType::U16,
+            Self::I16(_) => MirType::I16,
+            Self::U32(_) => MirType::U32,
+            Self::I32(_) => MirType::I32,
+            Self::U64(_) => MirType::U64,
+            Self::I64(_) => MirType::I64,
+            Self::Usize(_) => MirType::Usize,
+            Self::F32(_) => MirType::F32,
+            Self::F64(_) => MirType::F64,
+            Self::Vec2(_) => MirType::Vec2,
+            Self::Vec3(_) => MirType::Vec3,
+            Self::Vec4(_) => MirType::Vec4,
+            Self::Quat(_) => MirType::Quat,
+            Self::Mat4(_) => MirType::Mat4,
+            Self::Str(s) => {
+                let n = align_up(s.len().max(4) as u32, 4);
+                MirType::InlineStr(n)
+            }
+            Self::EnumVariant { ty, .. } => ty.clone(),
+        }
+    }
+}
+
+/// Assignment operator.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    /// `=`
+    Assign,
+    /// `+=`
+    AddAssign,
+    /// `-=`
+    SubAssign,
+    /// `*=`
+    MulAssign,
+    /// `/=`
+    DivAssign,
+    /// `%=`
+    RemAssign,
+    /// `&=`
+    BitAndAssign,
+    /// `|=`
+    BitOrAssign,
+    /// `^=`
+    BitXorAssign,
+    /// `<<=`
+    ShlAssign,
+    /// `>>=`
+    ShrAssign,
+}
+
+/// Unary prefix operator.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// Arithmetic negation `-x`.
+    Neg,
+    /// Logical NOT `!x`.
+    Not,
+    /// Bitwise NOT `~x`.
+    BitNot,
+}
+
+/// Binary operator.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/` (zero/overflow guarded in JIT)
+    Div,
+    /// `%` (zero/overflow guarded in JIT)
+    Rem,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `&`
+    BitAnd,
+    /// `|`
+    BitOr,
+    /// `^`
+    BitXor,
+    /// `<<`
+    Shl,
+    /// `>>`
+    Shr,
+}
+
+/// Built-in pure math intrinsics (the 12 allowed intrinsics in `KRATU_SPEC.md §3.3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IntrinsicKind {
+    /// `abs(x)`
+    Abs,
+    /// `min(a, b)`
+    Min,
+    /// `max(a, b)`
+    Max,
+    /// `clamp(x, lo, hi)`
+    Clamp,
+    /// `mix(a, b, t)`
+    Mix,
+    /// `sqrt(x)`
+    Sqrt,
+    /// `sin(x)`
+    Sin,
+    /// `cos(x)`
+    Cos,
+    /// `dot(a, b)`
+    Dot,
+    /// `cross(a, b)`
+    Cross,
+    /// `length(v)`
+    Length,
+    /// `normalize(v)`
+    Normalize,
+}
+
+/// `Option<T>` method selector.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OptionMethodKind {
+    /// `.is_some()`
+    IsSome,
+    /// `.is_none()`
+    IsNone,
+    /// `.unwrap_or(default)`
+    UnwrapOr,
+}
+
+/// `InlineStr<N>` method selector.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InlineStrMethodKind {
+    /// `.len() -> u32`
+    Len,
+    /// `.is_empty() -> bool`
+    IsEmpty,
+}
+
+/// `InputSnapshot` method selector.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InputMethodKind {
+    /// `.is_pressed(Key::*)`
+    IsPressed,
+    /// `.just_pressed(Key::*)`
+    JustPressed,
+    /// `.mouse_pressed(MouseButton::*)`
+    MousePressed,
+}
+
+/// `GlobalTransform` method selector.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GlobalTransformMethodKind {
+    /// `.translation() -> vec3`
+    Translation,
+    /// `.forward() -> vec3` (`-Z`)
+    Forward,
+    /// `.right() -> vec3` (`+X`)
+    Right,
+    /// `.up() -> vec3` (`+Y`)
+    Up,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mir_type_pod_layouts_match_spec() {
+        assert_eq!(MirType::Bool.layout(), (1, 1));
+        assert_eq!(MirType::Vec2.layout(), (8, 4));
+        assert_eq!(MirType::Vec3.layout(), (12, 4));
+        assert_eq!(MirType::Vec4.layout(), (16, 16));
+        assert_eq!(MirType::Quat.layout(), (16, 16));
+        assert_eq!(MirType::Mat4.layout(), (64, 16));
+        assert_eq!(MirType::Entity.layout(), (8, 8));
+        assert_eq!(MirType::InlineStr(64).layout(), (68, 4));
+        assert_eq!(
+            MirType::Array(Box::new(MirType::Vec4), 8).layout(),
+            (128, 16)
+        );
+    }
+
+    #[test]
+    fn option_niche_and_pod_option_layouts_match_spec() {
+        let opt_ent = MirType::Option(Box::new(MirType::Entity));
+        assert_eq!(opt_ent.layout(), (8, 8));
+        assert_eq!(opt_ent.option_layout(), Some(OptionLayout::EntityNiche));
+
+        let opt_bool = MirType::Option(Box::new(MirType::Bool));
+        assert_eq!(opt_bool.layout(), (1, 1));
+        assert_eq!(opt_bool.option_layout(), Some(OptionLayout::BoolNiche));
+
+        let team_enum = MirType::Enum {
+            name: "Team".into(),
+            variants: vec![("Red".into(), 0), ("Blue".into(), 1)],
+        };
+        let opt_enum = MirType::Option(Box::new(team_enum));
+        assert_eq!(opt_enum.layout(), (1, 1));
+        assert_eq!(opt_enum.option_layout(), Some(OptionLayout::EnumNiche));
+
+        assert_eq!(MirType::pod_option_layout(&MirType::F32), (8, 4, 4));
+        assert_eq!(MirType::pod_option_layout(&MirType::Vec3), (16, 4, 4));
+        assert_eq!(MirType::pod_option_layout(&MirType::Vec4), (32, 16, 16));
+
+        let opt_vec3 = MirType::Option(Box::new(MirType::Vec3));
+        assert_eq!(opt_vec3.layout(), (16, 4));
+        assert_eq!(
+            opt_vec3.option_layout(),
+            Some(OptionLayout::PodTag {
+                size: 16,
+                align: 4,
+                value_offset: 4
+            })
+        );
+    }
+
+    #[test]
+    fn abi_tags_and_type_hashes_are_consistent() {
+        assert_eq!(MirType::Bool.abi_field_tag(), Some(FIELD_TYPE_BOOL));
+        assert_eq!(MirType::Vec3.abi_field_tag(), Some(FIELD_TYPE_VEC3));
+        assert_eq!(MirType::Entity.abi_field_tag(), Some(FIELD_TYPE_ENTITY));
+        assert_eq!(
+            MirType::Option(Box::new(MirType::Entity)).abi_field_tag(),
+            Some(FIELD_TYPE_OPTION)
+        );
+        assert_eq!(MirType::Unit.abi_field_tag(), None);
+        assert_eq!(MirType::Usize.abi_field_tag(), None);
+
+        assert_ne!(MirType::U32.type_hash(), MirType::I32.type_hash());
+        assert_eq!(
+            MirType::Array(Box::new(MirType::Vec4), 8).canonical_name(),
+            "[vec4;8]"
+        );
+    }
+
+    #[test]
+    fn mir_sink_result_types_match_spec() {
+        let unit_expr = MirExpr::Literal(MirConst::Unit);
+        let bool_expr = MirExpr::Literal(MirConst::Bool(true));
+        let f32_expr = MirExpr::Literal(MirConst::F32(1.0));
+        let empty_spawn = MirSpawn {
+            comps: Vec::new(),
+            children: Vec::new(),
+            temp_slot: None,
+        };
+
+        assert_eq!(
+            MirSink::Update {
+                body: Vec::new(),
+                selective_dirty_cols: Vec::new(),
+            }
+            .result_type(),
+            MirType::Usize
+        );
+        assert_eq!(
+            MirSink::ForEach { body: Vec::new() }.result_type(),
+            MirType::Usize
+        );
+        assert_eq!(
+            MirSink::SpawnBatch {
+                var: "i".into(),
+                item: empty_spawn,
+            }
+            .result_type(),
+            MirType::Usize
+        );
+        assert_eq!(MirSink::Despawn.result_type(), MirType::Usize);
+        assert_eq!(
+            MirSink::Trigger {
+                event: "Hit".into(),
+                payload: unit_expr.clone(),
+                target: None,
+            }
+            .result_type(),
+            MirType::Usize
+        );
+        assert_eq!(
+            MirSink::SendMsg {
+                message: "ScoreDelta".into(),
+                payload: unit_expr,
+            }
+            .result_type(),
+            MirType::Usize
+        );
+        assert_eq!(
+            MirSink::Reduce {
+                init: f32_expr.clone(),
+                acc_name: "acc".into(),
+                expr: f32_expr,
+            }
+            .result_type(),
+            MirType::F32
+        );
+        assert_eq!(MirSink::Count.result_type(), MirType::Usize);
+        assert_eq!(
+            MirSink::Any { expr: bool_expr }.result_type(),
+            MirType::Bool
+        );
+    }
+
+    #[test]
+    fn kratu_key_bit_matches_runtime_boundaries() {
+        assert_eq!(kratu_key_bit("A"), Some(0));
+        assert_eq!(kratu_key_bit("Z"), Some(25));
+        assert_eq!(kratu_key_bit("Digit0"), Some(26));
+        assert_eq!(kratu_key_bit("Digit9"), Some(35));
+        assert_eq!(kratu_key_bit("Up"), Some(36));
+        assert_eq!(kratu_key_bit("ArrowUp"), Some(36));
+        assert_eq!(kratu_key_bit("ShiftLeft"), Some(45));
+        assert_eq!(kratu_key_bit("F1"), Some(53));
+        assert_eq!(kratu_key_bit("F12"), Some(64));
+        assert_eq!(kratu_key_bit("Comma"), Some(73));
+        assert_eq!(kratu_key_bit("Period"), Some(74));
+        assert_eq!(kratu_key_bit("Slash"), Some(75));
+        assert_eq!(kratu_key_bit("CapsLock"), Some(81));
+        assert_eq!(kratu_key_bit("UnknownKey"), None);
+    }
+}
