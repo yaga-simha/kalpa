@@ -29,6 +29,7 @@ use {
     bevy::asset::{AssetEvent, AssetPlugin, AssetServer},
     bevy::ecs::message::Messages,
     bevy::prelude::{Assets, Name, Transform},
+    bevy::time::TimeUpdateStrategy,
     kalpa_runtime::{EntityName, KalpaModuleAsset, KratuAssetRegistry, KratuLoadError},
     std::time::Duration,
 };
@@ -251,6 +252,7 @@ schedule FixedUpdate { step }
             trust_mode: TrustMode::Signed(pk),
         },
     ));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
 
     // Unsigned script is rejected cleanly.
     let err = app
@@ -312,6 +314,7 @@ schedule FixedUpdate { step }
     // Normal mode loads the unsigned script cleanly without signatures.
     let mut normal_app = App::new();
     normal_app.add_plugins((MinimalPlugins, StatesPlugin, KalpaPlugin::default()));
+    normal_app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     normal_app
         .world_mut()
         .reload_kratu_source(v1_src, "unsigned.kratu", DEFAULT_MOD_HEAP_LIMIT)
@@ -373,6 +376,7 @@ schedule Update { noop }
             trust_mode: TrustMode::Signed(pk),
         },
     ));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
 
     let server = app.world().resource::<AssetServer>().clone();
     let live_h = server.load::<KalpaModuleAsset>("live.kratu");

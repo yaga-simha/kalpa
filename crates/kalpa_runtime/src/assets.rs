@@ -1338,4 +1338,72 @@ mod tests {
         let cyclic = collect_dirty_topo_order(&world, &initial);
         assert_eq!(cyclic.len(), 3);
     }
+
+    /// Verifies deep fan-out topological ordering, unloaded upstream dependency pull-in, isolation
+    /// of unrelated modules, and 3-node cycle termination.
+    #[test]
+    fn topo_order_fanout_unloaded_upstream_isolation_and_three_cycle() {
+        let mut world = World::new();
+        let mut assets = Assets::<KalpaModuleAsset>::default();
+        let reg = KratuAssetRegistry::default();
+
+        let base_h = assets.add(KalpaModuleAsset {
+            path: "0_base.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: Vec::new(),
+        });
+        let left_h = assets.add(KalpaModuleAsset {
+            path: "1_left.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: vec![base_h.clone()],
+        });
+        let right_h = assets.add(KalpaModuleAsset {
+            path: "2_right.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: vec![base_h.clone()],
+        });
+        let top_h = assets.add(KalpaModuleAsset {
+            path: "3_top.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: vec![left_h.clone(), right_h.clone()],
+        });
+        let isolated_h = assets.add(KalpaModuleAsset {
+            path: "4_isolated.kratu".to_owned(),
+            source: String::new(),
+            imports: Vec::new(),
+            dependencies: Vec::new(),
+        });
+        world.insert_resource(assets);
+        world.insert_resource(reg);
+
+        // Editing `base` invalidates `base -> {left, right} -> top` while skipping `isolated`.
+        let ordered = collect_dirty_topo_order(&world, &HashSet::from([base_h.id()]));
+        assert_eq!(ordered.len(), 4);
+        assert!(!ordered.contains(&isolated_h.id()));
+        let pos = |id: AssetId<KalpaModuleAsset>| ordered.iter().position(|x| *x == id);
+        assert!(pos(base_h.id()) < pos(left_h.id()));
+        assert!(pos(base_h.id()) < pos(right_h.id()));
+        assert!(pos(left_h.id()) < pos(top_h.id()));
+        assert!(pos(right_h.id()) < pos(top_h.id()));
+
+        // Dirtying only `top` while upstream deps are unloaded pulls in `left`, `right`, and `base`.
+        let forward = collect_dirty_topo_order(&world, &HashSet::from([top_h.id()]));
+        assert_eq!(forward.len(), 4);
+        assert_eq!(forward.first(), Some(&base_h.id()));
+        assert_eq!(forward.last(), Some(&top_h.id()));
+
+        // 3-node cycle (`base -> top -> left -> base`) terminates with all 4 nodes emitted once.
+        world
+            .resource_mut::<Assets<KalpaModuleAsset>>()
+            .get_mut(&base_h)
+            .expect("base mut")
+            .dependencies
+            .push(top_h);
+        let cyclic = collect_dirty_topo_order(&world, &HashSet::from([base_h.id()]));
+        assert_eq!(cyclic.len(), 4);
+    }
 }

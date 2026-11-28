@@ -578,4 +578,106 @@ mod tests {
         assert_eq!(key_code_bit(KeyCode::Minus), Some(65));
         assert_eq!(key_code_bit(KeyCode::CapsLock), Some(81));
     }
+
+    /// Verifies `SimTransport` pause/single-step/resume gating on `FixedUpdate` and
+    /// `ScheduleControl::pending_reorder` flush at `ModLifecycleFlush`.
+    #[test]
+    fn schedule_control_pending_reorder_and_sim_transport_gating() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Resource, Default)]
+        struct FixedHits(Arc<AtomicUsize>);
+
+        fn fixed_dyn_sys(hits: Res<FixedHits>) {
+            hits.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut app = App::new();
+        app.add_plugins(KalpaPlugin::default());
+        let hits = Arc::new(AtomicUsize::new(0));
+        app.insert_resource(FixedHits(Arc::clone(&hits)));
+        app.add_systems(FixedUpdate, fixed_dyn_sys.in_set(KalpaDynamicSet));
+
+        // Pause simulation -> FixedUpdate skips `KalpaDynamicSet`.
+        app.world_mut().resource_mut::<SimTransport>().paused = true;
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Single-step -> runs FixedUpdate once and clears `step_once` in `Last`.
+        app.world_mut().resource_mut::<SimTransport>().step_once = true;
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        app.world_mut().run_schedule(Last);
+        assert!(!app.world().resource::<SimTransport>().step_once);
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Resume -> FixedUpdate runs normally again.
+        app.world_mut().resource_mut::<SimTransport>().paused = false;
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // `ScheduleControl::pending_reorder` is consumed and cleared at `ModLifecycleFlush`.
+        app.world_mut()
+            .resource_mut::<ScheduleControl>()
+            .pending_reorder = true;
+        app.world_mut().run_schedule(ModLifecycleFlush);
+        assert!(!app.world().resource::<ScheduleControl>().pending_reorder);
+    }
+
+    /// Verifies `refresh_input_snapshot` packs keyboard bits, mouse buttons, cursor motion,
+    /// and scroll deltas, and clears per-frame deltas on the following frame.
+    #[test]
+    fn refresh_input_snapshot_captures_and_clears_per_frame_events() {
+        let mut app = App::new();
+        app.add_plugins(KalpaPlugin::default());
+
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyA); // bit 0
+        keys.press(KeyCode::Space); // bit 40
+        keys.press(KeyCode::CapsLock); // bit 81
+        app.insert_resource(keys);
+
+        let mut btns = ButtonInput::<MouseButton>::default();
+        btns.press(MouseButton::Left); // bit 0
+        btns.press(MouseButton::Right); // bit 1
+        btns.press(MouseButton::Other(2)); // bit 7
+        app.insert_resource(btns);
+
+        let mut motion = Messages::<MouseMotion>::default();
+        motion.write(MouseMotion {
+            delta: bevy::math::Vec2::new(3.5, -2.0),
+        });
+        motion.write(MouseMotion {
+            delta: bevy::math::Vec2::new(1.5, 4.0),
+        });
+        app.insert_resource(motion);
+
+        let mut wheel = Messages::<MouseWheel>::default();
+        wheel.write(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: -1.0,
+            y: 2.5,
+            phase: bevy::input::touch::TouchPhase::Moved,
+            window: Entity::PLACEHOLDER,
+        });
+        app.insert_resource(wheel);
+
+        app.world_mut().run_schedule(PreUpdate);
+        let snap = *app.world().resource::<InputSnapshot>();
+        assert_ne!(snap.keys_down[0] & (1u64 << 0), 0);
+        assert_ne!(snap.keys_down[0] & (1u64 << 40), 0);
+        assert_ne!(snap.keys_down[1] & (1u64 << (81 - 64)), 0);
+        assert_eq!(snap.keys_just_pressed, snap.keys_down);
+        assert_eq!(snap.mouse_buttons, (1 << 0) | (1 << 1) | (1 << 7));
+        assert_eq!(snap.cursor_delta, [5.0, 2.0]);
+        assert_eq!(snap.scroll_delta, [-1.0, 2.5]);
+
+        // Next frame without new motion/wheel events resets deltas to zero.
+        app.world_mut().run_schedule(PreUpdate);
+        let snap2 = *app.world().resource::<InputSnapshot>();
+        assert_eq!(snap2.cursor_delta, [0.0, 0.0]);
+        assert_eq!(snap2.scroll_delta, [0.0, 0.0]);
+    }
 }

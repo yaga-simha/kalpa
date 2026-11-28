@@ -1260,3 +1260,291 @@ fn inspector_ext_reads_writes_pod_stamps_summary_tick_and_records_duration() {
         .kalpa_archetype_handles_into(arch, &mut arch_handles);
     assert!(arch_handles.contains(&surf_h));
 }
+
+#[test]
+fn inspector_ext_rejections_sparse_quat_revision_and_validate_errors() {
+    use crate::types::{KalpaInspectorExt, KalpaRegistryRevision};
+    use bevy::prelude::{Changed, Entity, Quat, QueryState, Transform, Vec3};
+    use kalpa_abi::{COMP_FLAG_RELATION, COMP_FLAG_SPARSE};
+
+    let mut app = test_app();
+    let rev0 = app.world().resource::<KalpaRegistryRevision>().0;
+
+    // Register a `@sparse` component and verify `validate_components` rejections.
+    let sparse_field = [FieldDesc {
+        name: StrView::from_static("shield"),
+        type_hash: 1,
+        type_tag: FIELD_TYPE_F32,
+        offset: 0,
+        size: 4,
+        align: 4,
+    }];
+    let sparse_default = 25.0_f32;
+    let sparse_desc = [ComponentDesc {
+        fields: sparse_field.as_ptr(),
+        field_count: 1,
+        default_bytes: ptr::from_ref(&sparse_default).cast::<u8>(),
+        ..comp_desc("SparseShield", 950, 4, 4, COMP_FLAG_SPARSE)
+    }];
+
+    app.world()
+        .resource::<KalpaHostRegistry>()
+        .validate_components(&sparse_desc)
+        .unwrap();
+
+    // Validation error checks: empty name, non-power-of-two align, unaligned size, bad relation, null ptrs.
+    let reg = app.world().resource::<KalpaHostRegistry>();
+    assert_eq!(
+        reg.validate_components(&[comp_desc("", 1, 4, 4, 0)]),
+        Err((KalpaResult::ERR_INVALID_ARG, String::new()))
+    );
+    assert_eq!(
+        reg.validate_components(&[comp_desc("BadAlign", 1, 4, 3, 0)]),
+        Err((KalpaResult::ERR_INVALID_ARG, "BadAlign".to_owned()))
+    );
+    assert_eq!(
+        reg.validate_components(&[comp_desc("UnalignedSize", 1, 6, 4, 0)]),
+        Err((KalpaResult::ERR_INVALID_ARG, "UnalignedSize".to_owned()))
+    );
+    assert_eq!(
+        reg.validate_components(&[comp_desc("BadRel", 1, 4, 4, COMP_FLAG_RELATION)]),
+        Err((KalpaResult::ERR_INVALID_ARG, "BadRel".to_owned()))
+    );
+    let mut null_fields_desc = comp_desc("NullFields", 1, 4, 4, 0);
+    null_fields_desc.field_count = 1;
+    assert_eq!(
+        reg.validate_components(&[null_fields_desc]),
+        Err((KalpaResult::ERR_NULL_PTR, "NullFields".to_owned()))
+    );
+    let mut null_req_desc = comp_desc("NullReq", 1, 4, 4, 0);
+    null_req_desc.required_count = 1;
+    assert_eq!(
+        reg.validate_components(&[null_req_desc]),
+        Err((KalpaResult::ERR_NULL_PTR, "NullReq".to_owned()))
+    );
+
+    let sparse_h =
+        app.world_mut()
+            .resource_scope(|w, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
+                reg.commit_components(w, &sparse_desc).unwrap()[0]
+            });
+
+    let staged = StagedModule {
+        name: "rev_test".to_owned(),
+        systems: Vec::new(),
+        observers: Vec::new(),
+        exported_handles: Vec::new(),
+    };
+    let mid = commit_dummy_module(app.world_mut(), staged);
+    let rev1 = app.world().resource::<KalpaRegistryRevision>().0;
+    assert!(rev1 > rev0);
+    app.world_mut().unload_mod(mid).unwrap();
+    let rev2 = app.world().resource::<KalpaRegistryRevision>().0;
+    assert!(rev2 > rev1);
+
+    // Spawn entity with Transform + GlobalTransform + SparseShield.
+    let e = app
+        .world_mut()
+        .spawn((
+            Transform::from_xyz(1.0, 2.0, 3.0),
+            bevy::prelude::GlobalTransform::from_xyz(4.0, 5.0, 6.0),
+        ))
+        .id();
+    replay_cmds(app.world_mut(), 1024, |w| {
+        w.write(KalpaCmd::Insert {
+            target: EntityTarget::Existing(EntityBits(e.to_bits())),
+            comps: &[kalpa_abi::CmdComp {
+                comp: sparse_h,
+                align: 4,
+                bytes: &50.0_f32.to_le_bytes(),
+            }],
+        })
+        .unwrap();
+    });
+
+    let tf_h = app
+        .world()
+        .kalpa_types()
+        .iter()
+        .find(|t| t.name == "Transform")
+        .unwrap()
+        .handle;
+    let gt_h = app
+        .world()
+        .kalpa_types()
+        .iter()
+        .find(|t| t.name == "GlobalTransform")
+        .unwrap()
+        .handle;
+    let ft_h = app
+        .world()
+        .kalpa_types()
+        .iter()
+        .find(|t| t.name == "FrameTime")
+        .unwrap()
+        .handle;
+
+    // Unknown handle, invalid handle, wrong kind, wrong byte length, and read-only GlobalTransform.
+    let mut buf = Vec::new();
+    assert!(
+        app.world()
+            .read_pod_component_into(e, HandleId::INVALID, &mut buf)
+            .is_none()
+    );
+    assert!(
+        app.world()
+            .read_pod_component_into(e, HandleId(999_999), &mut buf)
+            .is_none()
+    );
+    assert!(
+        app.world()
+            .read_pod_component_into(e, ft_h, &mut buf)
+            .is_none()
+    );
+    assert_eq!(
+        app.world_mut()
+            .write_pod_component(e, HandleId(999_999), &[]),
+        Err(KalpaResult::ERR_NOT_FOUND)
+    );
+    assert_eq!(
+        app.world_mut().write_pod_component(e, ft_h, &[0u8; 24]),
+        Err(KalpaResult::ERR_INVALID_ARG)
+    );
+    assert_eq!(
+        app.world_mut().write_pod_component(e, gt_h, &[0u8; 64]),
+        Err(KalpaResult::ERR_INVALID_ARG)
+    );
+    assert_eq!(
+        app.world_mut().write_pod_component(e, sparse_h, &[0u8; 2]),
+        Err(KalpaResult::ERR_INVALID_ARG)
+    );
+    assert!(!app.world().read_pod_resource_into(tf_h, &mut buf));
+    assert!(
+        !app.world()
+            .read_pod_resource_into(HandleId(999_999), &mut buf)
+    );
+    assert_eq!(
+        app.world_mut().write_pod_resource(tf_h, &[0u8; 48]),
+        Err(KalpaResult::ERR_INVALID_ARG)
+    );
+    assert_eq!(
+        app.world_mut().write_pod_resource(ft_h, &[0u8; 4]),
+        Err(KalpaResult::ERR_INVALID_ARG)
+    );
+
+    // Read GlobalTransform 64B Mat4 and SparseShield.
+    assert!(
+        app.world()
+            .read_pod_component_into(e, gt_h, &mut buf)
+            .is_some()
+    );
+    assert_eq!(buf.len(), 64);
+    assert!(
+        app.world()
+            .read_pod_component_into(e, sparse_h, &mut buf)
+            .is_some()
+    );
+    assert_eq!(f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 50.0);
+    app.world_mut()
+        .write_pod_component(e, sparse_h, &75.0_f32.to_le_bytes())
+        .unwrap();
+    assert!(
+        app.world()
+            .read_pod_component_into(e, sparse_h, &mut buf)
+            .is_some()
+    );
+    assert_eq!(f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 75.0);
+
+    // `Transform` write normalizes zero-length quaternion to `Quat::IDENTITY` and bumps `Changed<Transform>`.
+    let mut changed_tf: QueryState<Entity, Changed<Transform>> = app.world_mut().query_filtered();
+    app.update();
+    assert_eq!(changed_tf.iter(app.world()).count(), 0);
+    assert!(
+        app.world()
+            .read_pod_component_into(e, tf_h, &mut buf)
+            .is_some()
+    );
+    let rot_off = core::mem::offset_of!(Transform, rotation);
+    buf[rot_off..rot_off + 16].fill(0);
+    app.world_mut().write_pod_component(e, tf_h, &buf).unwrap();
+    assert_eq!(changed_tf.iter(app.world()).count(), 1);
+    let tf = app.world().get::<Transform>(e).unwrap();
+    assert_eq!(tf.translation, Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(tf.rotation, Quat::IDENTITY);
+
+    // Despawned entity yields empty handles and ERR_NOT_FOUND on write.
+    assert!(app.world_mut().despawn(e));
+    let mut handles_out = vec![HandleId(1)];
+    app.world().entity_kalpa_handles_into(e, &mut handles_out);
+    assert!(handles_out.is_empty());
+    assert_eq!(
+        app.world_mut().write_pod_component(e, tf_h, &buf),
+        Err(KalpaResult::ERR_NOT_FOUND)
+    );
+}
+
+#[test]
+fn once_pre_post_multi_schedule_ordering_and_faulted_skip() {
+    use super::lifecycle_ffi::{OnceEntry, OnceQueues, enqueue_once_entry_impl};
+    use bevy::app::FixedUpdate;
+    use bevy::prelude::IntoScheduleConfigs;
+
+    static TRACE: parking_lot::Mutex<Vec<&'static str>> = parking_lot::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn once_pre_cb(_ctx: *mut SysCtx) {
+        TRACE.lock().push("pre");
+    }
+    unsafe extern "C" fn once_post_cb(_ctx: *mut SysCtx) {
+        TRACE.lock().push("post");
+    }
+    unsafe extern "C" fn once_faulted_cb(_ctx: *mut SysCtx) {
+        TRACE.lock().push("faulted_should_not_run");
+    }
+
+    fn dyn_marker() {
+        TRACE.lock().push("dyn");
+    }
+
+    TRACE.lock().clear();
+    let mut app = App::new();
+    app.add_plugins(crate::KalpaPlugin::default());
+    app.add_systems(
+        FixedUpdate,
+        dyn_marker.in_set(crate::types::KalpaDynamicSet),
+    );
+
+    // Enqueue Post before Pre and verify Pre -> Dyn -> Post execution order.
+    app.world_mut()
+        .enqueue_once_fn("FixedUpdate", OncePhase::Post, once_post_cb);
+    app.world_mut()
+        .enqueue_once_fn("FixedUpdate", OncePhase::Pre, once_pre_cb);
+
+    // Push a faulted OnceEntry onto PreUpdate alongside a valid entry and verify faulted is skipped.
+    enqueue_once_entry_impl(
+        app.world_mut(),
+        OnceEntry {
+            mod_name: "faulted_mod".to_owned(),
+            sys_name: "bad".to_owned(),
+            schedule_name: "PreUpdate".to_owned(),
+            phase: OncePhase::Pre,
+            entry_fn: once_faulted_cb,
+            queries: Vec::new(),
+            resources: Vec::new(),
+            faulted: Arc::new(AtomicBool::new(true)),
+        },
+    );
+    app.world_mut()
+        .enqueue_once_fn("PreUpdate", OncePhase::Pre, once_pre_cb);
+
+    app.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(*TRACE.lock(), vec!["pre", "dyn", "post"]);
+
+    TRACE.lock().clear();
+    app.world_mut().run_schedule(bevy::app::PreUpdate);
+    assert_eq!(*TRACE.lock(), vec!["pre"]);
+    assert!(
+        !app.world()
+            .resource::<OnceQueues>()
+            .non_empty("PreUpdate", OncePhase::Pre)
+    );
+}

@@ -205,4 +205,90 @@ mod tests {
         assert_eq!(second.message, "careful");
         assert!(layer.shared_buffer().lock().is_empty());
     }
+
+    /// Verifies `LogRingBuffer` 512-entry wrap-around, `LevelFilter` filtering, all 5 tracing
+    /// level mappings, and concurrent multi-threaded event pushes.
+    #[test]
+    fn ring_wraparound_level_filtering_and_concurrent_pushes() {
+        let mut ring = LogRingBuffer::default();
+        for i in 0..600u32 {
+            ring.push(LogEntry {
+                level: LOG_LEVEL_INFO,
+                target: "ring".to_owned(),
+                message: format!("msg_{i}"),
+            });
+        }
+        assert_eq!(ring.len(), LogRingBuffer::DEFAULT_CAPACITY);
+        assert_eq!(ring.entries().front().expect("front").message, "msg_88");
+        assert_eq!(ring.entries().back().expect("back").message, "msg_599");
+        ring.clear();
+        assert!(ring.is_empty());
+
+        // Map all 5 levels without filtering.
+        let all_layer = KalpaLogLayer::default();
+        let all_sub = tracing_subscriber::registry().with(all_layer.clone());
+        tracing::subscriber::with_default(all_sub, || {
+            tracing::trace!("t");
+            tracing::debug!("d");
+            tracing::info!("i");
+            tracing::warn!("w");
+            tracing::error!("e");
+        });
+        let mut levels_dst = LogRingBuffer::default();
+        all_layer.drain_into(&mut levels_dst);
+        let mapped: Vec<u32> = levels_dst.entries().iter().map(|e| e.level).collect();
+        assert_eq!(
+            mapped,
+            vec![
+                LOG_LEVEL_TRACE,
+                LOG_LEVEL_DEBUG,
+                LOG_LEVEL_INFO,
+                LOG_LEVEL_WARN,
+                LOG_LEVEL_ERROR,
+            ]
+        );
+
+        // Apply WARN LevelFilter on top of KalpaLogLayer.
+        let filtered_layer = KalpaLogLayer::default();
+        let filtered_sub = tracing_subscriber::registry().with(
+            filtered_layer
+                .clone()
+                .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
+        );
+        tracing::subscriber::with_default(filtered_sub, || {
+            tracing::trace!("skip_t");
+            tracing::debug!("skip_d");
+            tracing::info!("skip_i");
+            tracing::warn!("keep_w");
+            tracing::error!("keep_e");
+        });
+        let mut filtered_dst = LogRingBuffer::default();
+        filtered_layer.drain_into(&mut filtered_dst);
+        let kept: Vec<&str> = filtered_dst
+            .entries()
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(kept, vec!["keep_w", "keep_e"]);
+
+        // Concurrent pushes across 4 threads stay bounded at 512 entries.
+        let conc_layer = KalpaLogLayer::default();
+        let conc_sub = Arc::new(tracing_subscriber::registry().with(conc_layer.clone()));
+        std::thread::scope(|s| {
+            for tid in 0..4u32 {
+                let sub = Arc::clone(&conc_sub);
+                s.spawn(move || {
+                    tracing::subscriber::with_default(sub, || {
+                        for seq in 0..200u32 {
+                            tracing::info!(target: "kalpa::conc", "t{tid}_{seq}");
+                        }
+                    });
+                });
+            }
+        });
+        let mut conc_dst = LogRingBuffer::default();
+        conc_layer.drain_into(&mut conc_dst);
+        assert_eq!(conc_dst.len(), LogRingBuffer::DEFAULT_CAPACITY);
+        assert!(conc_dst.entries().iter().all(|e| e.target == "kalpa::conc"));
+    }
 }

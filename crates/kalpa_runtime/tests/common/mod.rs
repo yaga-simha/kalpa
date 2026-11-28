@@ -38,12 +38,14 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use bevy::MinimalPlugins;
 use bevy::asset::AssetPlugin;
 use bevy::math::Vec3;
 use bevy::prelude::{App, Entity, FixedUpdate, Name, Transform, World};
 use bevy::state::app::StatesPlugin;
+use bevy::time::TimeUpdateStrategy;
 use kalpa_runtime::{EntityName, KalpaPlugin, ModLifecycleFlush, ShaderUniforms, SurfaceParams};
 
 /// RAII temporary directory scoped to a single integration test under `CARGO_TARGET_TMPDIR`.
@@ -102,9 +104,14 @@ impl TestApp {
     }
 
     /// Creates a headless [`App`] with [`MinimalPlugins`], [`StatesPlugin`], and [`KalpaPlugin`].
+    ///
+    /// Uses [`TimeUpdateStrategy::ManualDuration`] (`0`) so wall-clock JIT compilation time
+    /// between `app.update()` calls never triggers extra `FixedMain` steps behind tests that
+    /// drive `FixedUpdate` explicitly via [`Self::run_fixed`].
     pub(crate) fn minimal() -> Self {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, StatesPlugin, KalpaPlugin::default()));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
         Self { app }
     }
 
@@ -121,6 +128,7 @@ impl TestApp {
             StatesPlugin,
             KalpaPlugin::default(),
         ));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
         Self { app }
     }
 

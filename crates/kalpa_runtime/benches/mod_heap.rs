@@ -84,9 +84,66 @@ fn bench_mod_heap_o1_slab_drop(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_mod_heap_fragmentation_and_quota(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mod_heap_fragmentation_and_quota");
+
+    // Multi-size fragmentation: allocate alternating 32/128/512/4096 B blocks, free odd slots,
+    // refill gaps with mixed sizes, then free all remaining slots.
+    let frag_heap = ModHeap::new(DEFAULT_MOD_HEAP_LIMIT);
+    let sizes = [32usize, 128, 512, 4096];
+    let mut ptrs = [(std::ptr::null_mut::<u8>(), 0usize); 256];
+    group.bench_function("multi_size_fragmentation_256", |b| {
+        b.iter(|| {
+            for (i, slot) in ptrs.iter_mut().enumerate() {
+                let sz = sizes[i % sizes.len()];
+                let p = frag_heap.alloc(black_box(sz), 16);
+                black_box(p);
+                *slot = (p, sz);
+            }
+            for i in (1..ptrs.len()).step_by(2) {
+                let (p, sz) = ptrs[i];
+                // SAFETY: `p` was allocated by `frag_heap` with `(sz, 16)` in the loop above.
+                unsafe { frag_heap.dealloc(p, sz, 16) };
+                let refill_sz = sizes[(i + 1) % sizes.len()];
+                let p2 = frag_heap.alloc(black_box(refill_sz), 16);
+                black_box(p2);
+                ptrs[i] = (p2, refill_sz);
+            }
+            for slot in &mut ptrs {
+                let (p, sz) = *slot;
+                // SAFETY: Each live `p` in `ptrs` was allocated by `frag_heap` with `(sz, 16)`.
+                unsafe { frag_heap.dealloc(p, sz, 16) };
+                *slot = (std::ptr::null_mut(), 0);
+            }
+        });
+    });
+
+    // Quota-boundary rejection: saturate a 128 KiB heap so 64 KiB requests fail cleanly with null.
+    let quota_heap = ModHeap::new(128 * 1024);
+    let p_fill = quota_heap.alloc(48 * 1024, 16);
+    assert!(!p_fill.is_null());
+    let p_fill2 = quota_heap.alloc(48 * 1024, 16);
+    assert!(!p_fill2.is_null());
+    group.bench_function("quota_boundary_rejection_64kib", |b| {
+        b.iter(|| {
+            let rejected = quota_heap.alloc(black_box(64 * 1024), 16);
+            assert!(rejected.is_null());
+            black_box(rejected);
+        });
+    });
+    // SAFETY: `p_fill` and `p_fill2` were allocated above from `quota_heap` with `(48 KiB, 16)`.
+    unsafe {
+        quota_heap.dealloc(p_fill, 48 * 1024, 16);
+        quota_heap.dealloc(p_fill2, 48 * 1024, 16);
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_mod_heap_alloc_free_churn,
-    bench_mod_heap_o1_slab_drop
+    bench_mod_heap_o1_slab_drop,
+    bench_mod_heap_fragmentation_and_quota
 );
 criterion_main!(benches);

@@ -55,5 +55,10 @@ name = "runtime_kpis"
 harness = false
 required-features = ["kratu-jit"]
 
+[[bench]]
+name = "runtime_subsystems"
+harness = false
+required-features = ["kratu-jit"]
+
 [lints]
 workspace = true

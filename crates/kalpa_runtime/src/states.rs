@@ -461,4 +461,124 @@ mod tests {
         assert_eq!(st.current_variant(pause), None);
         assert_eq!(st.current_variant(hud), None);
     }
+
+    /// Verifies non-forced same-variant no-op, forced re-transition, out-of-range variant/unknown
+    /// handle safety, multi-level substate cascade + multi-state `KalpaDespawnOnExit`, and cycle termination.
+    #[test]
+    fn forced_transitions_nested_substates_multi_despawn_and_cycles() {
+        let mut world = World::new();
+        let mut states = DynamicStates::default();
+
+        let root = HandleId(10);
+        let sub1 = HandleId(11);
+        let sub2 = HandleId(12);
+        states.register_state(root, None, 3, 0);
+        states.register_state(sub1, Some((root, 1)), 2, 0);
+        states.register_state(sub2, Some((sub1, 1)), 2, 0);
+        states.set_state_metadata(root, "RootState", vec!["A".into(), "B".into(), "C".into()]);
+        world.insert_resource(states);
+
+        // Initial enter -> RootState(0).
+        kalpa_state_transition_system(&mut world);
+        assert!(world.resource::<DynamicStates>().is_in_state(root, 0));
+
+        // Non-forced same-variant transition is a no-op (does NOT despawn KalpaDespawnOnExit).
+        let keep_on_noop = world
+            .spawn(KalpaDespawnOnExit {
+                state: root,
+                variant: 0,
+            })
+            .id();
+        {
+            let mut st = world.resource_mut::<DynamicStates>();
+            st.set_next_state(root, 0, false);
+            // Out-of-range variant and unknown handle are safely ignored.
+            st.set_next_state(root, 99, true);
+            st.set_next_state(HandleId(999), 0, true);
+        }
+        kalpa_state_transition_system(&mut world);
+        assert!(world.get_entity(keep_on_noop).is_ok());
+
+        // Forced same-variant transition re-exits and re-enters, despawning `keep_on_noop`.
+        world
+            .resource_mut::<DynamicStates>()
+            .set_next_state(root, 0, true);
+        kalpa_state_transition_system(&mut world);
+        assert!(world.get_entity(keep_on_noop).is_err());
+
+        // Enter root(1) -> sub1(0); then sub1(1) -> sub2(0).
+        world
+            .resource_mut::<DynamicStates>()
+            .set_next_state(root, 1, false);
+        kalpa_state_transition_system(&mut world);
+        world
+            .resource_mut::<DynamicStates>()
+            .set_next_state(sub1, 1, false);
+        kalpa_state_transition_system(&mut world);
+        {
+            let st = world.resource::<DynamicStates>();
+            assert!(st.is_in_state(root, 1));
+            assert!(st.is_in_state(sub1, 1));
+            assert!(st.is_in_state(sub2, 0));
+        }
+
+        // Spawn entities scoped to root(1), sub1(1), sub2(0), and unaffected root(2).
+        let d_root = world
+            .spawn(KalpaDespawnOnExit {
+                state: root,
+                variant: 1,
+            })
+            .id();
+        let d_sub1 = world
+            .spawn(KalpaDespawnOnExit {
+                state: sub1,
+                variant: 1,
+            })
+            .id();
+        let d_sub2 = world
+            .spawn(KalpaDespawnOnExit {
+                state: sub2,
+                variant: 0,
+            })
+            .id();
+        let survivor = world
+            .spawn(KalpaDespawnOnExit {
+                state: root,
+                variant: 2,
+            })
+            .id();
+
+        // Transition root 1 -> 2 cascades deactivation through sub1 and sub2 and despawns all 3.
+        world
+            .resource_mut::<DynamicStates>()
+            .set_next_state(root, 2, false);
+        kalpa_state_transition_system(&mut world);
+        assert!(world.get_entity(d_root).is_err());
+        assert!(world.get_entity(d_sub1).is_err());
+        assert!(world.get_entity(d_sub2).is_err());
+        assert!(world.get_entity(survivor).is_ok());
+
+        let list = world.resource::<DynamicStates>().list_states();
+        assert_eq!(list[0].handle, root);
+        assert_eq!(list[0].name, "RootState");
+        assert_eq!(list[1].name, "State(11)");
+
+        // Malformed cyclic substate parents terminate cleanly within bounded iterations.
+        let cyc_a = HandleId(100);
+        let cyc_b = HandleId(101);
+        {
+            let mut st = world.resource_mut::<DynamicStates>();
+            st.register_state(cyc_a, Some((cyc_b, 0)), 2, 0);
+            st.register_state(cyc_b, Some((cyc_a, 0)), 2, 0);
+        }
+        kalpa_state_transition_system(&mut world);
+        assert_eq!(
+            world.resource::<DynamicStates>().current_variant(cyc_a),
+            None
+        );
+        assert_eq!(
+            world.resource::<DynamicStates>().current_variant(cyc_b),
+            None
+        );
+    }
 }
