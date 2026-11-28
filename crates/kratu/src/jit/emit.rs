@@ -1,10 +1,18 @@
 //! Cranelift IR emission for `kalpa_module_init`, systems, observers, helpers, queries,
 //! control flow, and the 512-byte zero-heap stack log formatter.
 //!
-//! # Key Concepts for Readers New to Cranelift
+//! # Intent
+//!
+//! Compile every executable unit in a [`MirModule`] (`kalpa_module_init`, helper `fn`s,
+//! `sys` entry points, `on` observers, and Slot 2 `ChunkCallbackFn` callbacks) into verified
+//! Cranelift IR that integrates directly with `kalpa_runtime`'s 13-slot C ABI.
+//!
+//! # How It Delivers
+//!
+//! ## 1. Key Concepts for Readers New to Cranelift
 //!
 //! - **SSA values & `Variable`s:** Cranelift IR is in Static Single Assignment (SSA) form.
-//!   Mutable locals (`loop_fuel`, `dirty_mask`, `let mut x`) are declared as [`Variable`]s
+//!   Mutable locals (`loop_fuel`, `dirty_mask`, `let mut x`) are declared as `Variable`s
 //!   via `declare_var`, written with `def_var`, and read with `use_var`; Cranelift inserts
 //!   block phi parameters automatically once blocks are sealed (`seal_block`).
 //! - **Block sealing:** Every basic block must be sealed once all of its predecessors are
@@ -14,23 +22,23 @@
 //!   (`vec*`, `quat`, `mat4`, structs, arrays, `InlineStr`, `PodTag` options) are passed and
 //!   returned by pointer (`ptr_ty`).
 //!
-//! # Host ABI Dispatch (`AbiSlot`)
+//! ## 2. Host ABI Dispatch (`AbiSlot`)
 //!
 //! All host calls go indirectly through the function pointer table cached in `__kalpa_rt[0..104]`:
 //!
 //! ```text
 //!   Slot  Name               Caller          Purpose
 //!   ────  ─────────────────  ──────────────  ───────────────────────────────────────────
-//!     0   register_module    init_func       Phase-1 (types/states) & Phase-2 (systems)
+//!     0   register_module    init_func       Type/state pass & system/observer pass
 //!     1   resolve_handle     init_func       Name + schema_hash -> dense HandleId
 //!     2   for_each_chunk     query chains    Unified SEQ / PAR chunk push (ECS & msgs)
 //!     4   res_ptr            ResRead/LValue  Declared POD singleton resource pointer
 //!     5   entity_get         .entity(id)     Lazy O(1) lookup (`is_mut=0` guard, `1` write)
-//!     6   cmd_flush_or_grow  cmd.rs          Grow chunk CmdBuf or flush standalone CmdBuf
+//!     6   cmd_flush_or_grow  cmd.rs          Grow chunk CmdBuf or flush stack command scope
 //!    12   log_or_fault       log / guards    Structured tracing log (zero-heap, <=512 B)
 //! ```
 //!
-//! # Unified Slot 2 `ChunkView` (64 B) & `ColView` (32 B) Layout
+//! ## 3. Unified Slot 2 `ChunkView` (64 B) & `ColView` (32 B) Layout
 //!
 //! ```text
 //!   ChunkView (64 B, align 8)                ColView (32 B, align 8)
@@ -46,6 +54,46 @@
 //!   │ +52 flags: u32                    │    ChunkCallbackFn returns u64:
 //!   │ +56 dirty_col_mask: u64           │      bits 0..=62 -> modified columns
 //!   └───────────────────────────────────┘      bit  63     -> CHUNK_STOP (.any())
+//! ```
+//!
+//! # Constraints & Order of Operations
+//!
+//! 1. **Function prologue:** `emit_jit_fn` allocates the entry block, binds parameters, seals
+//!    `entry`, and initializes the per-invocation `loop_fuel` register to `JIT_LOOP_FUEL` (`65_536`).
+//! 2. **Query lowering split:**
+//!    - `.entity(target)` chains lower inline via Slot 5 (`entity_get`), reading with `is_mut=0`
+//!      for presence/filter checks and calling `is_mut=1` only on write targets.
+//!    - Chunk-pushed chains (`query(...)` and `messages<M>()`) pack outer captures + sink result
+//!      into a caller-stack `user_data` struct, invoke Slot 2 (`for_each_chunk`), and push a
+//!      `PendingChunkCb` to `chunk_cb_queue` (drained after systems/observers in `compile_jit_inner`).
+//! 3. **Selective `Changed<T>` marking:** Write columns in `ChunkCallbackFn` are read untracked
+//!    and only stamp `changed_ticks[row] = this_run_tick` + set bit `col_idx` in `dirty_mask_var`
+//!    when an assignment executes on a row passing `.filter(...)`.
+//! 4. **Zero-heap stack logging:** `emit_stack_log` formats into a 512 B stack slot using
+//!    Granlund–Montgomery reciprocal division (`emit_div_rem_10`, zero `udiv`) and UTF-8
+//!    continuation-byte boundary backing up, then calls Slot 12.
+//!
+//! # Outcomes
+//!
+//! Every emitted function passes `cranelift_codegen::verifier::verify_function`, writes its
+//! machine code into `JITModule`, and drops its Cranelift `Context` immediately.
+//!
+//! # Examples
+//!
+//! ```text
+//! Before (Kratu):
+//!   @par sys move_it {
+//!       let n = query(tf: &mut Transform).filter(|c| c.tf.translation.x > 0.0).update(|c| {
+//!           c.tf.translation.x += 1.0;
+//!       });
+//!   }
+//!
+//! After (emitted Cranelift functions):
+//!   1. `__kalpa_sys_..._move_it(sys_ctx)`:
+//!        packs `user_data = { count: 0 }` on stack -> calls Slot 2 `for_each_chunk(..., FOR_EACH_PAR, chunk_cb_0, &ud)`
+//!   2. `chunk_cb_0(chunk_ptr, ud_ptr) -> u64`:
+//!        hoists ColView[0], loops `row in 0..chunk.len`, branches on `x > 0.0`, writes `x += 1.0`,
+//!        stamps `changed_ticks[row] = this_run_tick`, sets bit 0 in `dirty_mask`, `atomic_rmw.add` count, returns `dirty_mask`.
 //! ```
 
 use std::collections::HashMap;
@@ -316,6 +364,8 @@ pub(crate) fn emit_counted_loop<F>(
 }
 
 impl<'a, 'b> FnEmitCtx<'a, 'b> {
+    /// Initializes a per-function IR emission context, importing `__kalpa_rt`,
+    /// `__kalpa_strs`, and `__kalpa_defaults` globals and declaring `loop_fuel_var`.
     pub(crate) fn new<'e>(
         module: &'a mut JITModule,
         data: &'a mut ModuleData,
@@ -366,39 +416,47 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     // --- Zero-Cost Cranelift IR Shorthands ---
 
+    /// Initializes the per-invocation `loop_fuel` register to [`JIT_LOOP_FUEL`] (`65_536`).
     pub(crate) fn init_fuel(&mut self) {
         let fuel = self.i32(i64::from(JIT_LOOP_FUEL));
         self.builder.def_var(self.loop_fuel_var, fuel);
     }
 
+    /// Emits an `I8` constant.
     pub(crate) fn i8(&mut self, v: i64) -> Value {
         self.builder.ins().iconst(clif_types::I8, v)
     }
 
+    /// Emits an `I32` constant.
     pub(crate) fn i32(&mut self, v: i64) -> Value {
         self.builder.ins().iconst(clif_types::I32, v)
     }
 
+    /// Emits an `I64` constant.
     pub(crate) fn i64(&mut self, v: i64) -> Value {
         self.builder.ins().iconst(clif_types::I64, v)
     }
 
+    /// Emits a target-pointer-width integer constant.
     pub(crate) fn ptr_const(&mut self, v: i64) -> Value {
         self.builder.ins().iconst(self.ptr_ty, v)
     }
 
+    /// Loads `ty` from `ptr + offset`.
     pub(crate) fn load(&mut self, ty: ir::Type, ptr: Value, offset: i32) -> Value {
         self.builder
             .ins()
             .load(ty, MemFlagsData::new(), ptr, offset)
     }
 
+    /// Stores `val` at `ptr + offset`.
     pub(crate) fn store(&mut self, val: Value, ptr: Value, offset: i32) {
         self.builder
             .ins()
             .store(MemFlagsData::new(), val, ptr, offset);
     }
 
+    /// Adds a constant byte offset to `ptr` (eliding `iadd_imm` when `offset == 0`).
     pub(crate) fn ptr_add(&mut self, ptr: Value, offset: i64) -> Value {
         if offset == 0 {
             ptr
@@ -407,24 +465,29 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         }
     }
 
+    /// Returns `1` (`I8`) when `ptr == 0`.
     pub(crate) fn is_null(&mut self, ptr: Value) -> Value {
         self.builder.ins().icmp_imm_s(IntCC::Equal, ptr, 0)
     }
 
+    /// Returns `1` (`I8`) when `ptr != 0`.
     pub(crate) fn is_non_null(&mut self, ptr: Value) -> Value {
         self.builder.ins().icmp_imm_s(IntCC::NotEqual, ptr, 0)
     }
 
+    /// Allocates an explicit stack slot of `(size, align)` and returns its base address.
     pub(crate) fn alloc_stack_buf(&mut self, size: u32, align: u32) -> Value {
         let ss = alloc_stack_slot(&mut self.builder, size, align);
         self.builder.ins().stack_addr(self.ptr_ty, ss, 0)
     }
 
+    /// Logical NOT on normalized `bool` (`I8` `0`/`1` XOR `1`).
     pub(crate) fn bool_not(&mut self, v: Value) -> Value {
         let one = self.i8(1);
         self.builder.ins().bxor(v, one)
     }
 
+    /// Interns `s` into `__kalpa_strs` and returns `(ptr, len)` SSA values.
     pub(crate) fn intern_str_ptr_len(&mut self, s: &str) -> (Value, Value) {
         let (off, len) = self.data.str_pool.intern(s);
         let base = self.builder.ins().symbol_value(self.ptr_ty, self.strs_gv);
@@ -663,25 +726,30 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     // --- `__kalpa_rt` & 13-Slot Host ABI Calls ---
 
+    /// Materializes the base pointer of `__kalpa_rt`.
     pub(crate) fn rt_ptr(&mut self) -> Value {
         self.builder.ins().symbol_value(self.ptr_ty, self.rt_gv)
     }
 
+    /// Loads one cached `KalpaHostApi` function pointer from `__kalpa_rt`.
     pub(crate) fn load_slot(&mut self, slot: AbiSlot) -> Value {
         let rt = self.rt_ptr();
         self.load(self.ptr_ty, rt, slot.rt_offset())
     }
 
+    /// Loads the host opaque `host_ctx` pointer cached at `__kalpa_rt + 104`.
     pub(crate) fn load_host_ctx(&mut self) -> Value {
         let rt = self.rt_ptr();
         self.load(self.ptr_ty, rt, RT_HOST_CTX_OFFSET)
     }
 
+    /// Loads a resolved 32-bit `HandleId` from `__kalpa_rt.handles[h_idx]`.
     pub(crate) fn load_handle(&mut self, h_idx: u32) -> Value {
         let rt = self.rt_ptr();
         self.load(clif_types::I32, rt, RT_HANDLES_OFFSET + (h_idx as i32) * 4)
     }
 
+    /// Null-checked indirect call to a host ABI slot returning one `ret_ty` value.
     fn call_slot_ret<F>(
         &mut self,
         slot: AbiSlot,
@@ -708,6 +776,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         )
     }
 
+    /// Invokes Slot 4 (`res_ptr`) to fetch a declared singleton POD resource pointer.
     pub(crate) fn call_res_ptr(&mut self, res_idx: u32, is_mut: bool) -> Result<Value, KratuError> {
         let null_ptr = self.ptr_const(0);
         let Some(sys_ctx) = self.sys_ctx else {
@@ -724,6 +793,8 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         )
     }
 
+    /// Invokes Slot 5 (`entity_get`) for `.entity(target)` lookups (`is_mut = false` for guards,
+    /// `true` only on actual write targets).
     pub(crate) fn call_slot5_entity_get(
         &mut self,
         query_idx: u32,
@@ -748,6 +819,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         )
     }
 
+    /// Invokes Slot 6 (`cmd_flush_or_grow`) to grow a `CmdBuf` slab or flush a stack command scope.
     pub(crate) fn call_slot6_cmd_grow(
         &mut self,
         cmd_buf_ptr: Value,
@@ -764,6 +836,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         )
     }
 
+    /// Invokes Slot 12 (`log_or_fault`) if non-null, passing UTF-8 slices from `__kalpa_strs` or stack.
     pub(crate) fn call_slot12_log(
         &mut self,
         level: u32,
@@ -787,6 +860,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         });
     }
 
+    /// Emits a zero-allocation Slot 12 log call for a compile-time string literal.
     pub(crate) fn emit_log_static(&mut self, level: u32, target: &str, msg: &str) {
         let (mptr, mlen) = self.intern_str_ptr_len(msg);
         self.call_slot12_log(level, target, mptr, mlen);
@@ -794,6 +868,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     // --- Active Query Column Access & Selective Change Tracking ---
 
+    /// Reads the current row's `EntityBits` (`I64`) for active query `q_idx`.
     pub(crate) fn read_query_entity(&mut self, q_idx: u32) -> Result<Value, KratuError> {
         match self.queries.get(&q_idx) {
             Some(ActiveQuery::Chunk { entity, .. }) => Ok(*entity),
@@ -875,6 +950,8 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         }
     }
 
+    /// Stamps `changed_ticks[row] = this_run_tick` and sets bit `col_idx` (`0..=62`) in
+    /// `dirty_mask_var` whenever a mutable query column is actually written.
     fn mark_query_col_dirty(&mut self, q_idx: u32, col_idx: u32) {
         let Some(ActiveQuery::Chunk { cols, .. }) = self.queries.get(&q_idx).cloned() else {
             return;
@@ -905,6 +982,8 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     // --- Statement & Structured Control-Flow Emission ---
 
+    /// Emits a statement list sequentially, returning `true` if a terminator (`return`/`break`/`continue`)
+    /// ended control flow early so callers skip unreachable jumps.
     pub(crate) fn emit_stmts(&mut self, stmts: &[MirStmt]) -> Result<bool, KratuError> {
         for stmt in stmts {
             if self.emit_stmt(stmt)? {
@@ -1146,6 +1225,11 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         self.emit_if_res(non_null, |ctx| {
             if op == AssignOp::Assign {
                 ctx.eval_into_mem(expr, addr, Some(&lhs_ty))?;
+            } else if vec_lanes(&lhs_ty).is_some() {
+                let lv_simd = ctx.load_f32x4(addr, &lhs_ty);
+                let res_simd =
+                    ctx.apply_vec_binary_rhs_simd(assign_to_binop(op), lv_simd, &rhs_ty, expr)?;
+                ctx.store_f32x4_to_mem(addr, &lhs_ty, res_simd);
             } else {
                 let rv = ctx.eval_expr(expr)?;
                 let lv = load_val_from_mem(&mut ctx.builder, addr, &lhs_ty);
@@ -1701,6 +1785,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     // --- Query Chain Lowering (Slot 5 `.entity()` & Unified Slot 2 `for_each_chunk`) ---
 
+    /// Dispatches a [`MirQueryChain`] to Slot 5 (`.entity(target)`) or Slot 2 (`for_each_chunk`).
     pub(crate) fn emit_query_chain(
         &mut self,
         chain: &MirQueryChain,
@@ -2044,6 +2129,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
 // --- Top-Level Function Emitters ---
 
+/// Shared prologue/epilogue harness that builds, verifies, defines, and clears a Cranelift function.
 #[allow(clippy::too_many_arguments)]
 fn emit_jit_fn<F>(
     module: &mut JITModule,
@@ -2083,8 +2169,8 @@ where
 /// Emits `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`.
 ///
 /// Validates `api` header (`struct_size == 112`, `ABI_VERSION`), populates `__kalpa_rt`,
-/// runs Pre-P1 patches -> Phase-1 `register_module` -> Slot 1 handle resolution ->
-/// Post-P1 descriptor patches -> Phase-2 `register_module`.
+/// runs pre-registration patches -> type/state `register_module` -> Slot 1 handle resolution ->
+/// post-registration descriptor patches -> system/observer `register_module`.
 pub(crate) fn emit_init_fn(
     module: &mut JITModule,
     data: &mut ModuleData,
@@ -2225,12 +2311,12 @@ pub(crate) fn emit_init_fn(
             }
         };
 
-        for p in &data.pre_p1_patches {
+        for p in &data.pre_type_reg_patches {
             resolve_one(&mut b, p.handle_idx);
             apply_patch(&mut b, module, p);
         }
-        if let Some(md1) = data.md_p1_data {
-            let md1_gv = module.declare_data_in_func(md1, b.func);
+        if let Some(md_types) = data.types_desc_data {
+            let md1_gv = module.declare_data_in_func(md_types, b.func);
             let md1_p = b.ins().symbol_value(ptr_ty, md1_gv);
             let call = b.ins().call_indirect(s0_ref, slot0, &[load_ctx, md1_p]);
             let res = b.inst_results(call)[0];
@@ -2239,11 +2325,11 @@ pub(crate) fn emit_init_fn(
         for h_idx in 0..data.handles.len() as u32 {
             resolve_one(&mut b, h_idx);
         }
-        for p in &data.post_p1_patches {
+        for p in &data.post_type_reg_patches {
             apply_patch(&mut b, module, p);
         }
         if data.has_runnables || !data.has_locals {
-            let md2_gv = module.declare_data_in_func(data.md_p2_data, b.func);
+            let md2_gv = module.declare_data_in_func(data.runnables_desc_data, b.func);
             let md2_p = b.ins().symbol_value(ptr_ty, md2_gv);
             let call = b.ins().call_indirect(s0_ref, slot0, &[load_ctx, md2_p]);
             let res = b.inst_results(call)[0];
@@ -2270,6 +2356,7 @@ pub(crate) fn emit_init_fn(
     )
 }
 
+/// Emits a module-local pure helper function (`__kalpa_fn_*`).
 pub(crate) fn emit_helper_fn(
     module: &mut JITModule,
     data: &mut ModuleData,
@@ -2313,6 +2400,7 @@ pub(crate) fn emit_helper_fn(
     )
 }
 
+/// Emits an exported Bevy dynamic system entry point (`SystemEntryFn`).
 pub(crate) fn emit_system_fn(
     module: &mut JITModule,
     data: &mut ModuleData,
@@ -2520,6 +2608,7 @@ pub(crate) fn emit_chunk_cb(
             }
 
             // Inner row loop over `0..chunk_len`.
+            let ent_nn = ectx.is_non_null(entities_ptr);
             let row_var = ectx.builder.declare_var(ptr_ty);
             ectx.builder.def_var(row_var, z64);
             let (row_hdr, row_body, row_step) = (
@@ -2542,7 +2631,6 @@ pub(crate) fn emit_chunk_cb(
             ectx.builder.switch_to_block(row_body);
             ectx.builder.seal_block(row_body);
 
-            let ent_nn = ectx.is_non_null(entities_ptr);
             let row_entity = ectx.emit_branch(
                 ent_nn,
                 clif_types::I64,
@@ -2557,8 +2645,12 @@ pub(crate) fn emit_chunk_cb(
             let mut runtime_cols = Vec::with_capacity(col_metas.len());
             let mut entity_name_ptr = None;
             for cm in &col_metas {
-                let cp_nn = ectx.is_non_null(cm.ptr);
+                let is_opt = matches!(
+                    cm.access,
+                    MirQueryAccess::OptRead | MirQueryAccess::OptWrite
+                );
                 let (rptr, is_some) = if cm.sparse {
+                    let cp_nn = ectx.is_non_null(cm.ptr);
                     let rp = ectx.emit_branch(
                         cp_nn,
                         ptr_ty,
@@ -2573,7 +2665,13 @@ pub(crate) fn emit_chunk_cb(
                 } else {
                     let off = ectx.builder.ins().imul(row, cm.stride);
                     let shifted = ectx.builder.ins().iadd(cm.ptr, off);
-                    (ectx.builder.ins().select(cp_nn, shifted, z64), cp_nn)
+                    if is_opt {
+                        let cp_nn = ectx.is_non_null(cm.ptr);
+                        (ectx.builder.ins().select(cp_nn, shifted, z64), cp_nn)
+                    } else {
+                        // Non-optional dense column pointers are already guarded non-null above.
+                        (shifted, ectx.i8(1))
+                    }
                 };
 
                 let ticks_ptr = match cm.access {
@@ -2753,6 +2851,7 @@ fn emit_div_rem_10(b: &mut FunctionBuilder<'_>, v: Value) -> (Value, Value) {
     (q, b.ins().isub(v, q10))
 }
 
+/// Increments the query sink match counter in `user_data` (using `atomic_rmw.add` under `@par`).
 fn emit_sink_count_inc(
     builder: &mut FunctionBuilder<'_>,
     ud_ptr: Value,

@@ -1,16 +1,17 @@
 //! 16-byte-aligned command buffer framing, opcodes (`1..=14`), and zero-alloc [`CmdWriter`].
 //!
-//! # Why Deferred Command Buffers?
+//! # Intent
 //!
-//! During a parallel ECS query (`Slot 2 for_each_chunk`), worker threads cannot directly spawn,
-//! despawn, or alter archetypes on the Bevy `World`. Instead, each worker owns a 16-byte-aligned
-//! [`CmdBuf`] slab and appends self-contained binary records. After the system finishes, the host
-//! replays every worker's slab in order inside `System::apply_deferred`.
+//! Provide a deterministic, zero-allocation binary wire format so guest systems running in
+//! parallel across Bevy's `ComputeTaskPool` can record structural ECS mutations without touching
+//! the host `World` directly.
 //!
-//! # Wire Frame Layout (16-Byte Aligned)
+//! # How It Delivers
 //!
-//! Every record starts on a **16-byte boundary** with a 16-byte [`CmdHeader`], followed by an
-//! opcode-specific payload padded up to the next 16-byte boundary:
+//! Each worker thread receives a 16-byte-aligned [`CmdBuf`] slab inside [`crate::ChunkView::cmd_buf`]
+//! (or via [`crate::SysCtx`]). Guests append self-contained binary records using [`CmdWriter`] (for
+//! Rust helper DLLs and tests) or inline Cranelift stores (for Kratu JIT), and the host replays
+//! every slab sequentially inside `System::apply_deferred`.
 //!
 //! ```text
 //! Offset (mod 16 == 0)
@@ -22,18 +23,46 @@
 //! +N   └─────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! ## Key Wire Invariants
-//! - **Zero-copy `OwningPtr` replay:** Because every component payload inside `Spawn`, `SpawnBatch`,
-//!   `Insert`, and `InsertRes` begins on a 16-byte boundary, Bevy's `EntityWorldMut::insert_by_ids`
-//!   reads POD bytes straight from the slab without copying (even for 16-byte-aligned `Transform` /
-//!   `Vec4` / `Quat` components).
-//! - **Exact-stride `SpawnBatch`:** Inside `SpawnBatch`, each component column packs `count`
-//!   elements contiguously at `stride == size_of::<T>()` (never rounded up per item) and pads only
-//!   the **end** of the `count * stride` block to 16 bytes.
-//! - **Parent-child `TempSlot` trees:** `Spawn` can assign its newly created entity to a 1-based
-//!   `temp_slot`. Subsequent commands in the same buffer (`Spawn` children, `Insert`, `AddRelation`,
-//!   `Observe`, etc.) reference that entity via [`EntityTarget::Temp`] before real Bevy `Entity`
-//!   IDs exist.
+//! # Constraints & Order of Operations
+//!
+//! 1. **16-Byte Record & Component Alignment:** Every [`CmdHeader`] and every [`CmdCompHeader`] +
+//!    component byte payload starts on a 16-byte boundary. If `remaining() < total_bytes`, the
+//!    guest must call Slot 6 (`cmd_flush_or_grow`) before retrying [`CmdWriter::write`].
+//! 2. **Exact-Stride `SpawnBatch`:** Unlike `Spawn` and `Insert`, `SpawnBatch` packs `count`
+//!    elements contiguously at `stride == size_of::<T>()` (never padded per element) and pads only
+//!    the end of the `count * stride` column block to 16 bytes.
+//! 3. **Forward `TempSlot` Ordering:** `Spawn` may store its newly allocated `Entity` into a
+//!    1-based `temp_slot`. Subsequent records in the same replay pass can target that entity via
+//!    [`EntityTarget::Temp`] (for child hierarchies, `Insert`, `AddRelation`, `Observe`, etc.)
+//!    only **after** the `Spawn` record that defines that slot.
+//! 4. **Safe Replay:** Host replay decodes [`EntityBits`] via `Entity::try_from_bits` (never
+//!    panicking) and bounds re-entrant observer command flushes to `MAX_OBSERVER_DEPTH = 16`.
+//!
+//! # Outcomes
+//!
+//! - Bevy's `EntityWorldMut::insert_by_ids` reads 16-byte-aligned component bytes straight from
+//!   the slab via zero-copy `OwningPtr` (falling back to aligned host scratch only for `align > 16`).
+//! - Failed writes due to slab exhaustion leave `cursor` untouched so Slot 6 retries are lossless.
+//!
+//! # Examples
+//!
+//! ```rust
+//! use kalpa_abi::{CmdWriter, EntityTarget, HandleId, KalpaCmd};
+//!
+//! #[repr(C, align(16))]
+//! struct Slab([u8; 64]);
+//!
+//! let mut slab = Slab([0; 64]);
+//! let mut writer = CmdWriter::new(&mut slab.0).unwrap();
+//! writer
+//!     .write(KalpaCmd::SetState {
+//!         state: HandleId(1),
+//!         next_variant: 2,
+//!         force: false,
+//!     })
+//!     .unwrap();
+//! assert_eq!(writer.cursor(), 32);
+//! ```
 
 use crate::{CmdBuf, EntityBits, HandleId, KalpaResult};
 
@@ -60,8 +89,12 @@ pub const GIZMO_KIND_AABB: u8 = 2;
 
 /// 16-byte record header at the start of every command (`16 B`, align `8`, zero padding).
 ///
-/// The record's payload always starts at `+16`, guaranteeing 16-byte alignment whenever the
-/// record itself starts on a 16-byte boundary.
+/// # Intent
+/// Identifies the operation, target reference mode, and exact byte length of the trailing payload.
+///
+/// # Constraints
+/// Every `CmdHeader` sits at a 16-byte-aligned slab offset, so its payload at `+16` also begins
+/// on a 16-byte boundary.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CmdHeader {
@@ -80,8 +113,9 @@ pub struct CmdHeader {
 /// 16-byte component entry header inside `Spawn`, `SpawnBatch`, `Insert`, and `InsertRes`
 /// (`16 B`, align `4`, zero padding).
 ///
+/// # How It Delivers
 /// Placing this 16-byte header immediately before the component bytes guarantees the raw payload
-/// starts on a 16-byte boundary.
+/// starts on a 16-byte boundary so Bevy replay can construct `OwningPtr` without copying.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CmdCompHeader {
@@ -97,37 +131,78 @@ pub struct CmdCompHeader {
 
 /// Command buffer opcode discriminants (`1..=14`).
 ///
+/// # Intent
+/// Enumerates every deferred structural ECS, state, event, message, relation, and debug-gizmo
+/// mutation supported across the frozen 13-slot ABI without adding new host function slots.
+///
 /// Exact payload layouts are specified in `CONTRACTS.md §1.6` and echoed in `include/kalpa_abi.h`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CmdOpcode {
-    /// Spawn one entity with optional parent/temp-slot and `comp_count` components (`1`).
+    /// Spawn one entity with optional parent, temp-slot assignment, and components (`1`).
+    ///
+    /// Wire payload (`16 B` prefix + `comp_count` component blocks):
+    /// `[parent_ref: u64, temp_slot: u32, comp_count: u32]` (`CmdHeader.flags = parent_kind`),
+    /// followed by `comp_count × [CmdCompHeader (16 B), raw_bytes..., pad to 16 B]`.
     Spawn = 1,
-    /// Spawn `count` homogeneous entities with contiguous component slices (`stride == size_of::<T>()`) (`2`).
+    /// Spawn `count` homogeneous entities with packed contiguous component columns (`2`).
+    ///
+    /// Wire payload (`16 B` prefix + `comp_count` column blocks):
+    /// `[count: u32, comp_count: u32, _pad: u64]`, followed by `comp_count × [CmdCompHeader (16 B),
+    /// count * stride bytes, pad end of block to 16 B]`.
     SpawnBatch = 2,
     /// Despawn an existing or temp-slot entity (`3`).
+    ///
+    /// Wire payload (`16 B`): `[entity_ref: u64, _pad: u64]` (`CmdHeader.flags = ENTITY_REF_*`).
     Despawn = 3,
     /// Insert `comp_count` components onto an existing or temp-slot entity (`4`).
+    ///
+    /// Wire payload (`16 B` prefix + `comp_count` component blocks):
+    /// `[entity_ref: u64, comp_count: u32, _pad: u32]` (`CmdHeader.flags = ENTITY_REF_*`),
+    /// followed by `comp_count × [CmdCompHeader (16 B), raw_bytes..., pad to 16 B]`.
     Insert = 4,
     /// Remove one component from an existing or temp-slot entity (`5`).
+    ///
+    /// Wire payload (`16 B`): `[entity_ref: u64, comp: HandleId, _pad: u32]`
+    /// (`CmdHeader.flags = ENTITY_REF_*`). Multi-component removal emits `N` records.
     Remove = 5,
-    /// Insert or overwrite a POD resource singleton (`6`).
+    /// Insert or overwrite a POD singleton resource (`6`).
+    ///
+    /// Wire payload: `[CmdCompHeader (16 B), raw_bytes...]`.
     InsertRes = 6,
-    /// Remove a POD resource singleton (`7`).
+    /// Remove a POD singleton resource (`7`).
+    ///
+    /// Wire payload (`16 B`): `[res: HandleId, _pad: [u32; 3]]`.
     RemoveRes = 7,
-    /// Queue a dynamic state transition (`flags = 0` -> `set_if_different`, `1` -> forced) (`8`).
+    /// Queue a dynamic state transition (`8`).
+    ///
+    /// Wire payload (`16 B`): `[state: HandleId, next_variant: u32, _pad: u64]`.
+    /// `CmdHeader.flags == 0` invokes `set_if_different`; `1` forces transition.
     SetState = 8,
     /// Trigger an immediate global or entity-targeted observer event (`9`).
+    ///
+    /// Wire payload: `[target_ref: u64, event: HandleId, byte_len: u32]`
+    /// (`CmdHeader.flags = target_kind`) + `[raw_bytes...]`.
     Trigger = 9,
     /// Enqueue a POD message into `DynamicMessageQueue` (`10`).
+    ///
+    /// Wire payload: `[msg: HandleId, byte_len: u32, _pad: u64]` + `[raw_bytes...]`.
     SendMsg = 10,
     /// Pointer-free attach of a pre-declared `ModuleDesc.observers[observer_idx]` (`11`).
+    ///
+    /// Wire payload (`16 B`): `[target_ref: u64, observer_idx: u32, target_kind: u8, _pad: [u8; 3]]`.
     Observe = 11,
     /// Add a directed relation edge between two entities (`12`).
+    ///
+    /// Wire payload (`32 B`): `[source_ref: u64, target_ref: u64, rel: HandleId, source_kind: u8, target_kind: u8, _pad: [u8; 10]]`.
     AddRelation = 12,
     /// Remove a directed relation edge between two entities (`13`).
+    ///
+    /// Wire payload (`32 B`): `[source_ref: u64, target_ref: u64, rel: HandleId, source_kind: u8, target_kind: u8, _pad: [u8; 10]]`.
     RemoveRelation = 13,
-    /// Draw a debug gizmo primitive (stripped in release builds and Rust transpile) (`14`).
+    /// Draw a debug wireframe gizmo primitive (stripped in release builds and Rust transpile) (`14`).
+    ///
+    /// Wire payload (`48 B`): `[kind: u8, _pad: [u8; 3], radius: f32, p0: [f32; 3], p1: [f32; 3], color: [f32; 4]]`.
     DebugGizmo = 14,
 }
 
@@ -173,6 +248,10 @@ impl TryFrom<u8> for CmdOpcode {
 // ============================================================================
 
 /// Safe entity target reference encoded into `(ENTITY_REF_*, u64)` wire pairs for [`KalpaCmd`].
+///
+/// # Intent
+/// Unifies global/root targets, existing Bevy entities, and newly spawned in-buffer `temp_slot`
+/// entities so hierarchical spawns and component/relation attachments can be recorded in one pass.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EntityTarget {
     /// Root / no parent / global target ([`ENTITY_REF_ROOT`]).
@@ -206,6 +285,10 @@ pub struct CmdComp<'a> {
 }
 
 /// Safe contiguous component column descriptor for `SpawnBatch`.
+///
+/// # Constraints
+/// `bytes.len()` must equal `count * stride`, where `stride` is the exact `size_of::<T>()`
+/// without per-element 16-byte padding.
 #[derive(Copy, Clone, Debug)]
 pub struct CmdBatchComp<'a> {
     /// Component [`HandleId`].
@@ -219,6 +302,14 @@ pub struct CmdBatchComp<'a> {
 }
 
 /// Typed, safe command representation serialized into 16-byte-aligned wire records by [`CmdWriter`].
+///
+/// # Intent
+/// Gives Rust helper DLLs and ABI tests a type-safe, zero-allocation builder over all 14
+/// [`CmdOpcode`] variants without manual pointer math.
+///
+/// # Constraints
+/// `Temp(slot)` targets must refer to a 1-based `temp_slot` assigned by an earlier `Spawn`
+/// record in the same command stream.
 #[derive(Copy, Clone, Debug)]
 pub enum KalpaCmd<'a> {
     /// [`CmdOpcode::Spawn`]: create an entity with optional parent, temp slot, and components.
@@ -350,11 +441,13 @@ const fn align_up_16(n: usize) -> usize {
     (n + (RECORD_ALIGN - 1)) & !(RECORD_ALIGN - 1)
 }
 
+/// Returns `true` when `addr` lies on a 16-byte record boundary.
 #[inline]
 fn is_aligned_16(addr: usize) -> bool {
     addr.is_multiple_of(RECORD_ALIGN)
 }
 
+/// Converts `val` to `u32`, returning `err` if it exceeds `u32::MAX`.
 #[inline]
 fn checked_u32(val: usize, err: KalpaResult) -> Result<u32, KalpaResult> {
     u32::try_from(val).map_err(|_| err)
@@ -378,8 +471,11 @@ fn sum_comp_payload(
 impl KalpaCmd<'_> {
     /// Computes `(payload_len, total_record_bytes)` for this command and validates wire invariants.
     ///
+    /// # Outcomes
     /// - `payload_len` is stored in [`CmdHeader::payload_len`] (excludes final record padding).
     /// - `total_record_bytes` equals `16 + align_up_16(payload_len)` (always a multiple of `16`).
+    /// - Returns [`KalpaResult::ERR_INVALID_ARG`] if a `SpawnBatch` column length mismatches
+    ///   `count * stride` or counts overflow `u32`.
     pub fn encoded_len(&self) -> Result<(usize, usize), KalpaResult> {
         let payload_len = match self {
             Self::Spawn { comps, .. } | Self::Insert { comps, .. } => {
@@ -510,8 +606,34 @@ impl<'a> RecordSlice<'a> {
 
 /// Zero-allocation command encoder guaranteeing 16-byte record and component alignment.
 ///
-/// Used by Rust helper DLLs and tests to populate [`CmdBuf`] slabs without manual pointer math;
-/// Kratu's Cranelift JIT emits inline stores matching this exact wire format.
+/// # Intent
+/// Lets Rust helper DLLs and unit tests populate [`CmdBuf`] slabs safely without raw pointer
+/// arithmetic, matching the exact binary layout emitted inline by Kratu's Cranelift JIT.
+///
+/// # Constraints & Order of Operations
+/// - The backing slice or [`CmdBuf`] must start on a 16-byte boundary.
+/// - [`CmdWriter::write`] is **transactional**: if `remaining() < total_bytes`, it returns
+///   [`KalpaResult::ERR_OUT_OF_MEMORY`] without altering the buffer or `cursor`, allowing the
+///   caller to call Slot 6 (`cmd_flush_or_grow`), construct a fresh writer, and retry.
+///
+/// # Examples
+///
+/// ```rust
+/// use kalpa_abi::{CmdWriter, EntityBits, EntityTarget, HandleId, KalpaCmd};
+///
+/// #[repr(C, align(16))]
+/// struct Slab([u8; 64]);
+///
+/// let mut slab = Slab([0; 64]);
+/// let mut writer = CmdWriter::new(&mut slab.0).unwrap();
+/// writer
+///     .write(KalpaCmd::Remove {
+///         target: EntityTarget::Existing(EntityBits(1)),
+///         comp: HandleId(7),
+///     })
+///     .unwrap();
+/// assert_eq!(writer.cursor(), 32);
+/// ```
 pub struct CmdWriter<'a> {
     buf: &'a mut [u8],
     cursor: usize,

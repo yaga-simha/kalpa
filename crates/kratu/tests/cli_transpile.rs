@@ -1,0 +1,402 @@
+//! Integration tests for the standalone `kratu-transpile` CLI binary.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Path to the compiled `kratu-transpile` binary provided by Cargo.
+const BIN: &str = env!("CARGO_BIN_EXE_kratu-transpile");
+
+/// Counter for unique temporary test directories.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the workspace root directory (`crates/kratu/../..`).
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("kratu crate lives under <workspace>/crates/kratu")
+        .to_path_buf()
+}
+
+/// Creates a unique temporary directory under `std::env::temp_dir()`.
+fn make_temp_dir(label: &str) -> PathBuf {
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "kratu_cli_transpile_{label}_{}_{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn help_and_version_exit_zero() {
+    let help = Command::new(BIN)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert_eq!(help.status.code(), Some(0));
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("USAGE:"));
+    assert!(help_stdout.contains("--out-dir"));
+    assert!(help_stdout.contains("--check"));
+    assert!(help_stdout.contains("--deny-warnings"));
+    assert!(help_stdout.contains("--no-std-schema"));
+
+    let short_help = Command::new(BIN).arg("-h").output().expect("run -h");
+    assert_eq!(short_help.status.code(), Some(0));
+    assert_eq!(help.stdout, short_help.stdout);
+
+    let version = Command::new(BIN)
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert_eq!(version.status.code(), Some(0));
+    let version_stdout = String::from_utf8_lossy(&version.stdout);
+    assert_eq!(
+        version_stdout.trim(),
+        format!("kratu-transpile {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let short_version = Command::new(BIN).arg("-V").output().expect("run -V");
+    assert_eq!(short_version.status.code(), Some(0));
+    assert_eq!(version.stdout, short_version.stdout);
+}
+
+#[test]
+fn transpile_cube_to_stdout_and_output_file() {
+    let cube = workspace_root().join("examples/sandbox/assets/scripts/cube.kratu");
+
+    // 1. Stdout mode
+    let out = Command::new(BIN)
+        .arg(&cube)
+        .output()
+        .expect("transpile cube.kratu to stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rust_stdout = String::from_utf8(out.stdout).expect("valid utf-8 stdout");
+    assert!(rust_stdout.contains("#![forbid(unsafe_code)]"));
+    assert!(rust_stdout.contains("SandboxCubePlugin"));
+    assert!(rust_stdout.contains("kalpa_sync"));
+    assert!(!rust_stdout.contains("kalpa_runtime"));
+    assert!(!rust_stdout.contains("CmdBuf"));
+
+    // 2. `-o <nested/path.rs>` mode (creates parent directories)
+    let tmp = make_temp_dir("cube_output");
+    let out_file = tmp.join("nested/generated/cube.rs");
+    let out = Command::new(BIN)
+        .arg(&cube)
+        .arg("-o")
+        .arg(&out_file)
+        .output()
+        .expect("transpile cube.kratu with -o");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    let file_contents = fs::read_to_string(&out_file).expect("read generated cube.rs");
+    assert_eq!(file_contents, rust_stdout);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn transpile_arena_pure_ecs_rust() {
+    let arena = workspace_root().join("examples/sandbox/tests/fixtures/arena.kratu");
+
+    let out = Command::new(BIN)
+        .arg(&arena)
+        .output()
+        .expect("transpile arena.kratu");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rust = String::from_utf8(out.stdout).expect("valid utf-8");
+    assert!(rust.contains("#![forbid(unsafe_code)]"));
+    assert!(rust.contains("DemoArenaPlugin"));
+    assert!(!rust.contains("kalpa_sync"));
+    assert!(!rust.contains("kalpa_abi"));
+    assert!(!rust.contains("kalpa_runtime"));
+    assert!(!rust.contains("CmdBuf"));
+}
+
+#[test]
+fn transpile_stdin_to_stdout() {
+    let script = "\
+module demo::stdin_test;
+component Vel { speed: f32 = 1.0 }
+sys tick {
+    query(v: &mut Vel).update(|c| { c.v.speed += 1.0; });
+}
+schedule Update { tick }
+";
+
+    let mut child = Command::new(BIN)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kratu-transpile -");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(script.as_bytes())
+        .expect("write script to stdin");
+
+    let out = child.wait_with_output().expect("wait on stdin child");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rust = String::from_utf8(out.stdout).expect("valid utf-8");
+    assert!(rust.contains("#![forbid(unsafe_code)]"));
+    assert!(rust.contains("DemoStdinTestPlugin"));
+}
+
+#[test]
+fn transpile_out_dir_multiple_files_and_directory() {
+    let root = workspace_root();
+    let cube = root.join("examples/sandbox/assets/scripts/cube.kratu");
+    let arena = root.join("examples/sandbox/tests/fixtures/arena.kratu");
+
+    // Multiple explicit files with --out-dir
+    let tmp_multi = make_temp_dir("out_dir_multi");
+    let out_dir = tmp_multi.join("gen");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .arg(&cube)
+        .arg(&arena)
+        .output()
+        .expect("run --out-dir with multiple files");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cube_rs = fs::read_to_string(out_dir.join("cube.rs")).expect("cube.rs generated");
+    let arena_rs = fs::read_to_string(out_dir.join("arena.rs")).expect("arena.rs generated");
+    assert!(cube_rs.contains("SandboxCubePlugin"));
+    assert!(arena_rs.contains("DemoArenaPlugin"));
+    let _ = fs::remove_dir_all(&tmp_multi);
+
+    // Directory input with --out-dir (including nested subdirectory)
+    let tmp_dir = make_temp_dir("out_dir_scan");
+    let in_dir = tmp_dir.join("scripts");
+    let nested = in_dir.join("nested");
+    fs::create_dir_all(&nested).expect("create nested input dir");
+    fs::write(
+        in_dir.join("alpha.kratu"),
+        "module demo::alpha;\nsys a {}\nschedule Update { a }\n",
+    )
+    .expect("write alpha.kratu");
+    fs::write(
+        nested.join("beta.kratu"),
+        "module demo::beta;\nsys b {}\nschedule Update { b }\n",
+    )
+    .expect("write beta.kratu");
+    // Non-kratu file should be ignored.
+    fs::write(in_dir.join("notes.txt"), "ignored").expect("write notes.txt");
+
+    let gen_dir = tmp_dir.join("out");
+    let out = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&gen_dir)
+        .arg(&in_dir)
+        .output()
+        .expect("run --out-dir with directory input");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let alpha_rs = fs::read_to_string(gen_dir.join("alpha.rs")).expect("alpha.rs generated");
+    let beta_rs = fs::read_to_string(gen_dir.join("beta.rs")).expect("beta.rs generated");
+    assert!(alpha_rs.contains("DemoAlphaPlugin"));
+    assert!(beta_rs.contains("DemoBetaPlugin"));
+    assert!(!gen_dir.join("notes.rs").exists());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn check_mode_writes_no_output() {
+    let cube = workspace_root().join("examples/sandbox/assets/scripts/cube.kratu");
+    let tmp = make_temp_dir("check_mode");
+    let out_file = tmp.join("should_not_exist.rs");
+
+    let out = Command::new(BIN)
+        .arg("--check")
+        .arg("-o")
+        .arg(&out_file)
+        .arg(&cube)
+        .output()
+        .expect("run --check");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!out_file.exists());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn no_std_schema_rejects_host_externs() {
+    let cube = workspace_root().join("examples/sandbox/assets/scripts/cube.kratu");
+
+    let out = Command::new(BIN)
+        .arg("--no-std-schema")
+        .arg("--check")
+        .arg(&cube)
+        .output()
+        .expect("run --no-std-schema on cube.kratu");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error["));
+}
+
+#[test]
+fn error_cases_and_exit_codes() {
+    let tmp = make_temp_dir("errors");
+
+    // 1. Syntax error -> exit 1 with rendered diagnostic on stderr
+    let bad_syntax = tmp.join("syntax_err.kratu");
+    fs::write(&bad_syntax, "module demo::bad;\nsys broken( { }\n").expect("write syntax_err");
+    let out = Command::new(BIN)
+        .arg(&bad_syntax)
+        .output()
+        .expect("run on syntax error");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error["));
+    assert!(stderr.contains("--> "));
+
+    // 2. Semantic error (unbounded `while` loop) -> exit 1
+    let bad_sema = tmp.join("sema_err.kratu");
+    fs::write(
+        &bad_sema,
+        "module demo::sema;\nsys bad { while true {} }\nschedule Update { bad }\n",
+    )
+    .expect("write sema_err");
+    let out = Command::new(BIN)
+        .arg(&bad_sema)
+        .output()
+        .expect("run on semantic error");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error["));
+    assert!(stderr.contains("--> "));
+
+    // 3. Missing file -> exit 1
+    let missing = tmp.join("does_not_exist.kratu");
+    let out = Command::new(BIN)
+        .arg(&missing)
+        .output()
+        .expect("run on missing file");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!out.stderr.is_empty());
+
+    // 4. Invalid flag -> exit 2
+    let out = Command::new(BIN)
+        .arg("--bogus-flag")
+        .output()
+        .expect("run with invalid flag");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown option"));
+
+    // 5. Conflicting `-o` and `--out-dir` -> exit 2
+    let out = Command::new(BIN)
+        .arg("-o")
+        .arg(tmp.join("a.rs"))
+        .arg("--out-dir")
+        .arg(tmp.join("dir"))
+        .arg(&bad_syntax)
+        .output()
+        .expect("run with -o and --out-dir");
+    assert_eq!(out.status.code(), Some(2));
+
+    // 6. `-o` with multiple inputs -> exit 2
+    let out = Command::new(BIN)
+        .arg("-o")
+        .arg(tmp.join("a.rs"))
+        .arg(&bad_syntax)
+        .arg(&bad_sema)
+        .output()
+        .expect("run with -o and multiple inputs");
+    assert_eq!(out.status.code(), Some(2));
+
+    // 7. `--deny-warnings` on a script with a warning (W0104 >64B dense component) -> exit 1
+    let warn_script = tmp.join("warn.kratu");
+    fs::write(
+        &warn_script,
+        "\
+module demo::warn_test;
+component HugeDense { payload: [f32; 20] = [0.0; 20] }
+sys touch {
+    query(h: &HugeDense).count();
+}
+schedule Update { touch }
+",
+    )
+    .expect("write warn.kratu");
+
+    // Without --deny-warnings: succeeds (exit 0) and prints warning on stderr
+    let out_warn = Command::new(BIN)
+        .arg("--check")
+        .arg(&warn_script)
+        .output()
+        .expect("run warn script without --deny-warnings");
+    assert_eq!(out_warn.status.code(), Some(0));
+    let warn_stderr = String::from_utf8_lossy(&out_warn.stderr);
+    assert!(warn_stderr.contains("warning[W0104]"));
+
+    // With --quiet: succeeds (exit 0) and suppresses warning on stderr
+    let out_quiet = Command::new(BIN)
+        .arg("--check")
+        .arg("--quiet")
+        .arg(&warn_script)
+        .output()
+        .expect("run warn script with --quiet");
+    assert_eq!(out_quiet.status.code(), Some(0));
+    assert!(out_quiet.stderr.is_empty());
+
+    // With --deny-warnings: fails (exit 1)
+    let out_deny = Command::new(BIN)
+        .arg("--check")
+        .arg("--deny-warnings")
+        .arg(&warn_script)
+        .output()
+        .expect("run warn script with --deny-warnings");
+    assert_eq!(out_deny.status.code(), Some(1));
+    let deny_stderr = String::from_utf8_lossy(&out_deny.stderr);
+    assert!(deny_stderr.contains("warning[W0104]"));
+    assert!(deny_stderr.contains("--deny-warnings"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

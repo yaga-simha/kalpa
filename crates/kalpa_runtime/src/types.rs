@@ -1,21 +1,47 @@
 //! Public safe host runtime types, schedules, ABI-shared POD resources, and extension traits.
 //!
-//! This module defines the safe contract shared between:
-//! 1. **Host applications** (configuring [`KalpaPlugin`], controlling simulation playback via
-//!    [`SimTransport`], toggling/reordering systems via [`ScheduleControl`], registering external
-//!    ordering sets via [`KalpaAppExt`], and loading/unloading modules via [`KalpaWorldExt`]).
-//! 2. **Guest modules** (`.kratu` scripts and native `.cdylib` helpers), which read host-maintained
-//!    `#[repr(C)]` plain-old-data (POD) resources ([`FrameTime`], [`InputSnapshot`],
-//!    [`TransformLayoutRes`]) and attach POD components ([`EntityName`], [`KalpaDespawnOnExit`])
-//!    over the frozen 13-slot `kalpa_abi` boundary.
+//! # Intent
 //!
-//! # ABI Layout Guarantees
+//! Provide a `#![forbid(unsafe_code)]` surface defining every schedule label, transport control,
+//! POD snapshot, error type, and extension trait shared between host Bevy apps and dynamic guest
+//! modules.
 //!
-//! Every POD struct crossing the FFI boundary (`#[repr(C)]`) carries explicit padding fields and a
-//! compile-time `size_of` / `align_of` assertion at the bottom of this file. Because Bevy's own
-//! [`Transform`] is `#[repr(Rust)]`, [`TransformLayoutRes`] publishes its exact `offset_of!` field
-//! offsets at runtime so both JIT codegen and native helper DLLs can read/write Bevy's real
-//! [`Transform`] directly with zero shadow copy.
+//! # How It Delivers
+//!
+//! - **Host orchestration types:** [`KalpaPlugin`], [`ModLifecycleFlush`], [`OncePhase`],
+//!   [`KalpaDynamicSet`], [`SimTransport`], [`ScheduleControl`], [`LogRingBuffer`],
+//!   [`ExternalSetRegistry`], [`KalpaAppExt`], and [`KalpaWorldExt`].
+//! - **ABI-shared POD resources & components:** [`FrameTime`] (`24 B`), [`InputSnapshot`] (`96 B`),
+//!   [`TransformLayoutRes`] (`24 B`), [`EntityName`] (`64 B` inline UTF-8), and
+//!   [`KalpaDespawnOnExit`] (`8 B`).
+//!
+//! # Constraints & Order of Operations
+//!
+//! - Every `#[repr(C)]` POD struct crossing the C-ABI boundary carries explicit padding and a
+//!   compile-time `size_of` / `align_of` assertion at the bottom of this file.
+//! - Because Bevy's `Transform` is `#[repr(Rust)]`, [`TransformLayoutRes`] publishes its exact
+//!   runtime `offset_of!` layout so JIT codegen and `.cdylib` modules manipulate real Bevy
+//!   transforms directly with zero shadow copy.
+//!
+//! # Outcomes
+//!
+//! Host applications import these types directly without touching `kalpa_runtime::ffi`, while
+//! guest modules read/write identical byte layouts across the 13-slot ABI.
+//!
+//! # Examples
+//!
+//! Controlling fixed-step simulation playback from a host system:
+//!
+//! ```rust,ignore
+//! fn pause_hotkey(keys: Res<ButtonInput<KeyCode>>, mut transport: ResMut<SimTransport>) {
+//!     if keys.just_pressed(KeyCode::Space) {
+//!         transport.paused = !transport.paused;
+//!     }
+//!     if keys.just_pressed(KeyCode::Period) && transport.paused {
+//!         transport.step_once = true;
+//!     }
+//! }
+//! ```
 #![forbid(unsafe_code)]
 
 use core::mem::{align_of, offset_of, size_of};
@@ -29,7 +55,7 @@ use bevy::prelude::{Component, Resource, Transform};
 use kalpa_abi::{HandleId, InlineStr, KalpaResult, SystemEntryFn, TransformLayout};
 
 /// Module verification / trust policy configured on [`KalpaPlugin`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub enum TrustMode {
     /// Load unsigned local `.kratu` scripts and native `.cdylib` helper modules.
     #[default]
@@ -41,6 +67,29 @@ pub enum TrustMode {
 
 /// Top-level Bevy [`bevy::prelude::Plugin`] installing the Kalpa live-scripting runtime.
 ///
+/// # Intent
+///
+/// Provide a single drop-in plugin that wires Kalpa's FFI resources, permanent `OncePre`/`OncePost`
+/// anchors, contextual `FrameTime` and `InputSnapshot` refreshers, bidirectional `EntityName` sync,
+/// `DynamicStates`, `KalpaSyncPlugin`, `.kratu`/`.blob` asset loaders, and the post-`Last`
+/// [`ModLifecycleFlush`] safe-point schedule.
+///
+/// # Constraints & Order of Operations
+///
+/// - Must be added once per `App`; if `AssetPlugin` is installed, add `AssetPlugin` **before**
+///   `KalpaPlugin` so `AssetServer` exists when `KalpaPlugin::build` registers `.kratu`/`.blob`
+///   loaders.
+///
+/// # Examples
+///
+/// ```no_run
+/// use bevy::prelude::App;
+/// use kalpa_runtime::KalpaPlugin;
+///
+/// let mut app = App::new();
+/// app.add_plugins(KalpaPlugin::default());
+/// ```
+///
 /// See the [`crate::lifecycle`] module documentation for the complete schedule order and resource
 /// initialization performed by [`bevy::prelude::Plugin::build`].
 #[derive(Clone, Debug, Default)]
@@ -51,19 +100,32 @@ pub struct KalpaPlugin {
 
 /// Safe-point Bevy schedule inserted immediately after `Last` in `MainScheduleOrder`.
 ///
-/// All operations that mutate Bevy schedules or reclaim guest executable/heap memory run strictly
-/// here (when no simulation schedule is leased):
-/// - Module unloads (`ModHeap` O(1) slab eviction + `JITModule::free_memory` / `Library` drop).
-/// - Schedule reordering requested via [`ScheduleControl::pending_reorder`].
-/// - Atomic `.kratu` asset DAG recompilation, swap, or last-known-good rollback.
+/// # Intent
+///
+/// Guarantee that every operation that mutates Bevy schedules or frees guest code/heap memory runs
+/// strictly outside active simulation schedules (`Startup`, `PreUpdate`, `FixedUpdate`, `Update`,
+/// `PostUpdate`, `Last`).
+///
+/// # Order of Operations
+///
+/// 1. `run_mod_lifecycle_flush` drains queued `unload_mod` evictions (disarm -> `ModHeap` drop ->
+///    `Library` / `JITModule` free) and applies `ScheduleControl::pending_reorder`.
+/// 2. `process_kratu_asset_events` (when `AssetServer` is present) compiles and atomically swaps
+///    or rolls back dirty `.kratu` asset cascades.
 #[derive(ScheduleLabel, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModLifecycleFlush;
 
 /// Selects which permanent per-schedule `once` anchor executes a one-shot entry point.
 ///
+/// # Intent
+///
+/// Allow live one-shot diagnostics, scene checks, and console commands to run exactly once on a
+/// chosen schedule without rebuilding Bevy's schedule graph.
+///
+/// # How It Delivers
+///
 /// Each target schedule (`Startup`, `PreUpdate`, `Update`, `FixedUpdate`, `PostUpdate`, `Last`)
-/// owns two permanent anchor systems gated by a non-empty queue check, so queueing `once` scripts
-/// never mutates or rebuilds Bevy's schedule graph:
+/// owns two permanent anchor systems gated by a non-empty queue check:
 ///
 /// ```text
 /// [ OncePhase::Pre ] ──► [ KalpaDynamicSet ] ──► [ OncePhase::Post (default) ]
@@ -241,7 +303,7 @@ pub struct InputSnapshot {
 /// Host resource wrapping [`TransformLayout`] computed via `offset_of!(Transform, ...)`.
 ///
 /// Exposed to native `.cdylib` modules via Slot 4 (`res_ptr`) under `"TransformLayout"` and used by
-/// Kratu JIT schema construction so guests manipulate Bevy's `#[repr(Rust)]` [`Transform`] safely
+/// Kratu JIT schema construction so guests manipulate Bevy's `#[repr(Rust)]` `Transform` safely
 /// without relying on hardcoded struct field offsets.
 #[derive(Resource, Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TransformLayoutRes(pub TransformLayout);

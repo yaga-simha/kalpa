@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
 //! End-to-end `kratu::parse -> kratu::analyze -> kratu::compile_jit` pipeline tests.
 //!
-//! # Compiler Layers Verified Here
+//! # Intent
 //!
-//! Unlike `frontend_blueprints.rs` (CST/sema/MIR only) and `jit_codegen.rs`
+//! Verify the complete vertical compiler pipeline from raw `.kratu` source text through
+//! CST parsing, semantic analysis, the 4 zero-magic ECS MIR passes, and `cranelift-jit`
+//! machine code generation.
+//!
+//! # How It Delivers
+//!
+//! Unlike the frontend suite (CST/sema/MIR only) and `jit_codegen.rs`
 //! (hand-built MIR -> Cranelift), every test here feeds real `.kratu` source
 //! text all the way through parsing, semantic analysis, the 4 ECS MIR passes,
 //! and `cranelift-jit` machine-code generation:
@@ -12,36 +18,49 @@
 //!  .kratu text ─▶ parse ─▶ analyze_with_warnings ─▶ verify_query_sync ─▶ compile_jit_with_clif ─▶ CLIF audit
 //! ```
 //!
-//! # How the Harness Works
-//!
 //! All tests share `common::run_full_pipeline`, `common::standard_host_schema`,
-//! `common::HostSymTable::standard`, and `common::BLUEPRINT_{1,2,3}` so changes
-//! to the host schema or blueprints stay in one place.
+//! `common::HostSymTable::standard`, and the showcase scripts in `common` so changes
+//! to the host schema or showcase scripts stay in one place.
 //!
-//! # How to Add a New E2E Test
+//! # Constraints & Order of Operations
 //!
-//! Call `common::run_full_pipeline("my_label", src)` with a self-contained
-//! `.kratu` module, assert on `compiled.metadata` and any targeted CLIF
-//! section (`common::clif_fn_section`), and run `cargo test -p kratu --test e2e_pipeline`.
+//! - Zero parse errors, zero sema errors, and zero warnings are enforced before JIT compilation.
+//! - `common::verify_query_sync` verifies MIR query tables match embedded statements/expressions.
+//! - `common::assert_clif_clean` audits every generated function for zero traps and zero `libc`.
+//! - Large repeat-array compilation must stay under `< 15.0 ms` (using IR loops instead of unrolling).
+//!
+//! # Outcomes
+//!
+//! Proves the frontend, MIR optimization passes, and Cranelift JIT backend agree end-to-end
+//! on the showcase scripts, large stack arrays, and built-in `ChildOf` relationships.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! let (compiled, clif) = common::run_full_pipeline("my_label", src);
+//! assert_eq!(compiled.metadata.name, "my::module");
+//! assert_clif_has!(&clif, "kalpa_module_init", "expected init export");
+//! ```
 
 mod common;
 
 use common::{
-    BLUEPRINT_1, BLUEPRINT_2, BLUEPRINT_3, HostSymTable, MirModuleBuilder, SystemBuilder, arr_ty,
-    assert_clif_has, clif_fn_section, compile_clean_clif, let_typed, lit, run_full_pipeline,
-    standard_host_schema,
+    COMBAT_ARENA_SCRIPT, CUBE_SANDBOX_SCRIPT, HOLOGRAM_FIELD_SCRIPT, HostSymTable,
+    MirModuleBuilder, SystemBuilder, arr_ty, assert_clif_has, clif_fn_section, compile_clean_clif,
+    let_typed, lit, run_full_pipeline, standard_host_schema,
 };
 use kratu::mir::{MirConst, MirExpr, MirType};
 use kratu::{analyze, compile_jit, parse};
 
 // ============================================================================
-// Section 1: Canonical Blueprints 1–3 Full Pipeline
+// Section 1: Showcase Scripts Full Pipeline
 // ============================================================================
 
-mod blueprints {
+/// End-to-end compilation tests for the showcase `.kratu` scripts from source text.
+mod showcase_scripts {
     use super::*;
 
-    /// **What:** All three canonical Kratu blueprints (`sandbox::cube`,
+    /// **What:** All three showcase Kratu scripts (`sandbox::cube`,
     /// `demo::arena`, `demo::hologram_field`) pass the entire pipeline from
     /// source text to verified machine code with zero errors, zero warnings,
     /// synced MIR queries, and zero-trap / zero-libc CLIF.
@@ -49,27 +68,27 @@ mod blueprints {
     /// **Why:** Proves the frontend, MIR passes, and JIT backend agree on every
     /// language construct used by the three flagship showcase scripts.
     ///
-    /// **How:** Runs `run_full_pipeline` on `BLUEPRINT_1`, `BLUEPRINT_2`, and
-    /// `BLUEPRINT_3`, asserting module names, exported system lists, and
+    /// **How:** Runs `run_full_pipeline` on the cube sandbox, combat arena, and
+    /// hologram field fixtures, asserting module names, exported system lists, and
     /// observer counts in `CompiledKratuModule::metadata`.
     #[test]
-    fn blueprints_1_2_3_full_pipeline_parse_analyze_compile_jit() {
-        let (bp1, _) = run_full_pipeline("blueprint1_cube", BLUEPRINT_1);
-        assert_eq!(bp1.metadata.name, "sandbox::cube");
+    fn showcase_scripts_full_pipeline_parse_analyze_compile_jit() {
+        let (cube, _) = run_full_pipeline("cube_sandbox", CUBE_SANDBOX_SCRIPT);
+        assert_eq!(cube.metadata.name, "sandbox::cube");
         assert_eq!(
-            bp1.metadata.system_names,
+            cube.metadata.system_names,
             vec!["setup_scene", "orbit_cubes", "verify_scene"]
         );
 
-        let (bp2, _) = run_full_pipeline("blueprint2_arena", BLUEPRINT_2);
-        assert_eq!(bp2.metadata.name, "demo::arena");
-        assert!(bp2.metadata.system_names.contains(&"AiState".to_owned()));
-        assert_eq!(bp2.metadata.observer_names.len(), 3);
+        let (arena, _) = run_full_pipeline("combat_arena", COMBAT_ARENA_SCRIPT);
+        assert_eq!(arena.metadata.name, "demo::arena");
+        assert!(arena.metadata.system_names.contains(&"AiState".to_owned()));
+        assert_eq!(arena.metadata.observer_names.len(), 3);
 
-        let (bp3, _) = run_full_pipeline("blueprint3_hologram_field", BLUEPRINT_3);
-        assert_eq!(bp3.metadata.name, "demo::hologram_field");
+        let (field, _) = run_full_pipeline("hologram_field", HOLOGRAM_FIELD_SCRIPT);
+        assert_eq!(field.metadata.name, "demo::hologram_field");
         assert_eq!(
-            bp3.metadata.system_names,
+            field.metadata.system_names,
             vec![
                 "spawn_grid",
                 "toggle_freeze",
@@ -84,6 +103,7 @@ mod blueprints {
 // Section 2: Large Repeat-Array Loop Lowering & Compile-Latency Budget
 // ============================================================================
 
+/// End-to-end tests ensuring large `[T; N]` repeat arrays emit IR loops in `< 15 ms`.
 mod repeat_arrays {
     use super::*;
 
@@ -171,6 +191,7 @@ schedule Startup { fill_arrays }
 // Section 3: Built-In `ChildOf` Hierarchy Relations & Top-Level `compile_jit`
 // ============================================================================
 
+/// End-to-end tests for built-in `ChildOf` relationships and the top-level `kratu::compile_jit` API.
 mod relations {
     use super::*;
 

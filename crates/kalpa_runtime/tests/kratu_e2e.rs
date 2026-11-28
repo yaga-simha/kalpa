@@ -1,5 +1,12 @@
 //! End-to-end integration tests for live `.kratu` JIT compilation, hot-swapping, rollback,
-//! `once` execution, unloading, asset DAG cascades, and Blueprint 1–3 execution via `kalpa_runtime`.
+//! `once` execution, unloading, asset DAG cascades, and full multi-feature Kratu programs via
+//! `kalpa_runtime`.
+//!
+//! # Intent
+//!
+//! Prove that real `.kratu` programs—from minimal hot-swapped systems up to the sandbox `cube.kratu`,
+//! the state/substate/FSM/observer arena, and `@par` direct-linked `extern fn` fields—compile,
+//! execute, hot-swap, roll back atomically on failure, and unload cleanly inside Bevy `0.20`.
 //!
 //! # How the Kratu JIT E2E Harness Works
 //!
@@ -14,9 +21,16 @@
 //!   against an RAII [`common::TempAssetDir`], load `.kratu` / `.blob` files asynchronously via
 //!   `AssetServer`, simulate live edits via `AssetEvent::Modified`, and verify atomic topological
 //!   cascades and last-known-good (LKG) rollbacks at `ModLifecycleFlush`.
-//! - **Blueprint 1–3 tests** exercise real multi-feature Kratu programs: the live sandbox
-//!   `cube.kratu` script, the state/substate/FSM/relation/observer arena, and the `@par` hologram
-//!   field calling a direct-linked `extern fn` leaf symbol.
+//! - **Feature-integration tests** exercise complete multi-feature Kratu programs: the live
+//!   sandbox `cube.kratu` script, the state/substate/FSM/relation/observer arena, and the `@par`
+//!   hologram field calling a direct-linked `extern fn` leaf symbol.
+//!
+//! # Constraints & Outcomes
+//!
+//! - Enforces `#![forbid(unsafe_code)]` across the entire test suite.
+//! - Verifies zero `OnceQueues` UAF on pending in-place swaps, interleaved `for_each` + standalone
+//!   `CmdBuf` writes, deferred `Startup` batch rollback without entity leaks, and topology-changing
+//!   reload `Startup` suppression.
 #![cfg(feature = "kratu-jit")]
 #![forbid(unsafe_code)]
 
@@ -549,7 +563,7 @@ schedule FixedUpdate { move_it }
     );
 }
 
-/// **Blueprint 1: Live execution of the real `examples/sandbox/assets/scripts/cube.kratu` script.**
+/// **Live execution of the real `examples/sandbox/assets/scripts/cube.kratu` script.**
 ///
 /// Why it matters: Regression guard ensuring the flagship sandbox script compiles with zero
 /// warnings, spawns its hero cube + child orbit light + 12 `SpawnBatch` pillars, animates
@@ -561,9 +575,9 @@ schedule FixedUpdate { move_it }
 /// 3. Verify `hero_cube` mesh/shader assets, `orbit_light` `ChildOf(hero_cube)` + `LightParams`,
 ///    non-identity hero rotation, 12 spawned pillars, and `trigger_once_systems() == 1`.
 #[test]
-fn blueprint1_sandbox_cube_kratu_live_execution() {
+fn sandbox_cube_kratu_live_execution() {
     let mut app = KratuHarness::new();
-    // Simulate Startup already having run (async AssetServer load scenario).
+    // Simulate Startup already having run (async AssetServer load case).
     app.update();
 
     let cube_src = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
@@ -613,7 +627,7 @@ fn blueprint1_sandbox_cube_kratu_live_execution() {
     app.run_fixed();
 }
 
-/// **Blueprint 2: States, substates, FSM, `@sparse` components, observers, messages, and `ChildOf`.**
+/// **States, substates, FSM, `@sparse` components, observers, messages, and `ChildOf`.**
 ///
 /// Why it matters: End-to-end verification of Kratu's gameplay/ECS feature matrix working together
 /// inside a single live module, plus dynamic `ChildOf` relation linking/unlinking.
@@ -627,10 +641,10 @@ fn blueprint1_sandbox_cube_kratu_live_execution() {
 /// 3. In a second harness, verify `add_relation<ChildOf>` and `remove_relation<ChildOf>` round-trip.
 /// 4. Exit `MatchState::Active` in the arena harness and assert `DespawnOnExit` despawns `arena_boss`.
 #[test]
-fn blueprint2_arena_and_child_of_relation_live_execution() {
+fn combat_arena_states_fsm_observers_and_child_of_live_execution() {
     let mut app = KratuHarness::new();
 
-    let bp2 = r#"
+    let combat_arena_src = r#"
 module demo::arena;
 
 extern resource FrameTime, InputSnapshot;
@@ -772,7 +786,7 @@ schedule FixedUpdate when in_state(WavePhase::Fighting) {
 }
 "#;
 
-    let _id = app.compile_and_load_timed(bp2, "blueprint2_arena", |_| {}, &[]);
+    let _id = app.compile_and_load_timed(combat_arena_src, "combat_arena", |_| {}, &[]);
 
     // Tick 1: enters Ready state.
     app.update();
@@ -850,12 +864,12 @@ schedule FixedUpdate { once verify_and_unlink }
     );
 }
 
-/// Deterministic direct-linked `extern fn` leaf symbol used by Blueprint 3 (`noise::fbm3`).
+/// Deterministic direct-linked `extern fn` leaf symbol used by the hologram field test (`noise::fbm3`).
 extern "C" fn test_fbm3(px: f32, _py: f32, pz: f32, octaves: u32) -> f32 {
     (px + pz) * 0.1 + (octaves as f32) * 0.25
 }
 
-/// **Blueprint 3: `@par` parallel chunk iteration, `once(pre)`, `extern sys`, and direct-linked `extern fn`.**
+/// **`@par` parallel chunk iteration, `once(pre)`, `extern sys`, and direct-linked `extern fn`.**
 ///
 /// Why it matters: Validates Cranelift JIT direct-linking of host pure leaf functions (`noise::fbm3`),
 /// `require(...)` components, `once(pre)` anchor ordering, and parallel `FOR_EACH_PAR` chunk
@@ -867,10 +881,10 @@ extern "C" fn test_fbm3(px: f32, _py: f32, pz: f32, octaves: u32) -> f32 {
 /// 3. Verify all 64 tiles spawned and `animate_field` wrote non-zero `Transform.y` and
 ///    `ShaderUniforms.params[0][3] == 1.25`.
 #[test]
-fn blueprint3_hologram_field_live_execution() {
+fn parallel_hologram_field_with_extern_fn_live_execution() {
     let mut app = KratuHarness::new();
 
-    let bp3 = r#"
+    let hologram_field_src = r#"
 module demo::hologram_field;
 
 extern resource FrameTime, InputSnapshot;
@@ -947,8 +961,8 @@ schedule FixedUpdate {
 "#;
 
     let _id = app.compile_and_load_timed(
-        bp3,
-        "blueprint3_hologram_field",
+        hologram_field_src,
+        "hologram_field",
         |schema| {
             schema.extern_fns.push(kratu::HostFnSig {
                 path: "noise::fbm3".to_owned(),
@@ -1033,20 +1047,20 @@ fn inplace_hotswap_with_pending_once_queue_avoids_uaf_and_runs_new_once() {
 
 /// **Interleaving `for_each` and standalone `CmdBuf` writes in one system preserves every command.**
 ///
-/// Why it matters: Regression guard for Seam 3 — commands emitted inside a Slot 2 `for_each` worker
-/// context and standalone system-level `spawn` commands must append into preserved slab lists rather
-/// than overwriting each other's buffer cursor.
+/// Why it matters: Commands emitted inside a Slot 2 `for_each` worker context and standalone
+/// system-level `spawn` commands must append into preserved slab lists rather than overwriting each
+/// other's buffer cursor.
 ///
 /// Flow:
 /// 1. Run `mixed_cmds` which alternates: `for_each` (`insert` x=77) -> standalone `spawn` (`after_spawn`)
 ///    -> `for_each` (`insert` x=77, y=88) -> standalone `spawn` (`second_after_spawn`).
 /// 2. Verify all four deferred mutations took effect cleanly after `FixedUpdate`.
 #[test]
-fn seam3_mixed_foreach_then_standalone_cmdbuf_in_same_sys_preserves_all_commands() {
+fn interleaved_foreach_and_standalone_cmdbuf_preserves_all_commands() {
     let mut app = KratuHarness::new();
 
     let src = r#"
-module test::seam3_mixed;
+module test::interleaved_cmds;
 extern component Transform, EntityName;
 
 sys setup {
@@ -1077,7 +1091,7 @@ schedule Startup { setup }
 schedule FixedUpdate { once mixed_cmds }
 "#;
 
-    app.load_source(src, "seam3_mixed.kratu");
+    app.load_source(src, "interleaved_cmds.kratu");
 
     app.update();
     app.run_fixed();
@@ -1097,9 +1111,10 @@ schedule FixedUpdate { once mixed_cmds }
 
 /// **Mid-batch `SchemaMismatch` during a 3-module DAG cascade rolls back upstream commits to LKG.**
 ///
-/// Why it matters: When `plib -> pmain -> pafter` all compile cleanly in Phase A, but `pmain` fails
-/// runtime loading in Phase B (`SchemaMismatch` on resized `MainTag`), `plib` MUST roll back to its
-/// previous LKG implementation instead of leaving a half-upgraded module graph.
+/// Why it matters: When `plib -> pmain -> pafter` all compile cleanly in the compile-all step, but
+/// `pmain` fails runtime loading during atomic commit (`SchemaMismatch` on resized `MainTag`),
+/// `plib` MUST roll back to its previous LKG implementation instead of leaving a half-upgraded
+/// module graph.
 ///
 /// Flow:
 /// 1. Load `plib` (`x += 1.0`), `pmain` (`use plib`, `MainTag`), and `pafter` (`use pmain`, `y += 1.0`).

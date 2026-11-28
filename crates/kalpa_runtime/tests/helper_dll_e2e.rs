@@ -2,9 +2,16 @@
 //! End-to-end integration tests loading compiled `.cdylib` helper modules via
 //! [`KalpaWorldExt::load_native_dll`].
 //!
+//! # Intent
+//!
+//! Verify the complete native `.cdylib` host/guest contract—memory sandboxing, POD resource
+//! hot-reload migration, component schema guards, `OncePre`/`OncePost` ordering, dynamic states,
+//! observer recursion caps, `TempSlot` hierarchies, persistent message cursors, and Bevy `0.20.1`
+//! `summary_tick` gating—against real compiled shared libraries.
+//!
 //! # How the `.cdylib` Harness Works
 //!
-//! On first use, [`fixtures`] compiles `crates/kalpa_abi` once into a temporary `.rlib` and then
+//! On first use, `fixtures()` compiles `crates/kalpa_abi` once into a temporary `.rlib` and then
 //! builds `tests/fixtures/helper_mod.rs` into three native shared libraries cached in a
 //! process-scoped [`OnceLock`]:
 //!
@@ -15,15 +22,22 @@
 //! - `helper_bad` (`--cfg feature="bad_comp"`): resized dense `HelperPod` verifying rejection with
 //!   [`ModLoadError::SchemaMismatch`] while keeping `v1` active.
 //!
-//! # Scenario Matrix
+//! # Constraints & Order of Operations
 //!
-//! - **Scenario A**: `#[global_allocator]` -> `TalcLock` `ModHeap` churn & graceful OOM null return.
-//! - **Scenario B**: Component `SchemaMismatch` rejection, `v1 -> v2` POD resource migration, and
-//!   POD survivor retention across unload + [`ModLifecycleFlush`].
-//! - **Scenario C**: `OncePre` / `KalpaDynamicSet` / `OncePost` ordering (one-shot semantics),
-//!   dynamic `GameState` transitions, `KalpaDespawnOnExit`, and `OnExit`/`OnEnter` dispatch.
-//! - **Scenario D**: Re-entrant synchronous observer recursion capped cleanly at depth `16`.
-//! - **Scenario E**: `TempSlot` parent/child hierarchy, Slot 4 `TransformLayout`, persistent
+//! - Keeps `#![deny(unsafe_code)]` across the test harness (allowing `unsafe` only on the two tiny
+//!   `extern "C"` test `Once` callbacks).
+//! - Uses `kalpa_runtime::KalpaWorldExt::load_native_dll`, which shadow-copies each `.cdylib`
+//!   before `libloading::Library::new` and unloads strictly at `ModLifecycleFlush`.
+//!
+//! # Outcomes & Coverage Matrix
+//!
+//! - **ModHeap Sandboxing**: `#[global_allocator]` -> `TalcLock` `ModHeap` churn & graceful OOM null return.
+//! - **Schema Guard & Resource Migration**: Component `SchemaMismatch` rejection, `v1 -> v2` POD
+//!   resource migration, and POD survivor retention across unload + `ModLifecycleFlush`.
+//! - **Once Anchors & Dynamic States**: `OncePre` / `KalpaDynamicSet` / `OncePost` ordering (one-shot
+//!   semantics), dynamic `GameState` transitions, `KalpaDespawnOnExit`, and `OnExit`/`OnEnter` dispatch.
+//! - **Observer Depth Cap**: Re-entrant synchronous observer recursion capped cleanly at depth `16`.
+//! - **Data-Plane Bridges**: `TempSlot` parent/child hierarchy, Slot 4 `TransformLayout`, persistent
 //!   `QUERY_KIND_MESSAGE` cursors, and Bevy `0.20.1` `summary_tick` `Changed` gating.
 
 mod common;
@@ -146,7 +160,7 @@ fn host_dyn_marker() {
     ONCE_ORDER.lock().expect("lock").push("dyn");
 }
 
-/// **Scenario A: Guest `#[global_allocator]` sandboxing & OOM quota enforcement.**
+/// **Guest `#[global_allocator]` sandboxing & OOM quota enforcement.**
 ///
 /// Why it matters: Native `.cdylib` helper modules must never leak or exhaust host memory.
 ///
@@ -157,7 +171,7 @@ fn host_dyn_marker() {
 /// 3. Verify `heap_report` records both the exact checksum and `1.0` proving OOM returned null
 ///    without crashing the host.
 #[test]
-fn scenario_a_global_allocator_mod_heap_and_quota_breach() {
+fn global_allocator_mod_heap_sandboxing_and_oom_quota_breach() {
     let fx = fixtures();
     let mut app = TestApp::bare();
     let _id = app
@@ -176,7 +190,7 @@ fn scenario_a_global_allocator_mod_heap_and_quota_breach() {
     );
 }
 
-/// **Scenario B: Component schema guard, POD resource hot-reload migration, and unload survivors.**
+/// **Component schema guard, POD resource hot-reload migration, and unload survivors.**
 ///
 /// Why it matters: Live iteration must preserve tuned singleton resources across field reorders /
 /// additions, reject unsafe dense component resizing, and leave POD entities alive on unload.
@@ -190,7 +204,7 @@ fn scenario_a_global_allocator_mod_heap_and_quota_breach() {
 ///    assert `v2_migrated` reports `alpha == 42.5`, `beta == 777.0`, and `gamma == 0xCAFE_BABE_1234_5678`.
 /// 4. Unload `v2` and run [`kalpa_runtime::ModLifecycleFlush`] -> assert `survivor` remains intact.
 #[test]
-fn scenario_b_unload_eviction_survivors_resource_migration_and_schema_mismatch() {
+fn unload_eviction_survivors_resource_migration_and_schema_mismatch() {
     let fx = fixtures();
     let mut app = TestApp::bare();
     let _v1 = app
@@ -233,7 +247,7 @@ fn scenario_b_unload_eviction_survivors_resource_migration_and_schema_mismatch()
     assert_eq!(surv_surf.roughness, 0.25);
 }
 
-/// **Scenario C: `OncePre`/`OncePost` ordering, dynamic `GameState`, and `KalpaDespawnOnExit`.**
+/// **`OncePre`/`OncePost` ordering, dynamic `GameState`, and `KalpaDespawnOnExit`.**
 ///
 /// Why it matters: One-shot scripts must bracket [`KalpaDynamicSet`] without mutating the Bevy
 /// schedule graph, and dynamic states must drive `OnExit`/`OnEnter` and scoped despawns cleanly.
@@ -247,7 +261,7 @@ fn scenario_b_unload_eviction_survivors_resource_migration_and_schema_mismatch()
 ///    `SetState(1)` transitioned `0 -> 1`, `state0_doomed` despawned, and `OnEnter(1)` recorded
 ///    transition bitmask `0b111` (`OnEnter(0)` | `OnExit(0)` | `OnEnter(1)`).
 #[test]
-fn scenario_c_once_anchors_dynamic_states_and_despawn_on_exit() {
+fn once_anchors_dynamic_states_and_despawn_on_exit() {
     let fx = fixtures();
     ONCE_ORDER.lock().expect("lock").clear();
 
@@ -300,7 +314,7 @@ fn scenario_c_once_anchors_dynamic_states_and_despawn_on_exit() {
     assert_eq!(st_surf.base_color[0], 0b111 as f32);
 }
 
-/// **Scenario D: Re-entrant synchronous observer cascade depth cap (`MAX_OBSERVER_DEPTH = 16`).**
+/// **Re-entrant synchronous observer cascade depth cap (`MAX_OBSERVER_DEPTH = 16`).**
 ///
 /// Why it matters: Buggy or cyclic guest observers must never overflow the host call stack.
 ///
@@ -309,7 +323,7 @@ fn scenario_c_once_anchors_dynamic_states_and_despawn_on_exit() {
 ///    itself; Tick 2 publishes the accumulated counter in `obs_report`).
 /// 2. Assert `obs_report.metallic == 16.0`.
 #[test]
-fn scenario_d_reentrant_observer_depth_cap_16() {
+fn reentrant_observer_depth_cap_16() {
     let fx = fixtures();
     let mut app = TestApp::bare();
     let _id = app
@@ -324,7 +338,7 @@ fn scenario_d_reentrant_observer_depth_cap_16() {
     assert_eq!(obs_surf.metallic, 16.0);
 }
 
-/// **Scenario E: `TempSlot` hierarchy, `TransformLayout`, message cursors, and `summary_tick`.**
+/// **`TempSlot` hierarchy, `TransformLayout`, message cursors, and `summary_tick`.**
 ///
 /// Why it matters: Verifies the four core ECS data-plane bridges across `kalpa_abi`:
 /// - Single-replay parent/child wiring via `EntityTarget::Temp(slot)`.
@@ -341,7 +355,7 @@ fn scenario_d_reentrant_observer_depth_cap_16() {
 ///    mask `1 << 0` wakes `sys_changed_reader` on tick 1 (added) and tick 3 (mutated to `11`),
 ///    staying silent on tick 2 (`[1.0, 0.0, 1.0, 11.0]`).
 #[test]
-fn scenario_e_temp_slot_hierarchy_messages_transform_layout_and_summary_tick() {
+fn temp_slot_hierarchy_messages_transform_layout_and_summary_tick() {
     let fx = fixtures();
     let mut app = TestApp::bare();
     let _id = app

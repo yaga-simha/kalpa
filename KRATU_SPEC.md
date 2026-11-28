@@ -297,7 +297,7 @@ Import via `extern component ...;` / `extern resource ...;` / `extern message ..
 | `SurfaceParams` | Component (Hot) | `48 B / 4 B` (1 cache line) | `base_color: vec4 = [1,1,1,1]`, `emissive: vec4 = [0,0,0,0]`, `metallic: f32 = 0.0`, `roughness: f32 = 0.5`, `unlit: u8 = 0`, `alpha_mode: u8 = 0`, `cull_mode: u8 = 0`, `shader_defs: u32 = 0` | Shared `kalpa_sync::SurfaceParams` |
 | `ShaderUniforms` | Component (Hot Opt) | `128 B / 4 B` (2 cache lines) | `params: [vec4; 8]` (all zero default; maps to `@binding(100) kalpa_params`) | Shared `kalpa_sync::ShaderUniforms` |
 | `SurfaceAssets` | Component (Cold) | `792 B / 4 B` | `vert_shader: InlineStr<128>`, `frag_shader: InlineStr<128>`, `tex_paths: [InlineStr<128>; 4]` | Shared `kalpa_sync::SurfaceAssets` |
-| `MeshSource` | Component (Cold) | `148 B / 4 B` | `kind: u8` (`0=None, 1=Cuboid, 2=Sphere, 3=Plane, 4=Asset`), `dims: vec4`, `path: InlineStr<128>` | Shared `kalpa_sync::MeshSource` |
+| `MeshSource` | Component (Cold) | `152 B / 4 B` | `kind: u8` (`0=Cuboid, 1=Sphere, 2=Plane, 3=Cylinder, 4=Asset`), `dims: vec4`, `path: InlineStr<128>` | Shared `kalpa_sync::MeshSource` |
 | `LightParams` | Component | `28 B / 4 B` | `color: vec4`, `intensity: f32`, `range: f32`, `shadows_enabled: u8`, `kind: u8` (`0=Point, 1=Directional`) | Shared `kalpa_sync::LightParams` |
 | `CameraParams` | Component | `32 B / 4 B` | `clear_color: vec4`, `fov_deg: f32`, `near: f32`, `far: f32`, `active: u8` | Shared `kalpa_sync::CameraParams` |
 | `EntityName` | Component (Bi-Synced!) | `68 B / 4 B` | Tuple wrapper `EntityName("hero_cube")` (`InlineStr<64>`) synced bidirectionally with native `bevy::prelude::Name`; filtered via `.named("hero_cube")` | Native `bevy::prelude::Name` |

@@ -1,25 +1,49 @@
 //! Fluent `query(...)` / `messages<M>()` chain validation and `fsm` transition checking.
 //!
-//! Kratu models every ECS iteration as a single linear fluent chain:
+//! # Intent
+//! Make Kratu's declarative ECS queries and state machines statically safe—preventing runtime
+//! Bevy query borrow panics, parallel data races, oversized `ChunkView` bitmasks, and broken
+//! chain pipelines at compile time.
+//!
+//! # How It Delivers
+//! Every ECS iteration is modeled as a linear fluent pipeline:
 //!
 //! ```text
 //! query(e: Entity, p: &mut Pos, v: &Vel)    <─ Source: declares column bindings & borrows
-//!   .with<Active>().changed<Vel>()          <─ Filter stage (archetype filters / .entity / .named)
-//!   .filter(|c| c.v.x > 0.0)                <─ Tap stage (.filter / .probe)
-//!   .update(|c| { c.p.x += c.v.x; });       <─ Sink stage (.update / .for_each / .count / .any / ...)
+//!   .with<Active>().changed<Vel>()          <─ Filter clause (archetype filters / .entity / .named)
+//!   .filter(|c| c.v.x > 0.0)                <─ Tap clause (.filter / .probe)
+//!   .update(|c| { c.p.x += c.v.x; });       <─ Sink clause (.update / .for_each / .count / .any / ...)
 //! ```
 //!
-//! This module enforces the static ECS safety invariants on those chains:
-//! 1. **Stage ordering (`E0207`):** Filters precede row taps, which precede **one** terminal sink.
-//! 2. **Aliasing & disjointness (`E0201`):** No conflicting `&`/`&mut` inside one `query(...)`,
-//!    and nested queries inside a closure must target `.entity(id)` read-only and disjoint from
-//!    all enclosing `&mut` columns.
+//! `check_chain_expr` and `check_fsm` enforce five core invariants:
+//! 1. **Clause ordering (`E0207`):** Filters (`with`, `without`, `changed`, `added`, `entity`,
+//!    `named`) precede row taps (`filter`, `probe`), which precede **one** terminal sink.
+//! 2. **Aliasing & disjointness (`E0201`):** No conflicting `&`/`&mut` on the same component
+//!    inside one `query(...)`, and nested queries inside a closure must target `.entity(id)`
+//!    read-only and disjoint from all enclosing `&mut` columns.
 //! 3. **Read-only enforcement (`E0302`):** `ChildOf`, Kratu `relation`s, and read-only host
 //!    components (`GlobalTransform`) cannot be queried `&mut`.
 //! 4. **Parallelism safety (`E0202`):** `@par` systems cannot run `.reduce`, `.send`, `messages<M>()`,
 //!    or mutate `&mut` resources inside parallel loops.
 //! 5. **63-column ABI cap (`E0203`):** `ChunkCallbackFn` returns a `u64` dirty mask (`0..=62` for
 //!    data columns; bit `63` is `CHUNK_STOP` for `.any()`).
+//!
+//! # Constraints & Order of Operations
+//! - Source columns are parsed and validated before any `.filter(...)` or sink closure runs so
+//!   cursor scopes (`QueryScope`) know every `c.<col>` binding and mutability flag.
+//! - `.named(...)` implicitly adds an `EntityName` column (counting toward the 63-column ABI cap
+//!   unless already present in `query(...)`).
+//! - `fsm` headers desugar into a single query with column `0` = `&mut FsmEnum` and
+//!   `allow_implicit_entity = true`.
+//!
+//! # Outcomes
+//! Validates all fluent chains and FSM transitions before `mir::lower` builds `MirQueryChain`.
+//!
+//! # Example
+//! ```text
+//! // Invalid: missing `.entity(id)` + conflicting `&mut Pos` inside an outer `&mut Pos` query:
+//! // query(p: &mut Pos).for_each(|row| { query(p2: &Pos).count(); }); // -> E0201
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -36,31 +60,45 @@ use crate::syntax::{
 /// One typed column binding inside an active `query(...)` or `messages<M>()` chain.
 #[derive(Clone, Debug)]
 pub(super) struct QueryTermInfo {
+    /// Cursor field binding name (e.g. `"pos"` in `pos: &mut Pos`).
     pub(super) binding: String,
+    /// Canonical component or message name (or `"Entity"`).
     pub(super) comp_name: String,
+    /// `true` for `&mut T` or `?&mut T`.
     pub(super) mutable: bool,
+    /// `true` for `?&T` or `?&mut T`.
     pub(super) optional: bool,
+    /// `true` for `e: Entity`.
     pub(super) is_entity: bool,
+    /// Component struct/enum type (or `MirType::Entity`).
     pub(super) ty: MirType,
 }
 
 /// Active closure cursor scope pushed while checking query/message sinks or `fsm` transitions.
 #[derive(Clone, Debug)]
 pub(super) struct QueryScope {
+    /// `true` for `messages<M>()`, `false` for `query(...)` and `fsm`.
     pub(super) is_message: bool,
+    /// Closure parameter name (e.g. `"c"` in `.update(|c| ...)`).
     pub(super) cursor_name: String,
     /// `true` inside `fsm` transitions where `c.entity` is implicitly bound by `for entity`.
     pub(super) allow_implicit_entity: bool,
+    /// Typed column bindings accessible via `<cursor>.<binding>`.
     pub(super) terms: Vec<QueryTermInfo>,
+    /// Message type name when `is_message == true`.
     pub(super) msg_name: String,
+    /// Message struct fields when `is_message == true`.
     pub(super) msg_fields: Vec<MirField>,
 }
 
-/// Monotonic stage progression enforced across a fluent query/message chain (`E0207`).
+/// Monotonic clause ordering enforced across a fluent query/message chain (`E0207`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ChainStage {
+enum ChainStep {
+    /// Archetype/entity filters: `.with`, `.without`, `.changed`, `.added`, `.entity`, `.named`.
     Filter,
+    /// Per-row taps: `.filter(|c| ...)`, `.probe("...")`.
     Tap,
+    /// Terminal sink: `.update`, `.for_each`, `.spawn`, `.despawn`, `.trigger`, `.send`, `.reduce`, `.count`, `.any`.
     Sink,
 }
 
@@ -73,6 +111,7 @@ struct ChainSource<'a> {
 }
 
 impl ChainSource<'_> {
+    /// Materializes a [`QueryScope`] bound to closure parameter `cursor_name`.
     fn to_scope(&self, cursor_name: String) -> QueryScope {
         QueryScope {
             is_message: self.is_message,
@@ -187,6 +226,7 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Emits `E0202` when a `@par` system attempts a sequential-only operation (`messages<M>()`, `.send`, `.reduce`).
     fn forbid_par(&mut self, span: Range<usize>, msg: &str, label: &str) {
         if self.has_par_attr {
             self.ctx.err("E0202", span, msg, label);
@@ -333,8 +373,8 @@ impl BodyChecker<'_, '_> {
             return MirType::Unit;
         }
 
-        let (mut stage, mut has_entity_target, mut has_named, mut sink_ret) =
-            (ChainStage::Filter, false, false, MirType::Unit);
+        let (mut step, mut has_entity_target, mut has_named, mut sink_ret) =
+            (ChainStep::Filter, false, false, MirType::Unit);
         let enclosing_muts: HashSet<String> = self
             .query_scopes
             .iter()
@@ -359,7 +399,7 @@ impl BodyChecker<'_, '_> {
                 .to_owned();
             match op_name.as_str() {
                 "with" | "without" | "changed" | "added" => {
-                    if stage > ChainStage::Filter {
+                    if step > ChainStep::Filter {
                         let msg = format!(
                             "filter `.{op_name}` cannot appear after row taps or terminal sink"
                         );
@@ -397,7 +437,7 @@ impl BodyChecker<'_, '_> {
                     }
                 }
                 "filter" | "probe" => {
-                    if stage == ChainStage::Sink {
+                    if step == ChainStep::Sink {
                         self.ctx.err(
                             "E0207",
                             span_of(op),
@@ -405,7 +445,7 @@ impl BodyChecker<'_, '_> {
                             "out-of-order stage",
                         );
                     }
-                    stage = ChainStage::Tap;
+                    step = ChainStep::Tap;
                     if op_name == "filter"
                         && let Some(cl) = first_child(op, SyntaxKind::Closure)
                     {
@@ -413,7 +453,7 @@ impl BodyChecker<'_, '_> {
                     }
                 }
                 _ => {
-                    if stage == ChainStage::Sink {
+                    if step == ChainStep::Sink {
                         self.ctx.err(
                             "E0207",
                             span_of(op),
@@ -421,13 +461,13 @@ impl BodyChecker<'_, '_> {
                             "only one terminal sink is allowed",
                         );
                     }
-                    stage = ChainStage::Sink;
+                    step = ChainStep::Sink;
                     sink_ret = self.check_chain_sink(op, &op_name, &chain_src, expected);
                 }
             }
         }
 
-        if stage < ChainStage::Sink {
+        if step < ChainStep::Sink {
             self.ctx.err(
                 "E0207",
                 span_of(node),
@@ -487,6 +527,7 @@ impl BodyChecker<'_, '_> {
         sink_ret
     }
 
+    /// Type-checks a terminal fluent-chain sink and returns its result type (`usize`, `bool`, or accumulator `T`).
     fn check_chain_sink(
         &mut self,
         op: &SyntaxNode,
@@ -595,6 +636,7 @@ impl BodyChecker<'_, '_> {
         ret
     }
 
+    /// Binds the closure's cursor parameter and type-checks its body (enforcing `bool` when `require_bool`).
     fn check_chain_closure(
         &mut self,
         cl: &SyntaxNode,

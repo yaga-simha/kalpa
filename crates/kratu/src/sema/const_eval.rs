@@ -1,12 +1,40 @@
 //! Compile-time constant evaluator, array repeat-count solver, and POD byte serializer.
 //!
-//! Kratu evaluates constants in three places:
-//! 1. Top-level `const NAME: Type = <expr>;` declarations (used in `[T; N]` types and expressions).
-//! 2. Default field initializers (`component Foo { speed: f32 = 5.0, pos: vec3 = vec3::UP }`),
-//!    which serialize directly into `ComponentDesc::default_bytes` so partial struct literals and
-//!    `spawn` commands copy accurate byte images with zero runtime overhead.
-//! 3. Array repeat expressions `[elem; COUNT]`, evaluated in `i128` to distinguish negative/runtime
-//!    errors (`E0102`) from compile-time overflow (`E0104`).
+//! # Intent
+//! Evaluate compile-time constants (`const`, field defaults, and `[elem; N]` repeat counts)
+//! deterministically and pack them into exact little-endian `#[repr(C)]` byte buffers so
+//! partial struct/component literals and `spawn` commands start from complete, valid memory.
+//!
+//! # How It Delivers
+//! - **Top-level `const` & field defaults:** Evaluates scalars, strings (`InlineStr<N>` capacity
+//!   checked via `E0111`), `Option<T>`, arrays, `[elem; N]` (`ConstVal::Repeat`), vectors/quats,
+//!   enums, and POD struct literals (with bidirectional unsuffixed literal inference).
+//! - **Signed `i128` repeat-count solver (`eval_repeat_count_expr`):** Evaluates `[elem; N]`
+//!   counts in `i128` so arithmetic overflow (e.g. `65536 * 65536`, `1 << 64`) is cleanly
+//!   distinguished (`RepeatCountEval::Overflow` -> `E0104`) from non-const, negative, or
+//!   divide-by-zero counts (`RepeatCountEval::Invalid` -> `E0102`), while respecting local
+//!   variable shadowing (`is_local`).
+//! - **`O(log N)` byte serialization (`write_const_val_bytes`):** Packs `ConstVal`s into
+//!   `default_bytes`; for `ConstVal::Repeat`, writes the first element once and doubles via
+//!   `slice::copy_within` so 1 MiB default arrays serialize in microseconds.
+//!
+//! # Constraints & Order of Operations
+//! - **Identity defaults for transforms:** `default_const_for_type` sets `quat` to `[0, 0, 0, 1]`
+//!   and `mat4` to the identity matrix so omitted fields never yield degenerate zero quaternions.
+//! - **Shadowing safety:** Inside `sys`/`fn` bodies, a local `let N = 5;` shadows a module
+//!   `const N: u32 = 4;` in `[elem; N]`, causing `eval_repeat_count_expr` to reject `N` as non-const.
+//!
+//! # Outcomes
+//! Populates `SemaCtx::consts` / `SemaCtx::const_vals` for `mir::lower` and fills every byte of
+//! `ComponentDesc::default_bytes` / `struct_defaults` before Pass 4 runs.
+//!
+//! # Example
+//! ```text
+//! component Rich {
+//!     arr: [f32; 4] = [2.5; 4],    // ConstVal::Repeat -> 16 B via O(log N) copy_within
+//!     ob:  Option<bool> = Some(true), // byte 0 = 1 (None would be 2)
+//! }
+//! ```
 
 use super::SemaCtx;
 use super::builtins::{
@@ -73,9 +101,12 @@ pub(crate) enum RepeatCountEval {
     Invalid,
 }
 
+/// Internal error distinguishing constant-expression overflow from non-constant/invalid syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepeatCountErr {
+    /// Intermediate `i128` or shift result overflowed bounds (`E0104`).
     Overflow,
+    /// Expression is runtime-dependent, negative, non-integer, or divides by zero (`E0102`).
     Invalid,
 }
 
@@ -225,6 +256,7 @@ impl SemaCtx<'_> {
         Some(mc)
     }
 
+    /// Dispatches constant evaluation across composite CST nodes and bare literal tokens.
     fn eval_const_ref(&mut self, ex: &ExprRef, expected: &MirType) -> Option<ConstVal> {
         match ex {
             ExprRef::Node(n) => self.eval_const_val(n, expected),
@@ -247,6 +279,7 @@ impl SemaCtx<'_> {
         }
     }
 
+    /// Recursively evaluates a repeat-count expression in signed `i128` (`Overflow` vs `Invalid`).
     fn eval_repeat_count_i128(
         &mut self,
         ex: &ExprRef,
@@ -405,6 +438,7 @@ impl SemaCtx<'_> {
         }
     }
 
+    /// Checks an explicit `[T; exp_len]` annotation against the actual evaluated element count (`E0111`).
     fn check_const_array_len(
         &mut self,
         node: &SyntaxNode,
@@ -421,6 +455,7 @@ impl SemaCtx<'_> {
         true
     }
 
+    /// Evaluates constant `[elem; N]` repeat expressions and `[e0, e1, ...]` list literals.
     fn eval_const_array(&mut self, node: &SyntaxNode, expected: &MirType) -> Option<ConstVal> {
         let elems_raw = expr_children(node);
         let (exp_elem, exp_len) = match expected {
@@ -517,6 +552,7 @@ impl SemaCtx<'_> {
         Some(ConstVal::Array(elem_ty, out))
     }
 
+    /// Evaluates a constant `Struct { field: val, ... }` literal starting from `struct_default_bytes`.
     fn eval_const_struct(&mut self, node: &SyntaxNode, expected: &MirType) -> Option<ConstVal> {
         let name = path_text(&first_child(node, SyntaxKind::Path)?);
         let st_ty = self.structs.get(&name)?.clone();
@@ -553,6 +589,7 @@ impl SemaCtx<'_> {
         })
     }
 
+    /// Evaluates a constant `vec2`/`vec3`/`vec4`/`quat` constructor call (including splat/sub-vector forms).
     fn eval_const_vec_ctor(&mut self, node: &SyntaxNode, expected: &MirType) -> Option<ConstVal> {
         let name = path_text(&first_child(node, SyntaxKind::Path)?);
         if !matches!(name.as_str(), "vec2" | "vec3" | "vec4" | "quat") {
@@ -581,6 +618,7 @@ impl SemaCtx<'_> {
         (*expected == MirType::Unit || mc.ty() == *expected).then_some(ConstVal::Scalar(mc))
     }
 
+    /// Evaluates a constant path (`None`, module `const`, built-in `vec3::UP`, or `Enum::Variant`).
     fn eval_const_path(&mut self, node: &SyntaxNode, expected: &MirType) -> Option<ConstVal> {
         let txt = path_text(node);
         if txt == "None" {
@@ -617,6 +655,7 @@ impl SemaCtx<'_> {
         None
     }
 
+    /// Evaluates a constant binary expression, promoting an unsuffixed numeric LHS when the RHS is typed.
     fn eval_const_binary(&mut self, node: &SyntaxNode, expected: &MirType) -> Option<ConstVal> {
         let ch = expr_children(node);
         let op = binary_op_kind(node)?;
@@ -714,6 +753,7 @@ impl SemaCtx<'_> {
         }
     }
 
+    /// Returns the pre-baked default byte buffer for struct `name`, or zero-filled `size` bytes.
     fn struct_default_bytes(&self, name: &str, size: u32) -> Vec<u8> {
         self.struct_defaults.get(name).cloned().unwrap_or_else(|| {
             if size <= MAX_POD_BYTES {
@@ -792,6 +832,7 @@ impl SemaCtx<'_> {
         }
     }
 
+    /// Serializes a scalar, vector, `mat4`, `InlineStr<N>`, or nested `struct` constant at `buf[off..]`.
     fn write_const_bytes(&self, buf: &mut [u8], off: usize, ty: &MirType, val: &MirConst) {
         if let MirType::Option(inner) = ty {
             if off < buf.len() {
@@ -846,6 +887,7 @@ impl SemaCtx<'_> {
     }
 }
 
+/// Writes a slice of `f32` vector/matrix lanes in little-endian order into `buf[off..]`.
 fn write_f32_lanes(buf: &mut [u8], off: usize, lanes: &[f32]) {
     for (i, f) in lanes.iter().enumerate() {
         let p = off + i * 4;
@@ -855,6 +897,7 @@ fn write_f32_lanes(buf: &mut [u8], off: usize, lanes: &[f32]) {
     }
 }
 
+/// Evaluates checked `i128` arithmetic and bit-shifts for `[elem; N]` repeat counts.
 fn eval_repeat_binop(op: SyntaxKind, l: i128, r: i128) -> Result<i128, RepeatCountErr> {
     match op {
         SyntaxKind::Plus => l.checked_add(r).ok_or(RepeatCountErr::Overflow),
@@ -886,6 +929,7 @@ fn eval_repeat_binop(op: SyntaxKind, l: i128, r: i128) -> Result<i128, RepeatCou
     }
 }
 
+/// Evaluates unary `-`, `!`, and `~` on scalar and vector constants.
 fn eval_scalar_unary(op: SyntaxKind, c: MirConst) -> Option<MirConst> {
     Some(match (op, c) {
         (SyntaxKind::Minus, MirConst::F32(v)) => MirConst::F32(-v),
@@ -910,6 +954,7 @@ fn eval_scalar_unary(op: SyntaxKind, c: MirConst) -> Option<MirConst> {
     })
 }
 
+/// Evaluates explicit compile-time `src as target` casts across `bool`, integers, and floats.
 fn eval_const_cast(src: MirConst, target: &MirType) -> Option<MirConst> {
     match (src, target) {
         (MirConst::Bool(b), MirType::U8) => Some(MirConst::U8(u8::from(b))),
@@ -928,6 +973,7 @@ fn eval_const_cast(src: MirConst, target: &MirType) -> Option<MirConst> {
     }
 }
 
+/// Widens any integer `MirConst` to `i128` for uniform constant arithmetic.
 fn const_as_i128(c: &MirConst) -> Option<i128> {
     Some(match c {
         MirConst::U8(v) => i128::from(*v),
@@ -943,10 +989,12 @@ fn const_as_i128(c: &MirConst) -> Option<i128> {
     })
 }
 
+/// Truncates/wraps an `i128` value into a concrete integer `MirConst` variant.
 fn int_from_i128(v: i128, target: &MirType) -> Option<MirConst> {
     for_int_type!(target, |T, _V| v as T)
 }
 
+/// Returns `true` if `v` fits without loss in integer type `target`.
 fn int_fits_type(v: i128, target: &MirType) -> bool {
     match target {
         MirType::U8 => u8::try_from(v).is_ok(),
@@ -962,6 +1010,7 @@ fn int_fits_type(v: i128, target: &MirType) -> bool {
     }
 }
 
+/// Evaluates component-wise vector `+`, `-`, `==`, and `!=` on constant `f32` vectors.
 fn eval_vec_pair<const N: usize>(
     op: SyntaxKind,
     a: [f32; N],
@@ -977,6 +1026,7 @@ fn eval_vec_pair<const N: usize>(
     }
 }
 
+/// Evaluates constant vector-scalar `*` and `/`.
 fn eval_vec_scale<const N: usize>(
     op: SyntaxKind,
     a: [f32; N],
@@ -990,6 +1040,7 @@ fn eval_vec_scale<const N: usize>(
     }
 }
 
+/// Evaluates constant binary operators across booleans, floats, vectors, and integers.
 fn eval_scalar_binary(op: SyntaxKind, lhs: MirConst, rhs: MirConst) -> Option<MirConst> {
     match (lhs, rhs) {
         (MirConst::Bool(a), MirConst::Bool(b)) => Some(MirConst::Bool(match op {

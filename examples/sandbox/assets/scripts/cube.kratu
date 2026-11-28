@@ -2,7 +2,12 @@
 // Kalpa Live Cube Sandbox (`examples/sandbox/assets/scripts/cube.kratu`)
 // ============================================================================
 //
-// How this script connects to `examples/sandbox/src/main.rs`:
+// Intent:
+//   Live-scripted 3D showcase driving the sandbox hero cube, child point light,
+//   and 12 background pillars. Designed to be edited live in Zed and hot-reloaded
+//   in place—or graduated cleanly to standalone Bevy Rust via `kratu::transpile_rust`.
+//
+// How it delivers:
 //   1. When running `cargo run -p sandbox --features kratu-jit`, Bevy loads this
 //      file as a `KalpaModuleAsset`, compiles it in memory via Cranelift JIT
 //      (<15 ms), and registers its components, resources, and systems into the
@@ -13,7 +18,7 @@
 //      host POD components synced into Bevy PBR / `hologram.wesl` in PostUpdate
 //      by `crates/kalpa_sync`.
 //
-// Key Kratu design patterns demonstrated below:
+// Constraints & Order of Operations:
 //   - `extern` declarations bind host resources, POD components, and direct-linked
 //     pure leaf math functions (`math::quat_from_euler`).
 //   - `component CubeMotion require(Transform)` registers a Bevy required-component
@@ -24,6 +29,11 @@
 //     never pulling the cold `792 B SurfaceAssets` column into CPU cache.
 //   - `once verify_scene` runs on the permanent `OncePost` anchor (press `O` in
 //     sandbox to re-trigger) with zero Bevy `Schedule` rebuilds.
+//
+// Outcomes:
+//   Spawns `"hero_cube"` (plus child `"orbit_light"`) and 12 pillars on `Startup`,
+//   orbits and color-cycles the hero cube in `FixedUpdate`, and exposes non-crashing
+//   invariant checks via `verify_scene`.
 
 @meta(title: "Kalpa Live Cube Sandbox", color: "#38bdf8")
 module sandbox::cube;
@@ -33,29 +43,35 @@ extern resource FrameTime;
 extern component Transform, SurfaceParams, SurfaceAssets, MeshSource, LightParams, EntityName;
 extern fn math::quat_from_euler(v: vec3) -> quat;
 
+/// Primary cyan hologram accent color (`RGBA`).
 const COLOR_CYAN: vec4 = vec4(0.18, 0.76, 1.0, 1.0);
+/// Secondary magenta pulse accent color (`RGBA`).
 const COLOR_MAGENTA: vec4 = vec4(0.96, 0.34, 0.74, 1.0);
 
 // --- Script-Defined ECS Types (zero-sized tags, POD component, live-migrated resource) ---
+/// Zero-sized archetype markers classifying hero cubes, paused entities, and static pillars.
 tag Cube, Frozen, Pillar;
 
+/// Per-entity orbital rotation state; automatically requires `Transform` when spawned.
 component CubeMotion require(Transform) {
     euler: vec3 = vec3(0.0, 0.0, 0.0),
     active: bool = true,
 }
 
 // Modifying fields or defaults in `SandboxConfig` migrates live values field-by-field on reload!
+/// Global simulation tuning resource preserved and migrated across live hot-reloads.
 resource SandboxConfig {
     orbit_speed: f32 = 1.4,
     pulse_amp: f32 = 0.28,
 }
 
-// Pure helper function inlined / compiled cleanly by Cranelift (zero heap allocation).
+/// Pure non-recursive helper returning a smooth `[0.0, 1.0]` sine wave at frequency `freq`.
 fn pulse_01(t: f32, freq: f32) -> f32 {
     0.5 + 0.5 * sin(t * freq)
 }
 
 // --- Startup Scene Construction (runs once when the module loads) ---
+/// Spawns `"hero_cube"` (with child `"orbit_light"`) and 12 instanced-material pillars.
 @meta(pos: [40, 120])
 sys setup_scene {
     // Spawns `"hero_cube"` (matched by the sandbox `bevy_feathers` HUD) with a child point light.
@@ -87,6 +103,7 @@ sys setup_scene {
 }
 
 // --- Parallel Hot-Loop Simulation (FixedUpdate, gated by `SimTransport`) ---
+/// Advances hero cube orbit, Euler rotation, base color pulse, and live debug sphere gizmo.
 @meta(pos: [320, 120], group: "motion")
 @par
 sys orbit_cubes(time: &FrameTime, cfg: &SandboxConfig) {
@@ -111,6 +128,7 @@ sys orbit_cubes(time: &FrameTime, cfg: &SandboxConfig) {
 }
 
 // --- Non-Crashing One-Shot Verification (press `O` in sandbox to re-run) ---
+/// Non-panicking scene invariant check clamping any below-floor cube and logging a summary.
 sys verify_scene {
     let clamped = query(e: Entity, tf: &mut Transform)
         .with<Cube>()

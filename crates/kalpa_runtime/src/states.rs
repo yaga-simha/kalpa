@@ -1,12 +1,12 @@
 //! Non-generic dynamic state & substate runtime executed inside Bevy's `StateTransition` schedule.
 //!
-//! Because guest modules (`.kratu` scripts and `.cdylib` helpers) define new state enums at
-//! runtime rather than compile time, Kalpa cannot instantiate Bevy's generic `State<S>` /
-//! `SubStates` types. Instead, [`DynamicStates`] stores every registered state machine by its
-//! [`HandleId`] and `u32` variant discriminant, and [`kalpa_state_transition_system`] drives the
-//! full transition lifecycle inside Bevy's `StateTransition` schedule.
+//! # Intent
 //!
-//! # Transition Pipeline (Inside `StateTransition`)
+//! Give `.kratu` scripts and native `.cdylib` modules Bevy-style `state`, `substate`, `OnEnter`,
+//! `OnExit`, `in_state(...)`, and `DespawnOnExit(...)` semantics even though guest types are
+//! discovered at runtime rather than Rust compile time.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //! Guest CmdBuf::SetState(handle, next, forced)
@@ -22,12 +22,32 @@
 //!   └─ 4. Dispatch dynamic OnExit / OnEnter systems via crate::ffi::dispatch_state_transition_systems
 //! ```
 //!
-//! # Pointer Stability for FFI / JIT Reads
+//! # Constraints & Order of Operations
 //!
-//! Each state's live discriminant is mirrored into a heap-allocated `Box<u32>` (`u32::MAX` while
-//! inactive). Re-allocating [`DynamicStates`]'s internal `HashMap` on hot-reload or new state
-//! registration never moves the boxed `u32`, so pointers returned by [`DynamicStates::pod_slot_ptr`]
-//! remain valid for direct read-only resource access from compiled guest code.
+//! - **Deterministic ordering:** Root transitions execute before substates, sorted by `HandleId`.
+//! - **Bounded cascade:** Substate cascading runs at most `handles.len() + 1` iterations so even
+//!   a malformed parent cycle terminates cleanly.
+//! - **Pointer stability for FFI / JIT reads:** Each state's live discriminant is mirrored into a
+//!   heap-allocated `Box<u32>` (`u32::MAX` when inactive). Re-allocating [`DynamicStates`]'s
+//!   `HashMap` on hot-reload or new state registration never moves the boxed `u32`, so pointers
+//!   returned by [`DynamicStates::pod_slot_ptr`] stay valid for Slot 4 (`res_ptr`) reads.
+//! - **Hot-reload preservation:** Re-registering an existing `HandleId` updates metadata while
+//!   preserving `current_variant` and `pod_slot` pointer identity.
+//!
+//! # Outcomes
+//!
+//! - Exiting a state cleanly cascades deactivation to nested substates, despawns scoped
+//!   [`KalpaDespawnOnExit`] entities, and runs `OnExit` hooks before `OnEnter` hooks.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! let mut states = DynamicStates::default();
+//! states.register_state(game_h, None, 2, 0);
+//! states.register_state(pause_h, Some((game_h, 1)), 2, 0);
+//! states.set_next_state(game_h, 1, false);
+//! // Inside StateTransition: kalpa_state_transition_system(&mut world) activates Game::1 and Pause::0.
+//! ```
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -48,21 +68,26 @@ struct PendingTransition {
     forced: bool,
 }
 
-/// Parent state activation requirement for a dynamic substate.
+/// Parent state activation requirement for a dynamic substate (`parent == variant`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct ParentCondition {
+    /// Parent state [`HandleId`].
     state: HandleId,
+    /// Required active variant discriminant on `state`.
     variant: u32,
 }
 
 /// Ordered lists of `(state_handle, variant)` exits and entries produced in one transition tick.
 #[derive(Default, Debug)]
 struct TransitionLog {
+    /// Variants exited during this `StateTransition` pass (`OnExit` + `KalpaDespawnOnExit`).
     exited: Vec<(HandleId, u32)>,
+    /// Variants entered during this `StateTransition` pass (`OnEnter`).
     entered: Vec<(HandleId, u32)>,
 }
 
 impl TransitionLog {
+    /// Returns `true` when neither exits nor entries occurred in this tick.
     fn is_empty(&self) -> bool {
         self.exited.is_empty() && self.entered.is_empty()
     }
@@ -305,6 +330,8 @@ pub fn kalpa_state_transition_system(world: &mut World) {
     }
 }
 
+/// Unit tests verifying [`DynamicStates`] root entry, substate cascade, `KalpaDespawnOnExit`,
+/// hot-reload preservation, and `Box<u32>` POD slot pointer stability.
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,349 @@
+================================================================================
+Nested Block Comments, Ranges, Option/InlineStr, and Log Macros
+================================================================================
+
+/* outer comment
+   /* nested /* deeply nested */ still in outer */
+   back to outer */
+module test::edge_cases;
+
+use test::shared;
+extern entity event NetHit;
+extern set host::PhysicsSet;
+
+@no_pad
+struct PackedData {
+    label: InlineStr<32>,
+    opt_id: Option<u32>,
+    weights: [f32; 4],
+}
+
+enum Kind {
+    Alpha = 0,
+    Beta = 1,
+}
+
+event Ping;
+
+sys test_all {
+    let mut sum: i32 = 0;
+    for i in 0..=4 {
+        if i == 2 {
+            continue;
+        }
+        if i == 4 {
+            break;
+        }
+        sum += i;
+    }
+
+    let label = match sum {
+        0..3 => 10,
+        3..=10 => 20,
+        _ => 30,
+    };
+
+    trace!("trace {}", sum);
+    debug!("debug {}", label);
+    info!("info {}", sum);
+    warn!("warn {}", sum);
+    error!("error {}", sum);
+    assert!(label >= 10, "unexpected label");
+}
+
+schedule PostUpdate before(host::PhysicsSet) {
+    once(post) test_all,
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (block_comment)
+  (path
+    (identifier)
+    (identifier))
+  (use_declaration
+    (path
+      (identifier)
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier)))
+  (attribute
+    (identifier))
+  (struct_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (inline_str_type
+            (int_literal))))
+      (field_declaration
+        (identifier)
+        (type
+          (option_type
+            (type
+              (path
+                (identifier))))))
+      (field_declaration
+        (identifier)
+        (type
+          (array_type
+            (type
+              (path
+                (identifier)))
+            (int_literal))))))
+  (enum_declaration
+    (identifier)
+    (enum_variant
+      (identifier)
+      (int_literal))
+    (enum_variant
+      (identifier)
+      (int_literal)))
+  (event_declaration
+    (identifier))
+  (sys_declaration
+    (identifier)
+    (block
+      (let_statement
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (int_literal))
+      (for_statement
+        (identifier)
+        (int_literal)
+        (int_literal)
+        (block
+          (expression_statement
+            (if_expression
+              (binary_expression
+                (path
+                  (identifier)))
+              (binary_expression)
+              (binary_expression
+                (int_literal))
+              (block
+                (continue_statement))))
+          (expression_statement
+            (if_expression
+              (binary_expression
+                (path
+                  (identifier)))
+              (binary_expression)
+              (binary_expression
+                (int_literal))
+              (block
+                (break_statement))))
+          (assignment_statement
+            (path
+              (identifier))
+            (path
+              (identifier)))))
+      (let_statement
+        (identifier)
+        (match_expression
+          (path
+            (identifier))
+          (match_arm
+            (pattern
+              (range_pattern
+                (int_literal)
+                (int_literal)))
+            (int_literal))
+          (match_arm
+            (pattern
+              (range_pattern
+                (int_literal)
+                (int_literal)))
+            (int_literal))
+          (match_arm
+            (pattern)
+            (int_literal))))
+      (log_statement
+        (string_literal)
+        (path
+          (identifier)))
+      (log_statement
+        (string_literal)
+        (path
+          (identifier)))
+      (log_statement
+        (string_literal)
+        (path
+          (identifier)))
+      (log_statement
+        (string_literal)
+        (path
+          (identifier)))
+      (log_statement
+        (string_literal)
+        (path
+          (identifier)))
+      (assert_statement
+        (binary_expression
+          (path
+            (identifier))
+          (int_literal))
+        (string_literal))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_modifier
+      (path
+        (identifier)
+        (identifier)))
+    (schedule_node
+      (schedule_once
+        (path
+          (identifier))))))
+
+================================================================================
+Contextual Keywords as Identifiers and Query Chain Operations
+================================================================================
+
+module test::ctx_and_chains;
+
+tag Dead;
+relation Link;
+
+component Meta {
+    set: u32 = 1,
+    entity: u64 = 0,
+    query: bool = false,
+}
+
+sys check_chains {
+    let any_dead = query(e: Entity, m: ?&mut Meta)
+        .added<Meta>()
+        .changed<Meta>()
+        .any(|c| c.m.query);
+
+    let count_n = query(e: Entity).with<Dead>().count();
+    let none_val: Option<u32> = None;
+    let some_val: Option<u32> = Some(42_u32);
+
+    query(e: Entity).with<Dead>().despawn();
+    query(e: Entity).for_each(|c| {
+        remove_relation<Link>(c.e, c.e);
+    });
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (path
+    (identifier)
+    (identifier))
+  (tag_declaration
+    (identifier))
+  (relation_declaration
+    (identifier))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (type
+          (path
+            (identifier)))
+        (int_literal))
+      (field_declaration
+        (type
+          (path
+            (identifier)))
+        (int_literal))
+      (field_declaration
+        (type
+          (path
+            (identifier)))
+        (boolean_literal))))
+  (sys_declaration
+    (identifier)
+    (block
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier))
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (field_expression
+                (field_expression
+                  (path
+                    (identifier))
+                  (identifier)))))))
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op)))
+      (let_statement
+        (identifier)
+        (type
+          (option_type
+            (type
+              (path
+                (identifier)))))
+        (none_expression))
+      (let_statement
+        (identifier)
+        (type
+          (option_type
+            (type
+              (path
+                (identifier)))))
+        (some_expression
+          (int_literal)))
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op)))
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (relation_statement
+                  (path
+                    (identifier))
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier))
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier)))))))))))

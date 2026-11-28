@@ -1,11 +1,13 @@
 //! Expression typing, l-value mutability checking, method/call dispatch, `if let` optional-column
 //! aliasing, and `match` exhaustiveness checking.
 //!
-//! All methods here extend [`BodyChecker`] (defined in `check.rs`). Separating expressions from
-//! declaration/statement checking keeps every file in `sema/` focused and quick to navigate.
+//! # Intent
+//! Type-check every Kratu expression and assignment target while keeping script authoring
+//! ergonomic (e.g., inferring unsuffixed `1` or `2.5` from context) and caching every resolved
+//! type, call target, method target, and optional-column alias in `SemaCtx` for MIR lowering.
 //!
-//! ## Key Type-Checking Rules Documented Here
-//!
+//! # How It Delivers
+//! All methods here extend `BodyChecker` (defined in `check.rs`):
 //! - **Bidirectional literal inference:** `check_expr_token` propagates `expected` into unsuffixed
 //!   integer (`42`) and float (`1.5`) literals, and `check_binary_expr` / `check_math_intrinsic`
 //!   re-check an unsuffixed numeric LHS when the RHS has a concrete width (e.g. `1 + count_u32`).
@@ -16,6 +18,25 @@
 //!   mutate the archetype column in place rather than a stack copy.
 //! - **Exhaustive `match` (`E0112`):** Without a `_` wildcard arm, `match` must cover every variant
 //!   of `bool`, `Option<T>`, or `#[repr(u8)] enum`.
+//!
+//! # Constraints & Order of Operations
+//! - Every checked composite expression inserts its [`MirType`] into `SemaCtx::expr_types` at
+//!   the end of `check_expr_node`; every literal token inserts into `SemaCtx::token_types`.
+//! - `InputSnapshot` methods (`is_pressed`, `just_pressed`, `mouse_pressed`) resolve `Key::*` and
+//!   `MouseButton::*` bit indices at compile time so JIT reads a single bitboard word with zero
+//!   string lookups.
+//!
+//! # Outcomes
+//! Populates `expr_types`, `token_types`, `call_targets`, `method_targets`, `query_opt_aliases`,
+//! and `swizzle_lvalues` on `SemaCtx`.
+//!
+//! # Example
+//! ```text
+//! // `if let Some(sh) = c.shield` over `sh: ?&mut Shield`:
+//! //   1. `resolve_opt_col_ref` sees `c.shield` is `OptWrite`.
+//! //   2. `query_opt_aliases` records `IfExpr -> "sh"`.
+//! //   3. `sh.hp -= 10.0;` mutates the ECS column directly rather than a temporary copy!
+//! ```
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -150,6 +171,8 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Validates field-level assignment targets: cursor columns (`c.pos`), single-lane vector
+    /// swizzles (`v.x`, recording `swizzle_lvalues`), and mutable struct fields.
     fn check_lvalue_field(&mut self, node: &SyntaxNode) -> MirType {
         let (Some(base), Some(ftok)) = (expr_children(node).into_iter().next(), last_ident(node))
         else {
@@ -339,6 +362,7 @@ impl BodyChecker<'_, '_> {
         ty
     }
 
+    /// Type-checks unary `-`, `!` (`bool`), and `~` (integer) prefix operators.
     fn check_unary_expr(&mut self, node: &SyntaxNode, expected: &MirType) -> MirType {
         let op = tokens_non_trivia(node).first().map(|t| t.kind());
         let Some(inner) = expr_children(node).into_iter().next() else {
@@ -372,6 +396,7 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Emits `E0111` when an explicit `[T; exp_len]` annotation disagrees with `actual`.
     fn check_array_len_match(&mut self, node: &SyntaxNode, expected: &MirType, actual: u32) {
         if let MirType::Array(_, exp_len) = expected
             && actual != *exp_len
@@ -467,6 +492,7 @@ impl BodyChecker<'_, '_> {
         MirType::Array(Box::new(elem_ty), elems.len() as u32)
     }
 
+    /// Type-checks `arr[idx]` array indexing, requiring integer indices and `[T; N]` base types.
     fn check_index_expr(&mut self, node: &SyntaxNode) -> MirType {
         let ch = expr_children(node);
         if ch.len() != 2 {
@@ -494,6 +520,7 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Type-checks `Struct { ... }`, `Event { ... }`, or `Message { ... }` literal expressions.
     fn check_struct_lit_expr(&mut self, node: &SyntaxNode) -> MirType {
         let Some(p) = first_child(node, SyntaxKind::Path) else {
             return MirType::Unit;
@@ -604,6 +631,8 @@ impl BodyChecker<'_, '_> {
         lty
     }
 
+    /// Resolves `None`, locals, `const`s, observer event/target bindings, resources, vector
+    /// constants (`vec3::UP`), and `Enum::Variant` paths.
     fn check_path_expr(&mut self, node: &SyntaxNode, expected: &MirType) -> MirType {
         let txt = path_text(node);
         if txt == "None" {
@@ -668,6 +697,8 @@ impl BodyChecker<'_, '_> {
 
     // --- Field Access, Swizzles, Methods & Function Calls ---
 
+    /// Type-checks method calls, query/message cursor column reads (`c.pos`, `msg.dmg`), vector
+    /// swizzles (`.xy`, `.rgb`), and struct field reads.
     fn check_field_expr(&mut self, node: &SyntaxNode) -> MirType {
         let (Some(base), Some(ftok)) = (expr_children(node).into_iter().next(), last_ident(node))
         else {
@@ -765,6 +796,7 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Looks up a non-padding field on a POD struct or emits `E0106`.
     fn lookup_struct_field(
         &mut self,
         owner: &str,
@@ -892,6 +924,7 @@ impl BodyChecker<'_, '_> {
         MirType::Unit
     }
 
+    /// Validates argument count and pairwise argument types against `expected_tys`.
     fn check_call_args(
         &mut self,
         args: &[ExprRef],
@@ -1042,6 +1075,7 @@ impl BodyChecker<'_, '_> {
         MirType::Unit
     }
 
+    /// Type-checks the 12 built-in math intrinsics, propagating expected vector/float widths.
     fn check_math_intrinsic(
         &mut self,
         ik: IntrinsicKind,
@@ -1198,6 +1232,7 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Returns `OptColInfo` if `field_node` is `cursor.opt_col` targeting an optional query column.
     fn resolve_opt_col_ref(&self, field_node: &SyntaxNode) -> Option<OptColInfo> {
         let ExprRef::Node(bn) = expr_children(field_node).into_iter().next()? else {
             return None;
@@ -1304,6 +1339,7 @@ impl BodyChecker<'_, '_> {
         arm_ty
     }
 
+    /// Finds the innermost active query/message scope matching `cursor_name`.
     fn find_query_scope(&self, cursor_name: &str) -> Option<QueryScope> {
         self.query_scopes
             .iter()
@@ -1312,6 +1348,7 @@ impl BodyChecker<'_, '_> {
             .cloned()
     }
 
+    /// Looks up a declared resource by name and projects it as a [`MirType::Struct`].
     fn resolve_type_of_res(&self, rname: &str) -> MirType {
         self.ctx
             .resources

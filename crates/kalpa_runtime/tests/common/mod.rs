@@ -1,12 +1,39 @@
 //! Shared headless Bevy [`App`] test harness and entity-query helpers for `kalpa_runtime`
 //! end-to-end integration tests (`helper_dll_e2e` and `kratu_e2e`).
 //!
-//! # Why `#[allow(dead_code)]`?
+//! # Intent
+//!
+//! Keep both end-to-end integration test suites concise, deterministic, and `#![forbid(unsafe_code)]`
+//! by providing a reusable headless `TestApp` wrapper, RAII temp directory (`TempAssetDir`), and
+//! entity/component inspection helpers.
+//!
+//! # How It Delivers
+//!
+//! - [`TestApp::bare`], [`TestApp::minimal`], and [`TestApp::with_asset_dir`] assemble headless
+//!   Bevy `App` instances with `KalpaPlugin` and optional `AssetPlugin` / `MinimalPlugins`.
+//! - [`TempAssetDir`] creates a process-unique folder under `CARGO_TARGET_TMPDIR` and removes it on
+//!   drop.
+//!
+//! # Constraints & Why `#[allow(dead_code)]` Is Present
 //!
 //! Cargo compiles each `tests/*.rs` file as an independent test crate. Helpers exercised by
 //! `kratu_e2e` (such as [`TempAssetDir`] and [`TestApp::with_asset_dir`]) are not called by
 //! `helper_dll_e2e`, and vice versa. Allowing `dead_code` at the module root keeps both test
 //! binaries warning-free under `-D warnings` without duplicating code.
+//!
+//! # Outcomes
+//!
+//! Tests drive frames (`update`, `run_fixed`, `run_flush`) and assert on spawned entities,
+//! `Transform`, `SurfaceParams`, and `ShaderUniforms` in a few readable lines.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! let mut app = TestApp::minimal();
+//! app.update();
+//! let hero = app.expect_entity("hero_cube");
+//! assert_approx_f32(app.translation(hero).y, 1.35, "hero height");
+//! ```
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 

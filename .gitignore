@@ -1,4 +1,7 @@
 /target
+/target-kani
+/target-miri
+/editors/zed/target
 .DS_Store
 *.dylib
 *.so

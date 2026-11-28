@@ -1,19 +1,30 @@
 //! `PostUpdate` `Changed<T>` sync systems bridging POD components to Bevy `0.20.1` render types.
 //!
-//! # System Responsibilities
+//! # Intent
 //!
-//! Each system runs in `PostUpdate` and fires **only** on entities whose POD component changed
-//! during `Startup`, `FixedUpdate`, or `Update`:
-//! - `sync_surface_materials`: [`SurfaceParams`] + [`ShaderUniforms`] + [`SurfaceAssets`]
-//!   `->` [`MeshMaterial3d<AbstractMaterial>`] (3-state COW machine: Unattached -> Shared -> Owned).
-//! - `sync_meshes`: [`MeshSource`] `->` [`Mesh3d`] (procedural primitives or asset-backed mesh).
-//! - `sync_lights`: [`LightParams`] `->` [`PointLight`] / [`DirectionalLight`] / [`SpotLight`].
-//! - `sync_cameras`: [`CameraParams`] `->` [`Camera3d`] + [`Camera`] + [`Projection::Perspective`].
+//! Keep `Update` and `FixedUpdate` script execution 100% free of `&mut Assets<T>` locks and
+//! asset-loading overhead by deferring all Bevy render-component updates to `PostUpdate`.
 //!
-//! # Headless Friendliness
+//! # How It Delivers
 //!
-//! Asset resources (`Assets<AbstractMaterial>`, `Assets<Mesh>`, `AssetServer`) are injected as
-//! `Option<...>` so headless ECS tests run cleanly without `RenderPlugin` or `AssetPlugin`.
+//! Four change-filtered systems inspect only entities whose POD components changed:
+//! - [`sync_surface_materials`]: [`SurfaceParams`] + [`ShaderUniforms`] + [`SurfaceAssets`]
+//!   `->` `MeshMaterial3d<AbstractMaterial>` (3-state COW machine: Unattached -> Shared -> Owned).
+//! - [`sync_meshes`]: [`MeshSource`] `->` `Mesh3d` (procedural primitives or asset-backed mesh).
+//! - [`sync_lights`]: [`LightParams`] `->` `PointLight` / `DirectionalLight` / `SpotLight`.
+//! - [`sync_cameras`]: [`CameraParams`] `->` `Camera3d` + `Camera` + `Projection::Perspective`.
+//!
+//! # Constraints & Order of Operations
+//!
+//! - Asset resources (`Assets<AbstractMaterial>`, `Assets<Mesh>`, `AssetServer`) are injected as
+//!   `Option<...>` so headless ECS tests run cleanly without `RenderPlugin` or `AssetPlugin`.
+//! - When `AssetServer` is absent, asset-backed paths (`MeshSource::kind == 4`, `SurfaceAssets`
+//!   shaders/textures) resolve cleanly to `None`.
+//!
+//! # Outcomes
+//!
+//! - Zero work is performed for unchanged entities.
+//! - Static materials share handles; animated materials mutate in-place after one COW fork.
 #![forbid(unsafe_code)]
 
 use bevy::camera::Projection;
@@ -118,6 +129,9 @@ fn build_abstract_material(
 }
 
 /// Builds or loads a [`Mesh`] handle from a [`MeshSource`] descriptor.
+///
+/// Discriminants `0..=3` synthesize procedural meshes; `4` loads an external asset when
+/// `AssetServer` is present; unknown discriminants return `None`.
 fn build_mesh_handle(
     src: &MeshSource,
     meshes: &mut Assets<Mesh>,
@@ -140,6 +154,7 @@ fn build_mesh_handle(
     }
 }
 
+/// Change-filtered ECS query matching entities with modified surface, uniform, or asset components.
 type SurfaceSyncQuery<'w, 's> = Query<
     'w,
     's,
@@ -158,6 +173,7 @@ type SurfaceSyncQuery<'w, 's> = Query<
     )>,
 >;
 
+/// Change-filtered ECS query matching entities with modified [`LightParams`].
 type LightSyncQuery<'w, 's> = Query<
     'w,
     's,
@@ -171,6 +187,7 @@ type LightSyncQuery<'w, 's> = Query<
     Changed<LightParams>,
 >;
 
+/// Change-filtered ECS query matching entities with modified [`CameraParams`].
 type CameraSyncQuery<'w, 's> = Query<
     'w,
     's,
@@ -190,11 +207,13 @@ type CameraSyncQuery<'w, 's> = Query<
 
 /// Synchronizes [`SurfaceParams`], [`ShaderUniforms`], and [`SurfaceAssets`] into [`AbstractMaterial`].
 ///
+/// # How It Delivers
 /// Implements a 3-state copy-on-write lifecycle per entity:
 /// 1. **Unattached (`MeshMaterial3d` absent):** Deduplicates via [`SurfaceMaterialCache`] so static
 ///    entities share one GPU material handle.
 /// 2. **Shared (`MeshMaterial3d` present, [`OwnedMaterialHandle`] absent):** Forks **once** into a
-///    unique owned handle and tags [`OwnedMaterialHandle`] so sibling static entities stay untouched.
+///    unique owned handle (preserving all cold shader/texture bindings) and tags
+///    [`OwnedMaterialHandle`] so sibling static entities stay untouched.
 /// 3. **Owned (`MeshMaterial3d` + [`OwnedMaterialHandle`] present):** Mutates the owned material
 ///    **in-place** inside `Assets<AbstractMaterial>` (zero allocations on animated frames).
 pub(crate) fn sync_surface_materials(

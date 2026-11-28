@@ -1,5 +1,22 @@
 //! Unit tests for the quarantined FFI boundary (`ModHeap`, 13-slot `KalpaHostApi`,
 //! `ChunkView` push, `CmdBuf` replay, `DynamicMessageQueues`, POD migration, and lifecycle swaps).
+//!
+//! # Intent
+//!
+//! Exercise every low-level ABI slot and FFI invariant directly against an in-memory Bevy `World`
+//! without needing an external `.cdylib` compiler or Cranelift JIT pass.
+//!
+//! # Coverage Matrix
+//!
+//! - `mod_heap_churn_quota_and_o1_drop`: `TalcLock` v5 alignment, `realloc`, partial frees, OOM null, O(1) drop.
+//! - `slots_3_and_10_return_err_unsupported`: Reserved Slots 3 & 10 return `ERR_UNSUPPORTED`.
+//! - `builtin_handles_and_transform_layout_slot4_read`: Built-in handle lookup and read-only `TransformLayout` via Slot 4.
+//! - `cmd_buf_replay_temp_slot_required_comps_and_max_observer_depth`: `TempSlot` parent/child, `required_comps`, `RelationEdges`, and `MAX_OBSERVER_DEPTH = 16`.
+//! - `resource_pod_field_migration_and_component_schema_mismatch`: Singleton `resource` field migration vs. `ERR_SCHEMA_MISMATCH` on resized components.
+//! - `summary_tick_dirtying_chunk_stop_and_slot5_entity_get`: Dirty-mask `summary_tick`, `CHUNK_STOP`, and Slot 5 `is_mut` tick stamping.
+//! - `dynamic_message_queue_persistent_cursors_and_par_push`: `QUERY_KIND_MESSAGE` persistent cursors and `FOR_EACH_PAR`.
+//! - `slot11_call_exported_slot12_fault_once_queues_and_leased_guard`: Slot 11 dispatch, Slot 12 `LOG_LEVEL_FAULT`, `OnceQueues`, and `ScheduleLeased`.
+//! - `topology_changing_commit_preserves_reexported_handles_and_clears_removed`: Export handle preservation across topology-changing reload.
 
 use core::ffi::c_void;
 use core::mem::{align_of, size_of};
@@ -38,6 +55,7 @@ use crate::types::{
     KalpaWorldExt, ModId, ModLoadError, OncePhase, ScheduleControl, TransformLayoutRes,
 };
 
+/// Sample 2D velocity POD component used in `required_comps` replay tests.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 struct Vel {
@@ -45,6 +63,7 @@ struct Vel {
     vy: f32,
 }
 
+/// Pre-reload configuration resource POD layout (`speed`, `count`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 struct OldCfg {
@@ -52,6 +71,7 @@ struct OldCfg {
     count: u32,
 }
 
+/// Post-reload configuration resource POD layout with reordered fields and new `extra` field.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 struct NewCfg {
@@ -64,6 +84,7 @@ struct NewCfg {
 // Reusable Test Builders (Deduplicating World, ABI Descriptor & SysCtx Setup)
 // ---------------------------------------------------------------------------
 
+/// Creates a minimal Bevy `App` initialized with FFI runtime resources and an empty `Update` schedule.
 fn test_app() -> App {
     let mut app = App::new();
     super::init_ffi_resources(&mut app);
@@ -71,6 +92,7 @@ fn test_app() -> App {
     app
 }
 
+/// Builds a [`ComponentDesc`] without reflection fields, defaults, or required components.
 fn comp_desc(
     name: &'static str,
     schema_hash: u64,
@@ -92,6 +114,7 @@ fn comp_desc(
     }
 }
 
+/// Builds a 4-byte-aligned [`FieldDesc`] for POD resource migration unit tests.
 fn field_desc(name: &'static str, type_hash: u64, type_tag: u32, offset: u32) -> FieldDesc {
     FieldDesc {
         name: StrView::from_static(name),
@@ -103,6 +126,7 @@ fn field_desc(name: &'static str, type_hash: u64, type_tag: u32, offset: u32) ->
     }
 }
 
+/// Registers a test [`ModuleDesc`] directly through Slot 0 (`HOST_API.register_module`).
 fn register_test_module(
     world: &mut World,
     name: &'static str,
@@ -144,6 +168,7 @@ fn register_test_module(
     }
 }
 
+/// Allocates a 16 B-aligned [`OwnedCmdSlab`], runs `build` to encode commands, and replays them on `world`.
 fn replay_cmds(world: &mut World, capacity: usize, build: impl FnOnce(&mut CmdWriter<'_>)) {
     let mut slab = OwnedCmdSlab::empty();
     slab.grow(capacity).unwrap();
@@ -156,6 +181,7 @@ fn replay_cmds(world: &mut World, capacity: usize, build: impl FnOnce(&mut CmdWr
     replay_cmd_slabs(world, vec![slab], 0);
 }
 
+/// Invokes `call` with a stack-resident [`WorkerSysCtx`] (`*mut SysCtx`) wired to `world`.
 #[allow(clippy::too_many_arguments)]
 fn with_test_sys_ctx(
     world: &mut World,
@@ -185,6 +211,7 @@ fn with_test_sys_ctx(
     let _ = shared.exec_with_worker(call);
 }
 
+/// Reads the Bevy `0.20.1` column `summary_tick` for the table holding `expected_count` rows of `comp_id`.
 fn table_summary_tick(world: &World, comp_id: ComponentId, expected_count: u32) -> Tick {
     world
         .storages()
@@ -199,6 +226,7 @@ fn table_summary_tick(world: &World, comp_id: ComponentId, expected_count: u32) 
         .get()
 }
 
+/// Commits a synthetic [`StagedModule`] backed by [`ModuleBackend::Dummy`] for lifecycle tests.
 fn commit_dummy_module(world: &mut World, staged: StagedModule) -> ModId {
     let faulted = Arc::new(AtomicBool::new(false));
     let mod_ctx = Box::new(ModCtxData {
@@ -252,7 +280,7 @@ fn mod_heap_churn_quota_and_o1_drop() {
 }
 
 /// Verifies frozen ABI Slots 3 (`iter_next_chunk`) and 10 (`spawn_task`) return
-/// `KalpaResult::ERR_UNSUPPORTED` in Run 1 without dereferencing arguments or invoking callbacks.
+/// `KalpaResult::ERR_UNSUPPORTED` without dereferencing arguments or invoking callbacks.
 #[test]
 fn slots_3_and_10_return_err_unsupported() {
     let mut chunk = ChunkView {

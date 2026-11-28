@@ -1,0 +1,2221 @@
+================================================================================
+Blueprint 1: Live 3D Sandbox Cube (KRATU_SPEC §9 & cube.kratu)
+================================================================================
+
+@meta(title: "Kalpa Live Cube Sandbox", color: "#38bdf8")
+module sandbox::cube;
+
+extern resource FrameTime;
+extern component Transform, SurfaceParams, SurfaceAssets, MeshSource, LightParams, EntityName;
+extern fn math::quat_from_euler(v: vec3) -> quat;
+
+const COLOR_CYAN: vec4 = vec4(0.18, 0.76, 1.0, 1.0);
+const COLOR_MAGENTA: vec4 = vec4(0.96, 0.34, 0.74, 1.0);
+
+tag Cube, Frozen, Pillar;
+
+component CubeMotion require(Transform) {
+    euler: vec3 = vec3(0.0, 0.0, 0.0),
+    active: bool = true,
+}
+
+resource SandboxConfig {
+    orbit_speed: f32 = 1.4,
+    pulse_amp: f32 = 0.28,
+}
+
+fn pulse_01(t: f32, freq: f32) -> f32 {
+    0.5 + 0.5 * sin(t * freq)
+}
+
+@meta(pos: [40, 120])
+sys setup_scene {
+    spawn {
+        EntityName("hero_cube"),
+        Cube,
+        CubeMotion {},
+        Transform { translation: vec3(0.0, 1.35, 0.0) },
+        MeshSource { kind: 0, dims: vec4(1.0, 1.0, 1.0, 0.0) },
+        SurfaceParams { base_color: COLOR_CYAN, metallic: 0.35, roughness: 0.25 },
+        SurfaceAssets { frag_shader: "shaders/hologram.wesl" },
+        children [
+            spawn {
+                EntityName("orbit_light"),
+                Transform { translation: vec3(1.8, 1.5, 1.8) },
+                LightParams { color: vec4(1.0, 0.96, 0.9, 1.0), intensity: 1200000.0, range: 20.0, shadows_enabled: 1 },
+            },
+        ],
+    };
+
+    spawn_batch(0..12, |i| {
+        Pillar,
+        Transform { translation: vec3((i as f32 - 5.5) * 1.4, 0.5, -4.0) },
+        MeshSource { kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) },
+        SurfaceParams { base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 },
+    });
+}
+
+@meta(pos: [320, 120], group: "motion")
+@par
+sys orbit_cubes(time: &FrameTime, cfg: &SandboxConfig) {
+    let t = time.elapsed as f32;
+    let dt = time.fixed_dt;
+    let speed = cfg.orbit_speed;
+    let amp = cfg.pulse_amp;
+
+    query(m: &mut CubeMotion, tf: &mut Transform, surf: &mut SurfaceParams)
+        .with<Cube>()
+        .without<Frozen>()
+        .filter(|c| c.m.active)
+        .probe("active_cubes")
+        .update(|c| {
+            c.tf.translation = vec3(cos(t * speed) * 0.75, 1.35 + sin(t * 2.6) * amp, sin(t * speed) * 0.75);
+            c.m.euler += vec3(0.65, 1.35, 0.35) * dt;
+            c.tf.rotation = math::quat_from_euler(c.m.euler);
+            c.surf.base_color = mix(COLOR_CYAN, COLOR_MAGENTA, pulse_01(t, 1.8));
+            debug::gizmo_sphere(c.tf.translation, 0.08, COLOR_CYAN);
+        });
+}
+
+sys verify_scene {
+    let clamped = query(e: Entity, tf: &mut Transform)
+        .with<Cube>()
+        .filter(|c| c.tf.translation.y < 0.0)
+        .update(|c| {
+            warn!("Clamping cube {} above floor (y={})", c.e, c.tf.translation.y);
+            c.tf.translation.y = 1.35;
+        });
+
+    assert!(clamped == 0, "Detected cubes below floor plane!");
+    info!("verify_scene passed cleanly");
+}
+
+schedule Startup {
+    setup_scene,
+}
+
+schedule FixedUpdate {
+    set Motion { orbit_cubes }
+    once verify_scene,
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (attribute
+    (identifier)
+    (meta_kv_list
+      (meta_kv
+        (identifier)
+        (string_literal))
+      (meta_kv
+        (identifier)
+        (string_literal))))
+  (path
+    (identifier)
+    (identifier))
+  (extern_declaration
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier)))))
+    (type
+      (path
+        (identifier))))
+  (const_declaration
+    (identifier)
+    (type
+      (path
+        (identifier)))
+    (call_expression
+      (path
+        (identifier))
+      (argument_list
+        (float_literal)
+        (float_literal)
+        (float_literal)
+        (float_literal))))
+  (const_declaration
+    (identifier)
+    (type
+      (path
+        (identifier)))
+    (call_expression
+      (path
+        (identifier))
+      (argument_list
+        (float_literal)
+        (float_literal)
+        (float_literal)
+        (float_literal))))
+  (tag_declaration
+    (identifier)
+    (identifier)
+    (identifier))
+  (component_declaration
+    (identifier)
+    (require_clause
+      (path
+        (identifier)))
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (call_expression
+          (path
+            (identifier))
+          (argument_list
+            (float_literal)
+            (float_literal)
+            (float_literal))))
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (boolean_literal))))
+  (resource_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))))
+  (fn_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier)))))
+    (type
+      (path
+        (identifier)))
+    (block
+      (binary_expression
+        (float_literal)
+        (binary_expression
+          (float_literal)
+          (call_expression
+            (path
+              (identifier))
+            (argument_list
+              (binary_expression
+                (path
+                  (identifier))
+                (path
+                  (identifier)))))))))
+  (attribute
+    (identifier)
+    (meta_kv_list
+      (meta_kv
+        (identifier)
+        (meta_array
+          (meta_number
+            (int_literal))
+          (meta_number
+            (int_literal))))))
+  (sys_declaration
+    (identifier)
+    (block
+      (spawn_statement
+        (spawn_body
+          (component_init_entry
+            (path
+              (identifier))
+            (argument_list
+              (string_literal)))
+          (component_init_entry
+            (path
+              (identifier)))
+          (component_init_entry
+            (path
+              (identifier)))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (float_literal)
+                    (float_literal)
+                    (float_literal))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (int_literal))
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (float_literal)
+                    (float_literal)
+                    (float_literal)
+                    (float_literal))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (path
+                  (identifier)))
+              (field_initializer
+                (identifier)
+                (float_literal))
+              (field_initializer
+                (identifier)
+                (float_literal))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (string_literal))))
+          (children_block
+            (spawn_body
+              (component_init_entry
+                (path
+                  (identifier))
+                (argument_list
+                  (string_literal)))
+              (component_init_entry
+                (path
+                  (identifier))
+                (field_initializer_list
+                  (field_initializer
+                    (identifier)
+                    (call_expression
+                      (path
+                        (identifier))
+                      (argument_list
+                        (float_literal)
+                        (float_literal)
+                        (float_literal))))))
+              (component_init_entry
+                (path
+                  (identifier))
+                (field_initializer_list
+                  (field_initializer
+                    (identifier)
+                    (call_expression
+                      (path
+                        (identifier))
+                      (argument_list
+                        (float_literal)
+                        (float_literal)
+                        (float_literal)
+                        (float_literal))))
+                  (field_initializer
+                    (identifier)
+                    (float_literal))
+                  (field_initializer
+                    (identifier)
+                    (float_literal))
+                  (field_initializer
+                    (identifier)
+                    (int_literal))))))))
+      (spawn_batch_statement
+        (int_literal)
+        (int_literal)
+        (identifier)
+        (spawn_body
+          (component_init_entry
+            (path
+              (identifier)))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (binary_expression
+                      (parenthesized_expression
+                        (binary_expression
+                          (cast_expression
+                            (path
+                              (identifier))
+                            (type
+                              (path
+                                (identifier))))
+                          (float_literal)))
+                      (float_literal))
+                    (float_literal)
+                    (unary_expression
+                      (float_literal)))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (int_literal))
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (float_literal)
+                    (float_literal)
+                    (float_literal)
+                    (float_literal))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (float_literal)
+                    (float_literal)
+                    (float_literal)
+                    (float_literal))))
+              (field_initializer
+                (identifier)
+                (float_literal))))))))
+  (attribute
+    (identifier)
+    (meta_kv_list
+      (meta_kv
+        (identifier)
+        (meta_array
+          (meta_number
+            (int_literal))
+          (meta_number
+            (int_literal))))
+      (meta_kv
+        (identifier)
+        (string_literal))))
+  (attribute
+    (identifier))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier)))
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (cast_expression
+          (field_expression
+            (path
+              (identifier))
+            (identifier))
+          (type
+            (path
+              (identifier)))))
+      (let_statement
+        (identifier)
+        (field_expression
+          (path
+            (identifier))
+          (identifier)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (path
+            (identifier))
+          (identifier)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (path
+            (identifier))
+          (identifier)))
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)
+              (path
+                (identifier)))
+            (query_term
+              (identifier)
+              (path
+                (identifier)))
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (field_expression
+                (field_expression
+                  (path
+                    (identifier))
+                  (identifier))
+                (identifier))))
+          (chain_op
+            (string_literal))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (call_expression
+                    (path
+                      (identifier))
+                    (argument_list
+                      (binary_expression
+                        (call_expression
+                          (path
+                            (identifier))
+                          (argument_list
+                            (binary_expression
+                              (path
+                                (identifier))
+                              (path
+                                (identifier)))))
+                        (float_literal))
+                      (binary_expression
+                        (float_literal)
+                        (binary_expression
+                          (call_expression
+                            (path
+                              (identifier))
+                            (argument_list
+                              (binary_expression
+                                (path
+                                  (identifier))
+                                (float_literal))))
+                          (path
+                            (identifier))))
+                      (binary_expression
+                        (call_expression
+                          (path
+                            (identifier))
+                          (argument_list
+                            (binary_expression
+                              (path
+                                (identifier))
+                              (path
+                                (identifier)))))
+                        (float_literal)))))
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (binary_expression
+                    (call_expression
+                      (path
+                        (identifier))
+                      (argument_list
+                        (float_literal)
+                        (float_literal)
+                        (float_literal)))
+                    (path
+                      (identifier))))
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (call_expression
+                    (path
+                      (identifier)
+                      (identifier))
+                    (argument_list
+                      (field_expression
+                        (field_expression
+                          (path
+                            (identifier))
+                          (identifier))
+                        (identifier)))))
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (call_expression
+                    (path
+                      (identifier))
+                    (argument_list
+                      (path
+                        (identifier))
+                      (path
+                        (identifier))
+                      (call_expression
+                        (path
+                          (identifier))
+                        (argument_list
+                          (path
+                            (identifier))
+                          (float_literal))))))
+                (expression_statement
+                  (call_expression
+                    (path
+                      (identifier)
+                      (identifier))
+                    (argument_list
+                      (field_expression
+                        (field_expression
+                          (path
+                            (identifier))
+                          (identifier))
+                        (identifier))
+                      (float_literal)
+                      (path
+                        (identifier))))))))))))
+  (sys_declaration
+    (identifier)
+    (block
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier))
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (binary_expression
+                (field_expression
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (identifier))
+                (float_literal))))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (log_statement
+                  (string_literal)
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier))
+                  (field_expression
+                    (field_expression
+                      (field_expression
+                        (path
+                          (identifier))
+                        (identifier))
+                      (identifier))
+                    (identifier)))
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (field_expression
+                        (path
+                          (identifier))
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (float_literal)))))))
+      (assert_statement
+        (binary_expression
+          (path
+            (identifier))
+          (int_literal))
+        (string_literal))
+      (log_statement
+        (string_literal))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_node
+      (path
+        (identifier))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_node
+      (schedule_group
+        (identifier)
+        (schedule_node
+          (path
+            (identifier)))))
+    (schedule_node
+      (schedule_once
+        (path
+          (identifier))))))
+
+================================================================================
+Blueprint 2: State-Driven Combat Arena (KRATU_SPEC §9)
+================================================================================
+
+@meta(title: "Combat Arena", color: "#f97316")
+module demo::arena;
+
+extern resource FrameTime, InputSnapshot;
+extern component Transform, EntityName, DespawnOnExit;
+
+state MatchState { @default Ready, Active }
+substate WavePhase of MatchState::Active { @default Fighting }
+
+tag Raider, Defeated;
+relation TargetOf;
+
+component Health { current: f32 = 100.0, max: f32 = 100.0 }
+@sparse component Shield { points: f32 = 30.0 }
+component TargetPos { pos: vec3 = vec3::ZERO }
+component AttackCooldown { remaining: f32 = 0.0 }
+resource ArenaScore { points: i32 = 0, eliminations: u32 = 0 }
+
+entity event Damaged { amount: f32 }
+message ScoreDelta { points: i32 }
+
+@meta(visual: "state_diagram")
+fsm AiState for entity require(Transform, Health)
+    query(tf: &Transform, target: &TargetPos, rel: ?&TargetOf, cd: ?&AttackCooldown)
+{
+    @default Idle,
+    Chase,
+    Attack,
+
+    transition Idle -> Chase
+        when |c| length(c.target.pos - c.tf.translation) < 12.0;
+
+    transition Chase -> Attack
+        when |c| length(c.target.pos - c.tf.translation) < 2.2
+        do |c| {
+            if let Some(r) = c.rel {
+                trigger(r.target, Damaged { amount: 15.0 });
+            }
+            insert(c.entity, { AttackCooldown { remaining: 0.75 } });
+        };
+
+    transition Attack -> Idle
+        when |c| if let Some(timer) = c.cd { timer.remaining <= 0.0 } else { true };
+}
+
+sys spawn_wave {
+    spawn {
+        EntityName("arena_boss"),
+        DespawnOnExit(MatchState::Active),
+        Transform { translation: vec3::ZERO },
+        Health { current: 250.0, max: 250.0 },
+        Shield { points: 40.0 },
+    };
+    spawn_batch(0..4, |i| {
+        Raider,
+        DespawnOnExit(MatchState::Active),
+        AiState::Idle,
+        TargetPos { pos: vec3::ZERO },
+        Transform { translation: vec3((i as f32) * 0.5, 0.0, 1.5) },
+        Health { current: 40.0, max: 40.0 },
+    });
+}
+
+on add<Raider>(raider: Entity) {
+    query(boss: Entity).named("arena_boss").for_each(|c| {
+        add_relation<TargetOf>(raider, c.boss);
+    });
+}
+
+sys begin_match(input: &InputSnapshot) {
+    if input.just_pressed(Key::Enter) {
+        set_state(MatchState::Active);
+    }
+}
+
+sys tick_cooldowns(time: &FrameTime) {
+    let dt = time.fixed_dt;
+    query(cd: &mut AttackCooldown)
+        .filter(|c| c.cd.remaining > 0.0)
+        .update(|c| { c.cd.remaining = max(0.0, c.cd.remaining - dt); });
+}
+
+on Damaged(ev, target: Entity) {
+    query(hp: &mut Health, sh: ?&mut Shield)
+        .entity(target)
+        .update(|c| {
+            let mut dmg = ev.amount;
+            if let Some(shield) = c.sh {
+                if dmg > 0.0 && shield.points > 0.0 {
+                    let absorbed = min(shield.points, dmg);
+                    shield.points -= absorbed;
+                    dmg -= absorbed;
+                    if shield.points <= 0.0 {
+                        remove<Shield>(target);
+                    }
+                }
+            }
+            if dmg > 0.0 {
+                c.hp.current = max(0.0, c.hp.current - dmg);
+                if c.hp.current <= 0.0 {
+                    insert(target, { Defeated });
+                }
+            }
+        });
+}
+
+on remove<Shield>(target: Entity) {
+    info!("Shield shattered on entity {}", target);
+}
+
+sys reap_defeated(score: &mut ArenaScore) {
+    let removed = query(e: Entity)
+        .with<Raider>()
+        .with<Defeated>()
+        .for_each(|c| {
+            send(ScoreDelta { points: 50 });
+            despawn(c.e);
+        });
+    if removed > 0 {
+        score.eliminations += removed as u32;
+    }
+}
+
+sys tally_scores(score: &mut ArenaScore) {
+    let delta = messages<ScoreDelta>().reduce(0, |acc, m| acc + m.points);
+    if delta != 0 {
+        score.points += delta;
+        info!("Score updated: {}", score.points);
+    }
+}
+
+schedule OnEnter(MatchState::Active) { spawn_wave }
+schedule Update when in_state(MatchState::Ready) { begin_match }
+schedule FixedUpdate when in_state(WavePhase::Fighting) {
+    chain CombatTick {
+        tick_cooldowns,
+        AiState,
+        reap_defeated,
+        tally_scores,
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (attribute
+    (identifier)
+    (meta_kv_list
+      (meta_kv
+        (identifier)
+        (string_literal))
+      (meta_kv
+        (identifier)
+        (string_literal))))
+  (path
+    (identifier)
+    (identifier))
+  (extern_declaration
+    (path
+      (identifier))
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier)))
+  (state_declaration
+    (identifier)
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier))
+    (state_variant
+      (identifier)))
+  (substate_declaration
+    (identifier)
+    (path
+      (identifier)
+      (identifier))
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier)))
+  (tag_declaration
+    (identifier)
+    (identifier))
+  (relation_declaration
+    (identifier))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))))
+  (attribute
+    (identifier))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (path
+          (identifier)
+          (identifier)))))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))))
+  (resource_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (int_literal))
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (int_literal))))
+  (event_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier))))))
+  (message_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier))))))
+  (attribute
+    (identifier)
+    (meta_kv_list
+      (meta_kv
+        (identifier)
+        (string_literal))))
+  (fsm_declaration
+    (identifier)
+    (require_clause
+      (path
+        (identifier))
+      (path
+        (identifier)))
+    (query_source
+      (query_term
+        (identifier)
+        (path
+          (identifier)))
+      (query_term
+        (identifier)
+        (path
+          (identifier)))
+      (query_term
+        (identifier)
+        (path
+          (identifier)))
+      (query_term
+        (identifier)
+        (path
+          (identifier))))
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier))
+    (state_variant
+      (identifier))
+    (state_variant
+      (identifier))
+    (fsm_transition
+      (identifier)
+      (identifier)
+      (identifier)
+      (binary_expression
+        (call_expression
+          (path
+            (identifier)))
+        (call_expression)
+        (call_expression
+          (binary_expression
+            (field_expression
+              (field_expression
+                (path
+                  (identifier))
+                (identifier))
+              (identifier))
+            (field_expression
+              (field_expression
+                (path
+                  (identifier))
+                (identifier))
+              (identifier))))
+        (call_expression))
+      (binary_expression)
+      (binary_expression
+        (float_literal)))
+    (fsm_transition
+      (identifier)
+      (identifier)
+      (identifier)
+      (binary_expression
+        (call_expression
+          (path
+            (identifier)))
+        (call_expression)
+        (call_expression
+          (binary_expression
+            (field_expression
+              (field_expression
+                (path
+                  (identifier))
+                (identifier))
+              (identifier))
+            (field_expression
+              (field_expression
+                (path
+                  (identifier))
+                (identifier))
+              (identifier))))
+        (call_expression))
+      (binary_expression)
+      (binary_expression
+        (float_literal))
+      (closure
+        (identifier)
+        (block
+          (expression_statement
+            (if_expression
+              (pattern
+                (some_pattern
+                  (pattern
+                    (path
+                      (identifier)))))
+              (field_expression
+                (path
+                  (identifier)))
+              (field_expression)
+              (field_expression
+                (identifier))
+              (block
+                (trigger_statement
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier))
+                  (struct_expression
+                    (path
+                      (identifier))
+                    (field_initializer_list
+                      (field_initializer
+                        (identifier)
+                        (float_literal))))))))
+          (insert_statement
+            (field_expression
+              (path
+                (identifier)))
+            (component_init_entry
+              (path
+                (identifier))
+              (field_initializer_list
+                (field_initializer
+                  (identifier)
+                  (float_literal))))))))
+    (fsm_transition
+      (identifier)
+      (identifier)
+      (identifier)
+      (if_expression
+        (pattern
+          (some_pattern
+            (pattern
+              (path
+                (identifier)))))
+        (field_expression
+          (path
+            (identifier)))
+        (field_expression)
+        (field_expression
+          (identifier))
+        (block
+          (binary_expression
+            (field_expression
+              (path
+                (identifier))
+              (identifier))
+            (float_literal)))
+        (block
+          (boolean_literal)))))
+  (sys_declaration
+    (identifier)
+    (block
+      (spawn_statement
+        (spawn_body
+          (component_init_entry
+            (path
+              (identifier))
+            (argument_list
+              (string_literal)))
+          (component_init_entry
+            (path
+              (identifier))
+            (argument_list
+              (path
+                (identifier)
+                (identifier))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (path
+                  (identifier)
+                  (identifier)))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (float_literal))
+              (field_initializer
+                (identifier)
+                (float_literal))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (float_literal))))))
+      (spawn_batch_statement
+        (int_literal)
+        (int_literal)
+        (identifier)
+        (spawn_body
+          (component_init_entry
+            (path
+              (identifier)))
+          (component_init_entry
+            (path
+              (identifier))
+            (argument_list
+              (path
+                (identifier)
+                (identifier))))
+          (component_init_entry
+            (path
+              (identifier)
+              (identifier)))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (path
+                  (identifier)
+                  (identifier)))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (binary_expression
+                      (parenthesized_expression
+                        (cast_expression
+                          (path
+                            (identifier))
+                          (type
+                            (path
+                              (identifier)))))
+                      (float_literal))
+                    (float_literal)
+                    (float_literal))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (float_literal))
+              (field_initializer
+                (identifier)
+                (float_literal))))))))
+  (observer_declaration
+    (path
+      (identifier))
+    (observer_target_param
+      (identifier))
+    (block
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (string_literal))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (relation_statement
+                  (path
+                    (identifier))
+                  (path
+                    (identifier))
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier))))))))))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (if_expression
+        (call_expression
+          (field_expression
+            (path
+              (identifier)))
+          (field_expression)
+          (field_expression
+            (identifier)))
+        (call_expression)
+        (call_expression
+          (path
+            (identifier)
+            (identifier)))
+        (call_expression)
+        (block
+          (set_state_statement
+            (path
+              (identifier)
+              (identifier)))))))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (field_expression
+          (path
+            (identifier))
+          (identifier)))
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (closure
+              (identifier)
+              (binary_expression
+                (field_expression
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier))
+                  (identifier))
+                (float_literal))))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (call_expression
+                    (path
+                      (identifier))
+                    (argument_list
+                      (float_literal)
+                      (binary_expression
+                        (field_expression
+                          (field_expression
+                            (path
+                              (identifier))
+                            (identifier))
+                          (identifier))
+                        (path
+                          (identifier)))))))))))))
+  (observer_declaration
+    (path
+      (identifier))
+    (identifier)
+    (observer_target_param
+      (identifier))
+    (block
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)
+              (path
+                (identifier)))
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (let_statement
+                  (identifier)
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier)))
+                (expression_statement
+                  (if_expression
+                    (pattern
+                      (some_pattern
+                        (pattern
+                          (path
+                            (identifier)))))
+                    (field_expression
+                      (path
+                        (identifier)))
+                    (field_expression)
+                    (field_expression
+                      (identifier))
+                    (block
+                      (if_expression
+                        (binary_expression
+                          (binary_expression
+                            (path
+                              (identifier)))
+                          (binary_expression)
+                          (binary_expression
+                            (float_literal)))
+                        (binary_expression)
+                        (binary_expression
+                          (binary_expression
+                            (field_expression
+                              (path
+                                (identifier)))
+                            (field_expression)
+                            (field_expression
+                              (identifier)))
+                          (binary_expression)
+                          (binary_expression
+                            (float_literal)))
+                        (block
+                          (let_statement
+                            (identifier)
+                            (call_expression
+                              (path
+                                (identifier))
+                              (argument_list
+                                (field_expression
+                                  (path
+                                    (identifier))
+                                  (identifier))
+                                (path
+                                  (identifier)))))
+                          (assignment_statement
+                            (field_expression
+                              (path
+                                (identifier))
+                              (identifier))
+                            (path
+                              (identifier)))
+                          (assignment_statement
+                            (path
+                              (identifier))
+                            (path
+                              (identifier)))
+                          (if_expression
+                            (binary_expression
+                              (field_expression
+                                (path
+                                  (identifier)))
+                              (field_expression)
+                              (field_expression
+                                (identifier)))
+                            (binary_expression)
+                            (binary_expression
+                              (float_literal))
+                            (block
+                              (remove_statement
+                                (path
+                                  (identifier))
+                                (path
+                                  (identifier))))))))))
+                (if_expression
+                  (binary_expression
+                    (path
+                      (identifier)))
+                  (binary_expression)
+                  (binary_expression
+                    (float_literal))
+                  (block
+                    (assignment_statement
+                      (field_expression
+                        (field_expression
+                          (path
+                            (identifier))
+                          (identifier))
+                        (identifier))
+                      (call_expression
+                        (path
+                          (identifier))
+                        (argument_list
+                          (float_literal)
+                          (binary_expression
+                            (field_expression
+                              (field_expression
+                                (path
+                                  (identifier))
+                                (identifier))
+                              (identifier))
+                            (path
+                              (identifier))))))
+                    (if_expression
+                      (binary_expression
+                        (field_expression
+                          (field_expression
+                            (path
+                              (identifier)))
+                          (field_expression)
+                          (field_expression
+                            (identifier)))
+                        (field_expression)
+                        (field_expression
+                          (identifier)))
+                      (binary_expression)
+                      (binary_expression
+                        (float_literal))
+                      (block
+                        (insert_statement
+                          (path
+                            (identifier))
+                          (component_init_entry
+                            (path
+                              (identifier)))))))))))))))
+  (observer_declaration
+    (path
+      (identifier))
+    (observer_target_param
+      (identifier))
+    (block
+      (log_statement
+        (string_literal)
+        (path
+          (identifier)))))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (send_statement
+                  (struct_expression
+                    (path
+                      (identifier))
+                    (field_initializer_list
+                      (field_initializer
+                        (identifier)
+                        (int_literal)))))
+                (despawn_statement
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier))))))))
+      (if_expression
+        (binary_expression
+          (path
+            (identifier)))
+        (binary_expression)
+        (binary_expression
+          (int_literal))
+        (block
+          (assignment_statement
+            (field_expression
+              (path
+                (identifier))
+              (identifier))
+            (cast_expression
+              (path
+                (identifier))
+              (type
+                (path
+                  (identifier)))))))))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (chain_expression
+          (messages_source
+            (path
+              (identifier)))
+          (chain_op
+            (int_literal)
+            (closure
+              (identifier)
+              (identifier)
+              (binary_expression
+                (path
+                  (identifier))
+                (field_expression
+                  (path
+                    (identifier))
+                  (identifier)))))))
+      (if_expression
+        (binary_expression
+          (path
+            (identifier)))
+        (binary_expression)
+        (binary_expression
+          (int_literal))
+        (block
+          (assignment_statement
+            (field_expression
+              (path
+                (identifier))
+              (identifier))
+            (path
+              (identifier)))
+          (log_statement
+            (string_literal)
+            (field_expression
+              (path
+                (identifier))
+              (identifier)))))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier)
+      (path
+        (identifier)
+        (identifier)))
+    (schedule_node
+      (path
+        (identifier))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_modifier
+      (in_state_expression
+        (path
+          (identifier)
+          (identifier))))
+    (schedule_node
+      (path
+        (identifier))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_modifier
+      (in_state_expression
+        (path
+          (identifier)
+          (identifier))))
+    (schedule_node
+      (schedule_group
+        (identifier)
+        (schedule_node
+          (path
+            (identifier)))
+        (schedule_node
+          (path
+            (identifier)))
+        (schedule_node
+          (path
+            (identifier)))
+        (schedule_node
+          (path
+            (identifier)))))))
+
+================================================================================
+Blueprint 3: Procedural Hologram Field (KRATU_SPEC §9)
+================================================================================
+
+@meta(title: "Procedural Hologram Field", color: "#a855f7")
+module demo::hologram_field;
+
+extern resource FrameTime, InputSnapshot;
+extern component Transform, SurfaceParams, ShaderUniforms, SurfaceAssets, MeshSource;
+extern sys host::sync_bounds;
+extern fn noise::fbm3(p: vec3, octaves: u32) -> f32;
+
+tag HoloTile;
+
+component TileSeed require(Transform, SurfaceParams, ShaderUniforms) {
+    phase: f32 = 0.0,
+}
+
+resource FieldTuning {
+    frequency: f32 = 0.35,
+    height_scale: f32 = 1.25,
+    frozen: bool = false,
+}
+
+sys spawn_grid {
+    spawn_batch(0..64, |i| {
+        HoloTile,
+        TileSeed { phase: (i as f32) * 0.17 },
+        Transform { translation: vec3((i % 8) as f32 * 1.1 - 3.85, 0.0, (i / 8) as f32 * 1.1 - 3.85) },
+        MeshSource { kind: 1, dims: vec4(0.45, 0.15, 0.45, 0.0) },
+        SurfaceParams { base_color: vec4(0.2, 0.85, 1.0, 1.0), metallic: 0.2, roughness: 0.2 },
+        ShaderUniforms {},
+        SurfaceAssets { frag_shader: "shaders/hologram.wesl" },
+    });
+}
+
+sys toggle_freeze(input: &InputSnapshot, tuning: &mut FieldTuning) {
+    if input.just_pressed(Key::F) {
+        tuning.frozen = !tuning.frozen;
+        info!("Hologram field frozen = {}", tuning.frozen);
+    }
+}
+
+@par
+sys animate_field(time: &FrameTime, tuning: &FieldTuning) {
+    if tuning.frozen {
+        return;
+    }
+    let t = time.elapsed as f32;
+    let freq = tuning.frequency;
+    let amp = tuning.height_scale;
+
+    query(seed: &TileSeed, tf: &mut Transform, uni: &mut ShaderUniforms)
+        .with<HoloTile>()
+        .update(|c| {
+            let sample_p = vec3(c.tf.translation.x * freq, t * 0.45 + c.seed.phase, c.tf.translation.z * freq);
+            let h = noise::fbm3(sample_p, 4_u32);
+            c.tf.translation.y = h * amp;
+            c.uni.params[0] = vec4(t, h, c.seed.phase, amp);
+        });
+}
+
+sys reset_heights {
+    let n = query(tf: &mut Transform)
+        .with<HoloTile>()
+        .update(|c| { c.tf.translation.y = 0.0; });
+    info!("Reset {} hologram tiles via OncePre", n);
+}
+
+schedule Startup { spawn_grid }
+schedule Update { toggle_freeze }
+schedule FixedUpdate {
+    once(pre) reset_heights,
+    chain FieldUpdate {
+        animate_field,
+        host::sync_bounds,
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (attribute
+    (identifier)
+    (meta_kv_list
+      (meta_kv
+        (identifier)
+        (string_literal))
+      (meta_kv
+        (identifier)
+        (string_literal))))
+  (path
+    (identifier)
+    (identifier))
+  (extern_declaration
+    (path
+      (identifier))
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier))
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier)))))
+    (type
+      (path
+        (identifier))))
+  (tag_declaration
+    (identifier))
+  (component_declaration
+    (identifier)
+    (require_clause
+      (path
+        (identifier))
+      (path
+        (identifier))
+      (path
+        (identifier)))
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))))
+  (resource_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (boolean_literal))))
+  (sys_declaration
+    (identifier)
+    (block
+      (spawn_batch_statement
+        (int_literal)
+        (int_literal)
+        (identifier)
+        (spawn_body
+          (component_init_entry
+            (path
+              (identifier)))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (binary_expression
+                  (parenthesized_expression
+                    (cast_expression
+                      (path
+                        (identifier))
+                      (type
+                        (path
+                          (identifier)))))
+                  (float_literal)))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (binary_expression
+                      (binary_expression
+                        (cast_expression
+                          (parenthesized_expression
+                            (binary_expression
+                              (path
+                                (identifier))
+                              (int_literal)))
+                          (type
+                            (path
+                              (identifier))))
+                        (float_literal))
+                      (float_literal))
+                    (float_literal)
+                    (binary_expression
+                      (binary_expression
+                        (cast_expression
+                          (parenthesized_expression
+                            (binary_expression
+                              (path
+                                (identifier))
+                              (int_literal)))
+                          (type
+                            (path
+                              (identifier))))
+                        (float_literal))
+                      (float_literal)))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (int_literal))
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (float_literal)
+                    (float_literal)
+                    (float_literal)
+                    (float_literal))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (call_expression
+                  (path
+                    (identifier))
+                  (argument_list
+                    (float_literal)
+                    (float_literal)
+                    (float_literal)
+                    (float_literal))))
+              (field_initializer
+                (identifier)
+                (float_literal))
+              (field_initializer
+                (identifier)
+                (float_literal))))
+          (component_init_entry
+            (path
+              (identifier)))
+          (component_init_entry
+            (path
+              (identifier))
+            (field_initializer_list
+              (field_initializer
+                (identifier)
+                (string_literal))))))))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier)))
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (if_expression
+        (call_expression
+          (field_expression
+            (path
+              (identifier)))
+          (field_expression)
+          (field_expression
+            (identifier)))
+        (call_expression)
+        (call_expression
+          (path
+            (identifier)
+            (identifier)))
+        (call_expression)
+        (block
+          (assignment_statement
+            (field_expression
+              (path
+                (identifier))
+              (identifier))
+            (unary_expression
+              (field_expression
+                (path
+                  (identifier))
+                (identifier))))
+          (log_statement
+            (string_literal)
+            (field_expression
+              (path
+                (identifier))
+              (identifier)))))))
+  (attribute
+    (identifier))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier)))
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (expression_statement
+        (if_expression
+          (field_expression
+            (path
+              (identifier)))
+          (field_expression)
+          (field_expression
+            (identifier))
+          (block
+            (return_statement))))
+      (let_statement
+        (identifier)
+        (cast_expression
+          (field_expression
+            (path
+              (identifier))
+            (identifier))
+          (type
+            (path
+              (identifier)))))
+      (let_statement
+        (identifier)
+        (field_expression
+          (path
+            (identifier))
+          (identifier)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (path
+            (identifier))
+          (identifier)))
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)
+              (path
+                (identifier)))
+            (query_term
+              (identifier)
+              (path
+                (identifier)))
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (let_statement
+                  (identifier)
+                  (call_expression
+                    (path
+                      (identifier))
+                    (argument_list
+                      (binary_expression
+                        (field_expression
+                          (field_expression
+                            (field_expression
+                              (path
+                                (identifier))
+                              (identifier))
+                            (identifier))
+                          (identifier))
+                        (path
+                          (identifier)))
+                      (binary_expression
+                        (binary_expression
+                          (path
+                            (identifier))
+                          (float_literal))
+                        (field_expression
+                          (field_expression
+                            (path
+                              (identifier))
+                            (identifier))
+                          (identifier)))
+                      (binary_expression
+                        (field_expression
+                          (field_expression
+                            (field_expression
+                              (path
+                                (identifier))
+                              (identifier))
+                            (identifier))
+                          (identifier))
+                        (path
+                          (identifier))))))
+                (let_statement
+                  (identifier)
+                  (call_expression
+                    (path
+                      (identifier)
+                      (identifier))
+                    (argument_list
+                      (path
+                        (identifier))
+                      (int_literal))))
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (field_expression
+                        (path
+                          (identifier))
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (binary_expression
+                    (path
+                      (identifier))
+                    (path
+                      (identifier))))
+                (assignment_statement
+                  (index_expression
+                    (field_expression
+                      (field_expression
+                        (path
+                          (identifier))
+                        (identifier))
+                      (identifier))
+                    (int_literal))
+                  (call_expression
+                    (path
+                      (identifier))
+                    (argument_list
+                      (path
+                        (identifier))
+                      (path
+                        (identifier))
+                      (field_expression
+                        (field_expression
+                          (path
+                            (identifier))
+                          (identifier))
+                        (identifier))
+                      (path
+                        (identifier))))))))))))
+  (sys_declaration
+    (identifier)
+    (block
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op
+            (closure
+              (identifier)
+              (block
+                (assignment_statement
+                  (field_expression
+                    (field_expression
+                      (field_expression
+                        (path
+                          (identifier))
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (float_literal)))))))
+      (log_statement
+        (string_literal)
+        (path
+          (identifier)))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_node
+      (path
+        (identifier))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_node
+      (path
+        (identifier))))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_node
+      (schedule_once
+        (path
+          (identifier))))
+    (schedule_node
+      (schedule_group
+        (identifier)
+        (schedule_node
+          (path
+            (identifier)))
+        (schedule_node
+          (path
+            (identifier)
+            (identifier)))))))

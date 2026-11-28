@@ -1,25 +1,23 @@
 //! Shared UI-free Bevy `0.20.1` hot/cold rendering sync crate (`#![forbid(unsafe_code)]`).
 //!
-//! # Why This Crate Exists
+//! # Intent
 //!
-//! `kalpa_sync` depends **only** on `kalpa_abi` and headless `bevy` — it carries **zero** UI
-//! crates (`bevy_feathers`, `bevy_ui`, `bevy_egui`) and **zero** runtime/JIT dependencies
-//! (`kalpa_runtime`, `kratu`, `cranelift-*`, `talc`, `libloading`).
+//! `kalpa_sync` is the single compiled source of truth for Kalpa's POD rendering and scene
+//! components (`SurfaceParams`, `ShaderUniforms`, `SurfaceAssets`, `MeshSource`, `LightParams`,
+//! `CameraParams`) and the [`AbstractMaterial`] copy-on-write synchronization pipeline.
 //!
-//! It serves as the single compiled source of truth for Kalpa's POD rendering/scene components
-//! across two consumers:
-//! 1. **`kalpa_runtime`** re-exports `kalpa_sync::*` so live Kratu scripts and native helper DLLs
-//!    control meshes, PBR materials, custom `.wesl` shaders, lights, and cameras through plain POD
-//!    data with zero `&mut Assets<T>` locks in `Update` / `FixedUpdate`.
+//! # How It Delivers
+//!
+//! This crate depends **only** on `kalpa_abi` and headless `bevy` — carrying **zero** UI crates
+//! (`bevy_feathers`, `bevy_ui`, `bevy_scene`, `bevy_egui`) and **zero** runtime/JIT crates
+//! (`kalpa_runtime`, `kratu`, `cranelift-*`, `talc`, `libloading`). Two consumers share it:
+//!
+//! 1. **`kalpa_runtime`** re-exports `kalpa_sync::*` so live Kratu scripts and helper DLLs drive
+//!    PBR materials, `.wesl`/`.wgsl` shaders, meshes, lights, and cameras through plain POD
+//!    components with zero `&mut Assets<T>` locks in `Update` or `FixedUpdate`.
 //! 2. **Graduated standalone Kratu Rust plugins** (`kratu::transpile_rust`) import `kalpa_sync`
-//!    directly whenever a script uses rendering components, eliminating duplicated string-templated
+//!    directly when rendering components are used, eliminating duplicated string-templated
 //!    `MaterialExtension` boilerplate.
-//!
-//! # Hot vs. Cold ECS Column Split & COW Material Cache
-//!
-//! Script hot loops often animate color, emissive glow, or shader uniforms at 60–120 Hz across
-//! thousands of entities, while shader/texture file paths rarely change. Splitting them into
-//! separate Bevy ECS columns keeps hot iteration cache-line tight (`48 B` vs. `792 B`):
 //!
 //! ```text
 //!  ECS Archetype Table Columns                    PostUpdate (`Changed<T>` Sync)
@@ -28,7 +26,7 @@
 //!  ├───────────────────────────────┤  │
 //!  │ ShaderUniforms        (128 B) │──┼──► sync_surface_materials
 //!  ├───────────────────────────────┤  │       │
-//!  │ SurfaceAssets         (792 B) │──┘       ├─ 1. First sync (no MeshMaterial3d yet):
+//!  │ SurfaceAssets         (792 B) │──┘       ├─ 1. Unattached (no MeshMaterial3d yet):
 //!  └───────────────────────────────┘          │      Look up SurfaceMaterialKey in
 //!                                             │      SurfaceMaterialCache (stores AssetId,
 //!                                             │      upgraded via Assets::get_strong_handle).
@@ -41,11 +39,55 @@
 //!                                                    (0 new allocations, 0 VRAM leak)
 //! ```
 //!
-//! # Why `#[derive(Reflect)]` Is Intentionally Omitted
+//! # Constraints & Order of Operations
 //!
-//! Components here embed `kalpa_abi::InlineStr` (from `#![no_std]` zero-dep `kalpa_abi`) and
-//! Kalpa forbids runtime reflection ops on hot ECS paths. All fields are fixed-size `#[repr(C)]`
-//! POD types verified at compile time for exact size and zero implicit padding.
+//! - **Hot/cold column split:** Animated scalar/color state (`48 B` [`SurfaceParams`], `128 B`
+//!   [`ShaderUniforms`]) lives in separate ECS columns from cold asset path strings (`792 B`
+//!   [`SurfaceAssets`]) so hot loops never pollute L1 cache.
+//! - **No `#[derive(Reflect)]`:** Components embed `kalpa_abi::InlineStr` (from `#![no_std]`
+//!   `kalpa_abi`) and Kalpa prohibits runtime reflection ops on hot ECS paths.
+//! - **`PostUpdate` sync:** All `Changed<T>` material/mesh/light/camera synchronization runs in
+//!   `PostUpdate`, after `Update` and `FixedUpdate` complete.
+//!
+//! # Outcomes
+//!
+//! - Static entities with identical material fields share one GPU material handle automatically.
+//! - Animated entities fork once and mutate in-place with zero per-frame handle allocations.
+//! - Headless ECS tests run without `RenderPlugin` or `AssetServer` because asset resources are
+//!   injected as `Option<...>`.
+//!
+//! # Examples
+//!
+//! Computing a canonical material deduplication key directly from POD components:
+//!
+//! ```rust
+//! use kalpa_sync::{ShaderUniforms, SurfaceMaterialKey, SurfaceParams};
+//!
+//! let surface = SurfaceParams {
+//!     metallic: -0.0,
+//!     ..Default::default()
+//! };
+//! let uniforms = ShaderUniforms::default();
+//! let key = SurfaceMaterialKey::from_components(&surface, Some(&uniforms), None);
+//! assert_eq!(key.metallic, 0.0_f32.to_bits());
+//! ```
+//!
+//! Registering [`KalpaSyncPlugin`] in a standalone or graduated Bevy app:
+//!
+//! ```rust,ignore
+//! use bevy::prelude::*;
+//! use kalpa_sync::{KalpaSyncPlugin, SurfaceParams};
+//!
+//! App::new()
+//!     .add_plugins((DefaultPlugins, KalpaSyncPlugin))
+//!     .add_systems(Startup, |mut commands: Commands| {
+//!         commands.spawn(SurfaceParams {
+//!             base_color: [0.2, 0.7, 1.0, 1.0],
+//!             ..Default::default()
+//!         });
+//!     })
+//!     .run();
+//! ```
 #![forbid(unsafe_code)]
 
 pub mod material;
@@ -63,6 +105,8 @@ use bevy::render::render_resource::Face;
 use kalpa_abi::InlineStr;
 
 /// Compile-time POD layout guard matching `CONTRACTS.md §2.2`.
+///
+/// Fails compilation immediately if any rendering POD component changes size or alignment.
 macro_rules! assert_pod_layout {
     ($($ty:ty => ($size:expr, $align:expr)),* $(,)?) => {
         const _: () = {
@@ -80,8 +124,13 @@ macro_rules! assert_pod_layout {
 
 /// HOT per-frame PBR surface state (`48 B`, align `4`, zero implicit padding).
 ///
-/// Fits inside a single 64-byte CPU cache line so animated material loops never touch cold
-/// [`SurfaceAssets`] path strings (`792 B`). Synced to [`AbstractMaterial`] in `PostUpdate`.
+/// # Intent
+/// Gives scripts and native systems a single-cache-line POD component for animating PBR color,
+/// emissive glow, metallic/roughness, and render flags at full frame rate.
+///
+/// # Constraints
+/// Fits within one 64-byte CPU cache line; keep asset paths in [`SurfaceAssets`] (`792 B`) so
+/// hot `SurfaceParams` queries never touch cold strings. Synced to [`AbstractMaterial`] in `PostUpdate`.
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub struct SurfaceParams {
@@ -161,7 +210,12 @@ impl SurfaceParams {
 
 /// Optional HOT custom shader uniforms (`128 B` = 2 cache lines, align `4`, zero implicit padding).
 ///
-/// Attach only to entities whose custom `.wesl` / `.wgsl` shader reads `kalpa_params` at
+/// # Intent
+/// Exposes eight `vec4<f32>` registers (`params`) to custom `.wesl` / `.wgsl` shaders without
+/// allocating per-material uniform structs.
+///
+/// # Constraints
+/// Attach only to entities whose custom shader binds `kalpa_params` at
 /// `@group(constants::MATERIAL_BIND_GROUP) @binding(100)`.
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
@@ -172,9 +226,13 @@ pub struct ShaderUniforms {
 
 /// COLD shader and texture asset paths (`792 B`, align `4`, zero implicit padding).
 ///
-/// Stored in a separate Bevy ECS column from [`SurfaceParams`] so hot per-frame material loops
-/// never pull 792 bytes of string data into L1 cache. Re-resolving asset handles via `AssetServer`
-/// occurs only when `Changed<SurfaceAssets>` fires (or on initial material creation / COW fork).
+/// # Intent
+/// Separates infrequent `AssetServer` path strings from hot [`SurfaceParams`] and
+/// [`ShaderUniforms`] so animated material queries stay cache-compact.
+///
+/// # Order of Operations
+/// `AssetServer::load` runs only when `Changed<SurfaceAssets>` fires, on initial material creation,
+/// or on copy-on-write fork from a shared material handle.
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SurfaceAssets {
@@ -198,8 +256,13 @@ fn norm_f32_bits(v: f32) -> u32 {
 
 /// Canonical hashable deduplication key for static/shared [`SurfaceMaterialCache`] entries.
 ///
-/// Normalizes `-0.0` to `+0.0` and compares exact IEEE-754 bit patterns so static entities with
-/// identical surface state share one GPU material instance.
+/// # Intent
+/// Allows static entities with identical surface parameters, uniforms, and asset paths to share
+/// one `AbstractMaterial` handle for GPU instancing.
+///
+/// # How It Delivers
+/// Normalizes `-0.0` to `+0.0` and hashes exact IEEE-754 `u32` bit patterns (`f32::to_bits`),
+/// avoiding `Eq`/`Hash` issues on raw `f32` while preventing cache splits between `-0.0` and `+0.0`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SurfaceMaterialKey {
     /// Canonical bit representation of [`SurfaceParams::base_color`].
@@ -247,12 +310,16 @@ impl SurfaceMaterialKey {
 
 /// Procedural primitive or asset-backed mesh source descriptor (`152 B`, align `4`, zero padding).
 ///
-/// Supported `kind` discriminants:
-/// - `0`: Cuboid (`dims = [x, y, z, _]`)
-/// - `1`: Sphere (`dims = [radius, _, _, _]`)
-/// - `2`: Plane3d (`dims = [width_x, _, depth_z, _]`)
-/// - `3`: Cylinder (`dims = [radius, height, _, _]`)
-/// - `4`: External mesh asset loaded from `path` via `AssetServer`
+/// # Intent
+/// Lets scripts spawn or swap procedural 3D shapes or external mesh assets via plain POD bytes.
+///
+/// # How It Delivers
+/// Synced in `PostUpdate` into Bevy's `Mesh3d` component based on `kind`:
+/// - `0`: `Cuboid` (`dims = [x, y, z, _]`)
+/// - `1`: `Sphere` (`dims = [radius, _, _, _]`)
+/// - `2`: `Plane3d` (`dims = [width_x, _, depth_z, _]`)
+/// - `3`: `Cylinder` (`dims = [radius, height, _, _]`)
+/// - `4`: External mesh asset loaded from `path` via `AssetServer` (ignored if headless)
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
 pub struct MeshSource {
@@ -268,8 +335,9 @@ pub struct MeshSource {
 
 /// Dynamic light source parameters (`28 B`, align `4`, zero implicit padding).
 ///
+/// # Outcomes
 /// Synced in `PostUpdate` to Bevy's [`PointLight`] (`kind == 0`), [`DirectionalLight`] (`kind == 1`),
-/// or [`SpotLight`] (`kind == 2`).
+/// or [`SpotLight`] (`kind == 2`); unknown `kind` values are ignored cleanly.
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub struct LightParams {
@@ -310,6 +378,7 @@ impl LightParams {
 
 /// Dynamic perspective camera parameters (`32 B`, align `4`, zero implicit padding).
 ///
+/// # Outcomes
 /// Synced in `PostUpdate` to [`Camera3d`], [`Camera`], and [`Projection::Perspective`].
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
@@ -366,8 +435,15 @@ impl CameraParams {
 
 /// Bevy plugin registering [`AbstractMaterial`] and `PostUpdate` `Changed<T>` sync systems.
 ///
-/// Works in both full graphical apps (where `AssetServer` is present and [`MaterialPlugin`] is
-/// registered) and minimal headless unit-test worlds (where `AssetServer` may be absent).
+/// # Intent
+/// Installs the shared rendering sync pipeline once per Bevy [`App`] — whether via `KalpaPlugin`
+/// at runtime or directly inside a graduated Kratu Rust plugin.
+///
+/// # How It Delivers
+/// - Registers `MaterialPlugin::<AbstractMaterial>` when `AssetServer` is present (skipped cleanly
+///   in minimal headless ECS test worlds).
+/// - Initializes [`SurfaceMaterialCache`] and schedules `sync_surface_materials`, `sync_meshes`,
+///   `sync_lights`, and `sync_cameras` in `PostUpdate`.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct KalpaSyncPlugin;
 
@@ -455,7 +531,7 @@ mod tests {
         );
     }
 
-    /// Proves the full 3-stage [`SurfaceMaterialCache`] lifecycle:
+    /// Proves the full 3-state [`SurfaceMaterialCache`] lifecycle:
     /// 1. Static entities with identical [`SurfaceParams`] deduplicate onto one shared `Handle`.
     /// 2. Mutating one entity triggers a single copy-on-write (COW) fork + [`OwnedMaterialHandle`]
     ///    tag while leaving sibling entities completely untouched.

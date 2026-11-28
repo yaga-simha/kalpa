@@ -1,8 +1,39 @@
 //! Frozen Host Schema and Mid-Level Intermediate Representation (MIR) types.
 //!
-//! Shared as the single source of truth across `kratu` (`sema`, `mir::{lower,passes}`, `jit`,
-//! Slice 3 `transpile`) and `kalpa_runtime`. Every type in this module is pure POD-friendly data
-//! with **zero `bevy*` dependencies** and **`#![forbid(unsafe_code)]`**.
+//! # Intent
+//! Define the single canonical data contract between Kratu's frontend (`sema`, `mir::lower`),
+//! middle-end (`mir::passes`), backends (`jit`, `transpile`), and `kalpa_runtime`—with
+//! **zero `bevy*` dependencies** and **`#![forbid(unsafe_code)]`**.
+//!
+//! # How It Delivers
+//! Every type here is pure, self-contained POD-friendly metadata:
+//! - [`HostSchema`] / [`HostTypeSchema`] / [`HostFnSig`]: describes Bevy host components,
+//!   resources, events, messages, and direct-linked leaf functions.
+//! - [`MirType`] / [`OptionLayout`]: encodes Kratu's C-ABI layouts (`#[repr(C)]`, `12 B` `vec3`,
+//!   `16 B` `vec4`/`quat`, and 4 deterministic `Option<T>` encodings).
+//! - [`MirModule`], [`MirSystem`], [`MirObserver`], [`MirQueryChain`], [`MirSpawn`],
+//!   [`MirStmt`], and [`MirExpr`]: represent lowered, pass-optimized programs.
+//!
+//! # Constraints & Order of Operations
+//! - **Exact `#[repr(C)]` parity:** `MirType::layout()` and `compute_schema_hash()` must remain
+//!   in lockstep with `kalpa_abi` and `kalpa_sync` so JIT memory reads/writes match Bevy columns.
+//! - **Query-table synchronization:** Whenever a pass mutates an embedded `MirStmt::QueryChain` or
+//!   `MirExpr::QueryExpr`, it must keep `MirSystem::queries[q.query_idx]` synchronized.
+//!
+//! # Outcomes
+//! Allows `kratu` to compile and test MIR + JIT + Rust transpilation independently of Bevy while
+//! guaranteeing identical ABI layout hashes at runtime.
+//!
+//! # Example
+//! ```
+//! use kratu::mir::{MirType, OptionLayout};
+//!
+//! assert_eq!(MirType::Vec3.layout(), (12, 4));
+//! assert_eq!(
+//!     MirType::Option(Box::new(MirType::Entity)).option_layout(),
+//!     Some(OptionLayout::EntityNiche)
+//! );
+//! ```
 //!
 //! # Reference Manual for Junior Engineers
 //!
@@ -88,7 +119,9 @@ use kalpa_abi::{
     FIELD_TYPE_VEC3, FIELD_TYPE_VEC4,
 };
 
+/// Standard 64-bit FNV-1a offset basis (`0xcbf29ce484222325`).
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// Standard 64-bit FNV-1a prime (`0x00000100000001b3`).
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Mixes `bytes` into a running 64-bit FNV-1a hash accumulator (`const`-compatible).
@@ -244,6 +277,19 @@ pub fn kratu_mouse_button_bit(name: &str) -> Option<u32> {
         "Forward" => Some(4),
         _ => None,
     }
+}
+
+/// Pipe-delimited Bevy `KeyCode::*` names ordered strictly by `kratu_key_bit` index (`0..=81`).
+const BEVY_KEY_CODES: &str = "KeyCode::KeyA|KeyCode::KeyB|KeyCode::KeyC|KeyCode::KeyD|KeyCode::KeyE|KeyCode::KeyF|KeyCode::KeyG|KeyCode::KeyH|KeyCode::KeyI|KeyCode::KeyJ|KeyCode::KeyK|KeyCode::KeyL|KeyCode::KeyM|KeyCode::KeyN|KeyCode::KeyO|KeyCode::KeyP|KeyCode::KeyQ|KeyCode::KeyR|KeyCode::KeyS|KeyCode::KeyT|KeyCode::KeyU|KeyCode::KeyV|KeyCode::KeyW|KeyCode::KeyX|KeyCode::KeyY|KeyCode::KeyZ|KeyCode::Digit0|KeyCode::Digit1|KeyCode::Digit2|KeyCode::Digit3|KeyCode::Digit4|KeyCode::Digit5|KeyCode::Digit6|KeyCode::Digit7|KeyCode::Digit8|KeyCode::Digit9|KeyCode::ArrowUp|KeyCode::ArrowDown|KeyCode::ArrowLeft|KeyCode::ArrowRight|KeyCode::Space|KeyCode::Enter|KeyCode::Escape|KeyCode::Backspace|KeyCode::Tab|KeyCode::ShiftLeft|KeyCode::ShiftRight|KeyCode::ControlLeft|KeyCode::ControlRight|KeyCode::AltLeft|KeyCode::AltRight|KeyCode::SuperLeft|KeyCode::SuperRight|KeyCode::F1|KeyCode::F2|KeyCode::F3|KeyCode::F4|KeyCode::F5|KeyCode::F6|KeyCode::F7|KeyCode::F8|KeyCode::F9|KeyCode::F10|KeyCode::F11|KeyCode::F12|KeyCode::Minus|KeyCode::Equal|KeyCode::BracketLeft|KeyCode::BracketRight|KeyCode::Backslash|KeyCode::Semicolon|KeyCode::Quote|KeyCode::Backquote|KeyCode::Comma|KeyCode::Period|KeyCode::Slash|KeyCode::Delete|KeyCode::Home|KeyCode::End|KeyCode::PageUp|KeyCode::PageDown|KeyCode::CapsLock";
+/// Pipe-delimited Bevy `MouseButton::*` names ordered strictly by `kratu_mouse_button_bit` (`0..=4`).
+const BEVY_MOUSE_BUTTONS: &str = "MouseButton::Left|MouseButton::Right|MouseButton::Middle|MouseButton::Back|MouseButton::Forward";
+/// Inverse lookup from `InputSnapshot` key bit (`0..=81`) to Bevy `KeyCode::*` path.
+pub fn kratu_key_bit_to_bevy(bit: u32) -> Option<&'static str> {
+    BEVY_KEY_CODES.split('|').nth(bit as usize)
+}
+/// Inverse lookup from `InputSnapshot` mouse-button bit (`0..=4`) to Bevy `MouseButton::*` path.
+pub fn kratu_mouse_button_bit_to_bevy(bit: u32) -> Option<&'static str> {
+    BEVY_MOUSE_BUTTONS.split('|').nth(bit as usize)
 }
 
 /// Host-provided schema registry passed to [`crate::analyze`].
@@ -459,7 +505,7 @@ impl MirType {
 
     /// Returns the physical [`OptionLayout`] for `Option<inner>`.
     ///
-    /// Phase 1 invariant: `sema` MUST reject `Option<E>` with `E0105` if enum `E`
+    /// Invariant: `sema` MUST reject `Option<E>` with `E0105` if enum `E`
     /// has `> 255` variants or any variant with discriminant `255` (reserved for `None`).
     pub fn option_niche_layout(inner: &MirType) -> OptionLayout {
         match inner {
@@ -590,6 +636,10 @@ pub struct MirModule {
     pub name: String,
     /// Imported `.kratu` module paths (`use a::b;`).
     pub imports: Vec<String>,
+    /// User-declared POD `struct` types.
+    pub structs: Vec<MirType>,
+    /// User-declared `enum` types (excluding `fsm` component enums).
+    pub enums: Vec<MirType>,
     /// Local and extern components & tags (including desugared `fsm` enum components).
     pub components: Vec<MirComponent>,
     /// Local and extern singleton resources.
@@ -660,6 +710,8 @@ pub struct MirComponent {
     pub default_bytes: Vec<u8>,
     /// Required component names (`require(...)`).
     pub required_comps: Vec<String>,
+    /// Variant `(name, discriminant)` pairs for `fsm` enum components.
+    pub enum_variants: Option<Vec<(String, u8)>>,
 }
 
 /// Singleton POD resource declaration in MIR.
@@ -760,7 +812,7 @@ pub struct MirSystem {
     pub params: Vec<MirResParam>,
     /// Flat list of queries used in `body`, ordered by `MirQueryChain::query_idx`.
     ///
-    /// Phase 1 invariant: MIR Passes 1–4 MUST keep `MirSystem::queries[q.query_idx]`
+    /// Invariant: MIR Passes 1–4 MUST keep `MirSystem::queries[q.query_idx]`
     /// and any embedded `MirStmt::QueryChain` / `MirExpr::QueryExpr` in `body` synchronized.
     pub queries: Vec<MirQueryChain>,
     /// System body statements.
@@ -783,7 +835,7 @@ pub struct MirScheduleEntry {
     pub system: String,
     /// True if `system` refers to an `extern sys` rather than a local `MirSystem`.
     ///
-    /// Phase 1 invariant: `kratu-jit` skips emitting a `SystemDesc` for `is_extern_sys == true`
+    /// Invariant: `kratu-jit` skips emitting a `SystemDesc` for `is_extern_sys == true`
     /// entries and expresses ordering via `before_set` / `after_set` on adjacent local systems.
     pub is_extern_sys: bool,
     /// Schedule name (`"Startup"`, `"PreUpdate"`, `"Update"`, `"FixedUpdate"`, `"PostUpdate"`, `"Last"`, `"OnEnter"`, `"OnExit"`).
@@ -836,7 +888,7 @@ pub struct MirObserver {
     pub params: Vec<MirResParam>,
     /// Flat list of queries used in `body`, ordered by `MirQueryChain::query_idx`.
     ///
-    /// Phase 1 invariant: MIR Passes 1–4 MUST keep `MirObserver::queries[q.query_idx]`
+    /// Invariant: MIR Passes 1–4 MUST keep `MirObserver::queries[q.query_idx]`
     /// and any embedded `MirStmt::QueryChain` / `MirExpr::QueryExpr` in `body` synchronized.
     pub queries: Vec<MirQueryChain>,
     /// Observer body statements.
@@ -1008,7 +1060,7 @@ pub enum MirStmt {
 /// Fused fluent `query(...)` or `messages<M>()` pipeline.
 ///
 /// Every chain executes via `KalpaHostApi` Slot 2 (`for_each_chunk`) in JIT mode, or lowers to
-/// a native Bevy `Query` / `MessageReader` loop in Slice 3 Rust transpilation:
+/// a native Bevy `Query` / `MessageReader` loop in standalone Rust transpilation:
 /// - **`terms`** map 1-to-1 to `QueryDesc.terms` (minus `Entity`, which arrives in `ChunkView.entities`).
 /// - **`entity_target`** switches the chain to single-entity O(1) Slot 5 (`entity_get`) dispatch,
 ///   reading with `is_mut = 0` for guards and fetching `is_mut = 1` lazily only on actual writes.
@@ -1066,7 +1118,7 @@ pub enum MirQueryAccess {
 
 /// Single term inside a [`MirQueryChain`].
 ///
-/// Phase 1 invariant: `.changed<T>()` and `.added<T>()` MUST be emitted as separate
+/// Invariant: `.changed<T>()` and `.added<T>()` MUST be emitted as separate
 /// filter terms (`MirQueryAccess::Changed` / `MirQueryAccess::Added`, without
 /// `COL_FLAG_UNTRACKED`) so Bevy `summary_tick` pre-filtering works.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1660,7 +1712,7 @@ pub enum MirConst {
     Mat4([f32; 16]),
     /// UTF-8 string literal (for `InlineStr<N>` or `StrView`).
     ///
-    /// Phase 1 invariant: `kratu-jit` MUST materialize string literals to the destination
+    /// Invariant: `kratu-jit` MUST materialize string literals to the destination
     /// `InlineStr<N>` capacity (zero-padded to `N`), never reading past a shorter literal's stack slot.
     Str(String),
     /// `#[repr(u8)]` enum variant discriminant.

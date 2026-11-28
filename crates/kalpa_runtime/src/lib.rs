@@ -1,32 +1,31 @@
 #![deny(unsafe_code)]
 //! Kalpa Bevy host runtime for live `.kratu` JIT scripts and native `.cdylib` helper modules.
 //!
-//! `kalpa_runtime` bridges dynamic guest modules into a standard Bevy `0.20` [`bevy::prelude::App`]
-//! with **zero UI crate dependencies** and a strict safety quarantine.
+//! # Intent
 //!
-//! # Safety Boundary
+//! Let a standard Bevy `0.20` [`bevy::prelude::App`] hot-load, execute, pause/step, and safely
+//! unload dynamic guest logic (both Cranelift-compiled `.kratu` scripts and native Rust `.cdylib`
+//! modules) with **zero UI crate dependencies**, **zero schedule-rebuild flicker on hot-swap**, and
+//! a **strict `< 1,000 LOC` `unsafe` quarantine**.
 //!
-//! ```text
-//! crates/kalpa_runtime/src/
-//! ├── lib.rs         (#![deny(unsafe_code)])    Crate map & public re-exports
-//! ├── types.rs       (#![forbid(unsafe_code)])  ABI-shared POD resources, handles, error types, traits
-//! ├── lifecycle.rs   (#![forbid(unsafe_code)])  KalpaPlugin, frame schedule wiring, input/time/name sync
-//! ├── states.rs      (#![forbid(unsafe_code)])  DynamicStates & KalpaDespawnOnExit state machine
-//! ├── assets.rs      (#![forbid(unsafe_code)])  .kratu / .blob AssetLoaders, DAG cascade & atomic rollback
-//! ├── logging.rs     (#![forbid(unsafe_code)])  tracing_subscriber::Layer -> LogRingBuffer (512 cap)
-//! └── ffi/           (quarantined unsafe)       ChunkView push, CmdBuf replay, ModHeap, DLL & JIT lifecycle
-//! ```
+//! # How It Delivers
 //!
-//! All `unsafe` code is isolated inside [`ffi`]; every other module enforces
-//! `#![forbid(unsafe_code)]`. Rendering sync components (`SurfaceParams`, `ShaderUniforms`,
-//! `SurfaceAssets`, `AbstractMaterial`, `KalpaSyncPlugin`, etc.) live in the `#![forbid(unsafe_code)]`
-//! sibling crate `kalpa_sync` and are re-exported at the root of this crate.
+//! 1. **Safe Bevy integration (`types`, `lifecycle`, `states`, `assets`, `logging`):** All
+//!    high-level scheduling, state transitions, `.kratu` / `.blob` asset DAG cascades, and
+//!    `tracing` log capture enforce `#![forbid(unsafe_code)]`.
+//! 2. **Quarantined 13-slot C-ABI kernel ([`ffi`]):** Guest modules communicate exclusively
+//!    through the frozen 13-slot `KalpaHostApi` vtable (`Slots 0..=12`), push-iterating Bevy
+//!    archetype columns via `ChunkView`/`ColView`, recording structural mutations into 16 B-aligned
+//!    `CmdBuf` slabs, and allocating scratch memory from isolated `talc` v5 `ModHeap` arenas.
+//! 3. **Re-exported POD render/camera/light sync (`kalpa_sync`):** Graphics components
+//!    (`SurfaceParams`, `ShaderUniforms`, `SurfaceAssets`, `AbstractMaterial`, `KalpaSyncPlugin`)
+//!    live in `#![forbid(unsafe_code)]` sibling crate `kalpa_sync` and are re-exported here.
 //!
-//! # Frame Schedule Timeline
+//! # Constraints & Order of Operations
 //!
-//! Installing [`KalpaPlugin`] wires Kalpa's host systems, permanent one-shot anchors
-//! (`OncePre` / `OncePost`), and safe-point [`ModLifecycleFlush`] schedule into Bevy's
-//! [`bevy::app::MainScheduleOrder`]:
+//! - **UI-free guarantee:** `kalpa_runtime` never depends on `bevy_feathers`, `bevy_ui`,
+//!   `bevy_scene`, or `bevy_egui`.
+//! - **Frame timeline installed by [`KalpaPlugin`]:**
 //!
 //! ```text
 //! Startup
@@ -64,6 +63,13 @@
 //!   └─ 2. process_kratu_asset_events  (AssetEvent DAG topo-sort, compile-all, atomic swap/rollback)
 //! ```
 //!
+//! # Outcomes
+//!
+//! - Installing [`KalpaPlugin`] gives the host deterministic time/input POD snapshots, runtime
+//!   state machines, bounded `LogRingBuffer` capture, and safe-point hot-reload/eviction.
+//! - Broken `.kratu` edits fail during compile-all validation or pre-commit loading without ever
+//!   replacing the last-known-good (LKG) module.
+//!
 //! # Feature Flags
 //!
 //! - `kratu-jit`: Enables Cranelift JIT loading (`KalpaWorldExt::load_compiled_kratu`,
@@ -72,7 +78,9 @@
 //! - `signed-mods`: Enables `TrustMode::Signed` Ed25519 module signature verification.
 //! - `profiling`, `profiling-alloc`, `profiling-callgrind`: Opt-in `hotpath` instrumentation.
 //!
-//! # Quick Start
+//! # Examples
+//!
+//! Minimal headless host app setup:
 //!
 //! ```no_run
 //! use bevy::prelude::App;
@@ -82,14 +90,31 @@
 //! app.add_plugins(KalpaPlugin::default());
 //! app.update();
 //! ```
+//!
+//! Hot-loading a `.kratu` script at runtime (requires `--features kratu-jit`):
+//!
+//! ```rust,ignore
+//! use kalpa_runtime::{DEFAULT_MOD_HEAP_LIMIT, KalpaWorldExt};
+//!
+//! let mod_id = app
+//!     .world_mut()
+//!     .reload_kratu_source(src, "cube.kratu", DEFAULT_MOD_HEAP_LIMIT)?;
+//! ```
 
+/// Live `.kratu` DAG cascade loaders and [`BlobAsset`] loader.
 pub mod assets;
 /// Quarantined FFI boundary (`ChunkView`, `CmdBuf`, `ModHeap`, `libloading`, `JITModule` lifecycle).
 #[allow(unsafe_code)]
 pub mod ffi;
+/// Host plugin wiring, contextual time/input refresh, bidirectional `EntityName` sync, and `Once` anchors.
 pub mod lifecycle;
+/// Structured `tracing_subscriber::Layer` forwarding host and guest logs into [`LogRingBuffer`].
 pub mod logging;
+/// Non-generic runtime state/substate machine (`DynamicStates`) executed in `StateTransition`.
 pub mod states;
+/// Ed25519 authenticity and integrity verification for [`TrustMode::Signed`].
+pub mod trust;
+/// Safe host types, POD ABI resources, error enums, and extension traits.
 pub mod types;
 
 pub use assets::{BlobAsset, KalpaModuleAsset, KratuAssetRegistry, reload_kratu_assets};

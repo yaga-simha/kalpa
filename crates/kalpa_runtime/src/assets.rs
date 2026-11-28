@@ -1,7 +1,14 @@
 //! Bevy asset loaders for `.kratu` scripts ([`KalpaModuleAsset`] with `use` DAG cascade) and raw
-//! binary payloads ([`BlobAsset`]), processed atomically at [`ModLifecycleFlush`].
+//! binary payloads ([`BlobAsset`]), processed atomically at `ModLifecycleFlush`.
 //!
-//! # Live `.kratu` Reload & Atomic Rollback Flow
+//! # Intent
+//!
+//! Integrate `.kratu` scripts into Bevy's native `AssetServer` hot-reload pipeline so editing any
+//! script on disk automatically recompiles and swaps that module **and all transitive `use`
+//! dependents** in topological order—while never breaking the running game on syntax, semantic, or
+//! runtime schema errors.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //! Disk edit (.kratu)
@@ -20,9 +27,9 @@
 //!   │       • Pull in all reverse dependents (any loaded module whose `use` chain reaches dirty)
 //!   ├─ 4. Cycle-safe DFS topological sort (dependencies compiled & loaded BEFORE dependents)
 //!   └─ 5. Atomic Compile-Before-Swap Cascade (when built with `--features kratu-jit`):
-//!           Phase A — Compile ALL modules first (parse -> analyze -> compile_jit):
+//!           Step 1 (Compile All) — Parse, analyze, and JIT-compile every module first:
 //!             └─ Any error? Log diagnostics, free all newly-compiled JITModules, KEEP LKG!
-//!           Phase B — Commit ALL modules under deferred `Startup` batch:
+//!           Step 2 (Atomic Commit) — Load every module under a deferred `Startup` batch:
 //!             begin_startup_batch() -> load_compiled_kratu() in topological order
 //!             ├─ All succeed? Save new LKG snapshots -> commit_startup_batch()
 //!             └─ Any fails (e.g. SchemaMismatch mid-batch)?
@@ -30,8 +37,30 @@
 //!                  rollback_cascade_commits() in reverse order (restore LKG or unload new mods)
 //! ```
 //!
-//! Because `Startup` systems for newly-added modules are deferred until the entire cascade commits,
-//! a mid-batch failure never leaks half-initialized entities into `World`.
+//! # Constraints & Order of Operations
+//!
+//! - `process_kratu_asset_events` runs in `ModLifecycleFlush` strictly `.after(run_mod_lifecycle_flush)`.
+//! - Because newly-added modules' `Startup` systems are deferred behind `begin_startup_batch()`
+//!   until the atomic commit step loads every module in the topological batch, a mid-batch
+//!   `SchemaMismatch` never leaks half-initialized entities into `World`.
+//! - Cyclic `use` edges (`A -> B -> A`) are broken cleanly during DFS using `VisitState::Visiting`.
+//!
+//! # Outcomes
+//!
+//! - Valid edits cascade cleanly in dependency order; unchanged topologies swap function pointers
+//!   in-place.
+//! - Failed edits log rendered diagnostics via `tracing::error!(target: "kalpa::kratu", ...)` and
+//!   leave all last-known-good modules running untouched.
+//!
+//! # Examples
+//!
+//! Loading a `.kratu` entry script via Bevy's `AssetServer`:
+//!
+//! ```rust,ignore
+//! fn setup(asset_server: Res<AssetServer>, mut keep: Local<Option<Handle<KalpaModuleAsset>>>) {
+//!     *keep = Some(asset_server.load::<KalpaModuleAsset>("scripts/cube.kratu"));
+//! }
+//! ```
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
@@ -53,8 +82,11 @@ use crate::ffi::{
     begin_startup_batch, build_host_schema, commit_startup_batch, discard_compiled_kratu,
     discard_startup_batch, host_api_syms,
 };
+use crate::trust::{DetachedSigMap, sidecar_sig_path};
 #[cfg(feature = "kratu-jit")]
-use crate::types::DEFAULT_MOD_HEAP_LIMIT;
+use crate::trust::{current_trust_mode, verify_kratu_source, with_verified_load_token};
+#[cfg(feature = "kratu-jit")]
+use crate::types::{DEFAULT_MOD_HEAP_LIMIT, TrustMode};
 use crate::types::{KalpaWorldExt, ModId, ModLifecycleFlush};
 
 /// Loaded Kratu source module asset (`.kratu`) with resolved `use` dependency handles.
@@ -115,7 +147,9 @@ impl AssetLoader for BlobAssetLoader {
 
 /// Bevy [`AssetLoader`] for `.kratu` scripts, discovering `use` edges for DAG cascade reloads.
 #[derive(Default, TypePath)]
-pub struct KalpaModuleLoader;
+pub struct KalpaModuleLoader {
+    detached_sigs: DetachedSigMap,
+}
 
 impl AssetLoader for KalpaModuleLoader {
     type Asset = KalpaModuleAsset;
@@ -131,6 +165,11 @@ impl AssetLoader for KalpaModuleLoader {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
         let source = String::from_utf8(bytes)?;
+
+        let sig_path = sidecar_sig_path(load_context.path().path());
+        let detached_sig = load_context.read_asset_bytes(sig_path).await.ok();
+        self.detached_sigs
+            .set(&load_context.path().to_string(), detached_sig);
 
         #[cfg(feature = "kratu-jit")]
         {
@@ -182,6 +221,7 @@ async fn resolve_import_path(
 pub struct KratuAssetRegistry {
     loaded: HashMap<AssetId<KalpaModuleAsset>, ModId>,
     last_good_sources: HashMap<AssetId<KalpaModuleAsset>, (String, String)>,
+    last_good_sigs: HashMap<AssetId<KalpaModuleAsset>, Option<Vec<u8>>>,
 }
 
 impl KratuAssetRegistry {
@@ -221,9 +261,11 @@ pub(crate) fn register_kalpa_assets(app: &mut App) {
     if !app.world().contains_resource::<AssetServer>() {
         return;
     }
+    let detached_sigs = DetachedSigMap::default();
     app.init_asset::<KalpaModuleAsset>()
         .init_asset::<BlobAsset>()
-        .init_asset_loader::<KalpaModuleLoader>()
+        .insert_resource(detached_sigs.clone())
+        .register_asset_loader(KalpaModuleLoader { detached_sigs })
         .init_asset_loader::<BlobAssetLoader>()
         .init_resource::<KratuAssetRegistry>()
         .init_resource::<PendingKratuReloads>()
@@ -244,6 +286,7 @@ pub fn reload_kratu_assets(world: &mut World) {
         .get_resource_mut::<KratuAssetRegistry>()
         .map(|mut reg| {
             reg.last_good_sources.clear();
+            reg.last_good_sigs.clear();
             reg.loaded.drain().map(|(_, m)| m).collect()
         })
         .unwrap_or_default();
@@ -303,6 +346,7 @@ fn unload_removed_assets(world: &mut World, removed: HashSet<AssetId<KalpaModule
             .get_resource_mut::<KratuAssetRegistry>()
             .and_then(|mut reg| {
                 reg.last_good_sources.remove(&id);
+                reg.last_good_sigs.remove(&id);
                 reg.loaded.remove(&id)
             });
         if let Some(mid) = mod_id {
@@ -471,12 +515,13 @@ fn topo_visit(
     }
 }
 
-/// Immutable source snapshot captured before entering the JIT compile phase.
+/// Immutable source snapshot captured before entering the JIT compile-all step.
 #[cfg(feature = "kratu-jit")]
 struct ModuleSnapshot {
     id: AssetId<KalpaModuleAsset>,
     path: String,
     source: String,
+    detached_sig: Option<Vec<u8>>,
 }
 
 /// Ready-to-commit compiled JIT module paired with its source snapshot and compile timing.
@@ -487,14 +532,15 @@ struct CompiledModuleEntry {
     compile_ms: f64,
 }
 
-/// Record of a module committed during Phase B so it can be rolled back if a downstream module fails.
+/// Record of a module committed during the atomic commit step so it can be rolled back if a
+/// downstream module fails.
 #[cfg(feature = "kratu-jit")]
 struct CommittedModule {
     id: AssetId<KalpaModuleAsset>,
     mod_id: ModId,
 }
 
-/// Executes the two-phase atomic cascade reload (Phase A: compile all, Phase B: commit or roll back).
+/// Executes the two-step atomic cascade reload (Step 1: compile all, Step 2: commit or roll back).
 #[cfg(feature = "kratu-jit")]
 fn compile_and_commit_cascade(world: &mut World, ordered: &[AssetId<KalpaModuleAsset>]) {
     let snapshots = snapshot_ordered_assets(world, ordered);
@@ -502,16 +548,17 @@ fn compile_and_commit_cascade(world: &mut World, ordered: &[AssetId<KalpaModuleA
         return;
     }
 
+    let trust_mode = current_trust_mode(world);
     let schema = build_host_schema(world);
     let syms = host_api_syms();
-    let Some(compiled_batch) = compile_cascade_batch(snapshots, &schema, &syms) else {
+    let Some(compiled_batch) = compile_cascade_batch(snapshots, &trust_mode, &schema, &syms) else {
         return;
     };
 
     commit_cascade_batch(world, compiled_batch);
 }
 
-/// Clones `(id, path, source)` snapshots for all still-present assets in topological order.
+/// Clones `(id, path, source, detached_sig)` snapshots for all still-present assets in topological order.
 #[cfg(feature = "kratu-jit")]
 fn snapshot_ordered_assets(
     world: &World,
@@ -520,6 +567,7 @@ fn snapshot_ordered_assets(
     let Some(assets) = world.get_resource::<Assets<KalpaModuleAsset>>() else {
         return Vec::new();
     };
+    let sigs = world.get_resource::<DetachedSigMap>();
     ordered
         .iter()
         .filter_map(|&id| {
@@ -527,46 +575,67 @@ fn snapshot_ordered_assets(
                 id,
                 path: asset.path.clone(),
                 source: asset.source.clone(),
+                detached_sig: sigs.and_then(|m| m.get(&asset.path)),
             })
         })
         .collect()
 }
 
-/// Logs a slice of Kratu compiler diagnostics rendered against `snapshot`.
-#[cfg(feature = "kratu-jit")]
-fn log_kratu_diagnostics(snapshot: &ModuleSnapshot, diagnostics: &[kratu::Diagnostic]) {
-    for diag in diagnostics {
-        tracing::error!(
-            target: "kalpa::kratu",
-            path = %snapshot.path,
-            "{}",
-            diag.render(&snapshot.path, &snapshot.source)
-        );
-    }
-}
-
-/// Parses, analyzes, and JIT-compiles a single `.kratu` snapshot, logging any diagnostics on failure.
+/// Verifies signature (under `trust_mode`), parses, analyzes, and JIT-compiles a single `.kratu` snapshot.
 #[cfg(feature = "kratu-jit")]
 fn compile_single_module(
     snapshot: ModuleSnapshot,
+    trust_mode: &TrustMode,
     schema: &kratu::HostSchema,
     syms: &[(&'static str, *const u8)],
 ) -> Option<CompiledModuleEntry> {
     let t0 = Instant::now();
-    let parsed = kratu::parse(&snapshot.source);
+    let verified_source = match verify_kratu_source(
+        trust_mode,
+        &snapshot.source,
+        snapshot.detached_sig.as_deref(),
+        None,
+    ) {
+        Ok(src) => src,
+        Err(err) => {
+            tracing::error!(
+                target: "kalpa::kratu",
+                path = %snapshot.path,
+                error = %err,
+                "Kratu signature verification failed; preserving last-known-good module"
+            );
+            return None;
+        }
+    };
+
+    let parsed = kratu::parse(verified_source);
     if parsed
         .diagnostics
         .iter()
         .any(|d| d.severity == kratu::Severity::Error)
     {
-        log_kratu_diagnostics(&snapshot, &parsed.diagnostics);
+        for diag in &parsed.diagnostics {
+            tracing::error!(
+                target: "kalpa::kratu",
+                path = %snapshot.path,
+                "{}",
+                diag.render(&snapshot.path, verified_source)
+            );
+        }
         return None;
     }
 
     let mir = match kratu::analyze(&parsed, schema) {
         Ok(mir) => mir,
         Err(diags) => {
-            log_kratu_diagnostics(&snapshot, &diags);
+            for diag in &diags {
+                tracing::error!(
+                    target: "kalpa::kratu",
+                    path = %snapshot.path,
+                    "{}",
+                    diag.render(&snapshot.path, verified_source)
+                );
+            }
             return None;
         }
     };
@@ -591,19 +660,20 @@ fn compile_single_module(
     })
 }
 
-/// Phase A: compiles every module in the DAG cascade before swapping any live module.
+/// Step 1 (Compile All): verifies and compiles every module in the DAG cascade before swapping any live module.
 ///
-/// If any module fails parse, sema, or JIT compilation, every previously compiled `JITModule` in
+/// If any module fails signature check, parse, sema, or JIT compilation, every previously compiled `JITModule` in
 /// this batch is immediately freed and `None` is returned so the live world keeps its LKG modules.
 #[cfg(feature = "kratu-jit")]
 fn compile_cascade_batch(
     snapshots: Vec<ModuleSnapshot>,
+    trust_mode: &TrustMode,
     schema: &kratu::HostSchema,
     syms: &[(&'static str, *const u8)],
 ) -> Option<Vec<CompiledModuleEntry>> {
     let mut compiled_batch = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
-        if let Some(entry) = compile_single_module(snapshot, schema, syms) {
+        if let Some(entry) = compile_single_module(snapshot, trust_mode, schema, syms) {
             compiled_batch.push(entry);
         } else {
             for entry in compiled_batch {
@@ -615,8 +685,8 @@ fn compile_cascade_batch(
     Some(compiled_batch)
 }
 
-/// Phase B: loads every compiled module in topological order under a deferred `Startup` batch,
-/// rolling back all earlier commits atomically if any module fails runtime validation.
+/// Step 2 (Atomic Commit): loads every compiled module in topological order under a deferred
+/// `Startup` batch, rolling back all earlier commits atomically if any module fails validation.
 #[cfg(feature = "kratu-jit")]
 fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEntry>) {
     let mut committed = Vec::with_capacity(compiled_batch.len());
@@ -629,7 +699,10 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
     while let Some(entry) = iter.next() {
         let mod_name = entry.compiled.metadata.name.clone();
         let t_load = Instant::now();
-        match world.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT) {
+        let load_res = with_verified_load_token(world, |w| {
+            w.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+        });
+        match load_res {
             Ok(mod_id) => {
                 let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
                 if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
@@ -674,6 +747,7 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
         for snap in pending_lkg {
             reg.last_good_sources
                 .insert(snap.id, (snap.path, snap.source));
+            reg.last_good_sigs.insert(snap.id, snap.detached_sig);
         }
     }
     commit_startup_batch(world);
@@ -684,17 +758,39 @@ fn commit_cascade_batch(world: &mut World, compiled_batch: Vec<CompiledModuleEnt
 /// - Brand-new modules (no prior LKG) are unloaded cleanly.
 #[cfg(feature = "kratu-jit")]
 fn rollback_cascade_commits(world: &mut World, committed: Vec<CommittedModule>) {
+    let trust_mode = current_trust_mode(world);
+    let schema = build_host_schema(world);
+    let syms = host_api_syms();
     for prev in committed.into_iter().rev() {
-        let lkg = world
-            .get_resource::<KratuAssetRegistry>()
-            .and_then(|reg| reg.last_good_sources.get(&prev.id).cloned());
+        let lkg = world.get_resource::<KratuAssetRegistry>().and_then(|reg| {
+            reg.last_good_sources.get(&prev.id).map(|(p, s)| {
+                (
+                    p.clone(),
+                    s.clone(),
+                    reg.last_good_sigs.get(&prev.id).cloned().flatten(),
+                )
+            })
+        });
 
-        let Some((lkg_path, lkg_source)) = lkg else {
+        let Some((lkg_path, lkg_source, lkg_sig)) = lkg else {
             unload_and_forget(world, prev);
             continue;
         };
 
-        match world.reload_kratu_source(&lkg_source, &lkg_path, DEFAULT_MOD_HEAP_LIMIT) {
+        let snap = ModuleSnapshot {
+            id: prev.id,
+            path: lkg_path.clone(),
+            source: lkg_source,
+            detached_sig: lkg_sig,
+        };
+        let Some(entry) = compile_single_module(snap, &trust_mode, &schema, &syms) else {
+            unload_and_forget(world, prev);
+            continue;
+        };
+        let load_res = with_verified_load_token(world, |w| {
+            w.load_compiled_kratu(entry.compiled, DEFAULT_MOD_HEAP_LIMIT)
+        });
+        match load_res {
             Ok(restored_id) => {
                 if let Some(mut reg) = world.get_resource_mut::<KratuAssetRegistry>() {
                     reg.loaded.insert(prev.id, restored_id);
@@ -760,6 +856,7 @@ struct UseScanner<'a> {
 }
 
 impl<'a> UseScanner<'a> {
+    /// Initializes a scanner at byte offset `0` and `brace_depth = 0`.
     fn new(source: &'a str) -> Self {
         Self {
             bytes: source.as_bytes(),
@@ -768,16 +865,19 @@ impl<'a> UseScanner<'a> {
         }
     }
 
+    /// Returns the unscanned byte suffix starting at `self.pos`.
     fn rest(&self) -> &'a [u8] {
         &self.bytes[self.pos..]
     }
 
+    /// Advances past a `// ...` line comment up to `\n` or EOF.
     fn skip_line_comment(&mut self) {
         while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
             self.pos += 1;
         }
     }
 
+    /// Advances past a potentially nested `/* /* ... */ */` block comment.
     fn skip_block_comment(&mut self) {
         self.pos += 2; // consume opening `/*`
         let mut depth = 1usize;
@@ -794,6 +894,7 @@ impl<'a> UseScanner<'a> {
         }
     }
 
+    /// Advances past a double-quoted string literal, respecting `\"` escapes.
     fn skip_string_literal(&mut self) {
         self.pos += 1; // consume opening `"`
         while self.pos < self.bytes.len() {
@@ -808,6 +909,7 @@ impl<'a> UseScanner<'a> {
         }
     }
 
+    /// Returns `true` when `self.pos` sits at a top-level `use` keyword token (`brace_depth == 0`).
     fn at_top_level_use_keyword(&self) -> bool {
         self.brace_depth == 0
             && self.rest().starts_with(b"use")
@@ -833,6 +935,7 @@ impl<'a> UseScanner<'a> {
         path
     }
 
+    /// Scans the entire source slice and returns deduplicated top-level import paths in order.
     fn collect_imports(mut self) -> Vec<String> {
         let mut imports = Vec::new();
         while self.pos < self.bytes.len() {
@@ -868,10 +971,12 @@ fn extract_use_imports(source: &str) -> Vec<String> {
     UseScanner::new(source).collect_imports()
 }
 
+/// Returns `true` for ASCII identifier continuation bytes (`[A-Za-z0-9_]`).
 fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Unit tests covering `use` import scanning, nested/flat path resolution, and cyclic DAG topo-sort.
 #[cfg(test)]
 mod tests {
     use super::*;

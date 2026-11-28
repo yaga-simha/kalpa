@@ -1,9 +1,12 @@
 //! Quarantined Cranelift `JITModule` loader, direct-linked pure leaf symbols, and [`HostSchema`] builder.
 //!
-//! # Role in the `.kratu` Live-Scripting Pipeline
+//! # Intent
 //!
-//! When the `kratu-jit` feature is enabled, this module bridges the Bevy-free `kratu` compiler
-//! crate into the live Bevy [`World`]:
+//! Connect the Bevy-free `kratu` compiler (`crates/kratu`) to a live Bevy `World` when the
+//! `kratu-jit` feature is active—exposing built-in component/resource layouts, direct-linked pure
+//! math symbols, and safe JIT memory management.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //!  .kratu source
@@ -13,28 +16,41 @@
 //!     └── load_compiled_kratu_impl(world, compiled, limit)    <-- run_module_init_and_commit(...)
 //! ```
 //!
-//! # Key Design Details
+//! # Constraints & Order of Operations
 //!
 //! - **Direct-linked pure leaf symbols (`host_sinf`, `host_cosf`, `host_quat_from_euler`):**
 //!   Linked directly into Cranelift's symbol table with zero `libc` dependency and zero Slot 11
 //!   dispatch overhead.
-//! - **Deterministic zero-padded `default_bytes` ([`DefaultBuf`]):** `HostTypeSchema.default_bytes`
-//!   is a `Vec<u8>` embedded into JIT read-only data. Writing each field explicitly into a
-//!   zero-initialized buffer guarantees deterministic padding bytes and never reads uninitialized
-//!   Rust struct padding.
-//! - **Quarantined `JITModule` ownership:** If a compiled module is discarded before entering
-//!   `KalpaRuntimeState`, [`discard_compiled_kratu`] frees its executable pages immediately. Once
-//!   passed to [`run_module_init_and_commit`], [`ModuleBackend::Jit`] owns the `JITModule` and
-//!   frees it strictly after disarming systems and dropping `ModHeap`.
+//! - **Deterministic zero-padded `default_bytes` (`DefaultBuf`):** `HostTypeSchema.default_bytes`
+//!   is embedded into JIT read-only data. Writing each field explicitly into a zero-initialized
+//!   buffer guarantees deterministic padding bytes and never reads uninitialized Rust struct padding.
+//! - **Quarantined `JITModule` ownership:** Uncommitted modules are freed via
+//!   `discard_compiled_kratu`; committed modules are owned by `ModuleBackend::Jit` and freed
+//!   strictly at `ModLifecycleFlush` after disarming systems and dropping `ModHeap`.
+//!
+//! # Outcomes
+//!
+//! `.kratu` scripts compile and link directly against Bevy's exact runtime `Transform` offsets
+//! (`offset_of!`) and `kalpa_sync` POD schemas with zero `unsafe` outside this file.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
 //! - `host_quat_from_euler` writes `[f32; 4]` across a raw `extern "C"` out-pointer.
 //! - Transmuting Cranelift's finalized `init_func` code pointer to [`ModuleInitFn`].
 //! - Calling `cranelift_jit::JITModule::free_memory()` on uncommitted JIT modules.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! let schema = build_host_schema(world);
+//! let syms = host_api_syms();
+//! let compiled = kratu::compile_jit(&mir, &syms)?;
+//! let mod_id = world.load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)?;
+//! ```
 
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
+use std::path::Path;
 
 use bevy::math::{EulerRot, Quat};
 use bevy::prelude::{ChildOf, GlobalTransform, Transform, World};
@@ -61,10 +77,12 @@ const _: () = {
 // Direct-Linked Pure Host Leaf Functions & Cranelift Symbol Table
 // ---------------------------------------------------------------------------
 
+/// Direct-linked pure leaf computing `f32::sin` without `libc`.
 extern "C" fn host_sinf(x: f32) -> f32 {
     x.sin()
 }
 
+/// Direct-linked pure leaf computing `f32::cos` without `libc`.
 extern "C" fn host_cosf(x: f32) -> f32 {
     x.cos()
 }
@@ -127,10 +145,12 @@ pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
 struct DefaultBuf(Vec<u8>);
 
 impl DefaultBuf {
+    /// Allocates a zeroed buffer of `size_of::<T>()` bytes.
     fn zeroed<T>() -> Self {
         Self(vec![0u8; size_of::<T>()])
     }
 
+    /// Writes `src` at `offset` if within bounds.
     fn put_bytes(&mut self, offset: usize, src: &[u8]) {
         if let Some(end) = offset.checked_add(src.len())
             && end <= self.0.len()
@@ -139,29 +159,35 @@ impl DefaultBuf {
         }
     }
 
+    /// Writes a single `u8` field at `offset`.
     fn put_u8(&mut self, offset: usize, v: u8) {
         self.put_bytes(offset, &[v]);
     }
 
+    /// Writes a native-endian `u32` field at `offset`.
     fn put_u32(&mut self, offset: usize, v: u32) {
         self.put_bytes(offset, &v.to_ne_bytes());
     }
 
+    /// Writes a native-endian `f32` field at `offset`.
     fn put_f32(&mut self, offset: usize, v: f32) {
         self.put_bytes(offset, &v.to_ne_bytes());
     }
 
+    /// Writes a contiguous `[f32]` array starting at `offset`.
     fn put_f32s(&mut self, offset: usize, vals: &[f32]) {
         for (i, v) in vals.iter().enumerate() {
             self.put_f32(offset + i * 4, *v);
         }
     }
 
+    /// Consumes the builder and returns the deterministic default byte vector.
     fn into_bytes(self) -> Vec<u8> {
         self.0
     }
 }
 
+/// Builds zero-padded default bytes matching `Transform::IDENTITY`.
 fn transform_default_bytes() -> Vec<u8> {
     let mut b = DefaultBuf::zeroed::<Transform>();
     b.put_f32s(
@@ -179,6 +205,7 @@ fn transform_default_bytes() -> Vec<u8> {
     b.into_bytes()
 }
 
+/// Builds zero-padded default bytes matching `SurfaceParams::default()`.
 fn surface_params_default_bytes() -> Vec<u8> {
     let sp = SurfaceParams::default();
     let mut b = DefaultBuf::zeroed::<SurfaceParams>();
@@ -193,6 +220,7 @@ fn surface_params_default_bytes() -> Vec<u8> {
     b.into_bytes()
 }
 
+/// Builds zero-padded default bytes matching `LightParams::default()`.
 fn light_params_default_bytes() -> Vec<u8> {
     let lp = LightParams::default();
     let mut b = DefaultBuf::zeroed::<LightParams>();
@@ -204,6 +232,7 @@ fn light_params_default_bytes() -> Vec<u8> {
     b.into_bytes()
 }
 
+/// Builds zero-padded default bytes matching `CameraParams::default()`.
 fn camera_params_default_bytes() -> Vec<u8> {
     let cp = CameraParams::default();
     let mut b = DefaultBuf::zeroed::<CameraParams>();
@@ -215,6 +244,7 @@ fn camera_params_default_bytes() -> Vec<u8> {
     b.into_bytes()
 }
 
+/// Builds zero-padded default bytes matching the live `TransformLayoutRes` in `world`.
 fn transform_layout_default_bytes(world: &World) -> Vec<u8> {
     let tl = world
         .get_resource::<TransformLayoutRes>()
@@ -381,6 +411,14 @@ pub(crate) fn load_compiled_kratu_impl(
     module: kratu::CompiledKratuModule,
     heap_limit_bytes: usize,
 ) -> Result<ModId, ModLoadError> {
+    let trust_mode = crate::trust::current_trust_mode(world);
+    if !matches!(trust_mode, crate::types::TrustMode::Normal)
+        && !world.contains_resource::<crate::trust::VerifiedLoadToken>()
+    {
+        discard_compiled_kratu(module);
+        return Err(ModLoadError::InvalidSignature);
+    }
+
     if !is_lifecycle_safe_now(world) {
         discard_compiled_kratu(module);
         return Err(ModLoadError::ScheduleLeased);
@@ -404,6 +442,7 @@ pub(crate) fn load_compiled_kratu_impl(
     )
 }
 
+/// Logs Kratu parser/sema diagnostics against `(file_name, source)` via `tracing::error!`.
 fn log_diagnostics(file_name: &str, source: &str, diagnostics: &[kratu::Diagnostic]) {
     for diag in diagnostics {
         tracing::error!(
@@ -422,13 +461,24 @@ pub(crate) fn reload_kratu_source_impl(
     file_name: &str,
     heap_limit_bytes: usize,
 ) -> Result<ModId, KratuLoadError> {
-    let parsed = kratu::parse(source);
+    let trust_mode = crate::trust::current_trust_mode(world);
+    let detached_sig = world
+        .get_resource::<crate::trust::DetachedSigMap>()
+        .and_then(|map| map.get(file_name));
+    let verified_source = crate::trust::verify_kratu_source(
+        &trust_mode,
+        source,
+        detached_sig.as_deref(),
+        Some(Path::new(file_name)),
+    )?;
+
+    let parsed = kratu::parse(verified_source);
     if parsed
         .diagnostics
         .iter()
         .any(|d| d.severity == kratu::Severity::Error)
     {
-        log_diagnostics(file_name, source, &parsed.diagnostics);
+        log_diagnostics(file_name, verified_source, &parsed.diagnostics);
         return Err(KratuLoadError::Diagnostics(parsed.diagnostics));
     }
 
@@ -436,11 +486,14 @@ pub(crate) fn reload_kratu_source_impl(
     let mir = match kratu::analyze(&parsed, &schema) {
         Ok(m) => m,
         Err(diags) => {
-            log_diagnostics(file_name, source, &diags);
+            log_diagnostics(file_name, verified_source, &diags);
             return Err(KratuLoadError::Diagnostics(diags));
         }
     };
 
     let compiled = kratu::compile_jit(&mir, &host_api_syms())?;
-    load_compiled_kratu_impl(world, compiled, heap_limit_bytes).map_err(KratuLoadError::Load)
+    crate::trust::with_verified_load_token(world, |w| {
+        load_compiled_kratu_impl(w, compiled, heap_limit_bytes)
+    })
+    .map_err(KratuLoadError::Load)
 }

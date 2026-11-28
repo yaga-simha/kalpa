@@ -2,30 +2,51 @@
 //! Cranelift JIT codegen tests: MIR fixtures, zero-trap & zero-libc CLIF audits,
 //! `<15 ms` compile-latency budgets, and `kalpa_abi` `CmdBuf` framing parity.
 //!
-//! # Compiler Layer Verified Here
+//! # Intent
+//!
+//! Verify every invariant of the `kratu::jit` backend—ABI table initialization, direct-linked
+//! leaf validation, zero-trap/zero-heap/fuel-bounded safety guards, showcase script codegen
+//! latency, and 16-byte `CmdBuf` wire framing—while keeping `#![forbid(unsafe_code)]`.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //!  MirModule (fluent builders) ──▶ kratu::jit::compile_jit_with_clif ──▶ Verified CLIF + Machine Code
 //!                                          │
 //!                                          ├─ zero `trap`/`trapz`/`trapnz` (zero-trap guarantee)
 //!                                          ├─ zero `libc` libcalls (explicit leaf symbols only)
-//!                                          ├─ < 15 ms per-blueprint compile latency
+//!                                          ├─ < 15 ms per-module compile latency
 //!                                          └─ safe `CmdBuf` 16 B framing & 512 B log cap parity
 //! ```
 //!
-//! # How the Harness Works
-//!
-//! Tests construct minimal `MirModule` fixtures via [`common`]'s fluent builders
+//! Tests construct minimal `MirModule` fixtures via `common`'s fluent builders
 //! (`MirModuleBuilder`, `SystemBuilder`, `ObserverBuilder`, `QueryBuilder`,
 //! `SpawnBuilder`, `ScheduleBuilder`) and type-inferred expression constructors
 //! (`let_val`, `let_mut`, `cast`, `bin`, `arr_repeat`, `opt_some`), then compile
 //! and audit the verified Cranelift CLIF via `compile_clean_clif` and `clif_fn_section`.
 //!
-//! # How to Add a New JIT Test
+//! # Constraints & Order of Operations
 //!
-//! Build a `MirModule` with `MirModuleBuilder::new("test::...")`, run
-//! `let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);`, and check
-//! specific CLIF instructions inside `clif_fn_section(&clif, "fn_name")`.
+//! - Every compiled CLIF output passes `common::assert_clif_clean` (zero trap instructions,
+//!   zero `libc` libcalls).
+//! - Showcase latency tests enforce `< 15.0 ms` compile time per module.
+//! - `abi_framing` validates `kalpa_abi::CmdWriter` 16 B alignment and `512 B` UTF-8 log
+//!   truncation without calling raw JIT function pointers from inside `crates/kratu`.
+//!
+//! # Outcomes
+//!
+//! Catches Cranelift IR verification failures, missing null/bounds/div guards, ABI size/offset
+//! drift, and compile-time regressions immediately under `cargo test -p kratu --test jit_codegen`.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! let mir = MirModuleBuilder::new("test::my_guard")
+//!     .system(SystemBuilder::new("s").stmt(let_val("x", lit(MirConst::I32(1)))))
+//!     .build();
+//! let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);
+//! assert!(clif_fn_section(&clif, "s").contains("iconst.i32 1"));
+//! ```
 
 mod common;
 
@@ -58,6 +79,7 @@ use kratu::mir::{
 // Section 1: Module Initialization & Host Symbol Validation
 // ============================================================================
 
+/// Tests verifying `kalpa_module_init` ABI copy and `MissingHostSymbol` error handling.
 mod module_init {
     use super::*;
 
@@ -87,36 +109,38 @@ mod module_init {
     }
 
     /// **What:** `compile_jit` returns `Err(KratuError::MissingHostSymbol)` when
-    /// a required direct-linked leaf (`host_sinf`) is omitted or bound to `null`.
+    /// a required direct-linked leaf (`host_quat_from_euler`) is omitted or bound to `null`.
     ///
     /// **Why:** Direct-linked host leaf calls bypass dynamic symbol lookup and
     /// `libc`; failing at compile time prevents jumping to address `0` at runtime.
     ///
-    /// **How:** Builds a 1-statement system calling `IntrinsicKind::Sin`, then
-    /// compiles with `&[]` and `[(HOST_SINF_SYM, ptr::null())]`, asserting both
-    /// fail with `MissingHostSymbol(HOST_SINF_SYM)`.
+    /// **How:** Builds a 1-statement system calling `HOST_QUAT_FROM_EULER_SYM`, then
+    /// compiles with `&[]` and `[(HOST_QUAT_FROM_EULER_SYM, ptr::null())]`, asserting both
+    /// fail with `MissingHostSymbol(HOST_QUAT_FROM_EULER_SYM)`.
     #[test]
     fn missing_or_null_host_symbol_returns_error() {
         let mir = MirModuleBuilder::new("test::missing_sym")
             .system(SystemBuilder::new("s").stmt(let_val(
-                "x",
-                intrinsic(
-                    IntrinsicKind::Sin,
-                    vec![lit(MirConst::F32(1.0))],
-                    MirType::F32,
-                ),
+                "q",
+                MirExpr::ExternFnCall {
+                    path: "math::quat_from_euler".into(),
+                    symbol: HOST_QUAT_FROM_EULER_SYM.into(),
+                    params: vec![MirType::Vec3],
+                    ret: MirType::Quat,
+                    args: vec![lit(MirConst::Vec3([0.0, 1.0, 0.0]))],
+                },
             )))
             .build();
 
         let err = compile_jit(&mir, &[])
             .err()
             .expect("expected MissingHostSymbol");
-        assert!(matches!(err, KratuError::MissingHostSymbol(s) if s == HOST_SINF_SYM));
+        assert!(matches!(err, KratuError::MissingHostSymbol(s) if s == HOST_QUAT_FROM_EULER_SYM));
 
-        let err2 = compile_jit(&mir, &[(HOST_SINF_SYM, ptr::null())])
+        let err2 = compile_jit(&mir, &[(HOST_QUAT_FROM_EULER_SYM, ptr::null())])
             .err()
             .expect("expected MissingHostSymbol for null pointer");
-        assert!(matches!(err2, KratuError::MissingHostSymbol(s) if s == HOST_SINF_SYM));
+        assert!(matches!(err2, KratuError::MissingHostSymbol(s) if s == HOST_QUAT_FROM_EULER_SYM));
     }
 }
 
@@ -124,6 +148,7 @@ mod module_init {
 // Section 2: Zero-Trap, Bounds, Loop-Fuel & Null-Pointer Safety Guards
 // ============================================================================
 
+/// Tests auditing zero-trap division/bounds/cast guards, `loop_fuel`, stack logs, and null checks.
 mod safety_guards {
     use super::*;
 
@@ -344,23 +369,24 @@ mod safety_guards {
 }
 
 // ============================================================================
-// Section 3: Blueprints 1–3 MIR Fixtures & `<15 ms` Compile-Latency Budget
+// Section 3: Showcase MIR Fixtures & `<15 ms` Compile-Latency Budget
 // ============================================================================
 
-mod blueprints {
+/// Tests compiling representative gameplay MIR fixtures within the `< 15 ms` live-reload budget.
+mod showcase_fixtures {
     use super::*;
 
-    /// **What:** Blueprint 1 MIR fixture (`setup` with nested `TempSlot` spawn,
+    /// **What:** Cube sandbox MIR fixture (`setup` with nested `TempSlot` spawn,
     /// `SpawnBatch`, `DebugGizmo` + `@par spin` with `.named`, `.probe`, `sin`,
     /// `quat_from_euler`, and `extern sys` schedule) compiles in `< 15 ms`.
     ///
     /// **Why:** Enforces Kalpa's live-reload interactivity SLA (`< 15 ms`) and
-    /// verifies two-phase init + direct-linked math leaves.
+    /// verifies two-pass init + direct-linked math leaves.
     ///
     /// **How:** Builds the `sandbox::cube` MIR module, compiles via
     /// `compile_clean_clif`, and asserts `< 15 ms`, 2 exported systems, and leaf calls.
     #[test]
-    fn blueprint_1_cube_compiles_under_15ms_with_two_phase_init() {
+    fn cube_sandbox_compiles_under_15ms_with_two_pass_init() {
         let tf_ty = struct_ty("Transform", 48, 16, vec![]);
         let cube_ty = struct_ty("Cube", 8, 4, vec![]);
         let ft_ty = struct_ty("FrameTime", 24, 8, vec![]);
@@ -372,7 +398,7 @@ mod blueprints {
                 4,
                 vec![
                     mir_field("speed", MirType::F32, 0),
-                    mir_field("phase", MirType::F32, 4),
+                    mir_field("angle_offset", MirType::F32, 4),
                 ],
                 vec![0; 8],
                 &["Transform"],
@@ -514,13 +540,21 @@ mod blueprints {
             .build();
 
         let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);
-        println!("Blueprint 1 JIT compile latency: {elapsed_ms:.3} ms");
+        println!("Cube sandbox JIT compile latency: {elapsed_ms:.3} ms");
         assert!(
             elapsed_ms < 15.0,
-            "Blueprint 1 took {elapsed_ms:.2} ms (budget < 15 ms)"
+            "Cube sandbox took {elapsed_ms:.2} ms (budget < 15 ms)"
         );
         assert_eq!(compiled.system_funcs.len(), 2);
-        assert_clif_has!(&clif, HOST_SINF_SYM, "expected host_sinf leaf call");
+        assert_clif_has!(
+            &clif,
+            "nearest",
+            "expected inline minimax sin range reduction in CLIF"
+        );
+        assert!(
+            !clif.contains(HOST_SINF_SYM),
+            "inline minimax sin must not emit host_sinf leaf call"
+        );
         assert_clif_has!(
             &clif,
             HOST_QUAT_FROM_EULER_SYM,
@@ -528,7 +562,7 @@ mod blueprints {
         );
     }
 
-    /// **What:** Blueprint 2 MIR fixture (states/substates, `@sparse`, `relation`,
+    /// **What:** Combat arena MIR fixture (states/substates, `@sparse`, `relation`,
     /// `messages<ScoreDelta>().count()`, `.any()` setting `CHUNK_STOP` bit `63`,
     /// `HelperFnCall`, entity observer with lazy `.entity(EventTarget)` write,
     /// `AddRelation`, and `Remove`) compiles cleanly in `< 15 ms`.
@@ -539,7 +573,7 @@ mod blueprints {
     /// **How:** Builds the `demo::arena` MIR module, compiles with timing, and
     /// checks `< 15 ms`, 2 exported funcs, and `CHUNK_STOP` (`1 << 63`).
     #[test]
-    fn blueprint_2_arena_fsm_observer_relations_and_lazy_entity_get() {
+    fn combat_arena_fsm_observer_relations_and_lazy_entity_get() {
         let fsm_enum = enum_ty("EnemyFsm", &[("Patrol", 0), ("Chase", 1)]);
         let hit_fields = vec![mir_field("dmg", MirType::F32, 0)];
         let hit_ty = struct_ty("Hit", 4, 4, hit_fields.clone());
@@ -553,7 +587,7 @@ mod blueprints {
                 .term(Some("hp"), "Health", MirQueryAccess::Write, MirType::F32)
                 .sparse_term(Some("sh"), "Shield", MirQueryAccess::OptRead, MirType::F32)
                 .filter(MirExpr::InState {
-                    state: "PlayPhase".into(),
+                    state: "CombatTurn".into(),
                     variant: 0,
                 })
                 .bind("has_hit")
@@ -570,7 +604,7 @@ mod blueprints {
             .stmt(MirStmt::If {
                 cond: MirExpr::QueryExpr(Box::new(any_q)),
                 then_body: vec![MirStmt::SetState {
-                    state: "PlayPhase".into(),
+                    state: "CombatTurn".into(),
                     variant: 1,
                 }],
                 else_body: vec![],
@@ -619,7 +653,7 @@ mod blueprints {
                 vec![0; 4],
             )
             .state("GameState", &["Menu", "Playing"], 0)
-            .substate("PlayPhase", "GameState", 1, &["Combat", "Paused"], 0)
+            .substate("CombatTurn", "GameState", 1, &["Combat", "Paused"], 0)
             .relation("Targeting")
             .event("Hit", true, 4, 4, hit_fields.clone())
             .message("ScoreDelta", 4, 4, hit_fields)
@@ -696,10 +730,10 @@ mod blueprints {
             .build();
 
         let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);
-        println!("Blueprint 2 JIT compile latency: {elapsed_ms:.3} ms");
+        println!("Combat arena JIT compile latency: {elapsed_ms:.3} ms");
         assert!(
             elapsed_ms < 15.0,
-            "Blueprint 2 took {elapsed_ms:.2} ms (budget < 15 ms)"
+            "Combat arena took {elapsed_ms:.2} ms (budget < 15 ms)"
         );
         assert_eq!(compiled.system_funcs.len(), 2);
         // CHUNK_STOP (1 << 63 as i64 = -9223372036854775808) present in `.any()` callback.
@@ -709,7 +743,7 @@ mod blueprints {
         );
     }
 
-    /// **What:** Blueprint 3 MIR fixture exercising flattened `vec3` `extern fn`
+    /// **What:** Hologram field MIR fixture exercising flattened `vec3` `extern fn`
     /// calls (`noise_fbm3`), `Quat * Vec3`, `Normalize`, `Swizzle`, `Mat4 * Vec4`,
     /// `GlobalTransform::forward()`, `Option<Entity>` niche, `Option<Vec3>` POD
     /// tag, `MatchExpr` with `UnaryOp::Neg`, and `InlineStr::is_empty()` compiles
@@ -721,7 +755,7 @@ mod blueprints {
     /// **How:** Builds `field_step`, compiles via `compile_clean_clif`, and
     /// asserts `< 15 ms` and direct `noise_fbm3` linkage.
     #[test]
-    fn blueprint_3_hologram_field_and_all_expr_variants() {
+    fn hologram_field_and_all_expr_variants() {
         let opt_ent = opt_ty(MirType::Entity);
         let gt_ty = struct_ty("GlobalTransform", 64, 16, vec![]);
 
@@ -840,10 +874,10 @@ mod blueprints {
             .build();
 
         let (_, clif, elapsed_ms) = compile_clean_clif(&mir);
-        println!("Blueprint 3 JIT compile latency: {elapsed_ms:.3} ms");
+        println!("Hologram field JIT compile latency: {elapsed_ms:.3} ms");
         assert!(
             elapsed_ms < 15.0,
-            "Blueprint 3 took {elapsed_ms:.2} ms (budget < 15 ms)"
+            "Hologram field took {elapsed_ms:.2} ms (budget < 15 ms)"
         );
         assert_clif_has!(
             &clif,
@@ -857,6 +891,7 @@ mod blueprints {
 // Section 4: Comprehensive Codegen Coverage & Edge-Case Regressions
 // ============================================================================
 
+/// Tests covering remaining MIR sinks, access modes, commands, intrinsics, ZSTs, and edge regressions.
 mod coverage {
     use super::*;
 
@@ -1055,7 +1090,15 @@ mod coverage {
 
         let (compiled, clif, _) = compile_clean_clif(&mir);
         assert_eq!(compiled.system_funcs.len(), 3);
-        assert_clif_has!(&clif, HOST_COSF_SYM, "expected host_cosf leaf call");
+        assert_clif_has!(
+            &clif,
+            "nearest",
+            "expected inline minimax cos range reduction in CLIF"
+        );
+        assert!(
+            !clif.contains(HOST_COSF_SYM),
+            "inline minimax cos must not emit host_cosf leaf call"
+        );
     }
 
     /// **What:** Under `@par`, a bound `.update(...)` emits `atomic_rmw` to sum
@@ -1321,7 +1364,7 @@ mod coverage {
         let flags_ty = arr_ty(MirType::U32, 2);
         let mir = MirModuleBuilder::new("test::minor_fixes")
             .tag("Marker")
-            .state("Phase", &["Init", "Run"], 0)
+            .state("TurnStep", &["Init", "Run"], 0)
             .system(SystemBuilder::new("edge_cases").stmts([
                 MirStmt::SpawnBatch {
                     var: "i".into(),
@@ -1337,7 +1380,7 @@ mod coverage {
                         base: Box::new(lv_local("flags", flags_ty)),
                         index: Box::new(MirExpr::IfExpr {
                             cond: Box::new(MirExpr::InState {
-                                state: "Phase".into(),
+                                state: "TurnStep".into(),
                                 variant: 1,
                             }),
                             then_body: vec![],
@@ -1373,6 +1416,7 @@ mod coverage {
 // Section 5: ABI Framing & Log-Cap Parity (`kalpa_abi` <-> `kratu::jit`)
 // ============================================================================
 
+/// Tests verifying `kalpa_abi::CmdWriter` 16-byte framing and `512 B` UTF-8 log truncation parity.
 mod abi_framing {
     use super::*;
 

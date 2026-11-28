@@ -1,8 +1,39 @@
 //! Data-driven lookup tables for Kratu's built-in types, constants, math intrinsics, and methods.
 //!
-//! Centralizing built-in language definitions as small declarative tables keeps semantic analysis
-//! concise, avoids duplicated `match` ladders across `mod.rs`, `const_eval.rs`, and `check.rs`,
-//! and makes the exact Kratu v0.1 surface area easy to audit in one place.
+//! # Intent
+//! Centralize Kratu v0.1's fixed built-in language surface area in one auditable module so
+//! type resolution, constant evaluation, and expression checking never drift or duplicate
+//! `match` ladders across `sema/`.
+//!
+//! # How It Delivers
+//! Provides pure, zero-allocation lookup functions:
+//! - `lookup_primitive_type`: maps scalar/vector/matrix/entity names (enforcing `E0103` on
+//!   heap/pointer types and restricting `usize` to non-stored locals).
+//! - `int_suffix_type` / `float_suffix_type`: maps `_u8`..`_f64` literal suffixes to `MirType`.
+//! - `lookup_vec_const` / `lookup_vec_ctor` / `lookup_math_intrinsic`: resolves `vec3::UP`,
+//!   `quat::IDENTITY`, vector splat/lane constructors, and the 12 pure math intrinsics.
+//! - `lookup_gizmo_args` / `lookup_input_method` / `lookup_global_transform_method`: supplies
+//!   signatures for `debug::gizmo_*`, `InputSnapshot`, and `GlobalTransform` helpers.
+//! - `binary_op_class` / `binary_lhs_hint`: classifies binary operators (`Logic`, `Cmp`, `Arith`)
+//!   uniformly for both `const_eval` and `expr`.
+//!
+//! # Constraints & Order of Operations
+//! - **Minimal prelude:** Specialized math (`math::quat_from_euler`, `noise::fbm3`) is excluded
+//!   here and must be imported explicitly via `extern fn`.
+//! - **POD boundary (`stored` flag):** `lookup_primitive_type("usize", true)` returns
+//!   `PrimitiveLookup::ForbiddenNonPod` (`E0103`), while `stored == false` allows `usize` for
+//!   `.count()` / `.update()` / `.for_each()` counts and local bindings.
+//!
+//! # Outcomes
+//! Keeps `mod.rs`, `const_eval.rs`, `layout.rs`, `check.rs`, and `expr.rs` aligned on one
+//! source of truth for all Kratu built-in symbols and schedules (`VALID_SCHEDULES`).
+//!
+//! # Example
+//! ```rust,ignore
+//! assert_eq!(lookup_primitive_type("vec3", true), PrimitiveLookup::Known(MirType::Vec3));
+//! assert_eq!(lookup_primitive_type("String", true), PrimitiveLookup::ForbiddenNonPod);
+//! assert_eq!(lookup_primitive_type("usize", false), PrimitiveLookup::Known(MirType::Usize));
+//! ```
 
 use crate::mir::types::{
     GlobalTransformMethodKind, InputMethodKind, IntrinsicKind, MirConst, MirType,

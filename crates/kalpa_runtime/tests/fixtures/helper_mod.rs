@@ -1,22 +1,29 @@
 //! Native `.cdylib` test fixture compiled on-the-fly by `tests/helper_dll_e2e.rs`.
 //!
-//! This single source file is compiled into **three** distinct `.cdylib` binaries using `rustc`
-//! `--cfg` flags to exercise the full frozen 13-slot `kalpa_abi` contract without checking binary
-//! artifacts into git:
+//! # Intent
 //!
-//! 1. **Default (`v1`)**: Exercises all 5 E2E scenarios in `helper_dll_e2e.rs`:
-//!    - **Scenario A (ModHeap)**: Installs [`ModAllocator`] as `#[global_allocator]` routing
+//! Act as a realistic, self-contained C-ABI guest library exercising all active slots of the
+//! frozen 13-slot `KalpaHostApi` contract without checking prebuilt binary `.dylib`/`.so`/`.dll`
+//! artifacts into git.
+//!
+//! # How It Delivers
+//!
+//! This single source file is compiled into **three** distinct `.cdylib` binaries using `rustc`
+//! `--cfg` flags:
+//!
+//! 1. **Default (`v1`)**: Exercises all 5 E2E integration checks in `helper_dll_e2e.rs`:
+//!    - **ModHeap sandboxing**: Installs [`ModAllocator`] as `#[global_allocator]` routing
 //!      `Vec`/`HashMap` churn through Slots `7..=9`, then intentionally triggers a quota-breaching
 //!      8 MiB allocation to prove the host returns null cleanly.
-//!    - **Scenario B (Resource migration & survivor)**: Registers POD resource `HelperCfg` (`v1`),
+//!    - **Resource migration & survivor retention**: Registers POD resource `HelperCfg` (`v1`),
 //!      tunes it live via Slot 4 `res_ptr`, and spawns a POD `survivor` entity (`HelperPod` +
 //!      `SurfaceParams`) that must outlive module unload.
-//!    - **Scenario C (Dynamic states)**: Registers `GameState` (`0` default, `1` active), handles
+//!    - **Dynamic states**: Registers `GameState` (`0` default, `1` active), handles
 //!      `OnEnter(0)`, `OnExit(0)`, `OnEnter(1)`, spawns `state0_doomed` with `KalpaDespawnOnExit`,
 //!      and transitions `0 -> 1` via `KalpaCmd::SetState`.
-//!    - **Scenario D (Observer depth cap)**: Registers `obs_loop` on `LoopEvent`, which triggers
+//!    - **Observer depth cap**: Registers `obs_loop` on `LoopEvent`, which triggers
 //!      itself synchronously until `kalpa_runtime` halts recursion at `MAX_OBSERVER_DEPTH = 16`.
-//!    - **Scenario E (TempSlot hierarchy, messages, TransformLayout, summary_tick)**: Builds a
+//!    - **TempSlot hierarchy, messages, TransformLayout, summary_tick**: Builds a
 //!      `parent_node -> child_node` hierarchy via `EntityTarget::Temp(1)`, reads `TransformLayout`
 //!      via Slot 4, sends/reads `PingMsg` across ticks via `QUERY_KIND_MESSAGE` persistent cursors,
 //!      and validates Bevy `0.20.1` `Changed<Counter>` gating via `ChunkCallbackFn`'s dirty bitmask.
@@ -26,13 +33,19 @@
 //! 3. **`--cfg feature="bad_comp"`**: Resizes dense component `HelperPod` (adding `extra: u32`) to
 //!    verify that live component layout changes are rejected with `ModLoadError::SchemaMismatch`.
 //!
-//! # Two-Phase Registration Handshake (`kalpa_module_init`)
+//! # Constraints & Two-Step Registration Handshake (`kalpa_module_init`)
 //!
-//! 1. **Phase 1**: Call Slot 0 (`register_module`) with component/resource/message/event/state
+//! 1. **Schema declaration**: Call Slot 0 (`register_module`) with component/resource/message/event/state
 //!    descriptors so the host allocates `HandleId`s for every type.
-//! 2. **Resolve**: Call Slot 1 (`resolve_handle`) to fetch each `HandleId` into static atomics.
-//! 3. **Phase 2**: Call Slot 0 again with system/observer descriptors referencing those resolved
-//!    handles.
+//! 2. **Handle resolution**: Call Slot 1 (`resolve_handle`) to fetch each `HandleId` into static atomics.
+//! 3. **System & observer binding**: Call Slot 0 again with system/observer descriptors referencing
+//!    those resolved handles.
+//!
+//! # Outcomes
+//!
+//! Each check writes observable POD results (`heap_report`, `v2_migrated`, `state1_entered`,
+//! `obs_report`, `layout_report`, `msg_report_t*`, `dirty_report`) into Bevy entities so
+//! `helper_dll_e2e.rs` can verify behavior cleanly across the C-ABI boundary.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::mem::{align_of, offset_of, size_of};
@@ -61,10 +74,14 @@ use kalpa_abi::{
 // Sandboxed Global Allocator (Slots 7..=9 -> host TalcLock ModHeap)
 // ---------------------------------------------------------------------------
 
+/// Custom `#[global_allocator]` forwarding all Rust heap allocations through ABI Slots `7..=9`.
 struct ModAllocator;
 
+/// Cached host vtable pointer stored during `kalpa_module_init`.
 static API_PTR: AtomicPtr<KalpaHostApi> = AtomicPtr::new(ptr::null_mut());
+/// Cached `*const HostCtx` stored during `kalpa_module_init` for Slot 12 logging/faults.
 static HOST_CTX: AtomicPtr<HostCtx> = AtomicPtr::new(ptr::null_mut());
+/// Cached `*mut ModCtx` stored during `kalpa_module_init` for Slots `7..=9` (`ModHeap`).
 static MOD_CTX: AtomicPtr<ModCtx> = AtomicPtr::new(ptr::null_mut());
 
 /// Loads the host API dispatch table if `kalpa_module_init` has initialized it.
@@ -246,6 +263,7 @@ static DIRTY_SEEN_BITS: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(feature = "v2"))]
 static LAST_COUNTER_VAL: AtomicU32 = AtomicU32::new(0);
 
+/// Helper reading a resolved [`HandleId`] out of a static `AtomicU32` slot.
 fn h(a: &AtomicU32) -> HandleId {
     HandleId(a.load(Ordering::Relaxed))
 }
@@ -276,6 +294,7 @@ unsafe fn pod_comp<'a, T>(handle: &AtomicU32, val: &'a T) -> CmdComp<'a> {
     }
 }
 
+/// Initializes an empty [`CmdBuf`] sentinel ready for Slot 6 (`cmd_flush_or_grow`).
 fn new_cmd_buf() -> CmdBuf {
     CmdBuf {
         ptr: NonNull::<u8>::dangling().as_ptr(),
@@ -434,7 +453,8 @@ fn base_system_desc(
 // Version 1 Dynamic Systems & Recursive Observer
 // ---------------------------------------------------------------------------
 
-/// Runs tick-driven scenario steps for Scenarios A, B, D, and E.
+/// Runs tick-driven verification steps for `ModHeap`, `HelperCfg` tuning, `LoopEvent` recursion,
+/// `TempSlot` hierarchies, `PingMsg` cursors, and `Counter` `summary_tick` gating.
 #[cfg(not(feature = "v2"))]
 unsafe extern "C" fn sys_v1_main(sys_ctx: *mut SysCtx) {
     let Some(api) = host_api() else { return };
@@ -839,7 +859,7 @@ unsafe extern "C" fn sys_v2_report(sys_ctx: *mut SysCtx) {
 }
 
 // ---------------------------------------------------------------------------
-// Two-Phase Module Registration Entrypoint
+// Two-Step Module Registration Entrypoint
 // ---------------------------------------------------------------------------
 
 /// Resolves all builtin and fixture handles via Slot 1 (`resolve_handle`) into static atomics.
@@ -880,9 +900,9 @@ fn resolve_all(
     KalpaResult::OK
 }
 
-/// Registers Phase 2 systems and observers for the default (`v1` / `bad_comp`) build.
+/// Registers systems and observers for the default (`v1` / `bad_comp`) build after handle resolution.
 #[cfg(not(feature = "v2"))]
-fn register_phase2(
+fn register_systems_and_observers(
     register_module: unsafe extern "C" fn(*mut LoadCtx, *const ModuleDesc) -> KalpaResult,
     load_ctx: *mut LoadCtx,
 ) -> KalpaResult {
@@ -968,19 +988,19 @@ fn register_phase2(
         flags: 0,
     }];
 
-    let mut phase2 = base_module_desc();
-    phase2.systems = systems.as_ptr();
-    phase2.system_count = systems.len() as u32;
-    phase2.observers = observers.as_ptr();
-    phase2.observer_count = observers.len() as u32;
+    let mut runtime_desc = base_module_desc();
+    runtime_desc.systems = systems.as_ptr();
+    runtime_desc.system_count = systems.len() as u32;
+    runtime_desc.observers = observers.as_ptr();
+    runtime_desc.observer_count = observers.len() as u32;
 
-    // SAFETY: `load_ctx` and `&phase2` are valid pointers for Slot 0 registration.
-    unsafe { register_module(load_ctx, &phase2) }
+    // SAFETY: `load_ctx` and `&runtime_desc` are valid pointers for Slot 0 registration.
+    unsafe { register_module(load_ctx, &runtime_desc) }
 }
 
-/// Registers Phase 2 reporting system for the `v2` hot-reload build.
+/// Registers the `v2` hot-reload reporting system after handle resolution.
 #[cfg(feature = "v2")]
-fn register_phase2(
+fn register_systems_and_observers(
     register_module: unsafe extern "C" fn(*mut LoadCtx, *const ModuleDesc) -> KalpaResult,
     load_ctx: *mut LoadCtx,
 ) -> KalpaResult {
@@ -993,12 +1013,12 @@ fn register_phase2(
     s_v2.res_count = r_v2.len() as u16;
     let systems = [s_v2];
 
-    let mut phase2 = base_module_desc();
-    phase2.systems = systems.as_ptr();
-    phase2.system_count = systems.len() as u32;
+    let mut runtime_desc = base_module_desc();
+    runtime_desc.systems = systems.as_ptr();
+    runtime_desc.system_count = systems.len() as u32;
 
-    // SAFETY: `load_ctx` and `&phase2` are valid pointers for Slot 0 registration.
-    unsafe { register_module(load_ctx, &phase2) }
+    // SAFETY: `load_ctx` and `&runtime_desc` are valid pointers for Slot 0 registration.
+    unsafe { register_module(load_ctx, &runtime_desc) }
 }
 
 /// Native `.cdylib` entrypoint resolved by `World::load_native_dll`.
@@ -1088,17 +1108,17 @@ pub unsafe extern "C" fn kalpa_module_init(
         _pad: 0,
     }];
 
-    // Phase 1: declare schema (components, resources, messages, events, states).
-    let mut phase1 = base_module_desc();
-    phase1.components = comps.as_ptr();
-    phase1.component_count = comps.len() as u32;
-    phase1.states = states.as_ptr();
-    phase1.state_count = states.len() as u32;
+    // Step 1 (Schema Declaration): register components, resources, messages, events, and states.
+    let mut schema_desc = base_module_desc();
+    schema_desc.components = comps.as_ptr();
+    schema_desc.component_count = comps.len() as u32;
+    schema_desc.states = states.as_ptr();
+    schema_desc.state_count = states.len() as u32;
 
-    // SAFETY: `load_ctx` and `&phase1` are valid pointers for Slot 0 registration.
-    let rc1 = unsafe { register_module(load_ctx, &phase1) };
-    if rc1 != KalpaResult::OK {
-        return rc1;
+    // SAFETY: `load_ctx` and `&schema_desc` are valid pointers for Slot 0 registration.
+    let schema_rc = unsafe { register_module(load_ctx, &schema_desc) };
+    if schema_rc != KalpaResult::OK {
+        return schema_rc;
     }
 
     // Resolve all handles before building system/observer descriptors.
@@ -1107,6 +1127,6 @@ pub unsafe extern "C" fn kalpa_module_init(
         return rc_res;
     }
 
-    // Phase 2: register systems and observers referencing the resolved handles.
-    register_phase2(register_module, load_ctx)
+    // Step 2 (Runtime Binding): register systems and observers referencing the resolved handles.
+    register_systems_and_observers(register_module, load_ctx)
 }

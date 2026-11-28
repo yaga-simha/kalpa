@@ -1,12 +1,15 @@
 //! CST + semantic side-table lowering to frozen structured MIR.
 //!
-//! # Lowering Walkthrough (Junior Engineer Guide)
+//! # Intent
+//! Translate a validated `rowan` Concrete Syntax Tree (`SyntaxNode`) and `SemaCtx` side-tables
+//! into an unoptimized [`MirModule`] in a **single deterministic linear pass**, with zero
+//! re-type-inference and zero error production.
 //!
-//! Before `lower_module` runs, [`crate::sema`] validates every declaration, solves all
+//! # How It Delivers
+//! Before `lower_module` runs, `crate::sema` validates every declaration, solves all
 //! `#[repr(C)]` POD layouts (`default_bytes` + `_kalpa_pad_N`), and populates span-keyed
 //! side-tables on `SemaCtx` (`expr_types`, `token_types`, `call_targets`, `method_targets`,
-//! `query_opt_aliases`, `swizzle_lvalues`). Lowering is therefore a **single linear pass**
-//! over the lossless `rowan` CST with zero type re-inference.
+//! `query_opt_aliases`, `swizzle_lvalues`):
 //!
 //! ```text
 //!   rowan CST (`SyntaxNode`) + SemaCtx side-tables
@@ -17,13 +20,24 @@
 //!       └── `schedule ...` ──► MirScheduleEntry (set / chain / once / when in_state)
 //! ```
 //!
-//! # Core Lowering Patterns
+//! # Constraints & Order of Operations
+//! - **Slot reservation before nested closures:** `Lowerer::lower_chain` reserves
+//!   `self.queries[query_idx]` up front before lowering `.filter(...)` or sink closures so
+//!   nested `.entity(id)` queries always receive strictly higher indices and never collide on
+//!   `QueryColRead` / `QueryCol` / `QueryEntity`.
+//! - **Spawn-loop temp scoping (`in_spawn_loop`):** Inside `spawn_batch` and `query(...).spawn`,
+//!   expression temporaries (e.g. splatted `vec3(i as f32)`) wrap inside [`MirExpr::IfExpr`]
+//!   so they never hoist ahead of the loop where `i`/`c` is unbound.
+//! - **Deferred `else if` condition evaluation:** Statement-position `if` / `match` chains lower
+//!   via `lower_if_expr` + `push_tail_expr_as_stmt` so `else if` condition temporaries stay
+//!   inside `else_body` instead of executing eagerly before the outer condition.
+//! - **Deterministic FSM arms:** `lower_fsm_sys` groups transitions in a [`BTreeMap`] keyed by
+//!   source `u8` discriminant so `match` arms emit in ascending discriminant order.
 //!
-//! ## 1. Nested `spawn { ... children [...] }` -> [`MirSpawn`] Trees (`TempSlot` Ready)
+//! # Outcomes
+//! Produces a complete [`MirModule`] ready for `crate::mir::passes::run_passes`.
 //!
-//! Every component initializer copies its solved `default_bytes` (from `HostTypeSchema` or
-//! Kratu field defaults) and records only explicit `(byte_offset, MirExpr)` overrides:
-//!
+//! # Example
 //! ```text
 //! spawn {
 //!     EntityName("hero_cube"),
@@ -31,28 +45,8 @@
 //!     children [ spawn { Transform { translation: vec3(1.8, 1.5, 1.8) } } ],
 //! };
 //! // -> MirStmt::Spawn(MirSpawn { comps: [EntityName, Transform], children: [..], temp_slot: None })
-//! // Pass 4 assigns `temp_slot = Some(1)` to the parent so CmdBuf attaches ChildOf(slot 1).
+//! //    Pass 4 then assigns `temp_slot = Some(1)` so CmdBuf attaches ChildOf(slot 1).
 //! ```
-//!
-//! Inside `spawn_batch` and `query(...).spawn(|c| ...)`, `in_spawn_loop` traps expression
-//! temporaries (e.g. splatted `vec3(i as f32)`) inside [`MirExpr::IfExpr`] so they never escape
-//! ahead of the loop where `i`/`c` is not yet bound.
-//!
-//! ## 2. Optional Query Columns (`?&T` / `?&mut T`) vs. POD `Option<T>`
-//!
-//! - **`if let Some(shield) = c.sh` (optional query column):** Lowers to `MirStmt::If` guarded by
-//!   [`MirExpr::QueryOptIsSome`] and binds `shield` as `LocalBinding::OptCol(ColRef)`, so both
-//!   reads and assignments operate directly on the `ChunkView` column pointer.
-//! - **`if let Some(m) = c.o.mode` (stored POD `Option<T>`):** Lowers to a 2-arm `Match` /
-//!   `MatchExpr` (`MirPattern::Some` + `MirPattern::None`) over the niche/tag representation.
-//!
-//! ## 3. Single-Header-Query `fsm` Desugaring & Query Slot Reservation
-//!
-//! Each `fsm` desugars into one [`MirSystem`] containing a single fused [`MirQueryChain`]
-//! (`col 0 = &mut FsmEnum`) with transitions grouped by source discriminant in a [`BTreeMap`]
-//! for deterministic `match` arms. Before lowering any chain's closures, `Lowerer::lower_chain`
-//! reserves `self.queries[query_idx]` up front so nested `.entity(id)` queries always receive
-//! strictly higher indices and never collide on `QueryColRead` / `QueryCol` / `QueryEntity`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -78,9 +72,18 @@ use crate::syntax::{
 
 /// Lowers a validated CST root and `SemaCtx` side-tables into an unoptimized [`MirModule`].
 pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
+    let mut structs: Vec<_> = ctx.structs.iter().collect();
+    structs.sort_by_key(|(k, _)| *k);
+    let mut enums: Vec<_> = ctx.enums.iter().collect();
+    enums.sort_by_key(|(k, _)| *k);
+    enums.retain(|(k, _)| !ctx.fsms.contains_key(*k));
+    let mut extern_fns: Vec<_> = ctx.extern_fns.values().cloned().collect();
+    extern_fns.sort_by(|a, b| a.name.cmp(&b.name));
     let mut mir = MirModule {
         name: ctx.module_name.clone(),
         imports: ctx.imports.clone(),
+        structs: structs.into_iter().map(|(_, v)| v.clone()).collect(),
+        enums: enums.into_iter().map(|(_, v)| v.clone()).collect(),
         components: ctx.mir_components(),
         resources: ctx.mir_resources(),
         states: ctx
@@ -99,7 +102,7 @@ pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
             .iter()
             .map(|f| lower_helper_fn(f, ctx))
             .collect(),
-        extern_fns: ctx.extern_fns.values().cloned().collect(),
+        extern_fns,
         systems: children_of(root, SyntaxKind::SysDecl)
             .iter()
             .map(|s| lower_sys(s, ctx))
@@ -115,13 +118,18 @@ pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
             .map(|o| lower_obs(o, ctx))
             .collect(),
     };
+    for c in &mut mir.components {
+        c.enum_variants = ctx.fsms.get(&c.name).map(|f| f.variants.clone());
+    }
 
     let mut scheduled_fsms = HashSet::new();
     for sc in children_of(root, SyntaxKind::SchedDecl) {
         lower_schedule(&sc, ctx, &mut mir.schedules, &mut scheduled_fsms);
     }
-    // Unscheduled `fsm` declarations default to `FixedUpdate`.
-    for fsm_name in ctx.fsms.keys() {
+    // Unscheduled `fsm` declarations default to `FixedUpdate` in deterministic order.
+    let mut fsm_names: Vec<_> = ctx.fsms.keys().collect();
+    fsm_names.sort();
+    for fsm_name in fsm_names {
         if !scheduled_fsms.contains(fsm_name) {
             mir.schedules.push(MirScheduleEntry {
                 system: fsm_name.clone(),
@@ -156,6 +164,7 @@ struct ColRef {
 }
 
 impl ColRef {
+    /// Extracts column coordinates from a lowered [`MirQueryTerm`] belonging to `query_idx`.
     fn from_term(query_idx: u32, term: &MirQueryTerm) -> Self {
         Self {
             query_idx,
@@ -170,6 +179,7 @@ impl ColRef {
         }
     }
 
+    /// Converts this column reference into a [`MirExpr::QueryColRead`].
     fn into_read(self) -> MirExpr {
         MirExpr::QueryColRead {
             query_idx: self.query_idx,
@@ -181,6 +191,7 @@ impl ColRef {
         }
     }
 
+    /// Converts this column reference into an assignable [`MirLValue::QueryCol`].
     fn into_lvalue(self) -> MirLValue {
         MirLValue::QueryCol {
             query_idx: self.query_idx,
@@ -192,6 +203,7 @@ impl ColRef {
         }
     }
 
+    /// Builds a [`MirExpr::QueryOptIsSome`] presence guard for `if let Some(alias) = c.col`.
     fn is_some_expr(&self) -> MirExpr {
         MirExpr::QueryOptIsSome {
             query_idx: self.query_idx,
@@ -202,19 +214,27 @@ impl ColRef {
     }
 }
 
+/// Lexical binding inside `Lowerer::locals` (stack local or aliased optional query column).
 #[derive(Clone, Debug)]
 enum LocalBinding {
+    /// Standard stack variable or parameter with its resolved [`MirType`].
     Local(MirType),
     /// Unwrapped `?&T` / `?&mut T` alias from `if let Some(alias) = c.col`.
     OptCol(ColRef),
 }
 
+/// Active query/message/FSM cursor scope during body lowering.
 #[derive(Clone, Debug)]
 struct LowerQueryScope {
+    /// Reserved index in `Lowerer::queries`.
     query_idx: u32,
+    /// `true` for `messages<M>()`.
     is_message: bool,
+    /// Closure cursor parameter name (`"c"`).
     cursor_name: String,
+    /// `true` inside `fsm` transitions where `c.entity` is implicitly available.
     allow_implicit_entity: bool,
+    /// Query terms exposed on `<cursor>.<binding>`.
     terms: Vec<MirQueryTerm>,
 }
 
@@ -228,10 +248,12 @@ struct Lowerer<'a, 'b> {
     event_payload: Option<(String, MirType)>,
     event_target: Option<String>,
     temp_counter: u32,
+    /// `true` inside `spawn_batch` / `.spawn(|c| ...)`, scoping temp bindings inside `IfExpr`.
     in_spawn_loop: bool,
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
+    /// Initializes a body lowerer with explicit resource parameters and optional observer bindings.
     fn new(
         ctx: &'a SemaCtx<'b>,
         res_params: Vec<(String, MirResParam)>,
@@ -251,21 +273,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Allocates a unique `__kratu_tmp_N` local name for vector splat/sub-vector reuse.
     fn fresh_temp(&mut self) -> String {
         self.temp_counter += 1;
         format!("__kratu_tmp_{}", self.temp_counter)
     }
 
+    /// Inserts a local or optional-column alias into the innermost lexical scope.
     fn bind_local(&mut self, name: String, binding: LocalBinding) {
         if let Some(scope) = self.locals.last_mut() {
             scope.insert(name, binding);
         }
     }
 
+    /// Resolves `name` from innermost to outermost lexical scope.
     fn lookup_local(&self, name: &str) -> Option<&LocalBinding> {
         self.locals.iter().rev().find_map(|s| s.get(name))
     }
 
+    /// Runs `f` inside a fresh lexical scope frame.
     fn with_local_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.locals.push(HashMap::new());
         let res = f(self);
@@ -273,6 +299,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         res
     }
 
+    /// Pushes `scope` and a fresh lexical frame for `f`, popping both on return.
     fn with_query_scope<R>(&mut self, scope: LowerQueryScope, f: impl FnOnce(&mut Self) -> R) -> R {
         self.query_scopes.push(scope);
         let res = self.with_local_scope(f);
@@ -280,6 +307,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         res
     }
 
+    /// Reads the precomputed [`MirType`] for `node` from `SemaCtx::expr_types`.
     fn expr_type(&self, node: &SyntaxNode) -> MirType {
         self.ctx
             .expr_types
@@ -358,6 +386,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     // Blocks & Statements
     // ------------------------------------------------------------------------
 
+    /// Lowers a `Block` as pure statements (converting any trailing `QueryExpr`/`IfExpr`/`MatchExpr` to a statement).
     fn lower_block_stmts(&mut self, blk: &SyntaxNode) -> Vec<MirStmt> {
         let (mut stmts, tail) = self.lower_block(blk);
         if let Some(t) = tail {
@@ -366,6 +395,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         stmts
     }
 
+    /// Lowers a `Block` into `(preceding_stmts, optional_tail_expr)`.
     fn lower_block(&mut self, blk: &SyntaxNode) -> (Vec<MirStmt>, Option<MirExpr>) {
         self.with_local_scope(|this| {
             let mut stmts = Vec::new();
@@ -387,6 +417,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         })
     }
 
+    /// Lowers a single CST statement node into `out`.
     fn lower_stmt(&mut self, stmt: &SyntaxNode, out: &mut Vec<MirStmt>) {
         match stmt.kind() {
             SyntaxKind::LetStmt => self.lower_let_stmt(stmt, out),
@@ -575,6 +606,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Lowers `let [mut] name = expr;`, synchronizing `QueryChain::bind_result` when present.
     fn lower_let_stmt(&mut self, stmt: &SyntaxNode, out: &mut Vec<MirStmt>) {
         let mutable = has_token(stmt, SyntaxKind::KwMut);
         let name = tokens_non_trivia(stmt)
@@ -607,6 +639,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         });
     }
 
+    /// Lowers a statement-position expression (`QueryChain`, `debug::gizmo_*`, or control flow).
     fn lower_expr_stmt(&mut self, ex: &ExprRef, out: &mut Vec<MirStmt>) {
         if let ExprRef::Node(n) = ex {
             if n.kind() == SyntaxKind::ChainExpr {
@@ -749,6 +782,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Lowers a `match` expression or statement into [`MirExpr::MatchExpr`].
     fn lower_match_expr(
         &mut self,
         me: &SyntaxNode,
@@ -791,6 +825,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Lowers a `Pattern` node and binds any `Some(x)` pattern variable into the arm scope.
     fn lower_pattern(&mut self, pat: &SyntaxNode, scrut_ty: &MirType) -> MirPattern {
         let toks = tokens_non_trivia(pat);
         if toks.first().is_some_and(|t| t.kind() == SyntaxKind::Minus)
@@ -844,6 +879,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     // Spawn & Component Initializer Lowering
     // ------------------------------------------------------------------------
 
+    /// Recursively lowers a `spawn { ... children [...] }` body into a [`MirSpawn`] tree.
     fn lower_spawn_body(&mut self, sb: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirSpawn {
         let comps = children_of(sb, SyntaxKind::CompInitEntry)
             .iter()
@@ -864,6 +900,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Lowers one component initializer (`EntityName(...)`, `DespawnOnExit(...)`, `Fsm::Var`, or POD struct).
     fn lower_comp_init(&mut self, ce: &SyntaxNode, out: &mut Vec<MirStmt>) -> Option<MirSpawnComp> {
         let path = path_text(&first_child(ce, SyntaxKind::Path)?);
 
@@ -948,6 +985,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     // L-Values & Expressions
     // ------------------------------------------------------------------------
 
+    /// Lowers an assignment target (`OptCol`, `&mut Res`, `Local`, `c.col`, `v.x` swizzle, field, or array index).
     fn lower_lvalue(&mut self, ex: &ExprRef, out: &mut Vec<MirStmt>) -> MirLValue {
         let ExprRef::Node(node) = ex else {
             return dummy_lvalue(MirType::Unit);
@@ -1015,6 +1053,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Lowers an `ExprRef` using precomputed `SemaCtx::token_types` for bare literal tokens.
     fn lower_expr_ref(&mut self, ex: &ExprRef, out: &mut Vec<MirStmt>) -> MirExpr {
         match ex {
             ExprRef::Node(n) => self.lower_expr_node(n, out),
@@ -1034,6 +1073,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Lowers any composite CST expression node into a self-typed [`MirExpr`].
     fn lower_expr_node(&mut self, node: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirExpr {
         let ty = self.expr_type(node);
         match node.kind() {
@@ -1181,6 +1221,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Lowers `CallExpr` via `SemaCtx::call_targets` (vector constructors, math intrinsics, `extern fn`, `fn`).
     fn lower_call_expr(&mut self, node: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirExpr {
         let args = self.lower_arg_list(node, out);
         match self.ctx.call_targets.get(&key_of(node)).cloned() {
@@ -1233,6 +1274,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Spills non-trivial expressions into a fresh `__kratu_tmp_N` local before replicating lanes in `ConstructVec`.
     fn ensure_reusable(
         &mut self,
         expr: &MirExpr,
@@ -1255,6 +1297,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         MirExpr::Local { name, ty }
     }
 
+    /// Lowers `FieldExpr` (method calls via `method_targets`, cursor columns, vector swizzles, or struct fields).
     fn lower_field_expr(
         &mut self,
         node: &SyntaxNode,
@@ -1348,6 +1391,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         MirExpr::Literal(MirConst::Unit)
     }
 
+    /// Lowers a `Path` expression (`None`, local/OptCol, `const`, event binding, resource, vec const, or enum variant).
     fn lower_path_expr(&self, node: &SyntaxNode, ty: &MirType) -> MirExpr {
         let txt = path_text(node);
         if txt == "None" {
@@ -1416,6 +1460,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     // Fluent Query & Message Chain Lowering
     // ------------------------------------------------------------------------
 
+    /// Lowers a fluent `query(...)` or `messages<M>()` chain, reserving `query_idx` before lowering closures.
     fn lower_chain(&mut self, node: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirQueryChain {
         // Reserve slot up front so nested queries inside closures receive strictly higher indices.
         let query_idx = self.queries.len() as u32;
@@ -1427,7 +1472,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let ops = children_of(node, SyntaxKind::ChainOp);
         let (mut named_target, mut entity_target, mut probe_label) = (None, None, None);
 
-        // Phase A: collect filter terms and query modifiers before lowering closures.
+        // Step 1: collect filter terms and query modifiers before lowering closures.
         for op in &ops {
             let op_name = first_token_text(op);
             match op_name.as_str() {
@@ -1495,7 +1540,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
         }
 
-        // Phase B: lower `.filter(...)` and the terminal sink with all query terms in scope.
+        // Step 2: lower `.filter(...)` and the terminal sink with all query terms in scope.
         let mut filter = None;
         let mut sink = MirSink::Count;
         let base_scope = LowerQueryScope {
@@ -1699,6 +1744,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 // Top-Level Declaration Lowerers (`fn` / `sys` / `on` / `fsm` / `schedule`)
 // ============================================================================
 
+/// Lowers `query(...)` column terms and assigns sequential `term_idx` and `col_idx` numbers.
 fn lower_query_src_terms(
     qs: &SyntaxNode,
     ctx: &SemaCtx<'_>,
@@ -1752,6 +1798,7 @@ fn lower_query_src_terms(
     terms
 }
 
+/// Lowers explicit `&Res` / `&mut Res` parameters from a `SysParamList` into `(binding, MirResParam)` pairs.
 fn lower_res_params(list: Option<&SyntaxNode>, ctx: &SemaCtx<'_>) -> Vec<(String, MirResParam)> {
     let Some(list) = list else {
         return Vec::new();
@@ -1760,10 +1807,11 @@ fn lower_res_params(list: Option<&SyntaxNode>, ctx: &SemaCtx<'_>) -> Vec<(String
         .iter()
         .filter_map(|sp| {
             let r = ctx.resources.get(&first_path_text(sp))?;
+            let binding = first_token_text(sp);
             Some((
-                first_token_text(sp),
+                binding.clone(),
                 MirResParam {
-                    name: r.name.clone(),
+                    name: binding,
                     res_name: r.name.clone(),
                     mutable: has_token(sp, SyntaxKind::KwMut),
                     is_extern: r.is_extern,
@@ -1776,6 +1824,7 @@ fn lower_res_params(list: Option<&SyntaxNode>, ctx: &SemaCtx<'_>) -> Vec<(String
         .collect()
 }
 
+/// Lowers a pure non-recursive helper `fn` declaration into [`MirHelperFn`].
 fn lower_helper_fn(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirHelperFn {
     let name = first_ident(node).unwrap_or_default();
     let (params, ret) = ctx.helper_fns.get(&name).map_or_else(
@@ -1807,6 +1856,7 @@ fn lower_helper_fn(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirHelperFn {
     }
 }
 
+/// Lowers a `sys` declaration into [`MirSystem`] with its flat `queries` table.
 fn lower_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
     let name = first_ident(node).unwrap_or_default();
     let res_params = lower_res_params(first_child(node, SyntaxKind::SysParamList).as_ref(), ctx);
@@ -1824,6 +1874,7 @@ fn lower_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
     }
 }
 
+/// Lowers an `on add<C>`, `on remove<C>`, `on Event`, or `on EntityEvent` declaration into [`MirObserver`].
 fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
     let toks = tokens_non_trivia(node);
     let has_hook = |kw| {
@@ -2083,6 +2134,7 @@ impl<'a> SchedCtx<'a> {
     }
 }
 
+/// Lowers a `schedule ... { ... }` block, tracking scheduled FSMs so unscheduled ones default to `FixedUpdate`.
 fn lower_schedule(
     node: &SyntaxNode,
     ctx: &SemaCtx<'_>,
@@ -2109,6 +2161,7 @@ fn lower_schedule(
     }
 }
 
+/// Recursively lowers `chain`, `set`, `once[(pre|post)]`, and system entries into [`MirScheduleEntry`]s.
 fn lower_sched_node(
     node: &SyntaxNode,
     ctx: &SemaCtx<'_>,
@@ -2205,6 +2258,7 @@ fn lower_sched_node(
     }
 }
 
+/// Extracts `(before, after, when in_state)` schedule modifiers attached to `node`.
 fn read_sched_mods(
     node: &SyntaxNode,
     ctx: &SemaCtx<'_>,
@@ -2268,6 +2322,7 @@ impl From<&ConstVal> for MirExpr {
     }
 }
 
+/// Converts a bare literal token into `MirExpr::Literal` using its sema-resolved `expected` type.
 fn lower_expr_token(tok: &SyntaxToken, expected: &MirType) -> MirExpr {
     let c = match tok.kind() {
         SyntaxKind::KwTrue => MirConst::Bool(true),
@@ -2540,6 +2595,7 @@ fn swizzle_lane(b: u8) -> Option<u8> {
     }
 }
 
+/// Wraps non-empty `stmts` and a value expression into `if true { stmts; val }` to preserve evaluation scope.
 fn wrap_stmts_in_if_expr(stmts: Vec<MirStmt>, val: MirExpr) -> MirExpr {
     if stmts.is_empty() {
         val

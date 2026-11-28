@@ -1,34 +1,43 @@
 //! Host handle registry, padding-safe POD buffers, resource field migration, relation edges,
 //! and double-buffered persistent message queues.
 //!
-//! # What Problem This Module Solves
+//! # Intent
 //!
-//! Guest modules (`.kratu` JIT scripts and native `.cdylib` libraries) do not link against Bevy's
-//! Rust `TypeId`s or generic `Component` traits. Instead, every built-in or guest-defined ECS
-//! item receives a 1-based dense [`HandleId`] inside [`KalpaHostRegistry`]:
+//! Decouple guest modules (`.kratu` JIT scripts and native `.cdylib` libraries) from Bevy's
+//! compile-time Rust `TypeId`s by assigning every built-in and guest-defined ECS item a dense,
+//! 1-based [`HandleId`], while enabling zero-loss hot-reload migration for POD `resource` singletons.
 //!
-//! - **Built-in types (`init_builtins`):** Registers Bevy's `Transform`, `GlobalTransform`,
-//!   `ChildOf`, `kalpa_sync`'s rendering/camera/light POD components, `FrameTime`, `InputSnapshot`,
-//!   `TransformLayout`, and `AppExit`.
-//! - **Dynamic POD components & relations:** Registered into Bevy via `ComponentDescriptor::new_with_layout`
-//!   with `drop = None` and `summary_tick = (storage == Table)` so dense change detection stays fast.
-//!   Resizing an existing dense/sparse component returns `ERR_SCHEMA_MISMATCH` until a soft reset.
-//! - **Hot-reload POD `resource` migration:** When a singleton `resource` changes `schema_hash`,
-//!   [`KalpaHostRegistry::register_or_migrate_resource`] seeds a fresh buffer from the new
-//!   `default_bytes`, copies matching `(name, type_hash, size)` fields via [`migrate_pod_fields`],
-//!   and swaps the backing resource in place (or re-registers if size/align changed).
+//! # How It Delivers
+//!
+//! - **Built-in types (`KalpaHostRegistry::init_builtins`):** Pre-registers Bevy's `Transform`,
+//!   `GlobalTransform`, `ChildOf`, `kalpa_sync`'s render/camera/light POD components, `FrameTime`,
+//!   `InputSnapshot`, `TransformLayout`, and `AppExit`.
+//! - **Dynamic POD components & relations:** Registered into Bevy via
+//!   `ComponentDescriptor::new_with_layout` with `drop = None` and `summary_tick = (storage == Table)`.
+//!   Resizing an existing dense/sparse component returns `ERR_SCHEMA_MISMATCH` until a clean reset.
+//! - **Hot-reload POD `resource` migration (`register_or_migrate_resource`):** Seeds a fresh buffer
+//!   from the new `default_bytes`, copies matching `(name, type_hash, size)` fields via
+//!   [`migrate_pod_fields`], and swaps the backing resource in place (or re-registers on size/align change).
 //! - **Transitive `required_comps`:** Resolves `LOCAL_COMP_HANDLE_BIT` intra-module indices and
-//!   rejects dependency cycles at registration time; [`super::cmd_replay`] expands the closure into
-//!   a single `EntityWorldMut::insert_by_ids` archetype move.
+//!   rejects dependency cycles at registration time; `cmd_replay` expands the closure into a single
+//!   `EntityWorldMut::insert_by_ids` archetype move.
 //! - **Double-buffered `DynamicMessageQueues`:** Stores contiguous raw POD bytes across two frames
 //!   (`buf_a` / `buf_b`), swapped in `Last`, with reader cursors persisted by
 //!   `(mod_name, sys_name, msg_schema_hash)` across hot reloads.
 //!
-//! # Padding-Safe POD Handling (`PodBytes` & `AlignedPodBuf`)
+//! # Constraints & Order of Operations
 //!
-//! Rust structs may contain uninitialized padding bytes. Forming `&[u8]` over uninitialized bytes
-//! is instant UB in Rust, so raw POD snapshots travel as [`PodBytes`] (`Vec<MaybeUninit<u8>>`)
-//! and are copied into Bevy ECS storage through [`AlignedPodBuf`] + [`OwningPtr`].
+//! - **Padding-safe POD handling ([`PodBytes`] & [`AlignedPodBuf`]):** Rust structs may contain
+//!   uninitialized padding bytes, and forming `&[u8]` over uninitialized bytes is UB. Raw POD
+//!   snapshots therefore travel as `Vec<MaybeUninit<u8>>` and enter Bevy via aligned `OwningPtr`s.
+//! - **No `Component` resizing live:** Changing `size`, `align`, `schema_hash`, or `comp_flags`
+//!   on an existing ECS `component` or `relation` is rejected during validation (`validate_components`).
+//!
+//! # Outcomes
+//!
+//! Guests resolve handles once during `kalpa_module_init` (Slot 1), hot-reloaded `resource`s keep
+//! tuned field values across field reorders/additions, and message readers never miss or duplicate
+//! messages across frames or hot reloads.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
@@ -38,6 +47,13 @@
 //!   raw pointer copies and aligned heap allocation.
 //! - Decoding guest C-ABI raw slices (`slice_from_raw`, `str_from_view`, `PodBytes::from_raw_or_zeroed`)
 //!   crosses the FFI boundary.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! // Field-wise POD resource migration preserves matching `(name, type_hash, size)` fields:
+//! migrate_pod_fields(&old_fields, old_buf.as_slice(), &new_fields, migrated.as_mut_slice());
+//! ```
 
 use core::alloc::Layout;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
@@ -135,14 +151,17 @@ impl PodBytes {
         Self(out)
     }
 
+    /// Returns `true` if the buffer has zero length.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Borrows the raw `MaybeUninit<u8>` slice.
     pub(crate) fn as_slice(&self) -> &[MaybeUninit<u8>] {
         &self.0
     }
 
+    /// Mutably borrows the raw `MaybeUninit<u8>` slice.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [MaybeUninit<u8>] {
         &mut self.0
     }
@@ -280,6 +299,7 @@ enum CompDescKind {
 }
 
 impl CompDescKind {
+    /// Classifies `ComponentDesc.flags` into the appropriate ECS kind (defaulting to `Component`).
     fn from_flags(flags: u32) -> Self {
         if (flags & COMP_FLAG_RESOURCE) != 0 {
             Self::Resource
@@ -296,6 +316,7 @@ impl CompDescKind {
         }
     }
 
+    /// Converts this descriptor kind into its corresponding [`HandleKind`].
     fn as_handle_kind(self) -> HandleKind {
         match self {
             Self::Component => HandleKind::Component,
@@ -336,6 +357,7 @@ pub(crate) struct RegisteredEntry {
 }
 
 impl RegisteredEntry {
+    /// Creates a baseline [`RegisteredEntry`] with `HandleId::INVALID` and `align >= 1`.
     fn new(name: impl Into<String>, kind: HandleKind, size: usize, align: usize) -> Self {
         Self {
             handle: HandleId::INVALID,
@@ -428,6 +450,7 @@ impl KalpaHostRegistry {
         self.app_exit_handle = self.alloc_entry(app_exit);
     }
 
+    /// Registers a built-in Rust `T: Component` and captures its storage type and default builder.
     fn register_builtin_comp<T: Component>(
         &mut self,
         world: &mut World,
@@ -452,6 +475,7 @@ impl KalpaHostRegistry {
         self.alloc_entry(entry)
     }
 
+    /// Initializes and registers a built-in Rust `T: Resource + Default`.
     fn register_builtin_res<T: Resource + Default>(
         &mut self,
         world: &mut World,
@@ -465,6 +489,7 @@ impl KalpaHostRegistry {
         self.alloc_entry(entry)
     }
 
+    /// Assigns the next 1-based [`HandleId`] and indexes `entry` by handle, `comp_id`, and name.
     fn alloc_entry(&mut self, mut entry: RegisteredEntry) -> HandleId {
         let handle = HandleId((self.entries.len() + 1) as u32);
         entry.handle = handle;
@@ -480,16 +505,19 @@ impl KalpaHostRegistry {
         handle
     }
 
+    /// Returns the immutable [`RegisteredEntry`] for a 1-based [`HandleId`].
     pub(crate) fn get(&self, handle: HandleId) -> Option<&RegisteredEntry> {
         let idx = handle.0.checked_sub(1)? as usize;
         self.entries.get(idx)
     }
 
+    /// Returns the mutable [`RegisteredEntry`] for a 1-based [`HandleId`].
     pub(crate) fn get_mut(&mut self, handle: HandleId) -> Option<&mut RegisteredEntry> {
         let idx = handle.0.checked_sub(1)? as usize;
         self.entries.get_mut(idx)
     }
 
+    /// Resolves `(kind, name)` and checks `expected_hash` (when non-zero) for Slot 1 (`resolve_handle`).
     pub(crate) fn resolve(
         &self,
         kind: HandleKind,
@@ -506,10 +534,12 @@ impl KalpaHostRegistry {
         Ok(handle)
     }
 
+    /// Looks up a registered [`HandleId`] by `(kind, name)`.
     pub(crate) fn lookup_by_name(&self, kind: HandleKind, name: &str) -> Option<HandleId> {
         self.by_name.get(&(kind, name.to_owned())).copied()
     }
 
+    /// Registers a new `HandleKind::State` entry or returns the existing [`HandleId`] on reload.
     pub(crate) fn register_or_reuse_state(&mut self, name: &str) -> HandleId {
         if let Some(h) = self.lookup_by_name(HandleKind::State, name) {
             return h;
@@ -521,6 +551,7 @@ impl KalpaHostRegistry {
         self.alloc_entry(entry)
     }
 
+    /// Registers or updates a Slot 11 exported function pointer under `name`.
     pub(crate) fn register_exported_fn(
         &mut self,
         name: &str,
@@ -544,25 +575,29 @@ impl KalpaHostRegistry {
         handle
     }
 
+    /// Clears a Slot 11 dispatch slot so disarmed/removed exports return `ERR_NOT_FOUND`.
     pub(crate) fn clear_exported_fn(&mut self, handle: HandleId) {
         if let Some(slot) = self.exported_fns.get_mut(handle.0 as usize) {
             *slot = None;
         }
     }
 
+    /// Publishes a fresh immutable `Arc` snapshot of the Slot 11 dispatch table.
     pub(crate) fn refresh_exported_snapshot(&mut self) {
         self.exported_snapshot = Arc::new(self.exported_fns.clone());
     }
 
+    /// Maps a Bevy `ComponentId` back to its Kalpa [`HandleId`], if registered.
     pub(crate) fn get_handle_for_comp_id(&self, comp_id: ComponentId) -> Option<HandleId> {
         self.by_comp_id.get(&comp_id).copied()
     }
 
+    /// Returns the immutable Slot 11 dispatch table snapshot for lock-free worker reads.
     pub(crate) fn exported_snapshot(&self) -> Arc<Vec<Option<ExportedEntryFn>>> {
         Arc::clone(&self.exported_snapshot)
     }
 
-    /// Pure Phase-1 validation of `ComponentDesc` entries before mutating any world/registry state.
+    /// Pure validation of `ComponentDesc` entries before mutating any world/registry state.
     pub(crate) fn validate_components(
         &self,
         descs: &[ComponentDesc],
@@ -602,7 +637,7 @@ impl KalpaHostRegistry {
         Ok(())
     }
 
-    /// Phase-2 commit of validated `ComponentDesc` declarations and intra-module `required_comps`.
+    /// Commits validated `ComponentDesc` declarations and intra-module `required_comps`.
     pub(crate) fn commit_components(
         &mut self,
         world: &mut World,
@@ -729,6 +764,7 @@ impl KalpaHostRegistry {
         Ok(local_handles)
     }
 
+    /// Registers a new POD component/relation or validates schema equality when reusing an existing one.
     #[allow(clippy::too_many_arguments)]
     fn register_or_reuse_comp_or_rel(
         &mut self,
@@ -770,6 +806,8 @@ impl KalpaHostRegistry {
         Ok(self.alloc_entry(entry))
     }
 
+    /// Registers a singleton POD `resource`, reusing unchanged schemas or migrating matching
+    /// `(name, type_hash, size)` fields in place / onto a resized resource entity on hot reload.
     #[allow(clippy::too_many_arguments)]
     fn register_or_migrate_resource(
         &mut self,
@@ -866,6 +904,7 @@ impl KalpaHostRegistry {
         Ok(out)
     }
 
+    /// Recursive DFS helper for [`Self::expand_required_closure`], detecting `require(...)` cycles.
     fn visit_required(
         &self,
         cur: HandleId,
@@ -997,6 +1036,7 @@ pub(crate) fn insert_dynamic_resource_bytes(
     Ok(())
 }
 
+/// Snapshots raw bytes from a live singleton resource into a padding-safe [`PodBytes`].
 fn read_live_resource_bytes(world: &World, comp_id: ComponentId, size: usize) -> Option<PodBytes> {
     let ptr = world.get_resource_by_id(comp_id)?;
     let mut out = vec![MaybeUninit::<u8>::uninit(); size];
@@ -1030,14 +1070,17 @@ pub(crate) fn write_live_resource_bytes(
     }
 }
 
+/// Captures `T::default()` as padding-safe [`PodBytes`] for built-in components.
 fn default_pod_of<T: Default>() -> PodBytes {
     PodBytes::from_value(T::default())
 }
 
+/// Captures `size_of::<T>()` zeroed [`PodBytes`] for built-in components without `Default`.
 fn zeroed_pod_of<T>() -> PodBytes {
     PodBytes::zeroed(size_of::<T>())
 }
 
+/// Decodes the `FieldDesc` slice attached to `desc` into owned [`RegisteredField`] metadata.
 fn read_fields(desc: &ComponentDesc) -> Result<Vec<RegisteredField>, (KalpaResult, String)> {
     // SAFETY: Caller validated `desc.fields` is non-null when `field_count > 0`, and `ModuleDesc`
     // guarantees a valid slice of `field_count` initialized `FieldDesc` items.
@@ -1076,6 +1119,7 @@ pub(crate) struct MessageChannel {
     pub(crate) total_count: usize,
 }
 
+/// Computed `(buf_a, buf_b)` unread slice offsets and advanced reader cursor.
 struct UnreadWindow {
     a_skip: usize,
     a_avail: usize,
@@ -1085,6 +1129,7 @@ struct UnreadWindow {
 }
 
 impl MessageChannel {
+    /// Creates an empty message channel for fixed-size `elem_size` POD messages.
     fn new(elem_size: usize) -> Self {
         Self {
             elem_size,
@@ -1096,6 +1141,7 @@ impl MessageChannel {
         }
     }
 
+    /// Appends one serialized message (`bytes.len() == self.elem_size`) into `buf_b`.
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), KalpaResult> {
         if bytes.len() != self.elem_size {
             return Err(KalpaResult::ERR_INVALID_ARG);
@@ -1105,6 +1151,7 @@ impl MessageChannel {
         Ok(())
     }
 
+    /// Rotates `buf_b -> buf_a` and clears `buf_b` at the end of `Last`.
     pub(crate) fn swap_buffers(&mut self) {
         core::mem::swap(&mut self.buf_a, &mut self.buf_b);
         self.start_a = self.start_b;
@@ -1181,12 +1228,14 @@ pub(crate) struct DynamicMessageQueues {
 }
 
 impl DynamicMessageQueues {
+    /// Creates a [`MessageChannel`] for `handle` if one does not already exist.
     pub(crate) fn ensure_channel(&mut self, handle: HandleId, elem_size: usize, _schema_hash: u64) {
         self.channels
             .entry(handle)
             .or_insert_with(|| MessageChannel::new(elem_size));
     }
 
+    /// Appends one message payload to `handle`, lazily initializing its channel if needed.
     pub(crate) fn push(
         &mut self,
         handle: HandleId,
@@ -1202,18 +1251,22 @@ impl DynamicMessageQueues {
         ch.push(bytes)
     }
 
+    /// Returns the last read message index for `key` (`0` if never read).
     pub(crate) fn cursor(&self, key: &MessageCursorKey) -> usize {
         self.cursors.get(key).copied().unwrap_or(0)
     }
 
+    /// Persists the updated message cursor for `key`.
     pub(crate) fn set_cursor(&mut self, key: MessageCursorKey, next: usize) {
         self.cursors.insert(key, next);
     }
 
+    /// Mutably borrows the [`MessageChannel`] for `handle`, if registered.
     pub(crate) fn channel_mut(&mut self, handle: HandleId) -> Option<&mut MessageChannel> {
         self.channels.get_mut(&handle)
     }
 
+    /// Rotates every registered message channel's double buffer in `Last`.
     pub(crate) fn swap_all(&mut self) {
         for ch in self.channels.values_mut() {
             ch.swap_buffers();
@@ -1228,14 +1281,17 @@ pub(crate) struct RelationEdges {
 }
 
 impl RelationEdges {
+    /// Records a directed relation edge `(source, rel, target)`.
     pub(crate) fn add(&mut self, source: Entity, rel: HandleId, target: Entity) {
         self.edges.insert((source, rel, target));
     }
 
+    /// Removes a directed relation edge `(source, rel, target)`.
     pub(crate) fn remove(&mut self, source: Entity, rel: HandleId, target: Entity) {
         self.edges.remove(&(source, rel, target));
     }
 
+    /// Returns `true` if `(source, rel, target)` is currently recorded.
     #[cfg(test)]
     pub(crate) fn contains(&self, source: Entity, rel: HandleId, target: Entity) -> bool {
         self.edges.contains(&(source, rel, target))

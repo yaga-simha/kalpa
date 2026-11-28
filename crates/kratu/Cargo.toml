@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+readme = "README.md"
 description = "Kratu v0.1 declarative Bevy-ECS DSL compiler (cranelift-jit + standalone Bevy Rust transpiler, zero Bevy deps)"
 
 [features]
@@ -24,7 +25,16 @@ cranelift-native.workspace = true
 cranelift-jit.workspace = true
 hotpath = { workspace = true, optional = true }
 
-# Note: Add `criterion.workspace = true` to [dev-dependencies] in Slice 4 only (prevents compiling Criterion in Slices 1-3).
+[dev-dependencies]
+criterion.workspace = true
+
+[[bin]]
+name = "kratu-transpile"
+path = "src/bin/kratu-transpile.rs"
+
+[[bench]]
+name = "kratu_pipeline"
+harness = false
 
 [lints]
 workspace = true

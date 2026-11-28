@@ -2,7 +2,12 @@
 // Hologram Fragment Shader (`examples/sandbox/assets/shaders/hologram.wesl`)
 // ============================================================================
 //
-// How this shader connects to `crates/kalpa_sync` and `examples/sandbox`:
+// Intent:
+//   Render a translucent, animated sci-fi hologram surface with Fresnel rim
+//   highlighting, horizontal scanlines, and optional UV texture modulation—
+//   editable live while the sandbox app is running.
+//
+// How it delivers:
 //   1. Attached via cold component `SurfaceAssets { frag_shader: "shaders/hologram.wesl" }`
 //      and specialized onto `AbstractMaterial` inside `KalpaShaderExt::specialize`.
 //   2. Bevy `0.20.1` ships native WESL (`wesl@0.6.0`), so we import `VertexOutput`
@@ -10,11 +15,27 @@
 //      — NEVER hardcode `@group(2)` or legacy `#{MATERIAL_BIND_GROUP}` syntax!
 //   3. Saving edits to this file triggers Bevy's `AssetServer` hot-reload live in the sandbox.
 //
+// Constraints & Order of Operations:
+//   - Bindings `@binding(100..=102)` must match `KalpaShaderExt` in `crates/kalpa_sync`.
+//   - Normal and view vectors are length-guarded (`max(..., 1e-5)`) to avoid `NaN` on
+//     degenerate geometry.
+//   - Optional `in.uv` sampling is gated with `@if(VERTEX_UVS_A)` so meshes without UV
+//     attributes still specialize cleanly.
+//
 // `kalpa_params` (`ShaderUniforms::params`) slot convention:
 //   - `kalpa_params[0].x`: elapsed time in seconds (advanced in `update_shader_uniforms`)
 //   - `kalpa_params[0].y`: horizontal scanline frequency (falls back to `48.0` if `<= 0`)
 //   - `kalpa_params[0].z`: overall glow intensity multiplier (falls back to `1.8` if `<= 0`)
 //   - `kalpa_params[1]`:   linear RGBA hologram tint (falls back to cyan `(0.15, 0.85, 1.0, 0.85)` if zero)
+//
+// Outcomes:
+//   Outputs premultiplied-style bright rimmed RGB + alpha `[0, 1]` suitable for
+//   `AlphaMode::Blend` (`SurfaceParams::alpha_mode = 2`).
+//
+// Example (`.kratu` attachment):
+//   SurfaceParams { alpha_mode: 2 }
+//   SurfaceAssets { frag_shader: "shaders/hologram.wesl" }
+//   ShaderUniforms { params: [vec4(0.0, 48.0, 1.8, 0.0), vec4(0.15, 0.85, 1.0, 0.85)] }
 
 import bevy_pbr::forward_io::VertexOutput;
 import bevy_pbr::mesh_view_bindings::view;

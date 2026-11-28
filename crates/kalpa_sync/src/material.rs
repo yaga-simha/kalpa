@@ -1,31 +1,63 @@
 //! Single-struct [`AbstractMaterial`] (`ExtendedMaterial<StandardMaterial, KalpaShaderExt>`)
 //! and `AssetId`-backed copy-on-write [`SurfaceMaterialCache`].
 //!
-//! # Design Notes for Newcomers
+//! # Intent
+//!
+//! Provide one concrete Bevy PBR extension material capable of running default `StandardMaterial`
+//! entities alongside custom `.wesl`/`.wgsl` vertex + fragment shaders, while deduplicating
+//! static materials and eliminating per-frame GPU allocation leaks on animated entities.
+//!
+//! # How It Delivers
 //!
 //! 1. **One Material Type for Everything (No Enum):**
 //!    [`AbstractMaterial`] extends Bevy's built-in [`StandardMaterial`] with [`KalpaShaderExt`].
 //!    Entities without custom shaders inherit Bevy's default PBR pipeline untouched; entities that
 //!    set [`SurfaceAssets::vert_shader`](crate::SurfaceAssets::vert_shader) or
-//!    [`SurfaceAssets::frag_shader`](crate::SurfaceAssets::frag_shader) override only those stages
-//!    inside `MaterialExtension::specialize`.
-//! 2. **Verified Bevy `0.20.1` `.wesl` Binding Layout (`@group(constants::MATERIAL_BIND_GROUP)`):**
-//!    - `@binding(100)`: `kalpa_params: array<vec4<f32>, 8>`
-//!    - `@binding(101)` / `@binding(102)`: `tex0` / `sampler0`
-//!    - `@binding(103)` / `@binding(104)`: `tex1` / `sampler1`
-//!    - `@binding(105)` / `@binding(106)`: `tex2` / `sampler2`
-//!    - `@binding(107)` / `@binding(108)`: `tex3` / `sampler3`
-//! 3. **Why `lock_shader_cache` Exists:**
+//!    [`SurfaceAssets::frag_shader`](crate::SurfaceAssets::frag_shader) override only those
+//!    programmable shaders inside `MaterialExtension::specialize`.
+//! 2. **Weak `AssetId` Shader Cache (`lock_shader_cache`):**
 //!    Bevy's `#[bind_group_data(KalpaShaderKey)]` requires `KalpaShaderKey: Copy + Eq + Hash`,
 //!    whereas `Handle<Shader>` wraps an `Arc<StrongHandle>` and is **not** `Copy`. Storing
 //!    `Option<AssetId<Shader>>` in [`KalpaShaderKey`] and keeping a weak (`Weak<StrongHandle>`)
 //!    side-table lets `MaterialExtension::specialize` recover the live `Handle<Shader>` without
 //!    leaking strong reference counts or blocking hot-reloads.
-//! 4. **Zero-Leak Weak Caching Without `WeakHandle`:**
+//! 3. **Zero-Leak Weak Material Caching Without `WeakHandle`:**
 //!    Bevy `0.20.1` removed `WeakHandle`. [`SurfaceMaterialCache`] stores bare
-//!    `AssetId<AbstractMaterial>` keys and upgrades them on demand via [`Assets::get_strong_handle`].
+//!    `AssetId<AbstractMaterial>` keys and upgrades them on demand via `Assets::get_strong_handle`.
 //!    Once the last entity drops a shared handle, Bevy frees the material automatically and the
 //!    cache overwrites or prunes the stale `AssetId`.
+//!
+//! # Constraints (Verified Bevy `0.20.1` `.wesl` Binding Layout)
+//!
+//! Custom `.wesl` shaders must bind uniforms and textures using `@group(constants::MATERIAL_BIND_GROUP)`
+//! (never `@group(2)` or `#{MATERIAL_BIND_GROUP}`):
+//!
+//! - `@binding(100)`: `kalpa_params: array<vec4<f32>, 8>`
+//! - `@binding(101)` / `@binding(102)`: `tex0` / `sampler0`
+//! - `@binding(103)` / `@binding(104)`: `tex1` / `sampler1`
+//! - `@binding(105)` / `@binding(106)`: `tex2` / `sampler2`
+//! - `@binding(107)` / `@binding(108)`: `tex3` / `sampler3`
+//!
+//! # Outcomes
+//!
+//! - Live `.wesl` shader edits hot-reload cleanly through Bevy's `file_watcher` without leaking
+//!   strong shader handles.
+//! - Static entities share GPU material instances; animated entities fork once and update in-place.
+//!
+//! # Examples
+//!
+//! Minimal Bevy `0.20.1` `.wesl` fragment shader reading `kalpa_params`:
+//!
+//! ```wgsl
+//! import bevy_pbr::forward_io::VertexOutput;
+//!
+//! @group(constants::MATERIAL_BIND_GROUP) @binding(100)
+//! var<uniform> kalpa_params: array<vec4<f32>, 8>;
+//! @group(constants::MATERIAL_BIND_GROUP) @binding(101)
+//! var tex0: texture_2d<f32>;
+//! @group(constants::MATERIAL_BIND_GROUP) @binding(102)
+//! var sampler0: sampler;
+//! ```
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -48,8 +80,10 @@ pub type AbstractMaterial = ExtendedMaterial<StandardMaterial, KalpaShaderExt>;
 
 /// Pipeline specialization key extracted from [`KalpaShaderExt`].
 ///
+/// # Constraints
 /// Must remain `Copy + Eq + Hash` for Bevy's `AsBindGroup` pipeline cache, so shader handles are
-/// keyed by [`AssetId`] and resolved back to strong handles during `MaterialExtension::specialize`.
+/// keyed by [`AssetId`] and resolved back to strong handles via `resolve_shader_handle` during
+/// `MaterialExtension::specialize`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KalpaShaderKey {
     /// Optional custom vertex `.wesl` / `.wgsl` shader asset ID.
@@ -62,6 +96,7 @@ pub struct KalpaShaderKey {
     pub shader_defs: u32,
 }
 
+/// Global weak handle table mapping indexed shader [`AssetId`]s to `Weak<StrongHandle>`.
 type ShaderHandleMap = HashMap<AssetId<Shader>, Weak<StrongHandle>>;
 
 /// Locks the weak `AssetId<Shader> -> Weak<StrongHandle>` table, recovering cleanly from poison.
@@ -74,6 +109,9 @@ fn lock_shader_cache() -> MutexGuard<'static, ShaderHandleMap> {
 }
 
 /// Records a weak reference to `handle`'s `StrongHandle` (if indexed) and returns its [`AssetId`].
+///
+/// Opportunistically sweeps dropped weak entries when the table grows to 64+ slots so
+/// long-running live-coding sessions stay bounded.
 fn register_shader_handle(handle: Option<&Handle<Shader>>) -> Option<AssetId<Shader>> {
     let handle = handle?;
     let id = handle.id();
@@ -89,6 +127,9 @@ fn register_shader_handle(handle: Option<&Handle<Shader>>) -> Option<AssetId<Sha
 }
 
 /// Upgrades a cached [`AssetId`] back into a live [`Handle`] for pipeline specialization.
+///
+/// UUID handles reconstruct directly; indexed handles upgrade from the weak cache and prune
+/// dead entries if the underlying shader asset was already freed.
 fn resolve_shader_handle(id: AssetId<Shader>) -> Option<Handle<Shader>> {
     match id {
         AssetId::Uuid { uuid } => Some(Handle::Uuid(uuid, core::marker::PhantomData)),
@@ -107,6 +148,10 @@ fn resolve_shader_handle(id: AssetId<Shader>) -> Option<Handle<Shader>> {
 }
 
 /// Custom shader extension bindings (`@group(constants::MATERIAL_BIND_GROUP)` bindings `100..=108`).
+///
+/// # Intent
+/// Pairs uniform registers (`kalpa_params`), four optional texture/sampler slots (`tex0..tex3`),
+/// and optional vertex/fragment `.wesl`/`.wgsl` overrides inside one `AsBindGroup` asset.
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
 #[bind_group_data(KalpaShaderKey)]
 pub struct KalpaShaderExt {
@@ -184,6 +229,7 @@ pub(crate) fn cull_mode_from_u8(cull_mode: u8) -> Option<Face> {
 
 /// Marker component indicating an entity owns a unique COW-forked [`AbstractMaterial`] handle.
 ///
+/// # Outcomes
 /// Once attached, subsequent `PostUpdate` syncs mutate the entity's material asset **in-place**
 /// rather than allocating new materials or mutating any shared cache entry.
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -191,9 +237,14 @@ pub struct OwnedMaterialHandle;
 
 /// Weak-reference deduplication cache for static/shared [`AbstractMaterial`] handles.
 ///
-/// Stores `AssetId<AbstractMaterial>` without holding strong refcounts and upgrades live entries
-/// via [`Assets::get_strong_handle`], automatically replacing or pruning stale entries once no
-/// entity references them.
+/// # Intent
+/// Lets static entities share a single GPU material handle for instancing without holding
+/// permanent strong refcounts that would leak unused materials.
+///
+/// # How It Delivers
+/// Stores `AssetId<AbstractMaterial>` and upgrades live entries on demand via
+/// `Assets::get_strong_handle`, automatically replacing or pruning stale IDs once all entities
+/// referencing an asset have dropped or forked it.
 #[derive(Resource, Default, Debug)]
 pub struct SurfaceMaterialCache {
     entries: HashMap<SurfaceMaterialKey, AssetId<AbstractMaterial>>,
@@ -201,6 +252,9 @@ pub struct SurfaceMaterialCache {
 
 impl SurfaceMaterialCache {
     /// Returns a live shared handle matching `key`, or calls `build` to allocate and cache one.
+    ///
+    /// If `key` previously pointed to an `AssetId` whose asset was already freed, the stale ID
+    /// is overwritten cleanly with the newly allocated handle.
     pub fn get_or_insert(
         &mut self,
         key: SurfaceMaterialKey,

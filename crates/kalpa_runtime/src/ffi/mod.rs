@@ -1,10 +1,12 @@
 //! Quarantined `unsafe` FFI kernel for `kalpa_runtime`.
 //!
-//! Every other module in `kalpa_runtime` enforces `#![forbid(unsafe_code)]`. All low-level C-ABI
-//! marshaling, untyped Bevy ECS storage access, per-module heap slabs, native `.cdylib` loading,
-//! and Cranelift `JITModule` code-memory management live strictly inside this submodule tree.
+//! # Intent
 //!
-//! # Architecture Map
+//! Confine every line of `unsafe` code in `kalpa_runtime` to this single `< 1,000 LOC` submodule
+//! tree while enforcing `#![forbid(unsafe_code)]` across all high-level modules (`assets`,
+//! `lifecycle`, `logging`, `states`, `types`).
+//!
+//! # How It Delivers
 //!
 //! ```text
 //!   Guest Code (`.kratu` Cranelift JIT or native `.cdylib`)
@@ -12,7 +14,7 @@
 //!       ▼  calls into frozen 13-slot C-ABI vtable (Slots 0..=12, strictly `nounwind`)
 //!   ┌───────────────────────────────────────────────────────────────────────────┐
 //!   │ `host_api.rs` — `HOST_API: KalpaHostApi`                                  │
-//!   │   • Slot 0 (`register_module`)  -> 3-phase atomic validate/commit/stage   │
+//!   │   • Slot 0 (`register_module`)  -> 3-step atomic validate/commit/compile  │
 //!   │   • Slot 1 (`resolve_handle`)   -> init-time `(kind, name, hash)` lookup  │
 //!   │   • Slot 2 (`for_each_chunk`)   -> unified seq / par / message push       │
 //!   │   • Slot 4 (`res_ptr`)          -> singleton POD resource / state slot    │
@@ -21,7 +23,7 @@
 //!   │   • Slots 7..=9 (`mem_*`)       -> `mod_heap.rs` (`TalcLock` `ModHeap`)   │
 //!   │   • Slot 11 (`call_exported`)   -> zero-atomic synchronous export call    │
 //!   │   • Slot 12 (`log_or_fault`)    -> <= 512 B stack log / fault disarm      │
-//!   │   • Slots 3 & 10                -> reserved (`ERR_UNSUPPORTED` in Run 1)  │
+//!   │   • Slots 3 & 10                -> reserved (return `ERR_UNSUPPORTED`)    │
 //!   └──────────────┬─────────────────────────┬──────────────────┬───────────────┘
 //!                  │                         │                  │
 //!                  ▼                         ▼                  ▼
@@ -52,22 +54,33 @@
 //!                                 • `JITModule` finalize + `free_memory()` quarantine
 //! ```
 //!
-//! # The Four Opaque Context Pointers
+//! # Constraints & Order of Operations
 //!
-//! - `*mut LoadCtx` -> stack-resident `LoadCtxData` valid only during `kalpa_module_init` (Slot 0).
-//! - `*const HostCtx` -> heap-pinned `HostCtxData` carrying `faulted` and an RAII-cleared
-//!   init-only registry pointer (Slots 1 and 12).
-//! - `*mut SysCtx` -> stack-resident `WorkerSysCtx` per main/worker thread during a single
-//!   system, observer, or one-shot invocation (Slots `2..=6` and `11`).
-//! - `*mut ModCtx` -> heap-pinned `ModCtxData` owning the module's isolated `ModHeap` (Slots `7..=9`).
+//! - **The 4 opaque context pointers:**
+//!   - `*mut LoadCtx` -> stack-resident `LoadCtxData` valid only during `kalpa_module_init` (Slot 0).
+//!   - `*const HostCtx` -> heap-pinned `HostCtxData` carrying `faulted` and an RAII-cleared
+//!     init-only registry pointer (Slots 1 and 12).
+//!   - `*mut SysCtx` -> stack-resident `WorkerSysCtx` per main/worker thread during a single
+//!     system, observer, or one-shot invocation (Slots `2..=6` and `11`).
+//!   - `*mut ModCtx` -> heap-pinned `ModCtxData` owning the module's isolated `ModHeap` (Slots `7..=9`).
+//! - **Mandatory unload / eviction order (strictly at `ModLifecycleFlush`):**
+//!   1. Disarm systems, observers, state-transition hooks, `OnceQueues`, and non-reexported exports,
+//!      and remove `KalpaModSet(mod_id)` from all 6 dynamic Bevy schedules.
+//!   2. Drop `ModHeap` in O(1) (reclaiming all guest slabs while surviving ECS POD entities stay intact).
+//!   3. Release executable code memory (`drop(libloading::Library)` + shadow-file cleanup, or
+//!      `unsafe { JITModule::free_memory() }`).
 //!
-//! # Mandatory Unload / Eviction Order (at `ModLifecycleFlush`)
+//! # Outcomes
 //!
-//! 1. Disarm systems, observers, state-transition hooks, `OnceQueues`, and non-reexported exports,
-//!    and remove the module's `SystemSet` from all 6 dynamic Bevy schedules.
-//! 2. Drop `ModHeap` in O(1) (reclaiming all guest slabs while surviving ECS POD entities stay intact).
-//! 3. Release executable code memory (`drop(libloading::Library)` + shadow-file cleanup, or
-//!    `unsafe { JITModule::free_memory() }`).
+//! Safe callers interact solely through `KalpaWorldExt` on `World` without ever handling raw
+//! pointers or `unsafe` invariants directly.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! // Loading a native `.cdylib` helper via KalpaWorldExt (implemented in `ffi`):
+//! let mod_id = world.load_native_dll(path, kalpa_runtime::DEFAULT_MOD_HEAP_LIMIT)?;
+//! ```
 
 mod chunk_push;
 mod cmd_replay;
@@ -78,6 +91,8 @@ mod lifecycle_ffi;
 pub mod mod_heap;
 mod registry;
 
+#[cfg(any(test, miri, kani))]
+mod formal_tests;
 #[cfg(test)]
 mod tests;
 
@@ -150,18 +165,22 @@ impl KalpaWorldExt for World {
     }
 }
 
+/// Initializes all FFI runtime resources, built-in handles, and maintenance systems on `app`.
 pub(crate) fn init_ffi_resources(app: &mut App) {
     lifecycle_ffi::init_ffi_resources(app);
 }
 
+/// Safe-point system executed in `ModLifecycleFlush` to drain queued unloads and schedule reorders.
 pub(crate) fn run_mod_lifecycle_flush(world: &mut World) {
     lifecycle_ffi::run_mod_lifecycle_flush(world);
 }
 
+/// Drains and executes all one-shot entries queued for `(schedule_name, phase)`.
 pub(crate) fn run_once_queue(world: &mut World, schedule_name: &'static str, phase: OncePhase) {
     lifecycle_ffi::run_once_queue_impl(world, schedule_name, phase);
 }
 
+/// Run-condition check returning `true` when `(schedule_name, phase)` has pending one-shots.
 pub(crate) fn once_queue_non_empty(
     world: &World,
     schedule_name: &'static str,
@@ -170,6 +189,7 @@ pub(crate) fn once_queue_non_empty(
     lifecycle_ffi::once_queue_non_empty_impl(world, schedule_name, phase)
 }
 
+/// Dispatches registered guest `OnExit` and `OnEnter` systems for `exited` and `entered` states.
 pub(crate) fn dispatch_state_transition_systems(
     world: &mut World,
     exited: &[(HandleId, u32)],

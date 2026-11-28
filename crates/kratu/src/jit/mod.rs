@@ -1,53 +1,69 @@
 //! In-memory scalar Cranelift JIT compiler (`cranelift-jit`) for Kratu MIR.
 //!
-//! # Architecture Overview (Start Here!)
+//! # Intent
 //!
-//! This module turns a type-checked, MIR-optimized [`MirModule`] into native machine code
-//! in memory (targeting `< 15 ms` compile latency on typical gameplay scripts). It is
-//! strictly `#![forbid(unsafe_code)]`: it builds and finalizes a [`JITModule`], then hands
-//! ownership of the executable pages to `kalpa_runtime` inside [`CompiledKratuModule`].
-//! Extracting raw function pointers and eventually freeing the pages happen strictly inside
-//! `kalpa_runtime::ffi::jit_loader`.
+//! Translate a validated, MIR-optimized [`MirModule`] into executable native machine code in
+//! memory (targeting `< 15 ms` compile latency on typical gameplay scripts) while guaranteeing
+//! zero `unsafe` inside `crates/kratu`, zero runtime heap allocations, and zero hardware traps.
+//!
+//! # How It Delivers
+//!
+//! Rather than interpreting bytecode or invoking `rustc` during live editing, this module
+//! drives `cranelift_jit::JITModule` through four sub-modules (`data`, `emit`, `expr`, `cmd`)
+//! and returns a safe [`CompiledKratuModule`] handle. Extracting raw function pointers and
+//! eventually calling `JITModule::free_memory()` happen strictly inside
+//! `kalpa_runtime::ffi::jit_loader` so `crates/kratu` preserves `#![forbid(unsafe_code)]`.
 //!
 //! ```text
 //!   MirModule (from crate::sema + 4 ECS MIR passes)
 //!       │
-//!       ├──► 1. Declare top-level Cranelift functions (mod.rs)
-//!       │         • kalpa_module_init  (Export)  — 2-phase registration & handle patching
+//!       ├──► 1. Declare all Cranelift function symbols upfront (mod.rs)
+//!       │         • kalpa_module_init  (Export)  — two-pass registration & handle patching
 //!       │         • __kalpa_fn_*       (Local)   — internal Kratu helper functions
 //!       │         • __kalpa_sys_*      (Export)  — Bevy dynamic systems (`SystemEntryFn`)
 //!       │         • __kalpa_obs_*      (Export)  — Bevy dynamic observers (`ObserverEntryFn`)
 //!       │
-//!       ├──► 2. Plan & serialize C-ABI descriptor tables (data.rs)
+//!       ├──► 2. Plan & serialize static C-ABI descriptor tables (`data.rs`)
 //!       │         • __kalpa_rt         (RW)      — 13 ABI fn ptrs + host/mod ctx + handles[]
 //!       │         • __kalpa_comps / __kalpa_fields / __kalpa_states / __kalpa_defaults
 //!       │         • __kalpa_qterms / __kalpa_queries / __kalpa_res / __kalpa_sys / __kalpa_obs
-//!       │         • __kalpa_md_p1 & __kalpa_md_p2 (Phase-1 & Phase-2 `ModuleDesc` roots)
+//!       │         • __kalpa_md_p1 & __kalpa_md_p2 (`ModuleDesc` roots for types & runnables)
 //!       │         • __kalpa_strs       (RO, declared now; finalized after step 3)
 //!       │
-//!       ├──► 3. Emit, verify, and compile function bodies one by one (emit.rs, expr.rs, cmd.rs)
-//!       │         • emit.rs — init_func, systems, observers, helpers, query chains,
-//!       │                     ChunkCallbackFn worklist, 512 B zero-heap stack logger
-//!       │         • expr.rs — scalar/vec/quat/mat4/POD lowering, direct-linked pure leaf
-//!       │                     calls (`host_sinf`, `host_cosf`, `host_quat_from_euler`, ...),
-//!       │                     zero-fault guards (div/rem, bounds, saturating casts)
-//!       │         • cmd.rs  — 16 B-aligned `CmdBuf` framing, `TempSlot` spawn trees,
-//!       │                     `SpawnBatch` loops, Seam 3 standalone command flush
+//!       ├──► 3. Emit, verify, and compile function bodies one by one (`emit.rs`, `expr.rs`, `cmd.rs`)
+//!       │         • `emit` — init_func, systems, observers, helpers, query chains,
+//!       │                    `ChunkCallbackFn` worklist, 512 B zero-heap stack logger
+//!       │         • `expr` — scalar/vec/quat/mat4/POD lowering, direct-linked pure leaf
+//!       │                    calls (`host_sinf`, `host_cosf`, `host_quat_from_euler`, ...),
+//!       │                    zero-fault guards (div/rem, bounds, saturating casts)
+//!       │         • `cmd`  — 16 B-aligned `CmdBuf` framing, `TempSlot` spawn trees,
+//!       │                    `SpawnBatch` loops, stack-scoped command buffer flush
 //!       │         Each Cranelift `Context` is verified with `verify_function` and immediately
 //!       │         cleared after `define_function` so peak compile memory stays tiny.
 //!       │
-//!       └──► 4. Finalize __kalpa_strs & relocate executable pages (mod.rs)
+//!       └──► 4. Finalize `__kalpa_strs` & relocate executable pages (mod.rs)
 //!                 module.finalize_definitions() ──► CompiledKratuModule
 //! ```
 //!
-//! # Calling Conventions at a Glance
+//! # Constraints & Order of Operations
 //!
-//! All JIT functions use the host platform's default native C calling convention
-//! (`module.target_config().default_call_conv`):
+//! 1. **ISA & linker setup:** Configures `cranelift_native` with `is_pic = false`,
+//!    `use_colocated_libcalls = false`, and `opt_level = speed`, then registers only explicit
+//!    non-null pure leaf pointers from `host_api_syms` (never `libc`).
+//! 2. **Forward declarations before data tables:** All `FuncId`s (`kalpa_module_init`,
+//!    helpers, systems, observers) are declared before `ModuleData::build` so `__kalpa_sys`
+//!    and `__kalpa_obs` can embed Cranelift function relocations immediately.
+//! 3. **Deferred `__kalpa_strs` definition:** `__kalpa_strs` is declared before function
+//!    emission (so descriptors can relocate against it) and defined *after* all function
+//!    bodies and `ChunkCallbackFn` callbacks finish interning log/guard string literals.
+//! 4. **ABI thunking across the host boundary:** Host runtime slots (`0..=12`) are **not**
+//!    linked via `host_api_syms`; `kalpa_module_init` copies the frozen `KalpaHostApi` table
+//!    into `__kalpa_rt` at load time and every JIT function calls them indirectly through
+//!    `__kalpa_rt` using native C signatures:
 //!
 //! | Function kind | C ABI Signature | Notes |
 //! |---|---|---|
-//! | `kalpa_module_init` | `(api, load_ctx, host_ctx, mod_ctx) -> i32` | Returns [`kalpa_abi::KalpaResult`] |
+//! | `kalpa_module_init` | `(api, load_ctx, host_ctx, mod_ctx) -> i32` | Returns `kalpa_abi::KalpaResult` |
 //! | `SystemEntryFn` | `(sys_ctx) -> ()` | Registered in `SystemDesc.entry_fn` |
 //! | `ObserverEntryFn` | `(sys_ctx, target: i64, event_ptr, event_len) -> ()` | Registered in `ObserverDesc.entry_fn` |
 //! | `ChunkCallbackFn` | `(chunk_ptr, user_data) -> i64` | Bits `0..=62` dirty mask; bit `63` = `CHUNK_STOP` |
@@ -60,7 +76,7 @@
 //! runtime safety is enforced directly in emitted Cranelift IR:
 //!
 //! - **Zero heap allocation:** Slots 7–10 (`ModHeap` / `spawn_task`) are never called.
-//!   Formatted log strings build inside a 512-byte stack buffer (`JIT_STACK_LOG_CAP`) with
+//!   Formatted log strings build inside a 512-byte stack buffer ([`JIT_STACK_LOG_CAP`]) with
 //!   UTF-8 codepoint-boundary truncation.
 //! - **Zero hardware faults:** The backend never emits Cranelift abort instructions or
 //!   unguarded integer division/remainder instructions, and never links `libc` libcalls.
@@ -70,8 +86,45 @@
 //!   - Float-to-int casts use saturating instructions (`fcvt_to_sint_sat` / `fcvt_to_uint_sat`).
 //!   - Every `for` loop and `spawn_batch` decrements a single per-invocation `loop_fuel: u32`
 //!     counter initialized to [`JIT_LOOP_FUEL`] (`65_536`).
-//! - **Scalar vector IR (Slice 2):** `vec2`/`vec3`/`vec4`/`quat`/`mat4` lower to clean
-//!   scalar `f32` loads/stores (explicit `f32x4` SIMD is deferred to Slice 4).
+//! - **Scalar vector IR:** `vec2`/`vec3`/`vec4`/`quat`/`mat4` lower to clean scalar `f32`
+//!   loads and stores.
+//!
+//! # Outcomes
+//!
+//! Produces a self-contained [`CompiledKratuModule`] whose `init_func` registers all local
+//! components/states/systems/observers with the Bevy host and whose exported system and
+//! observer functions execute at native speed without heap allocation or trap hazards.
+//!
+//! # Examples
+//!
+//! Compiling a parsed + analyzed Kratu script and inspecting its Cranelift CLIF IR:
+//!
+//! ```rust,ignore
+//! use kratu::{analyze, parse};
+//! use kratu::jit::{compile_jit_with_clif, HOST_COSF_SYM, HOST_SINF_SYM};
+//!
+//! // Before: `.kratu` source text
+//! let src = r#"
+//! module demo::spin;
+//! component Speed { value: f32 = 1.0 }
+//! sys tick {
+//!     query(s: &mut Speed).update(|c| { c.s.value = sin(c.s.value); });
+//! }
+//! schedule Update { tick }
+//! "#;
+//!
+//! let parsed = parse(src);
+//! let mir = analyze(&parsed, &host_schema).expect("valid script");
+//! let host_leaves = [
+//!     (HOST_SINF_SYM, host_sinf as *const u8),
+//!     (HOST_COSF_SYM, host_cosf as *const u8),
+//! ];
+//!
+//! // After: finalized in-memory machine code + verified CLIF IR (`kalpa_module_init`, `__kalpa_sys_*`, `chunk_cb_0`)
+//! let (compiled, clif) = compile_jit_with_clif(&mir, &host_leaves)?;
+//! assert!(clif.contains("kalpa_module_init"));
+//! assert_eq!(compiled.metadata.system_names, vec!["tick"]);
+//! ```
 
 mod cmd;
 mod data;
@@ -96,25 +149,87 @@ use emit::{
 };
 use expr::clif_scalar_type;
 
-/// Compiles a validated [`MirModule`] into an in-memory [`CompiledKratuModule`]
-/// using `cranelift-jit` and direct-linked pure leaf symbols from `host_api_syms`.
+/// Compiles a validated [`MirModule`] into an in-memory [`CompiledKratuModule`].
+///
+/// # Intent
+///
+/// Primary entry point for live hot-reload compilation in `kalpa_runtime`: produces native
+/// executable machine code from MIR in a single pass with zero `unsafe` inside `crates/kratu`.
+///
+/// # How It Delivers
+///
+/// Delegates to `compile_jit_module` with `capture_clif = false`, discarding formatted CLIF
+/// strings so compile latency stays under `< 15 ms` on typical scripts.
+///
+/// # Constraints & Order of Operations
+///
+/// - Every direct-linked pure leaf referenced by `mir` (`host_sinf`, `host_cosf`,
+///   `host_quat_from_euler`, and `extern fn` declarations) must appear with a non-null pointer
+///   in `host_api_syms`; missing or null symbols return [`KratuError::MissingHostSymbol`].
+/// - The 13 `KalpaHostApi` slots are **not** passed in `host_api_syms`; they are supplied at
+///   runtime when `kalpa_runtime` calls `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx)`.
+///
+/// # Outcomes
+///
+/// Returns `Ok(CompiledKratuModule)` ready for `kalpa_runtime::ffi::jit_loader` to resolve
+/// function pointers and register descriptors, or `Err(KratuError)` while leaving any active
+/// live module untouched.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// let compiled = kratu::jit::compile_jit(&mir, &host_api_syms)?;
+/// assert!(!compiled.metadata.name.is_empty());
+/// ```
 pub fn compile_jit(
     mir: &MirModule,
     host_api_syms: &[(&str, *const u8)],
 ) -> Result<CompiledKratuModule, KratuError> {
-    compile_jit_inner(mir, host_api_syms, false).map(|(compiled, _)| compiled)
+    compile_jit_module(mir, host_api_syms, false).map(|(compiled, _)| compiled)
 }
 
-/// Compiles a validated [`MirModule`] into an in-memory [`CompiledKratuModule`]
-/// and returns the concatenated, verified Cranelift CLIF IR text for inspection.
+/// Compiles a validated [`MirModule`] into an in-memory [`CompiledKratuModule`] and captures
+/// its verified Cranelift CLIF IR text for inspection and audits.
+///
+/// # Intent
+///
+/// Enables integration tests (`jit_codegen.rs`, `e2e_pipeline.rs`) and diagnostics to audit
+/// exact Cranelift instructions (zero traps, zero `libc` calls, saturating casts, `loop_fuel`,
+/// `explicit_slot` sizes) alongside the compiled machine code.
+///
+/// # How It Delivers
+///
+/// Runs the identical codegen pipeline as [`compile_jit`] with `capture_clif = true`, appending
+/// `; fn <label>\n<CLIF>` for every verified function plus a `; linked_leaves:` summary line.
+///
+/// # Constraints & Order of Operations
+///
+/// Shares the exact same declaration, descriptor serialization, function emission, and
+/// relocation order as [`compile_jit`]; only CLIF text formatting is added.
+///
+/// # Outcomes
+///
+/// Returns `(CompiledKratuModule, clif_ir)` where every function in `clif_ir` has already
+/// passed `cranelift_codegen::verifier::verify_function`.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// let (compiled, clif) = kratu::jit::compile_jit_with_clif(&mir, &host_api_syms)?;
+/// assert!(clif.contains("; fn kalpa_module_init"));
+/// assert!(!clif.contains("trap "));
+/// ```
 pub fn compile_jit_with_clif(
     mir: &MirModule,
     host_api_syms: &[(&str, *const u8)],
 ) -> Result<(CompiledKratuModule, String), KratuError> {
-    compile_jit_inner(mir, host_api_syms, true)
+    compile_jit_module(mir, host_api_syms, true)
 }
 
 /// Builds a Cranelift [`ir::Signature`] using `module`'s default native calling convention.
+///
+/// All JIT entry points, internal helpers, and direct-linked host leaves use the host
+/// platform's default C calling convention (`x86_64` SysV / `aarch64` AAPCS / Windows x64).
 pub(crate) fn make_sig(
     module: &JITModule,
     params: &[ir::Type],
@@ -139,11 +254,21 @@ pub(crate) fn init_signature(module: &JITModule) -> ir::Signature {
 
 /// C ABI signature for a Kratu internal helper function, returning `(signature, uses_agg_out_ptr)`.
 ///
-/// Helpers always take `sys_ctx` first as a uniform internal calling-convention context parameter
-/// (pure helpers cannot read resources or emit ECS commands per `E0204`, and Slot 12 logging reads
-/// `host_ctx` from `__kalpa_rt`). Aggregate parameters pass by pointer; aggregate returns use a
-/// trailing out-pointer parameter so callers and callees agree identically on both x86_64 SysV
-/// and AArch64.
+/// # Intent
+///
+/// Provide a single predictable ABI for module-local `fn` helpers across x86-64 and AArch64.
+///
+/// # How It Delivers
+///
+/// - Prepends `sys_ctx` (`ptr`) so any helper can emit Slot 12 logs uniformly (pure helpers
+///   still cannot read resources or emit ECS commands per `sema` `E0204`, and `host_ctx` is
+///   loaded from `__kalpa_rt`).
+/// - Maps `Unit` parameters to a 1-byte `I8` placeholder so parameter indices stay 1:1 with
+///   `MirHelperFn::params`.
+/// - Passes scalar arguments in registers and aggregate arguments (`vec*`, `quat`, `mat4`,
+///   `struct`, `[T; N]`, `InlineStr`, `PodTag` options) by pointer.
+/// - Returns scalar results in a register, or appends a trailing `out_ptr` (`ptr`) parameter
+///   with a `void` return for aggregates (`uses_agg_out_ptr == true`).
 pub(crate) fn helper_signature(module: &JITModule, hfn: &MirHelperFn) -> (ir::Signature, bool) {
     let ptr = module.target_config().pointer_type();
     let mut params = Vec::with_capacity(hfn.params.len() + 2);
@@ -166,26 +291,30 @@ pub(crate) fn helper_signature(module: &JITModule, hfn: &MirHelperFn) -> (ir::Si
     (make_sig(module, &params, &returns), uses_agg_out)
 }
 
-/// C ABI signature for [`kalpa_abi::SystemEntryFn`]: `fn(sys_ctx) -> ()`.
+/// C ABI signature for `kalpa_abi::SystemEntryFn`: `fn(sys_ctx) -> ()`.
 pub(crate) fn system_signature(module: &JITModule) -> ir::Signature {
     let ptr = module.target_config().pointer_type();
     make_sig(module, &[ptr], &[])
 }
 
-/// C ABI signature for [`kalpa_abi::ObserverEntryFn`]:
+/// C ABI signature for `kalpa_abi::ObserverEntryFn`:
 /// `fn(sys_ctx, target: EntityBits, event_ptr, event_len) -> ()`.
 pub(crate) fn observer_signature(module: &JITModule) -> ir::Signature {
     let ptr = module.target_config().pointer_type();
     make_sig(module, &[ptr, clif_types::I64, ptr, ptr], &[])
 }
 
-/// C ABI signature for [`kalpa_abi::ChunkCallbackFn`]: `fn(chunk_ptr, user_data) -> u64`.
+/// C ABI signature for `kalpa_abi::ChunkCallbackFn`: `fn(chunk_ptr, user_data) -> u64`.
+///
+/// Bits `0..=62` encode the modified column dirty mask for Bevy `0.20.1` `summary_tick`
+/// updates; bit `63` (`CHUNK_STOP`) requests early termination from `.any()`.
 pub(crate) fn chunk_cb_signature(module: &JITModule) -> ir::Signature {
     let ptr = module.target_config().pointer_type();
     make_sig(module, &[ptr, ptr], &[clif_types::I64])
 }
 
-fn compile_jit_inner(
+/// Core 4-step JIT compilation pipeline shared by [`compile_jit`] and [`compile_jit_with_clif`].
+fn compile_jit_module(
     mir: &MirModule,
     host_api_syms: &[(&str, *const u8)],
     capture_clif: bool,
@@ -363,6 +492,7 @@ fn compile_jit_inner(
     ))
 }
 
+/// Sanitizes a Kratu module or item identifier into an ASCII-alphanumeric C symbol fragment.
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })

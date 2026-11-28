@@ -1,9 +1,12 @@
 //! Unified Slot 2 `for_each_chunk` push iteration, Slot 4 `res_ptr`, and Slot 5 `entity_get`.
 //!
-//! # Push-Based Execution Model
+//! # Intent
 //!
-//! Rather than exposing Bevy's Rust query iterators across C ABI boundaries, the host **pushes**
-//! contiguous SoA columns (`ChunkView` + `ColView[]`) into a guest-supplied [`ChunkCallbackFn`]:
+//! Let compiled `.kratu` JIT functions and `.cdylib` modules iterate Bevy ECS archetypes and
+//! message queues at native SoA speed **without** exposing Bevy's generic Rust query types across
+//! the C-ABI.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //!  KalpaDynamicSystem / Observer / OnceEntry
@@ -18,16 +21,27 @@
 //!                   └── Slot 6 cmd_flush_or_grow -> grows worker-local 16 B OwnedCmdSlab
 //! ```
 //!
-//! # Bevy 0.20.1 Change-Detection Contract
+//! # Constraints & Order of Operations
 //!
-//! - Dense table columns carry a per-column `summary_tick` (`AtomicTick`). Before iterating a
-//!   table for a `Changed<T>` query, [`should_skip_by_summary_tick`] checks whether the table
-//!   changed since `last_run`—skipping untouched archetypes in O(1).
-//! - Each [`ChunkCallbackFn`] returns a `u64` bitmask: bits `0..=62` mark written columns whose
-//!   `summary_tick` must be stamped with `this_run`, and bit `63` ([`CHUNK_STOP`]) halts further
-//!   chunk dispatch early.
-//! - Slot 5 (`entity_get`) stamps both the entity's `changed_tick` and the column's `summary_tick`
-//!   **strictly when `is_mut == 1`**; read-only lookups (`is_mut == 0`) leave ticks untouched.
+//! - **Parallelism threshold:** `FOR_EACH_PAR` fans out onto `ComputeTaskPool::scope` when
+//!   `matching_tables.len() > 1 && total_rows >= 64`; smaller queries stay single-threaded to avoid
+//!   spawn overhead.
+//! - **Bevy `0.20.1` `summary_tick` contract:**
+//!   1. Before building `ColView`s for a table, [`should_skip_by_summary_tick`] checks `Changed<T>`
+//!      terms against `col.get_summary_tick()`, skipping untouched archetypes in O(1).
+//!   2. Each [`ChunkCallbackFn`] returns a `u64` bitmask: bits `0..=62` mark written columns whose
+//!      `summary_tick` is bumped to `this_run` by [`stamp_dirty_summary_ticks`]; bit `63`
+//!      ([`CHUNK_STOP`]) halts further chunk dispatch.
+//!   3. Slot 5 (`entity_get`) stamps entity `changed_tick` and column `summary_tick` **only when
+//!      `is_mut == 1`**; read-only lookups (`is_mut == 0`) leave ticks untouched.
+//! - **Compile-time ABI proofs:** Asserts `UnsafeCell<Tick>` is `4 B / align 4` and `Entity`
+//!   matches `EntityBits(u64)`.
+//!
+//! # Outcomes
+//!
+//! Guest callbacks receive contiguous SoA column pointers (`ColView`), per-row `added_ticks` /
+//! `changed_ticks`, and a worker-local `CmdBuf` slab drained after execution with zero mutex
+//! contention on the hot loop.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
@@ -36,6 +50,16 @@
 //!   upholding the disjointness proved by `KalpaDynamicSystem::initialize`'s `FilteredAccessSet`.
 //! - [`OwnedCmdSlab`] allocates 16-byte-aligned command buffers directly via `std::alloc`.
 //! - Invoking guest `ChunkCallbackFn` crosses into JIT or `.cdylib` machine code.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! // Inside a guest ChunkCallbackFn: mutate column 0 and report dirty bit 0:
+//! unsafe extern "C" fn cb(chunk: *const ChunkView, _ud: *mut c_void) -> u64 {
+//!     // mutate cols[0] and write chunk.this_run_tick into changed_ticks[i]
+//!     1u64 << 0
+//! }
+//! ```
 
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
@@ -87,6 +111,7 @@ unsafe impl Send for OwnedCmdSlab {}
 unsafe impl Sync for OwnedCmdSlab {}
 
 impl OwnedCmdSlab {
+    /// Creates an empty, unallocated command slab (`ptr = None`, `cursor = 0`, `cap = 0`).
     pub(crate) fn empty() -> Self {
         Self {
             ptr: None,
@@ -252,6 +277,7 @@ pub(crate) struct WorkerSysCtx<'a, 'w> {
 }
 
 impl<'a, 'w> WorkerSysCtx<'a, 'w> {
+    /// Creates a worker-local execution context bound to `shared` with an empty `CmdBuf` slab.
     pub(crate) fn new(shared: &'a SharedSysData<'w>) -> Self {
         let cmd_slab = OwnedCmdSlab::empty();
         let cmd_buf = cmd_slab.as_cmd_buf();
@@ -295,6 +321,8 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
     }
 }
 
+/// `Send + Sync` wrapper transporting a guest `ChunkCallbackFn` + `user_data` across
+/// `ComputeTaskPool::scope` workers when `FOR_EACH_PAR` is set.
 #[derive(Copy, Clone)]
 struct SendChunkCb {
     cb: ChunkCallbackFn,
@@ -377,6 +405,7 @@ pub(crate) fn for_each_chunk_impl(
     KalpaResult::OK
 }
 
+/// Collects unique non-empty Bevy `TableId`s matching `query`'s required/without filters.
 fn collect_matching_tables(
     world_cell: UnsafeWorldCell<'_>,
     query: &CompiledQuery,
@@ -394,6 +423,8 @@ fn collect_matching_tables(
     matching_tables
 }
 
+/// Pushes unread message halves `(buf_a, buf_b)` for `QUERY_KIND_MESSAGE` and updates the
+/// persistent `(mod_name, sys_name, msg_schema_hash)` reader cursor.
 fn push_message_chunks(
     worker: &mut WorkerSysCtx<'_, '_>,
     query: &CompiledQuery,
@@ -471,6 +502,7 @@ fn push_message_chunks(
     KalpaResult::OK
 }
 
+/// Returns `true` if `arch` satisfies every required and `without` term in `query`.
 fn archetype_matches(arch: &Archetype, query: &CompiledQuery) -> bool {
     for term in &query.terms {
         let Some(comp_id) = term.comp_id else {
@@ -487,6 +519,8 @@ fn archetype_matches(arch: &Archetype, query: &CompiledQuery) -> bool {
     true
 }
 
+/// Returns `true` when any `Changed<T>` dense term on `table` has an older `summary_tick` than
+/// `(last_run, this_run)`, letting `push_table_chunk` skip untouched archetypes in O(1).
 fn should_skip_by_summary_tick(
     table: &Table,
     query: &CompiledQuery,
@@ -506,6 +540,8 @@ fn should_skip_by_summary_tick(
     })
 }
 
+/// Gathers per-entity pointers for a `@sparse` component into a reusable `WorkerSysCtx` buffer
+/// and returns a `ColView` tagged with `COL_FLAG_SPARSE`.
 fn build_sparse_col_view(
     storages: &Storages,
     entities: &[Entity],
@@ -546,6 +582,8 @@ fn build_sparse_col_view(
     }
 }
 
+/// Builds a contiguous SoA [`ColView`] for a dense table column, exposing `added_ticks` and
+/// `changed_ticks` only when requested by `term.flags`.
 fn build_dense_col_view(
     world_cell: UnsafeWorldCell<'_>,
     table: &Table,
@@ -591,6 +629,8 @@ fn build_dense_col_view(
     }
 }
 
+/// Assembles `ColView`s for `table_id`, invokes `cb`, stamps `summary_tick`s from the returned
+/// dirty bitmask, and returns `true` if `CHUNK_STOP` was requested.
 fn push_table_chunk(
     worker: &mut WorkerSysCtx<'_, '_>,
     query: &CompiledQuery,
@@ -647,6 +687,7 @@ fn push_table_chunk(
     (mask & CHUNK_STOP) != 0
 }
 
+/// Updates `Column::get_summary_tick()` once per chunk for every bit set in `dirty_mask` (`0..=62`).
 fn stamp_dirty_summary_ticks(
     table: &Table,
     query: &CompiledQuery,
@@ -671,6 +712,7 @@ fn stamp_dirty_summary_ticks(
     }
 }
 
+/// Returns a null-backed [`ColView`] representing an absent `?T` optional component column.
 fn empty_col_view(term: &CompiledQueryTerm) -> ColView {
     ColView {
         ptr: ptr::null_mut(),
@@ -681,6 +723,7 @@ fn empty_col_view(term: &CompiledQueryTerm) -> ColView {
     }
 }
 
+/// Constructs a stack [`ChunkView`], calls `cb`, and syncs any `CmdBuf.cursor` advances back.
 fn invoke_chunk_cb(
     worker: &mut WorkerSysCtx<'_, '_>,
     cb: ChunkCallbackFn,

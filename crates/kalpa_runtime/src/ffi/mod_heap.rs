@@ -1,20 +1,38 @@
 //! Isolated per-module heap allocator backed by `talc` v5 [`TalcLock`].
 //!
-//! # Why Each Module Gets Its Own Heap
+//! # Intent
 //!
-//! Guest modules (native `.cdylib` helper libraries or JIT-compiled `.kratu` scripts) may
-//! allocate scratch memory through ABI Slots `7..=9` (`mem_alloc`, `mem_realloc`, `mem_dealloc`).
-//! Rather than letting guest allocations mix into the host's global allocator:
+//! Sandbox every dynamic guest heap allocation (from `.cdylib` `#[global_allocator]` or JIT
+//! scratch allocations) inside a bounded, per-module arena so a buggy or leaking script can never
+//! exhaust host memory or leave dangling heap allocations after unload.
 //!
-//! - **Hard byte quota:** [`HostSlabSource`] refuses new host slabs once `limit_bytes`
-//!   (default [`DEFAULT_MOD_HEAP_LIMIT`] = 16 MiB) would be exceeded, returning `NULL` cleanly
-//!   instead of OOM-killing the host process.
-//! - **O(1) bulk reclamation on unload:** Every host slab claimed from [`std::alloc::alloc`] is
-//!   recorded in `HostSlabSource::slabs`. When a module is evicted at `ModLifecycleFlush`,
-//!   dropping [`ModHeap`] frees every slab in one pass—even if the guest leaked individual
-//!   allocations—while surviving POD entities in Bevy's ECS stay untouched (no `DROP_PAGES`).
-//! - **Geometric slab growth:** Slabs start at 64 KiB and double each time more memory is needed
-//!   (clamped to the remaining quota), minimizing host allocator round-trips.
+//! # How It Delivers
+//!
+//! Guest modules allocate through ABI Slots `7..=9` (`mem_alloc`, `mem_realloc`, `mem_dealloc`),
+//! which forward to [`ModHeap`]:
+//!
+//! ```text
+//! Guest GlobalAlloc / Slots 7..=9
+//!   └─► ModHeap (TalcLock<RawMutex, HostSlabSource>)
+//!         └─► HostSlabSource
+//!               ├─ geometric slabs: 64 KiB -> 128 KiB -> ... (up to limit_bytes)
+//!               └─ Drop: frees every Vec<(ptr, Layout)> slab in O(1) batches
+//! ```
+//!
+//! # Constraints & Order of Operations
+//!
+//! - **Hard byte quota:** [`HostSlabSource`] checks `limit_bytes` (default
+//!   [`DEFAULT_MOD_HEAP_LIMIT`] = 16 MiB) before claiming a new slab from [`std::alloc::alloc`],
+//!   returning `NULL` cleanly instead of aborting the host process.
+//! - **O(1) bulk reclamation on unload:** [`ModHeap`] must only be dropped as Step 2 of module
+//!   eviction (strictly after all guest systems, observers, and exports are disarmed, and strictly
+//!   before releasing executable pages in Step 3). Surviving POD entities in Bevy's ECS remain
+//!   untouched.
+//!
+//! # Outcomes
+//!
+//! Guests get fast thread-safe `alloc`/`realloc`/`dealloc` with in-place resize support, and
+//! unloading a module guarantees 100% slab reclamation even if the guest leaked pointers.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
@@ -22,6 +40,16 @@
 //! handing raw slab pointers to `talc`'s [`Source`] / [`Talc::claim`] API, and exposing
 //! C-ABI-compatible `realloc`/`dealloc` methods whose pointer-provenance preconditions must be
 //! upheld by callers.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! let heap = ModHeap::new(256 * 1024);
+//! let ptr = heap.alloc(1024, 16);
+//! assert!(!ptr.is_null());
+//! // Dropping `heap` releases every backing OS slab even without calling `heap.dealloc(...)`.
+//! drop(heap);
+//! ```
 
 use core::alloc::Layout;
 use core::num::NonZeroUsize;
@@ -33,6 +61,7 @@ use talc::{TalcLock, base::CHUNK_UNIT, base::Talc, base::binning::Binning, sourc
 
 /// Default per-module heap cap (`16 MiB`).
 pub const DEFAULT_MOD_HEAP_LIMIT: usize = 16 * 1024 * 1024;
+/// Initial backing slab size (`64 KiB`) before geometric doubling.
 const INITIAL_SLAB_BYTES: usize = 64 * 1024;
 
 /// Host slab source growing geometrically from `64 KiB` up to `limit_bytes` and freeing all slabs on drop.
@@ -53,6 +82,7 @@ pub struct HostSlabSource {
 unsafe impl Send for HostSlabSource {}
 
 impl HostSlabSource {
+    /// Creates an empty slab source enforcing `limit_bytes` across all acquired slabs.
     fn new(limit_bytes: usize) -> Self {
         Self {
             slabs: Vec::new(),

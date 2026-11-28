@@ -1,11 +1,13 @@
 //! Re-entrant 16-byte-aligned `CmdBuf` replayer with `TempSlot` resolution and `MAX_OBSERVER_DEPTH = 16`.
 //!
-//! # How Deferred Commands Work in Kalpa
+//! # Intent
 //!
-//! Guest systems execute inside parallel `ComputeTaskPool` workers and therefore cannot mutate
-//! Bevy archetypes directly. Instead, guests serialize structural world mutations into worker-local
-//! 16-byte-aligned [`OwnedCmdSlab`] buffers (`CmdBuf`), which the host replays inside
-//! `System::apply_deferred` (or immediately after one-shot / observer invocations):
+//! Let parallel or sequential guest callbacks record structural Bevy ECS mutations (`spawn`,
+//! `spawn_batch`, `despawn`, `insert`, `remove`, resource/state/message/relation/observer ops, and
+//! debug gizmos) into thread-local buffers, then replay them safely on `&mut World` at
+//! `System::apply_deferred`.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //!  OwnedCmdSlab (16 B-aligned byte stream)
@@ -19,16 +21,23 @@
 //!                                                            capped strictly at `MAX_OBSERVER_DEPTH = 16`
 //! ```
 //!
-//! # Key Safety & Performance Properties
+//! # Constraints & Order of Operations
 //!
 //! - **Single-archetype placement:** Explicit components and transitive `required_comps` defaults
-//!   are combined and passed in one `EntityWorldMut::insert_by_ids` call.
-//! - **Zero-copy fast path:** Component payloads inside a 16 B-aligned `CmdBuf` slab whose
-//!   alignment is `<= 16 B` and whose pointer satisfies that alignment are borrowed directly via
-//!   [`PodStorage::Borrowed`], avoiding heap copies; higher alignments or default bytes fall back
-//!   to [`AlignedPodBuf`].
-//! - **Panic-free decoding:** [`CmdReader`] validates every slice range via `.get(..)` and checked
-//!   arithmetic so malformed or truncated guest slabs fail softly without panicking.
+//!   are merged before calling `EntityWorldMut::insert_by_ids` once per entity.
+//! - **Zero-copy fast path:** Payloads inside a 16 B-aligned slab with `align <= 16` whose slice
+//!   pointer satisfies alignment are borrowed directly via `PodStorage::Borrowed`; higher alignments
+//!   or default bytes allocate a temporary `AlignedPodBuf`.
+//! - **Bounded re-entrancy:** `replay_cmd_slabs` and `run_matched_observers` abort nested cascades
+//!   above `MAX_OBSERVER_DEPTH = 16` to prevent stack overflow from cyclic observers.
+//! - **Panic-free decoding:** `CmdReader` checks every byte range with `.get(..)` and checked
+//!   arithmetic so malformed or truncated slabs fail softly.
+//!
+//! # Outcomes
+//!
+//! Deferred spawns can reference earlier spawns in the same slab via 1-based `TempSlot` indices
+//! (`ENTITY_REF_TEMP`), `EntityName` auto-syncs to Bevy `Name`, and lifecycle observers (`on add` /
+//! `on remove`) fire synchronously inside the replay loop.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
@@ -37,6 +46,16 @@
 //! - `read_unaligned` / `copy_nonoverlapping` decode packed `#[repr(C)]` command headers and
 //!   relation `EntityBits` values safely without alignment assumptions.
 //! - Synchronous observer invocation calls guest [`kalpa_abi::ObserverEntryFn`] machine code.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! // Guest writes `Spawn` with `temp_slot = 1`, then a child `Spawn` referencing `Temp(1)`.
+//! writer.write(KalpaCmd::Spawn { parent: EntityTarget::Root, temp_slot: 1, comps: &parent_comps })?;
+//! writer.write(KalpaCmd::Spawn { parent: EntityTarget::Temp(1), temp_slot: 2, comps: &child_comps })?;
+//! // During `apply_deferred`, `replay_cmd_slabs` resolves `Temp(1)` and inserts `ChildOf(parent)`.
+//! replay_cmd_slabs(world, slabs, 0);
+//! ```
 
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{self, NonNull};
@@ -69,6 +88,7 @@ use crate::states::DynamicStates;
 
 /// Maximum re-entrant synchronous observer cascade depth before aborting nested replay.
 pub(crate) const MAX_OBSERVER_DEPTH: usize = 16;
+/// Upper bound on per-slab temporary entity handle slots (`1..=65_536`).
 const MAX_TEMP_SLOTS: usize = 65_536;
 
 /// Buffered debug gizmo primitive queued by `CmdOpcode::DebugGizmo` and drawn in `PostUpdate`.
@@ -104,6 +124,7 @@ pub(crate) fn flush_pending_gizmos_system(world: &mut World) {
     }
 }
 
+/// Bevy system rendering queued `GizmoRecord` items onto Bevy's `Gizmos` resource.
 fn draw_gizmos_helper(
     bevy::ecs::system::In(items): bevy::ecs::system::In<Vec<GizmoRecord>>,
     mut gizmos: Gizmos,
@@ -135,6 +156,7 @@ fn draw_gizmos_helper(
 // Type-Safe, Bounds-Checked 16 B Command Stream Reader & TempSlot Table
 // ---------------------------------------------------------------------------
 
+/// Rounds `n` up to the next 16-byte boundary.
 const fn align16(n: usize) -> usize {
     (n + 15) & !15
 }
@@ -149,10 +171,12 @@ struct CmdReader<'a> {
 }
 
 impl<'a> CmdReader<'a> {
+    /// Creates a cursor positioned at byte `0` of `bytes`.
     const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
+    /// Consumes and returns `len` bytes, returning `None` if fewer than `len` bytes remain.
     fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(len)?;
         let slice = self.bytes.get(self.pos..end)?;
@@ -160,6 +184,7 @@ impl<'a> CmdReader<'a> {
         Some(slice)
     }
 
+    /// Advances the cursor by `len` padding/reserved bytes without returning a slice.
     fn skip(&mut self, len: usize) -> Option<()> {
         let end = self.pos.checked_add(len)?;
         if end > self.bytes.len() {
@@ -169,24 +194,29 @@ impl<'a> CmdReader<'a> {
         Some(())
     }
 
+    /// Reads one `u8`.
     fn read_u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
 
+    /// Reads a native-endian `u32`.
     fn read_u32(&mut self) -> Option<u32> {
         let arr: [u8; 4] = self.take(4)?.try_into().ok()?;
         Some(u32::from_ne_bytes(arr))
     }
 
+    /// Reads a native-endian `u64`.
     fn read_u64(&mut self) -> Option<u64> {
         let arr: [u8; 8] = self.take(8)?.try_into().ok()?;
         Some(u64::from_ne_bytes(arr))
     }
 
+    /// Reads a native-endian `f32`.
     fn read_f32(&mut self) -> Option<f32> {
         Some(f32::from_bits(self.read_u32()?))
     }
 
+    /// Reads a fixed `[f32; N]` vector.
     fn read_f32_array<const N: usize>(&mut self) -> Option<[f32; N]> {
         let mut out = [0.0f32; N];
         for slot in &mut out {
@@ -195,6 +225,7 @@ impl<'a> CmdReader<'a> {
         Some(out)
     }
 
+    /// Reads a `#[repr(C)]` `Copy` POD value unaligned from the next `size_of::<T>()` bytes.
     fn read_pod<T: Copy>(&mut self) -> Option<T> {
         let slice = self.take(size_of::<T>())?;
         read_unaligned_pod::<T>(slice)
@@ -217,6 +248,7 @@ impl<'a> CmdReader<'a> {
     }
 }
 
+/// Copies a `T: Copy` value out of an arbitrarily aligned byte slice via `MaybeUninit`.
 fn read_unaligned_pod<T: Copy>(bytes: &[u8]) -> Option<T> {
     if bytes.len() < size_of::<T>() {
         return None;
@@ -320,6 +352,7 @@ impl TempSlots {
 // Single-Move Component Insertion & EntityName Sync
 // ---------------------------------------------------------------------------
 
+/// Source of component bytes prepared for single-move `EntityWorldMut::insert_by_ids`.
 enum CompData<'a> {
     /// Zero-copy slice inside a 16-byte-aligned `CmdBuf` slab.
     Slab(&'a [u8]),
@@ -327,6 +360,7 @@ enum CompData<'a> {
     Owned(PodBytes),
 }
 
+/// Validated component entry ready for `insert_prepared_into_entity`.
 struct PreparedComp<'a> {
     handle: HandleId,
     comp_id: ComponentId,
@@ -334,6 +368,7 @@ struct PreparedComp<'a> {
     data: CompData<'a>,
 }
 
+/// Backing storage producing an aligned [`OwningPtr`] for `insert_by_ids`.
 enum PodStorage<'a> {
     /// Borrowed directly from the aligned `CmdBuf` slab (`Drop = None` POD bytes).
     Borrowed(&'a [u8]),
@@ -342,6 +377,7 @@ enum PodStorage<'a> {
 }
 
 impl PodStorage<'_> {
+    /// Returns an [`OwningPtr`] valid for the bitwise move performed by `insert_by_ids`.
     fn owning_ptr(&mut self) -> OwningPtr<'_> {
         match self {
             Self::Owned(buf) => buf.owning_ptr(),
@@ -361,6 +397,7 @@ impl PodStorage<'_> {
     }
 }
 
+/// Extracts a UTF-8 entity name when `handle` matches `EntityName`.
 fn extract_entity_name(
     handle: HandleId,
     entity_name_handle: HandleId,
@@ -373,6 +410,7 @@ fn extract_entity_name(
     }
 }
 
+/// Immediately mirrors `EntityName` into Bevy's [`Name`] on spawn/insert (avoiding a 1-frame delay).
 fn sync_bevy_name(world: &mut World, entity: Entity, name: Option<String>, overwrite: bool) {
     if let Some(name_str) = name
         && let Ok(mut em) = world.get_entity_mut(entity)
@@ -382,6 +420,7 @@ fn sync_bevy_name(world: &mut World, entity: Entity, name: Option<String>, overw
     }
 }
 
+/// Validates explicit components and expands transitive `required_comps` defaults into one list.
 fn prepare_spawn_or_insert_comps<'a>(
     registry: &KalpaHostRegistry,
     explicit: &[(HandleId, &'a [u8], usize)],
@@ -445,6 +484,7 @@ fn prepare_spawn_or_insert_comps<'a>(
     Ok((prepared, synced_name))
 }
 
+/// Moves all `prepared` components into `entity` in a single `insert_by_ids` archetype move.
 fn insert_prepared_into_entity(
     world: &mut World,
     entity: Entity,
@@ -518,6 +558,7 @@ pub(crate) fn replay_cmd_slabs(world: &mut World, slabs: Vec<OwnedCmdSlab>, dept
     }
 }
 
+/// Dispatches one decoded `CmdOpcode` record against `world` and the slab's `temp_slots`.
 fn replay_one_cmd(
     world: &mut World,
     opcode: CmdOpcode,
@@ -544,6 +585,8 @@ fn replay_one_cmd(
     }
 }
 
+/// Replays `CmdOpcode::Spawn`: spawns an entity, optionally attaches `ChildOf`, inserts
+/// components + `required_comps` in one move, records `temp_slot`, and fires `on add` observers.
 fn replay_spawn(
     world: &mut World,
     parent_kind: u8,
@@ -595,6 +638,7 @@ fn replay_spawn(
     }
 }
 
+/// Replays `CmdOpcode::SpawnBatch`: spawns `count` entities from columnar component slices.
 fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
     let mut r = CmdReader::new(payload);
     let (Some(count), Some(comp_count), Some(())) = (r.read_u32(), r.read_u32(), r.skip(8)) else {
@@ -713,6 +757,7 @@ fn replay_spawn_batch(world: &mut World, payload: &[u8], depth: usize) {
     }
 }
 
+/// Replays `CmdOpcode::Despawn`: fires `on remove` observers for all tracked components, then despawns.
 fn replay_despawn(
     world: &mut World,
     target_kind: u8,
@@ -753,6 +798,7 @@ fn replay_despawn(
     }
 }
 
+/// Replays `CmdOpcode::Insert`: inserts components + missing `required_comps` and fires `on add`.
 fn replay_insert(
     world: &mut World,
     target_kind: u8,
@@ -796,6 +842,7 @@ fn replay_insert(
     }
 }
 
+/// Replays `CmdOpcode::Remove`: fires `on remove` observers while component data still exists, then removes.
 fn replay_remove(
     world: &mut World,
     target_kind: u8,
@@ -830,6 +877,7 @@ fn replay_remove(
     }
 }
 
+/// Replays `CmdOpcode::InsertRes`: updates or inserts a dynamic singleton POD resource.
 fn replay_insert_res(world: &mut World, payload: &[u8]) {
     let mut r = CmdReader::new(payload);
     let Some(ch) = r.read_pod::<CmdCompHeader>() else {
@@ -857,6 +905,7 @@ fn replay_insert_res(world: &mut World, payload: &[u8]) {
     }
 }
 
+/// Replays `CmdOpcode::RemoveRes`: removes a dynamic singleton POD resource by `HandleId`.
 fn replay_remove_res(world: &mut World, payload: &[u8]) {
     let Some(raw) = CmdReader::new(payload).read_u32() else {
         return;
@@ -871,6 +920,7 @@ fn replay_remove_res(world: &mut World, payload: &[u8]) {
     }
 }
 
+/// Replays `CmdOpcode::SetState`: queues a state transition (`flags & 1` = forced) in `DynamicStates`.
 fn replay_set_state(world: &mut World, flags: u8, payload: &[u8]) {
     let mut r = CmdReader::new(payload);
     let (Some(state_raw), Some(next_variant)) = (r.read_u32(), r.read_u32()) else {
@@ -881,6 +931,7 @@ fn replay_set_state(world: &mut World, flags: u8, payload: &[u8]) {
     }
 }
 
+/// Replays `CmdOpcode::Trigger`: dispatches matching global or entity-scoped custom event observers.
 fn replay_trigger(
     world: &mut World,
     target_kind: u8,
@@ -905,6 +956,7 @@ fn replay_trigger(
     run_matched_observers(world, observers, target_bits, event_bytes, depth);
 }
 
+/// Dispatches `OBS_FLAG_ON_ADD` or `OBS_FLAG_ON_REMOVE` lifecycle observers for `(comp_handle, entity)`.
 fn fire_lifecycle_observers(
     world: &mut World,
     comp_handle: HandleId,
@@ -919,6 +971,7 @@ fn fire_lifecycle_observers(
     }
 }
 
+/// Queries `KalpaRuntimeState` for active, non-faulted observers matching `(event_handle, flag, target)`.
 fn matching_observers(
     world: &World,
     event_handle: HandleId,
@@ -931,6 +984,7 @@ fn matching_observers(
         .unwrap_or_default()
 }
 
+/// Executes matched observers synchronously and replays any emitted nested `CmdBuf` slabs at `depth + 1`.
 fn run_matched_observers(
     world: &mut World,
     observers: Vec<CompiledObserver>,
@@ -986,6 +1040,7 @@ fn run_matched_observers(
     }
 }
 
+/// Replays `CmdOpcode::SendMsg`: writes `AppExit` to Bevy and appends POD bytes to `DynamicMessageQueues`.
 fn replay_send_msg(world: &mut World, payload: &[u8]) {
     let mut r = CmdReader::new(payload);
     let (Some(msg_raw), Some(byte_len), Some(())) = (r.read_u32(), r.read_u32(), r.skip(8)) else {
@@ -1016,6 +1071,7 @@ fn replay_send_msg(world: &mut World, payload: &[u8]) {
     }
 }
 
+/// Replays `CmdOpcode::Observe`: attaches an entity-scoped observer index to `target_ref`.
 fn replay_observe(world: &mut World, payload: &[u8], temp_slots: &TempSlots) {
     let mut r = CmdReader::new(payload);
     let (Some(target_ref), Some(observer_idx)) = (r.read_u64(), r.read_u32()) else {
@@ -1031,6 +1087,7 @@ fn replay_observe(world: &mut World, payload: &[u8], temp_slots: &TempSlots) {
     }
 }
 
+/// Replays `CmdOpcode::AddRelation` / `RemoveRelation`: updates `RelationEdges` and Bevy `ChildOf` or relation components.
 fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &TempSlots, add: bool) {
     let mut r = CmdReader::new(payload);
     let (Some(src_ref), Some(dst_ref), Some(rel_raw)) = (r.read_u64(), r.read_u64(), r.read_u32())
@@ -1107,6 +1164,7 @@ fn replay_relation(world: &mut World, payload: &[u8], temp_slots: &TempSlots, ad
     }
 }
 
+/// Replays `CmdOpcode::DebugGizmo`: buffers a debug line, sphere, or AABB for `PostUpdate`.
 fn replay_debug_gizmo(world: &mut World, payload: &[u8]) {
     let mut r = CmdReader::new(payload);
     let (Some(kind), Some(()), Some(radius), Some(p0), Some(p1), Some(color)) = (

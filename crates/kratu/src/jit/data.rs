@@ -1,15 +1,21 @@
 //! Static C-ABI descriptor emission, string/default pooling, and `__kalpa_rt` layout.
 //!
-//! # Why This Module Exists
+//! # Intent
+//!
+//! Serialize every module type, state, query, resource access, system, and observer into
+//! read-only/patchable Cranelift data sections *at compile time* so `kalpa_module_init`
+//! registers the entire module with zero runtime heap allocation.
+//!
+//! # How It Delivers
 //!
 //! When `kalpa_runtime` loads a compiled Kratu module, it calls one exported entry point:
-//! `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`. That function
-//! never allocates on the heap; instead it passes pointers to **pre-serialized C-ABI
-//! descriptor tables** embedded in Cranelift data sections (`DataId`s), linked together
-//! with Cranelift data/function relocations (`write_data_addr` / `write_function_addr`),
-//! and patches 4-byte `HandleId` slots after calling Slot 1 (`resolve_handle`).
+//! `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`. Instead of building
+//! Rust `Vec`s at init time, `ModuleData::build` serializes exact `#[repr(C)]` `kalpa_abi`
+//! byte tables into Cranelift `DataId` sections, connects parent->child tables via Cranelift
+//! relocations (`write_data_addr` / `write_function_addr`), and records 4-byte [`HandlePatch`]
+//! offsets for `kalpa_module_init` to fill after calling Slot 1 (`resolve_handle`).
 //!
-//! # Runtime State Block (`__kalpa_rt`)
+//! ## Runtime State Block (`__kalpa_rt`)
 //!
 //! Every JIT module owns one writable global section, `__kalpa_rt`:
 //!
@@ -22,26 +28,52 @@
 //! 120..      4*N   handles[0..N]      kalpa_module_init   CmdBuf builders & StateHandle
 //! ```
 //!
-//! # Two-Phase Module Registration
+//! # Constraints & Order of Operations
 //!
-//! Systems and observers can query components declared in the **same** `.kratu` module,
-//! which receive host `HandleId`s only when Phase 1 runs:
+//! 1. **Pre-interned literals:** Diagnostic and formatting strings (`PREINTERNED_STRINGS`)
+//!    enter `__kalpa_strs` first so zero-fault guards always share one pool.
+//! - **Two-pass `ModuleDesc` registration:** Systems and observers can query components
+//!   declared in the **same** `.kratu` module, which receive host `HandleId`s only after
+//!   the type-registration pass runs:
+//!   - **Pre-registration (`pre_type_reg_patches`):** Resolve external `required_comps` handles into
+//!     `__kalpa_req_comps` (intra-module siblings use `LOCAL_COMP_HANDLE_BIT | local_idx`).
+//!   - **Type/State registration (`__kalpa_md_p1`, if local types/states exist):** Register local
+//!     components, resources, events, messages, relations, and states via Slot 0 (`register_module`).
+//!   - **Resolve + Patch (`post_type_reg_patches`):** Call Slot 1 for every entry in `handles`,
+//!     then patch 32-bit `HandleId`s into `__kalpa_qterms`, `__kalpa_res`, `__kalpa_sys`,
+//!     and `__kalpa_obs`.
+//!   - **System/Observer registration (`__kalpa_md_p2`, if runnables exist or no local types):**
+//!     Register systems and observers via Slot 0.
+//! 3. **Leaf-before-referrer section order:** `__kalpa_defaults` (16 B aligned) and
+//!    `__kalpa_fields` are defined before `__kalpa_comps`, `__kalpa_qterms` before
+//!    `__kalpa_queries`, and those before `__kalpa_sys`/`__kalpa_obs`/`__kalpa_md_p*`.
+//! 4. **Deferred `__kalpa_strs` definition:** `__kalpa_strs` is **declared** in
+//!    [`ModuleData::build`] so descriptors can relocate `StrView.ptr` against it, and
+//!    **defined** after function codegen via [`ModuleData::define_strs`] so log/guard
+//!    literals share the exact same pool.
 //!
-//! 1. **Pre-Phase-1 (`pre_p1_patches`):** Resolve external `required_comps` handles into
-//!    `__kalpa_req_comps` (intra-module siblings use `LOCAL_COMP_HANDLE_BIT | local_idx`).
-//! 2. **Phase 1 (`__kalpa_md_p1`, if local types/states exist):** Register local components,
-//!    resources, events, messages, relations, and states via Slot 0 (`register_module`).
-//! 3. **Resolve + Patch (`post_p1_patches`):** Call Slot 1 for every entry in `handles`,
-//!    then patch 32-bit `HandleId`s into `__kalpa_qterms`, `__kalpa_res`, `__kalpa_sys`,
-//!    and `__kalpa_obs`.
-//! 4. **Phase 2 (`__kalpa_md_p2`, if runnables exist or Phase 1 was skipped):** Register
-//!    systems and observers via Slot 0.
+//! # Outcomes
 //!
-//! # Deferred `__kalpa_strs` Definition
+//! Produces a [`ModuleData`] plan containing every declared `DataId` and patch list needed
+//! by `emit_init_fn`, `cmd.rs`, and `emit.rs`.
 //!
-//! `__kalpa_strs` is **declared** in [`ModuleData::build`] so descriptors can relocate
-//! `StrView.ptr` against it, and **defined** after function codegen via
-//! [`ModuleData::define_strs`] so log/guard literals share the exact same pool.
+//! # Examples
+//!
+//! ```text
+//! Before (Kratu source):
+//!   component Speed { v: f32 = 1.0 }
+//!   sys tick { query(s: &mut Speed).update(|c| { ... }); }
+//!
+//! After (planned Cranelift sections):
+//!   __kalpa_fields   -> 1 x 40 B FieldDesc ("v", F32, off=0)
+//!   __kalpa_defaults -> 16 B-aligned [0, 0, 128, 63] (1.0f32)
+//!   __kalpa_comps    -> 1 x 64 B ComponentDesc ("Speed") -> fields, defaults
+//!   __kalpa_qterms   -> 1 x 8 B QueryTermDesc (patched HandleId, READ|WRITE)
+//!   __kalpa_queries  -> 1 x 16 B QueryDesc (QUERY_KIND_ECS) -> qterms
+//!   __kalpa_sys      -> 1 x 128 B SystemDesc ("tick") -> __kalpa_sys_... + queries
+//!   __kalpa_md_p1    -> 88 B ModuleDesc (comps=1)
+//!   __kalpa_md_p2    -> 88 B ModuleDesc (systems=1)
+//! ```
 
 use std::collections::{BTreeMap, HashMap};
 use std::mem::{offset_of, size_of};
@@ -147,12 +179,12 @@ pub(crate) struct ModuleData {
     pub(crate) res_data: Option<DataId>,
     pub(crate) sys_data: Option<DataId>,
     pub(crate) obs_data: Option<DataId>,
-    pub(crate) md_p1_data: Option<DataId>,
-    pub(crate) md_p2_data: DataId,
+    pub(crate) types_desc_data: Option<DataId>,
+    pub(crate) runnables_desc_data: DataId,
     pub(crate) handles: Vec<(HandleKey, (u32, u32))>,
     pub(crate) handle_map: HashMap<(u32, String), u32>,
-    pub(crate) pre_p1_patches: Vec<HandlePatch>,
-    pub(crate) post_p1_patches: Vec<HandlePatch>,
+    pub(crate) pre_type_reg_patches: Vec<HandlePatch>,
+    pub(crate) post_type_reg_patches: Vec<HandlePatch>,
     pub(crate) has_locals: bool,
     pub(crate) has_runnables: bool,
     pub(crate) sys_plans: Vec<UnitPlan>,
@@ -163,8 +195,12 @@ pub(crate) struct ModuleData {
 }
 
 /// Deduplicated UTF-8 string pool emitted into a single read-only `__kalpa_strs` section.
+///
+/// Descriptors (`ComponentDesc`, `FieldDesc`, `SystemDesc`) and runtime Slot 12 log calls
+/// share byte slices inside this single section without null-terminator overhead.
 #[derive(Default)]
 pub(crate) struct StrPool {
+    /// Raw concatenated UTF-8 bytes emitted into `__kalpa_strs`.
     pub(crate) bytes: Vec<u8>,
     cache: HashMap<String, (u32, u32)>,
 }
@@ -203,6 +239,7 @@ impl RelocSym {
     const COUNT: usize = 11;
 }
 
+/// Lookup table mapping each [`RelocSym`] slot to its defined Cranelift `DataId`.
 type SymTable = [Option<DataId>; RelocSym::COUNT];
 
 /// Sequential little-endian byte writer + Cranelift relocation accumulator.
@@ -217,27 +254,33 @@ struct DataBuf {
 }
 
 impl DataBuf {
+    /// Current serialized byte length (also the byte offset of the next appended field).
     fn len(&self) -> u32 {
         self.bytes.len() as u32
     }
 
+    /// Appends a little-endian `u16`.
     fn u16(&mut self, v: u16) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// Appends a little-endian `u32`.
     fn u32(&mut self, v: u32) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// Appends a little-endian `u64`.
     fn u64(&mut self, v: u64) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// Reserves an 8-byte pointer slot and records a Cranelift data relocation to `sym + addend`.
     fn ptr(&mut self, sym: RelocSym, addend: u32) {
         self.data_relocs.push((self.len(), sym, i64::from(addend)));
         self.u64(0);
     }
 
+    /// Appends either a relocated pointer or a null `0_u64` pointer.
     fn opt_ptr(&mut self, target: Option<(RelocSym, u32)>) {
         match target {
             Some((sym, addend)) => self.ptr(sym, addend),
@@ -245,16 +288,19 @@ impl DataBuf {
         }
     }
 
+    /// Reserves an 8-byte slot and records a Cranelift function-pointer relocation.
     fn func_ptr(&mut self, func: FuncId) {
         self.func_relocs.push((self.len(), func));
         self.u64(0);
     }
 
+    /// Serializes a 16-byte `kalpa_abi::StrView` (`ptr` relocated into `__kalpa_strs`, plus `len`).
     fn str_view(&mut self, (off, len): (u32, u32)) {
         self.ptr(RelocSym::Strs, off);
         self.u64(u64::from(len));
     }
 
+    /// Serializes an optional `StrView` (zeroed `(null, 0)` when `None`).
     fn opt_str_view(&mut self, loc: Option<(u32, u32)>) {
         match loc {
             Some(loc) => self.str_view(loc),
@@ -265,6 +311,7 @@ impl DataBuf {
         }
     }
 
+    /// Reserves a 4-byte `HandleId` slot and records a [`HandlePatch`] for `kalpa_module_init`.
     fn patched_handle(
         &mut self,
         target: PatchTarget,
@@ -279,6 +326,7 @@ impl DataBuf {
         self.u32(0);
     }
 
+    /// Declares and defines this buffer as a local Cranelift data object with all relocations applied.
     fn define<M: Module>(
         self,
         module: &mut M,
@@ -327,8 +375,8 @@ struct ModulePlanner {
     default_slices: BTreeMap<Vec<u8>, u32>,
     defaults_bytes: Vec<u8>,
     schemas: HashMap<(u32, String), u64>,
-    pre_p1_patches: Vec<HandlePatch>,
-    post_p1_patches: Vec<HandlePatch>,
+    pre_type_reg_patches: Vec<HandlePatch>,
+    post_type_reg_patches: Vec<HandlePatch>,
     fields: DataBuf,
     req_comps: DataBuf,
     comps: DataBuf,
@@ -341,6 +389,7 @@ struct ModulePlanner {
 }
 
 impl ModulePlanner {
+    /// Seeds a planner with pre-interned diagnostic literals and schema hashes from `mir`.
     fn from_mir(mir: &MirModule) -> Self {
         let mut planner = Self::default();
         for &s in PREINTERNED_STRINGS {
@@ -371,10 +420,12 @@ impl ModulePlanner {
         planner
     }
 
+    /// Interns `s` into the shared `__kalpa_strs` pool.
     fn intern_str(&mut self, s: &str) -> (u32, u32) {
         self.str_pool.intern(s)
     }
 
+    /// Deduplicates a `(resolve_kind, name)` handle lookup slot in `__kalpa_rt.handles`.
     fn intern_handle(&mut self, kind: u32, name: &str) -> u32 {
         let map_key = (kind, name.to_owned());
         if let Some(&idx) = self.handle_map.get(&map_key) {
@@ -395,6 +446,7 @@ impl ModulePlanner {
         idx
     }
 
+    /// Deduplicates a default-value byte image inside `__kalpa_defaults` aligned to 16 B.
     fn intern_defaults(&mut self, bytes: &[u8]) -> Option<u32> {
         if bytes.is_empty() {
             return None;
@@ -438,7 +490,7 @@ impl ModulePlanner {
                 self.req_comps.patched_handle(
                     PatchTarget::ReqComps,
                     h_idx,
-                    &mut self.pre_p1_patches,
+                    &mut self.pre_type_reg_patches,
                 );
             }
         }
@@ -509,7 +561,7 @@ impl ModulePlanner {
                 self.qterms.patched_handle(
                     PatchTarget::QueryTerms,
                     h_idx,
-                    &mut self.post_p1_patches,
+                    &mut self.post_type_reg_patches,
                 );
                 self.qterms.u32(query_term_flags(t.access, t.sparse));
             }
@@ -531,8 +583,11 @@ impl ModulePlanner {
             } else {
                 COL_FLAG_READ
             };
-            self.res
-                .patched_handle(PatchTarget::ResAccess, h_idx, &mut self.post_p1_patches);
+            self.res.patched_handle(
+                PatchTarget::ResAccess,
+                h_idx,
+                &mut self.post_type_reg_patches,
+            );
             self.res.u32(flags);
             plan.res_count += 1;
         }
@@ -543,8 +598,11 @@ impl ModulePlanner {
             plan.in_state_res_idx
                 .insert(st_name.clone(), plan.res_count);
             let h_idx = self.intern_handle(RESOLVE_KIND_STATE, &st_name);
-            self.res
-                .patched_handle(PatchTarget::ResAccess, h_idx, &mut self.post_p1_patches);
+            self.res.patched_handle(
+                PatchTarget::ResAccess,
+                h_idx,
+                &mut self.post_type_reg_patches,
+            );
             self.res.u32(COL_FLAG_READ);
             plan.res_count += 1;
         }
@@ -581,8 +639,11 @@ impl ModulePlanner {
         for state_pair in [&sched.schedule_state, &sched.when_state] {
             if let Some((st, var)) = state_pair {
                 let h_idx = self.intern_handle(RESOLVE_KIND_STATE, st);
-                self.systems
-                    .patched_handle(PatchTarget::Systems, h_idx, &mut self.post_p1_patches);
+                self.systems.patched_handle(
+                    PatchTarget::Systems,
+                    h_idx,
+                    &mut self.post_type_reg_patches,
+                );
                 self.systems.u32(*var);
             } else {
                 self.systems.u64(0);
@@ -611,8 +672,11 @@ impl ModulePlanner {
         let h_idx = self.intern_handle(rkind, &obs.target_name);
 
         self.observers.str_view(name);
-        self.observers
-            .patched_handle(PatchTarget::Observers, h_idx, &mut self.post_p1_patches);
+        self.observers.patched_handle(
+            PatchTarget::Observers,
+            h_idx,
+            &mut self.post_type_reg_patches,
+        );
         self.observers.u32(obs.queries.len() as u32);
         self.observers.u64(0); // target_entity
         self.observers.func_ptr(entry_fn);
@@ -624,6 +688,7 @@ impl ModulePlanner {
         self.observers.u32(obs_flags);
     }
 
+    /// Interns all component handles and default byte images referenced by a `MirSpawn` tree.
     fn collect_spawn_assets(&mut self, sp: &MirSpawn) {
         for c in &sp.comps {
             self.intern_handle(RESOLVE_KIND_COMP, &c.comp_name);
@@ -634,6 +699,7 @@ impl ModulePlanner {
         }
     }
 
+    /// Interns handles/defaults required by a query chain's terminal sink.
     fn collect_query_sink_assets(&mut self, q: &MirQueryChain) {
         match &q.sink {
             MirSink::SpawnBatch { item, .. } => self.collect_spawn_assets(item),
@@ -647,6 +713,8 @@ impl ModulePlanner {
         }
     }
 
+    /// Walks a function/system/observer body to pre-intern every command handle,
+    /// `StateHandle`, and `ConstructStruct` default image before `__kalpa_rt` is sized.
     fn collect_cmd_assets(&mut self, stmts: &[MirStmt]) {
         walk_stmts(stmts, &mut |item| match item {
             WalkItem::Stmt(s) => match s {
@@ -710,7 +778,7 @@ impl ModuleData {
         let sched_entries: Vec<_> = mir.schedules.iter().filter(|s| !s.is_extern_sys).collect();
         let has_runnables = !sched_entries.is_empty() || !mir.observers.is_empty();
 
-        // 1. Phase-1 descriptors: ComponentDesc[] (+ FieldDesc[], req_comps[]) and StateDesc[].
+        // 1. Type/state descriptors: ComponentDesc[] (+ FieldDesc[], req_comps[]) and StateDesc[].
         for lc in &local_comps {
             p.emit_component(lc, &local_comp_idx);
         }
@@ -741,7 +809,7 @@ impl ModuleData {
             p.collect_cmd_assets(body);
         }
 
-        // 4. Phase-2 descriptors: SystemDesc[] and ObserverDesc[].
+        // 4. Runnable descriptors: SystemDesc[] and ObserverDesc[].
         let sys_idx_by_name: HashMap<&str, usize> = mir
             .systems
             .iter()
@@ -808,7 +876,7 @@ impl ModuleData {
             }
         }
 
-        let md_p1_data = if has_locals {
+        let types_desc_data = if has_locals {
             Some(define_module_desc(
                 module,
                 "__kalpa_md_p1",
@@ -819,7 +887,7 @@ impl ModuleData {
         } else {
             None
         };
-        let md_p2_data = define_module_desc(
+        let runnables_desc_data = define_module_desc(
             module,
             "__kalpa_md_p2",
             mod_name_str,
@@ -835,12 +903,12 @@ impl ModuleData {
             res_data: syms[RelocSym::Res as usize],
             sys_data: syms[RelocSym::Systems as usize],
             obs_data: syms[RelocSym::Observers as usize],
-            md_p1_data,
-            md_p2_data,
+            types_desc_data,
+            runnables_desc_data,
             handles: p.handles,
             handle_map: p.handle_map,
-            pre_p1_patches: p.pre_p1_patches,
-            post_p1_patches: p.post_p1_patches,
+            pre_type_reg_patches: p.pre_type_reg_patches,
+            post_type_reg_patches: p.post_type_reg_patches,
             has_locals,
             has_runnables,
             sys_plans,
@@ -887,6 +955,8 @@ impl ModuleData {
     }
 }
 
+/// Collects all module-local components, resources, events, messages, and relations into
+/// a uniform `LocalComp` slice for type-registration `ComponentDesc` emission.
 fn collect_local_comps<'a>(mir: &'a MirModule) -> (Vec<LocalComp<'a>>, HashMap<&'a str, u32>) {
     let mut local_comps = Vec::new();
     let mut local_comp_idx = HashMap::new();
@@ -959,7 +1029,7 @@ fn collect_local_comps<'a>(mir: &'a MirModule) -> (Vec<LocalComp<'a>>, HashMap<&
     (local_comps, local_comp_idx)
 }
 
-/// Serializes an 88 B top-level [`ModuleDesc`] for Phase 1 or Phase 2 registration.
+/// Serializes an 88 B top-level [`ModuleDesc`] for type or system/observer registration.
 fn define_module_desc<M: Module>(
     module: &mut M,
     name: &str,
@@ -985,6 +1055,7 @@ fn define_module_desc<M: Module>(
     buf.define(module, name, false, 8, syms)
 }
 
+/// Declares and zero-initializes a fixed-size Cranelift data section (used for `__kalpa_rt`).
 fn define_zero_data<M: Module>(
     module: &mut M,
     name: &str,
@@ -1041,11 +1112,13 @@ pub(crate) fn collect_in_states_stmts(stmts: &[MirStmt], out: &mut Vec<String>) 
     });
 }
 
+/// Node yielded by the generic MIR statement/expression tree walker.
 enum WalkItem<'a> {
     Stmt(&'a MirStmt),
     Expr(&'a MirExpr),
 }
 
+/// Visits every statement and nested expression inside `stmts` in pre-order.
 fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
     for s in stmts {
         cb(WalkItem::Stmt(s));
@@ -1124,6 +1197,7 @@ fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
     }
 }
 
+/// Visits nested l-value index expressions.
 fn walk_lvalue(lv: &MirLValue, cb: &mut dyn FnMut(WalkItem<'_>)) {
     match lv {
         MirLValue::Field { base, .. } => walk_lvalue(base, cb),
@@ -1135,6 +1209,7 @@ fn walk_lvalue(lv: &MirLValue, cb: &mut dyn FnMut(WalkItem<'_>)) {
     }
 }
 
+/// Visits all field-initializer expressions in a `MirSpawn` tree.
 fn walk_spawn_exprs(sp: &MirSpawn, cb: &mut dyn FnMut(WalkItem<'_>)) {
     for (_, ex) in sp.comps.iter().flat_map(|c| &c.field_writes) {
         walk_expr(ex, cb);
@@ -1144,6 +1219,7 @@ fn walk_spawn_exprs(sp: &MirSpawn, cb: &mut dyn FnMut(WalkItem<'_>)) {
     }
 }
 
+/// Visits expressions inside a `MirQueryChain` (targets, filter, and sink bodies).
 fn walk_query(q: &MirQueryChain, cb: &mut dyn FnMut(WalkItem<'_>)) {
     for opt in [&q.named_target, &q.entity_target, &q.filter]
         .into_iter()
@@ -1171,6 +1247,7 @@ fn walk_query(q: &MirQueryChain, cb: &mut dyn FnMut(WalkItem<'_>)) {
     }
 }
 
+/// Visits an expression and all of its child sub-expressions/statements recursively.
 fn walk_expr(e: &MirExpr, cb: &mut dyn FnMut(WalkItem<'_>)) {
     cb(WalkItem::Expr(e));
     match e {
@@ -1260,6 +1337,8 @@ mod tests {
     use super::*;
     use crate::mir::{MirComponent, MirType};
 
+    /// Verifies `ModulePlanner` serializes exact `40 B FieldDesc`, `64 B ComponentDesc`,
+    /// `48 B StateDesc`, and `4 B` `required_comps` patch offsets matching `kalpa_abi`.
     #[test]
     fn data_buf_serializes_exact_abi_record_sizes() {
         let fields = vec![MirField {
@@ -1284,6 +1363,7 @@ mod tests {
                 fields: fields.clone(),
                 default_bytes: vec![0; 4],
                 required_comps: vec![],
+                enum_variants: None,
             }],
             ..MirModule::default()
         });
@@ -1301,10 +1381,10 @@ mod tests {
         assert_eq!(planner.fields.len() as usize, size_of::<FieldDesc>());
         assert_eq!(planner.comps.len() as usize, size_of::<ComponentDesc>());
         assert_eq!(planner.req_comps.len(), 4);
-        assert_eq!(planner.pre_p1_patches.len(), 1);
+        assert_eq!(planner.pre_type_reg_patches.len(), 1);
 
         planner.emit_state(&MirState {
-            name: "Phase".into(),
+            name: "TurnStep".into(),
             parent: Some(("Root".into(), 1)),
             variants: vec!["A".into(), "B".into()],
             default_variant: 0,

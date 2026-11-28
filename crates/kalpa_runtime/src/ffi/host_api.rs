@@ -1,41 +1,65 @@
-//! Frozen 13-slot [`KalpaHostApi`] C-ABI dispatch table (`0..=12`), strictly `nounwind`.
+//! Frozen 13-slot `KalpaHostApi` C-ABI dispatch table (`0..=12`), strictly `nounwind`.
 //!
-//! # The 13 Frozen ABI Slots
+//! # Intent
 //!
-//! Every guest interaction with the host runtime flows through the static [`HOST_API`] vtable
-//! (or its direct-linked Cranelift symbols exported by [`super::jit_loader::host_api_syms`]):
+//! Serve as the **single, permanent C-ABI contract** between the host `kalpa_runtime` and all
+//! guest modules (`.kratu` JIT code and native `.cdylib` libraries), eliminating ABI version churn
+//! as new commands, properties, or math leaves are added.
+//!
+//! # How It Delivers
+//!
+//! Every guest interaction flows through [`HOST_API`] (or the matching direct-linked symbols in
+//! `jit_loader::host_api_syms`):
 //!
 //! | Slot | Function            | Context    | Purpose                                                 |
 //! |------|---------------------|------------|---------------------------------------------------------|
-//! | 0    | `register_module`   | `LoadCtx`  | Atomic 3-phase registration of `ModuleDesc`             |
+//! | 0    | `register_module`   | `LoadCtx`  | Atomic 3-step registration of `ModuleDesc`              |
 //! | 1    | `resolve_handle`    | `HostCtx`  | Init-time `(kind, name, hash) -> HandleId` lookup       |
 //! | 2    | `for_each_chunk`    | `SysCtx`   | Unified sequential, parallel, and message-queue push    |
-//! | 3    | `iter_next_chunk`   | `SysCtx`   | Reserved pull-iterator slot (`ERR_UNSUPPORTED` in Run 1)|
+//! | 3    | `iter_next_chunk`   | `SysCtx`   | Reserved pull-iterator slot (returns `ERR_UNSUPPORTED`) |
 //! | 4    | `res_ptr`           | `SysCtx`   | Declared singleton POD resource / state slot pointer    |
 //! | 5    | `entity_get`        | `SysCtx`   | O(1) random entity lookup (`is_mut == 1` stamps ticks)  |
 //! | 6    | `cmd_flush_or_grow` | `SysCtx`   | Grows worker-local 16 B-aligned `CmdBuf` slab           |
 //! | 7    | `mem_alloc`         | `ModCtx`   | Per-module `ModHeap` allocation                         |
 //! | 8    | `mem_realloc`       | `ModCtx`   | Per-module `ModHeap` reallocation                       |
 //! | 9    | `mem_dealloc`       | `ModCtx`   | Per-module `ModHeap` deallocation                       |
-//! | 10   | `spawn_task`        | `ModCtx`   | Reserved async task slot (`ERR_UNSUPPORTED` in Run 1)   |
+//! | 10   | `spawn_task`        | `ModCtx`   | Reserved async task slot (returns `ERR_UNSUPPORTED`)    |
 //! | 11   | `call_exported`     | `SysCtx`   | Zero-atomic synchronous call into registered export     |
 //! | 12   | `log_or_fault`      | `HostCtx`  | Tracing log (`0..=4`) or fault disarm (`0xFF`)          |
 //!
-//! # Soundness Guarantees
+//! # Constraints & Order of Operations
 //!
-//! - **`nounwind` panic barrier:** Unwinding a Rust panic across `extern "C"` is UB, so every
-//!   active slot runs inside [`ffi_guard`] (`catch_unwind`).
-//! - **macOS stack-probe safety:** Slot 12 formats logs into stack buffers capped at
-//!   [`STACK_LOG_CAP`] = 512 B (`#[repr(C, align(16))]`) so FFI frames never trip `___chkstk_darwin`.
-//! - **Atomic 3-phase registration:** Slot 0 copies `ModuleDesc` via `MaybeUninit`, runs pure
-//!   Phase-1 validation before touching `World`, commits handles/resources/states/exports in
-//!   Phase 2, and compiles systems/observers into `LoadCtxData::staged` in Phase 3.
+//! - **13-slot freeze:** Never add a 14th slot. New structural commands use `CmdBuf` opcodes; new
+//!   async reads use `QUERY_KIND_MESSAGE`; new pure math uses direct-linked leaves or Slot 11.
+//! - **`nounwind` panic barrier:** Every active slot runs inside [`ffi_guard`] (`catch_unwind`) so
+//!   no Rust panic can unwind across `extern "C"`.
+//! - **macOS stack-probe safety:** Slot 12 copies target/message strings into 512 B
+//!   [`StackLogBuf`]s (`#[repr(C, align(16))]`) so FFI frames never trip `___chkstk_darwin`.
+//! - **Atomic 3-step Slot 0 registration:**
+//!   1. Validation (`validate_module_descs`): Pure validation before mutating any `World` state.
+//!   2. Commit (`commit_module_descs`): Commit components, resources, message channels, states,
+//!      and Slot 11 exports.
+//!   3. System Compilation (`stage_systems` / `stage_observers`): Compile query/resource access
+//!      tables into `LoadCtxData::staged`.
+//!
+//! # Outcomes
+//!
+//! Native `.cdylib` modules receive `&HOST_API` during `kalpa_module_init`, while Cranelift JIT
+//! code calls the exact same `slot_*` implementations via direct symbol resolution.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
 //! Every slot receives opaque C-ABI pointers (`*mut LoadCtx`, `*const HostCtx`, `*mut SysCtx`,
 //! `*mut ModCtx`) and descriptor pointers from guest code, downcasting them through [`ctx_ref`] /
 //! [`ctx_mut`] and forwarding `extern "C"` callbacks cleanly back into safe host helpers.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! // Inside a native .cdylib module's `kalpa_module_init`:
+//! let rc = unsafe { ((*api).register_module.unwrap())(load_ctx, &module_desc) };
+//! assert_eq!(rc, KalpaResult::OK);
+//! ```
 
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
@@ -66,6 +90,7 @@ use crate::states::DynamicStates;
 /// Stack scratch cap (`512 B`) keeping Slot 12 frames below macOS `___chkstk_darwin` probes.
 const STACK_LOG_CAP: usize = 512;
 
+/// 16-byte-aligned stack buffer holding truncated log target/message UTF-8 bytes in Slot 12.
 #[repr(C, align(16))]
 struct StackLogBuf {
     bytes: [u8; STACK_LOG_CAP],
@@ -210,6 +235,9 @@ unsafe fn copy_module_desc(desc: *const ModuleDesc) -> Result<ModuleDesc, KalpaR
 // Module Registration Phases (Used by Slot 0)
 // ---------------------------------------------------------------------------
 
+/// Resolves each [`QueryDesc`] term against `registry` into a [`CompiledQuery`].
+///
+/// Enforces the `<= 63` data-term cap (`ChunkCallbackFn` uses bit 63 for `CHUNK_STOP`).
 fn compile_queries(
     raw_queries: &[QueryDesc],
     registry: &KalpaHostRegistry,
@@ -261,6 +289,7 @@ fn compile_queries(
     Ok(out)
 }
 
+/// Resolves each [`ResourceAccessDesc`] into a [`CompiledResAccess`] (rejecting mutable state reads).
 fn compile_resources(
     raw_res: &[ResourceAccessDesc],
     registry: &KalpaHostRegistry,
@@ -321,6 +350,7 @@ unsafe fn compile_accesses(
     ))
 }
 
+/// Validation step of Slot 0: pure checks on all module descriptors before touching `World`.
 fn validate_module_descs(
     world: &World,
     comps: &[ComponentDesc],
@@ -359,6 +389,7 @@ fn validate_module_descs(
     Ok(())
 }
 
+/// Commit step of Slot 0: registers components, resources, message channels, states, and Slot 11 exports.
 fn commit_module_descs(
     world: &mut World,
     comps: &[ComponentDesc],
@@ -404,6 +435,7 @@ fn commit_module_descs(
     })
 }
 
+/// System Compilation step of Slot 0: compiles raw [`SystemDesc`] slices into [`StagedSystem`] entries.
 fn stage_systems(
     systems: &[SystemDesc],
     reg: &KalpaHostRegistry,
@@ -448,6 +480,7 @@ fn stage_systems(
     Ok(staged)
 }
 
+/// System Compilation step of Slot 0: compiles raw [`ObserverDesc`] slices into [`StagedObserver`] entries.
 fn stage_observers(
     observers: &[ObserverDesc],
     reg: &KalpaHostRegistry,
@@ -483,6 +516,7 @@ fn stage_observers(
     Ok(staged)
 }
 
+/// Executes the 3-step Slot 0 `register_module` pipeline against an aligned stack `ModuleDesc`.
 fn register_module_inner(ctx: &mut LoadCtxData<'_>, md: &ModuleDesc) -> KalpaResult {
     if md.struct_size != size_of::<ModuleDesc>() as u32 || md.abi_version != ABI_VERSION {
         ctx.last_error = Some((KalpaResult::ERR_SCHEMA_MISMATCH, "ABI".to_owned()));
@@ -508,7 +542,7 @@ fn register_module_inner(ctx: &mut LoadCtxData<'_>, md: &ModuleDesc) -> KalpaRes
         return KalpaResult::ERR_NULL_PTR;
     };
 
-    // Phase 1: Pure validation before mutating any world or registry state.
+    // Validation: pure checks before mutating any world or registry state.
     if let Err((code, name)) =
         validate_module_descs(ctx.world, comps, states, systems, observers, exports)
     {
@@ -518,7 +552,7 @@ fn register_module_inner(ctx: &mut LoadCtxData<'_>, md: &ModuleDesc) -> KalpaRes
         return code;
     }
 
-    // Phase 2: Commit components, resources, message channels, states, and exported functions.
+    // Commit: register components, resources, message channels, states, and exported functions.
     let exported_handles = match commit_module_descs(ctx.world, comps, states, exports) {
         Ok(handles) => handles,
         Err((code, name)) => {
@@ -527,7 +561,7 @@ fn register_module_inner(ctx: &mut LoadCtxData<'_>, md: &ModuleDesc) -> KalpaRes
         }
     };
 
-    // Phase 3: Compile system and observer descriptors against the updated registry.
+    // System Compilation: resolve system and observer descriptors against the updated registry.
     let Some(reg) = ctx.world.get_resource::<KalpaHostRegistry>() else {
         return KalpaResult::ERR_NOT_FOUND;
     };
@@ -641,7 +675,7 @@ unsafe extern "C" fn slot_for_each_chunk(
     })
 }
 
-/// Slot 3: Reserved pull-iterator slot (`ERR_UNSUPPORTED` in Run 1).
+/// Slot 3: Reserved pull-iterator slot (returns `ERR_UNSUPPORTED`).
 ///
 /// # Safety
 /// - ABI stub; never dereferences arguments.
@@ -768,7 +802,7 @@ unsafe extern "C" fn slot_mem_dealloc(
     });
 }
 
-/// Slot 10: Reserved async task-pool slot (`ERR_UNSUPPORTED` in Run 1).
+/// Slot 10: Reserved async task-pool slot (returns `ERR_UNSUPPORTED`).
 ///
 /// # Safety
 /// - ABI stub; never dereferences arguments.
@@ -856,6 +890,7 @@ unsafe extern "C" fn slot_log_or_fault(
     });
 }
 
+/// Copies up to `STACK_LOG_CAP` valid UTF-8 bytes from a guest `StrView` into a stack buffer.
 fn copy_str_to_stack<'a>(view: &StrView, buf: &'a mut [u8; STACK_LOG_CAP]) -> &'a str {
     let Ok(s) = str_from_view(*view) else {
         return "<invalid-utf8>";

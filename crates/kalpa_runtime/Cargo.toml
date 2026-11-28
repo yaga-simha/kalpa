@@ -8,9 +8,9 @@ description = "Bevy 0.20 host runtime for Kalpa (hot/cold AbstractMaterial COW s
 
 [features]
 default = []
-# Enabled in Slice 2 so Slice 1 never compiles Cranelift.
+# Optional Cranelift JIT loader for live .kratu compilation.
 kratu-jit = ["dep:kratu", "dep:cranelift-jit", "dep:cranelift-module"]
-# Enabled in Slice 4 for Ed25519 Signed mode.
+# Optional Ed25519 signature verification for TrustMode::Signed.
 signed-mods = ["dep:ed25519-dalek", "dep:sha2"]
 # Opt-in hotpath profiling (ZERO compile cost in normal builds).
 profiling = ["dep:hotpath", "hotpath/hotpath"]
@@ -35,7 +35,17 @@ ed25519-dalek = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hotpath = { workspace = true, optional = true }
 
-# Note: Add `criterion.workspace = true` to [dev-dependencies] in Slice 4 only (prevents compiling Criterion in Slices 1-3).
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "mod_heap"
+harness = false
+
+[[bench]]
+name = "runtime_kpis"
+harness = false
+required-features = ["kratu-jit"]
 
 [lints]
 workspace = true

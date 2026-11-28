@@ -1,19 +1,47 @@
 //! Deterministic `#[repr(C)]` POD layout solver, `Option<T>` niche sizing, and DoS bounds.
 //!
-//! Every Kratu `struct`, `component`, `resource`, `event`, and `message` is laid out as a
-//! compiler-independent C-ABI Plain Old Data (POD) struct so Cranelift JIT machine code,
-//! the Bevy host runtime (`kalpa_runtime`), and transpiled Rust agree on every byte offset.
+//! # Intent
+//! Guarantee that every Kratu `struct`, `component`, `resource`, `event`, and `message` has an
+//! exact, compiler-independent C-ABI Plain-Old-Data (`#[repr(C)]`) byte layout and initial
+//! `default_bytes` image—so Cranelift JIT machine code, `kalpa_runtime`, and transpiled Bevy
+//! Rust agree on every offset, while untrusted live scripts can never OOM or hang the editor.
 //!
-//! ## Compile-Time DoS Guards (`MAX_ARRAY_LEN` & `MAX_POD_BYTES`)
+//! # How It Delivers
+//! 1. **Field layout (`solve_field_block`):** Walks `FieldDecl` items in declaration order,
+//!    aligning each field via `align_up(offset, f_align)`. Any inter-field or tail alignment gap
+//!    synthesizes an explicit zeroed `_kalpa_pad_N` field (`is_padding: true`), or emits `E0104`
+//!    when `@no_pad` is present.
+//! 2. **Default-byte baking:** Evaluates each field's `= <const_expr>` initializer (or synthesizes
+//!    its type's deterministic zero/identity default, e.g. `quat::IDENTITY`) and serializes it
+//!    into `default_bytes` via `write_const_val_bytes`.
+//! 3. **`Option<T>` niche sizing (`checked_pod_option_size`):** Uses `8 B` for `Option<Entity>`
+//!    (`0_u64 = None`), `1 B` for `Option<bool>` (`2 = None`), `1 B` for `Option<Enum>` (`255 = None`,
+//!    enforcing `E0105`), and tagged `#[repr(C)] { is_some: u8, _pad, value: T }` for other types.
+//! 4. **Compile-time DoS guards (`MAX_ARRAY_LEN`, `MAX_POD_BYTES`, `checked_type_weight`):**
+//!    Caps every array dimension at `65_536` elements and every POD type at `1 MiB` (`1_048_576 B`).
+//!    `checked_type_weight` counts every non-padding leaf as `>= 1` and memoizes named structs so
+//!    nested ZST arrays (`[[[u8; 0]; 65536]; 65536]`) and 21-level binary struct DAGs (`2^21`
+//!    leaves) reject in microseconds with `E0104`.
 //!
-//! Because Kratu compiles live scripts on save inside a running game editor, malicious or
-//! accidental declarations must never exhaust RAM or stall compilation:
-//! - Any single array dimension is capped at [`MAX_ARRAY_LEN`] (`65_536`).
-//! - Any POD type's total byte size is capped at [`MAX_POD_BYTES`] (`1 MiB`).
-//! - **ZST & DAG blowup guard:** A nested ZST array (`[[[u8; 0]; 65536]; 65536]`) has byte size
-//!   `0`, and a 21-level binary struct DAG (`D1 { a: D0, b: D0 }`, ..., `D21`) has `2^21` leaves.
-//!   [`checked_type_weight`] counts every leaf as at least `1`, memoizes named structs to run in
-//!   `O(types)` time, and rejects any type exceeding [`MAX_POD_BYTES`] with `E0104`.
+//! # Constraints & Order of Operations
+//! - Must run in Pass 2 **after** scalar/array-length `const`s resolve (so `[T; N]` lengths are
+//!   known) and **before** struct-typed `const`s and component/resource/event/message blocks.
+//! - Rejects `()` and `usize` in stored fields (`E0103`) and requires `InlineStr<N>` capacities
+//!   to be positive multiples of `4` (`<= MAX_POD_BYTES - 4`) so `InlineStr` stays 4-byte aligned.
+//!
+//! # Outcomes
+//! Produces `(total_size, max_align, solved_fields, default_bytes)` ready for `TypeDefInfo`,
+//! `compute_schema_hash` (which ignores `_kalpa_pad_N`), and `MirType::Struct`.
+//!
+//! # Example
+//! ```text
+//! component Example { flag: u8 = 1, speed: f32 = 5.0 }
+//! // Solved layout:
+//! //   offset 0: flag         (u8,  1 B)
+//! //   offset 1: _kalpa_pad_0 ([u8; 3], 3 B, is_padding = true)
+//! //   offset 4: speed        (f32, 4 B)
+//! //   total = 8 B, align = 4 B, default_bytes = [0x01, 0, 0, 0, 0x00, 0x00, 0xA0, 0x40]
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -79,6 +107,10 @@ pub(crate) fn checked_type_weight(ty: &MirType) -> Option<u64> {
     checked_type_weight_memo(ty, &mut HashMap::new())
 }
 
+/// Memoized recursive implementation of `checked_type_weight`.
+///
+/// Keying `memo` by `(name, size, field_count)` prevents exponential traversal on diamond/binary
+/// struct DAGs (`D21` with `2^21` leaves) while keeping total stack depth bounded by DAG height.
 fn checked_type_weight_memo<'a>(
     ty: &'a MirType,
     memo: &mut HashMap<(&'a str, u32, usize), u64>,
@@ -142,6 +174,7 @@ pub(super) fn option_fits_pod_budget(inner: &MirType) -> bool {
         && checked_type_weight(inner).is_some_and(|w| w <= u64::from(MAX_POD_BYTES))
 }
 
+/// Synthesizes an explicit zero-initialized `_kalpa_pad_N` field spanning `pad_len` bytes.
 fn make_padding_field(pad_idx: u32, offset: u32, pad_len: u32) -> MirField {
     let pad_ty = MirType::Array(Box::new(MirType::U8), pad_len);
     MirField {
@@ -298,6 +331,8 @@ impl SemaCtx<'_> {
         (total_size, max_align, fields, default_bytes)
     }
 
+    /// Evaluates an optional `= <const_expr>` default initializer for field `fname`, falling back
+    /// to `default_const_val_for_type(ty)` (and emitting `E0102` once) on failure.
     fn eval_field_default(&mut self, fd: &SyntaxNode, fname: &str, ty: &MirType) -> ConstVal {
         if !has_token(fd, SyntaxKind::Eq) {
             return self.default_const_val_for_type(ty);
@@ -379,6 +414,7 @@ impl SemaCtx<'_> {
         }
     }
 
+    /// Resolves `[T; N]` or `[T; CONST_NAME]` and enforces `MAX_ARRAY_LEN` / `MAX_POD_BYTES` (`E0104`).
     fn resolve_array_type(&mut self, arr: &SyntaxNode, stored: bool) -> MirType {
         let elem = first_child(arr, SyntaxKind::Type)
             .map_or(MirType::Unit, |t| self.resolve_type_node(&t, stored));
@@ -440,6 +476,7 @@ impl SemaCtx<'_> {
         MirType::Array(Box::new(elem), len)
     }
 
+    /// Looks up a named `const` integer used as an array type length `[T; N]`.
     fn resolve_array_len_const(&mut self, p: &SyntaxNode) -> u64 {
         let cname = path_text(p);
         let Some((_, cval, _)) = self.consts.get(&cname).cloned() else {
@@ -465,6 +502,8 @@ impl SemaCtx<'_> {
         }
     }
 
+    /// Resolves `Option<T>`, rejecting enums with `>255` variants or discriminant `255` (`E0105`)
+    /// and oversized inner payloads (`E0104`).
     fn resolve_option_type(&mut self, opt: &SyntaxNode, stored: bool) -> MirType {
         let inner = first_child(opt, SyntaxKind::Type)
             .map_or(MirType::Unit, |t| self.resolve_type_node(&t, stored));
@@ -490,6 +529,7 @@ impl SemaCtx<'_> {
         MirType::Option(Box::new(inner))
     }
 
+    /// Resolves `InlineStr<N>`, requiring a positive multiple-of-4 capacity `<= MAX_POD_BYTES - 4` (`E0104`).
     fn resolve_inline_str_type(&mut self, istr: &SyntaxNode) -> MirType {
         let int_tok = tokens_non_trivia(istr)
             .into_iter()

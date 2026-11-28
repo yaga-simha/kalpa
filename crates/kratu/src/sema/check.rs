@@ -1,16 +1,39 @@
 //! Pass 4 body checker: `fn`, `sys`, `on`, `schedule`, lexical scopes, statements, and `spawn`.
 //!
+//! # Intent
+//! Validate every executable body and schedule block in a Kratu module—checking lexical scopes,
+//! statement effects, resource borrows, observer/event arities, and schedule anchors—while
+//! populating `SemaCtx` side-tables for single-pass MIR lowering.
+//!
+//! # How It Delivers
 //! Together with `expr.rs` (expressions & l-values) and `query.rs` (fluent chains & `fsm`
-//! transitions), this module implements Pass 4 of semantic analysis. Every executable item is
-//! walked with a [`BodyChecker`] that enforces:
-//! - **Pure helper isolation (`E0204`):** `fn` bodies cannot execute ECS queries or commands.
-//! - **Resource borrow safety (`E0302` / `E0201`):** Explicit `&Res` / `&mut Res` parameters in
-//!   `sys`/`on`/`fsm` headers respect read-only host resources and forbid overlapping mutable borrows.
-//! - **Message causality (`E0201`):** A single `sys` cannot both `send` and read the same `message M`.
+//! transitions), this module drives Pass 4 via [`BodyChecker`]:
+//! - **Pure helper isolation (`E0204`):** `fn` bodies set `in_pure_fn = true`, forbidding ECS
+//!   queries, `in_state`, and deferred commands (`spawn`/`insert`/`remove`/`despawn`/`trigger`/`send`).
+//! - **Resource borrow safety (`E0302` / `E0201`):** `check_sys_params` checks `&Res`/`&mut Res`
+//!   headers against `HostTypeSchema::readonly` and rejects overlapping mutable borrows.
+//! - **Message causality (`E0201`):** `sent_msgs` vs `read_msgs` ensures one `sys` never both
+//!   produces and consumes the same `message M` (avoiding same-frame ordering ambiguity).
 //! - **Event & observer parity (`E0403`):** Global `event` takes 1-arg `trigger(E)` and `on E(ev)`;
 //!   targeted `entity event` requires 2-arg `trigger(target, E)` and `on E(ev, target: Entity)`.
 //! - **Schedule & `once` placement (`E0208`):** `once` / `once(pre)` anchors sit directly inside
 //!   a schedule block, never inside a `chain` or with mid-schedule ordering modifiers.
+//!
+//! # Constraints & Order of Operations
+//! - Runs after Pass 1–3, so all top-level types, constants, helper signatures, and acyclic
+//!   helper-call guarantees are already settled.
+//! - Lexical scopes push on block/loop/closure entry and pop on exit (`pop_scope` emits `W0102`
+//!   for unread locals unless prefixed with `_`).
+//!
+//! # Outcomes
+//! Emits exact `E0101`–`E0403` / `W0102`–`W0103` diagnostics and records `res_access_indices`
+//! and `expr_types` on `SemaCtx`.
+//!
+//! # Example
+//! ```text
+//! // `check_sys` catches producer + consumer conflict on the same message:
+//! // sys bad { send(Ping { x: 1 }); let _n = messages<Ping>().count(); }  // -> E0201
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -31,10 +54,15 @@ use crate::syntax::{
 /// Lexical variable binding tracked inside [`BodyChecker::vars`].
 #[derive(Clone, Debug)]
 pub(super) struct VarInfo {
+    /// Resolved static type of the binding.
     pub(super) ty: MirType,
+    /// `true` for `let mut` or `if let Some(x)` over a `?&mut T` optional query column.
     pub(super) mutable: bool,
+    /// Tracks whether any expression read or assigned this binding (gates `W0102`).
     pub(super) used: bool,
+    /// Source span of the variable declaration (used for `W0102` diagnostics).
     pub(super) decl_span: Range<usize>,
+    /// `true` for function/loop parameters (exempt from unused-local `W0102` noise).
     pub(super) is_param: bool,
     /// Present when introduced by `if let Some(x) = c.opt_col` (optional query column alias),
     /// enabling direct write-through when the column was queried `?&mut T`.
@@ -44,7 +72,9 @@ pub(super) struct VarInfo {
 /// Optional query column alias metadata (`?&T` or `?&mut T`).
 #[derive(Clone, Debug)]
 pub(super) struct OptColInfo {
+    /// `true` if the underlying query term is `?&mut T`.
     pub(super) mutable: bool,
+    /// Unwrapped component type `T`.
     pub(super) inner_ty: MirType,
 }
 
@@ -339,6 +369,7 @@ fn check_schedule(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     }
 }
 
+/// Validates a `before(...)`, `after(...)`, or `when in_state(...)` schedule modifier.
 fn check_sched_mod(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     if let Some(in_st) = first_child(node, SyntaxKind::InStateExpr)
         && let Some(p) = first_child(&in_st, SyntaxKind::Path)
@@ -347,6 +378,7 @@ fn check_sched_mod(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     }
 }
 
+/// Recursively checks `set`, `chain`, `once`, and system entries inside a `schedule` block (`E0208` / `E0101`).
 fn check_sched_node(ctx: &mut SemaCtx<'_>, node: &SyntaxNode, in_chain: bool) {
     let toks = tokens_non_trivia(node);
     let first = toks.first().map_or("", |t| t.text());
@@ -440,6 +472,7 @@ pub(super) fn validate_state_variant_path(
 }
 
 impl<'a, 'b> BodyChecker<'a, 'b> {
+    /// Creates a fresh [`BodyChecker`] for a `fn`, `sys`, `on`, or `fsm` body.
     pub(super) fn new(
         ctx: &'a mut SemaCtx<'b>,
         in_pure_fn: bool,
@@ -465,6 +498,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Opens a new innermost lexical variable scope.
     pub(super) fn push_scope(&mut self) {
         self.vars.push(HashMap::new());
     }
@@ -488,6 +522,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Binds a local variable, parameter, or optional-column alias in the current lexical scope.
     pub(super) fn insert_var(
         &mut self,
         name: String,
@@ -512,6 +547,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Resolves `name` from innermost to outermost lexical scope for read/write tracking.
     pub(super) fn lookup_var_mut(&mut self, name: &str) -> Option<&mut VarInfo> {
         self.vars.iter_mut().rev().find_map(|s| s.get_mut(name))
     }
@@ -579,6 +615,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Verifies that built-in tuple components (`EntityName`, `DespawnOnExit`) are declared via `extern`.
     fn require_extern_comp(&mut self, name: &str, sp: Range<usize>) {
         if self.ctx.components.contains_key(name) {
             self.ctx.used_items.insert(name.to_owned());
@@ -616,6 +653,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         tail_ty
     }
 
+    /// Type-checks one statement inside a block (commands, control flow, `let`, assignments, logs).
     fn check_stmt(&mut self, stmt: &SyntaxNode) {
         match stmt.kind() {
             SyntaxKind::LetStmt => self.check_let_stmt(stmt),
@@ -804,6 +842,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Type-checks `let [mut] name [: Type] = expr;` and propagates optional annotation hints.
     fn check_let_stmt(&mut self, stmt: &SyntaxNode) {
         let mut toks = tokens_non_trivia(stmt).into_iter();
         let _ = toks.next(); // `let`
@@ -840,6 +879,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Type-checks `lhs op= rhs;` assignments (including `vec *= f32` / `vec /= f32`) or expr statements.
     fn check_assign_or_expr_stmt(&mut self, stmt: &SyntaxNode) {
         let exprs = expr_children(stmt);
         if exprs.len() == 2 {

@@ -3,16 +3,19 @@
 //! POD layout & `Option<T>` niches, diagnostics (`E0001`–`E0405`, `W0101`–`W0104`),
 //! the 4 ECS MIR optimization passes, and DoS/regression guards.
 //!
-//! # Compiler Layers Verified Here
+//! # Intent
+//! Act as the living behavioral specification for Kratu's entire frontend and middle-end—
+//! verifying that every language rule, error code, memory layout, optimization pass, and
+//! anti-DoS guard works together on realistic game scripts.
 //!
+//! # How It Delivers
 //! ```text
 //!  .kratu source ──▶ kratu::parse (logos + rowan lossless CST)
 //!                 ──▶ kratu::sema::analyze_with_warnings (types, POD layout, ECS borrow/schedule rules)
 //!                 ──▶ kratu::mir::passes (Pass 1 hoisting, Pass 2 selective dirty, Pass 3 ParamSet, Pass 4 SpawnBatch)
 //! ```
 //!
-//! # How the Harness Works
-//!
+//! # Constraints & Order of Operations
 //! Every test uses the shared helpers in [`common`]:
 //! - `compile_clean(src)` / `assert_compiles_clean!(src)` parses, analyzes
 //!   against `standard_host_schema()`, asserts zero errors & zero warnings, and
@@ -21,21 +24,31 @@
 //! - `analyze_err(src)` and `assert_has_diag_code!` / `assert_has_all_diag_codes!`
 //!   assert exact error/warning codes without brittle message-substring matching.
 //!
-//! # How to Add a New Frontend Test
+//! # Outcomes
+//! Covers five test suites:
+//! 1. [`canonical_scripts`]: End-to-end compilation of the canonical sandbox cube, combat arena,
+//!    and hologram field scripts plus lossless CST round-tripping.
+//! 2. [`pod_layout`]: `@meta`/comment invariance on `schema_hash`, `_kalpa_pad_N` synthesis,
+//!    `@no_pad`, and all four `Option<T>` physical encodings.
+//! 3. [`diagnostics`]: Every lexer, parser, borrow, effect, schedule, and lint diagnostic code.
+//! 4. [`mir_passes`]: Pass 1–4 invariants (`__kratu_hoist_*`, `Changed`/`Added` terms, `ParamSet`,
+//!    `SpawnBatch`, `TempSlot`, deterministic FSM ordering, and nested `IfExpr` sync).
+//! 5. [`regressions`]: Bidirectional literal inference, `ChildOf` vs `relation` resolution,
+//!    const-eval `default_bytes`, and `<50 ms` DoS bounds on ZST arrays and 21-level struct DAGs.
 //!
-//! Pick the section module matching the feature under test (`blueprints`,
-//! `pod_layout`, `diagnostics`, `mir_passes`, or `regressions`), write a
-//! focused `#[test]` with a `///` doc comment stating **What / Why / How**, and
-//! run `cargo test -p kratu --test frontend_blueprints`.
+//! # How to Add a New Frontend Test
+//! Pick the section module matching the feature under test, write a focused `#[test]` with a
+//! `///` doc comment stating **What / Why / How**, and run
+//! `cargo test -p kratu --test frontend_blueprints`.
 
 mod common;
 
 use std::time::Instant;
 
 use common::{
-    BLUEPRINT_1, BLUEPRINT_2, BLUEPRINT_3, analyze_err, analyze_err_no_host,
-    analyze_ok_with_warnings, assert_compiles_clean, assert_has_all_diag_codes,
-    assert_has_diag_code,
+    COMBAT_ARENA_SCRIPT, CUBE_SANDBOX_SCRIPT, HOLOGRAM_FIELD_SCRIPT, analyze_err,
+    analyze_err_no_host, analyze_ok_with_warnings, assert_compiles_clean,
+    assert_has_all_diag_codes, assert_has_diag_code,
 };
 use kratu::mir::{
     BuildProfile, MirConst, MirExpr, MirLValue, MirOncePhase, MirPattern, MirQueryAccess, MirSink,
@@ -44,26 +57,28 @@ use kratu::mir::{
 use kratu::parse;
 
 // ============================================================================
-// Section 1: Canonical Blueprints 1–3 & Lossless CST Preservation
+// Section 1: Canonical Scripts & Lossless CST Preservation
 // ============================================================================
 
-mod blueprints {
+/// End-to-end tests verifying the canonical sandbox cube, combat arena, and hologram field
+/// scripts along with lossless `rowan` CST byte round-tripping.
+mod canonical_scripts {
     use super::*;
 
-    /// **What:** Blueprint 1 (`sandbox::cube`) compiles cleanly and honors
+    /// **What:** The sandbox cube script (`sandbox::cube`) compiles cleanly and honors
     /// `TempSlot` spawn trees, `HostTypeSchema::default_bytes`, `SpawnBatch`,
     /// `@par` + selective dirty columns, `OncePost`, and `BuildProfile::Release` stripping.
     ///
-    /// **Why:** Blueprint 1 is the primary live-sandbox demo script; verifying
+    /// **Why:** `sandbox::cube` is the primary live-sandbox demo script; verifying
     /// its exact MIR shape guarantees hot/cold rendering sync, unit-quaternion
     /// `Transform` defaults, and zero dev-telemetry leakage in release builds.
     ///
-    /// **How:** Compiles `BLUEPRINT_1`, inspects `setup_scene`, `orbit_cubes`,
+    /// **How:** Compiles `CUBE_SANDBOX_SCRIPT`, inspects `setup_scene`, `orbit_cubes`,
     /// and `verify_scene`, then re-runs MIR passes under `BuildProfile::Release`
     /// and asserts `.probe` and `DebugGizmo` are stripped.
     #[test]
-    fn blueprint_1_sandbox_cube_and_release_stripping() {
-        let m1 = assert_compiles_clean!(BLUEPRINT_1);
+    fn sandbox_cube_spawn_trees_and_release_stripping() {
+        let m1 = assert_compiles_clean!(CUBE_SANDBOX_SCRIPT);
         assert_eq!(m1.name, "sandbox::cube");
 
         let setup = m1.systems.iter().find(|s| s.name == "setup_scene").unwrap();
@@ -153,18 +168,18 @@ mod blueprints {
         }
     }
 
-    /// **What:** Blueprint 2 (`demo::arena`) lowers `fsm`, lifecycle/entity
+    /// **What:** The combat arena script (`demo::arena`) lowers `fsm`, lifecycle/entity
     /// observers, lazy `.entity(target)` borrows, `.named(...)`, and `messages<M>()`.
     ///
-    /// **Why:** Blueprint 2 exercises Kratu's reactive gameplay primitives
+    /// **Why:** The arena script exercises Kratu's reactive gameplay primitives
     /// (FSM desugaring into 1 B enum + single query system, sparse shields,
     /// targeted damage observers, and double-buffered messages).
     ///
-    /// **How:** Compiles `BLUEPRINT_2` and inspects `AiState` (component +
+    /// **How:** Compiles `COMBAT_ARENA_SCRIPT` and inspects `AiState` (component +
     /// system), the `Damaged` and `on add<Raider>` observers, and `tally_scores`.
     #[test]
-    fn blueprint_2_arena_fsm_observers_and_messages() {
-        let m2 = assert_compiles_clean!(BLUEPRINT_2);
+    fn combat_arena_fsm_observers_and_messages() {
+        let m2 = assert_compiles_clean!(COMBAT_ARENA_SCRIPT);
         assert_eq!(m2.name, "demo::arena");
 
         let ai_comp = m2.components.iter().find(|c| c.name == "AiState").unwrap();
@@ -203,17 +218,17 @@ mod blueprints {
         assert!(tally.queries[0].is_message);
     }
 
-    /// **What:** Blueprint 3 (`demo::hologram_field`) wires `@par`, `OncePre`,
+    /// **What:** The hologram field script (`demo::hologram_field`) wires `@par`, `OncePre`,
     /// `extern fn noise::fbm3`, and `extern sys host::sync_bounds` chain ordering.
     ///
     /// **Why:** Confirms Kratu scripts can interleave with native host systems
     /// (`before_set = Some("host::sync_bounds")`) and run one-shot pre-passes.
     ///
-    /// **How:** Compiles `BLUEPRINT_3` and inspects `animate_field` and
+    /// **How:** Compiles the hologram field script and inspects `animate_field` and
     /// `reset_heights` schedule entries.
     #[test]
-    fn blueprint_3_hologram_field_externs_and_once_pre() {
-        let m3 = assert_compiles_clean!(BLUEPRINT_3);
+    fn hologram_field_externs_and_once_pre() {
+        let m3 = assert_compiles_clean!(HOLOGRAM_FIELD_SCRIPT);
         assert_eq!(m3.name, "demo::hologram_field");
 
         let anim = m3
@@ -238,17 +253,21 @@ mod blueprints {
         assert_eq!(anim_sched.before_set.as_deref(), Some("host::sync_bounds"));
     }
 
-    /// **What:** All three canonical blueprints parse with zero diagnostics and
+    /// **What:** All three canonical example scripts parse with zero diagnostics and
     /// preserve the exact original source text in `ParseOutput::source`.
     ///
     /// **Why:** Kratu's `rowan` CST must remain 100% lossless so future visual
     /// graph editors and `kratu_lsp` preserve formatting, comments, and `@meta`.
     ///
-    /// **How:** Calls `kratu::parse` on `BLUEPRINT_1`, `BLUEPRINT_2`, and
-    /// `BLUEPRINT_3`, asserting empty diagnostics and byte-for-byte source equality.
+    /// **How:** Calls `kratu::parse` on all three canonical scripts, asserting
+    /// empty diagnostics and byte-for-byte source equality.
     #[test]
-    fn all_blueprints_preserve_lossless_cst_roundtrip() {
-        for src in [BLUEPRINT_1, BLUEPRINT_2, BLUEPRINT_3] {
+    fn canonical_scripts_preserve_lossless_cst_roundtrip() {
+        for src in [
+            CUBE_SANDBOX_SCRIPT,
+            COMBAT_ARENA_SCRIPT,
+            HOLOGRAM_FIELD_SCRIPT,
+        ] {
             let parsed = parse(src);
             assert!(parsed.diagnostics.is_empty(), "{:#?}", parsed.diagnostics);
             assert_eq!(parsed.source, src);
@@ -260,6 +279,8 @@ mod blueprints {
 // Section 2: POD Layout, Schema Hashing, `@no_pad`, and `Option<T>` Niches
 // ============================================================================
 
+/// Tests verifying `#[repr(C)]` POD layout, `@meta` schema-hash invariance,
+/// `_kalpa_pad_N` synthesis, `@no_pad`, and all four `Option<T>` ABI encodings.
 mod pod_layout {
     use super::*;
 
@@ -401,6 +422,7 @@ mod pod_layout {
 // Section 3: Diagnostics Catalog (`E0001`–`E0405`, `W0101`–`W0104`)
 // ============================================================================
 
+/// Tests verifying Kratu's full error and warning catalog (`E0001`–`E0403`, `W0101`–`W0104`).
 mod diagnostics {
     use super::*;
 
@@ -588,14 +610,14 @@ mod diagnostics {
         );
     }
 
-    /// **What:** Non-fatal compiler lints `W0101` (>300-line script), `W0102`
+    /// **What:** Non-fatal compiler lints `W0101` (advisory script-length lint), `W0102`
     /// (unused tag), `W0103` (`spawn` inside `for` loop), and `W0104` (dense
     /// component >64 B) are emitted without failing compilation.
     ///
     /// **Why:** Guides authors toward cache-friendly ECS components, coalesced
-    /// `spawn_batch`, and modular `<300`-line scripts per `KRATU_SPEC.md`.
+    /// `spawn_batch`, and focused, modular scripts.
     ///
-    /// **How:** Constructs a 310+ line script triggering all four lints,
+    /// **How:** Constructs a long script triggering all four lints,
     /// analyzes it with `analyze_ok_with_warnings`, and asserts `W0101`–`W0104`.
     #[test]
     fn lint_warnings_w0101_through_w0104() {
@@ -614,6 +636,8 @@ mod diagnostics {
 // Section 4: The 4 ECS-Native MIR Optimization Passes
 // ============================================================================
 
+/// Tests verifying Passes 1–4 (`__kratu_hoist_*`, `Changed`/`Added`, `ParamSet`,
+/// `SpawnBatch`, `TempSlot`, deterministic `fsm` arms, and `queries` table synchronization).
 mod mir_passes {
     use super::*;
 
@@ -889,6 +913,8 @@ mod mir_passes {
 // Section 5: Type-Inference, Const-Eval, and DoS-Bound Regressions
 // ============================================================================
 
+/// Tests verifying literal inference, `ChildOf` vs `relation` resolution,
+/// const-eval `default_bytes`, and `<50 ms` compile-time DoS guards.
 mod regressions {
     use super::*;
 

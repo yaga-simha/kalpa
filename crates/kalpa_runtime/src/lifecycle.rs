@@ -1,8 +1,14 @@
-//! Plugin lifecycle wiring, [`ModLifecycleFlush`], permanent `OncePre`/`OncePost` anchors,
+//! Plugin lifecycle wiring, `ModLifecycleFlush`, permanent `OncePre`/`OncePost` anchors,
 //! contextual [`FrameTime`] / [`InputSnapshot`] refresh, bidirectional [`EntityName`] sync, and
 //! [`SimTransport`] simulation gating.
 //!
-//! # Frame Schedule Order Installed by [`KalpaPlugin`]
+//! # Intent
+//!
+//! Wire Kalpa's host systems and safe-point schedules into a standard Bevy `App` once at startup
+//! so dynamic guest scripts can execute inside `Startup`, `PreUpdate`, `FixedUpdate`, `Update`,
+//! `PostUpdate`, and `Last` without ever mutating Bevy's schedule graph mid-frame.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //!  Startup         │ OncePre ──► KalpaDynamicSet ──► OncePost
@@ -23,13 +29,38 @@
 //!                  │ 2. process_kratu_asset_events  (AssetServer .kratu DAG compile/swap/rollback)
 //! ```
 //!
-//! # Why Two Permanent `Once` Anchors?
+//! # Constraints & Order of Operations
 //!
-//! Adding or removing a one-shot system dynamically would force Bevy to rebuild the schedule graph
-//! mid-run. Instead, [`KalpaPlugin`] registers two tiny permanent anchor systems (`OncePhase::Pre`
-//! before [`KalpaDynamicSet`] and `OncePhase::Post` after [`KalpaDynamicSet`]) on each of the 6
-//! main schedules, each gated by `run_if(once_queue_non_empty)` so idle frames pay zero exclusive
-//! world access overhead.
+//! - **Permanent `Once` anchors:** Adding or removing a one-shot system dynamically would force
+//!   Bevy to rebuild the schedule graph mid-run. Instead, [`KalpaPlugin`] installs two permanent
+//!   anchor systems (`OncePhase::Pre` before [`KalpaDynamicSet`] and `OncePhase::Post` after
+//!   [`KalpaDynamicSet`]) on each of the 6 main schedules, each gated by `run_if(once_queue_non_empty)`
+//!   so idle frames pay zero exclusive `&mut World` access overhead.
+//! - **Safe-point after `Last`:** [`ModLifecycleFlush`] runs strictly after `Last` when no
+//!   simulation schedule is leased.
+//! - **Contextual `FrameTime`:** `First` captures `Time<Virtual>`, `FixedFirst` swaps in
+//!   `Time<Fixed>`, and `FixedLast` restores the virtual snapshot so guest scripts read `time.dt`
+//!   uniformly in both `Update` and `FixedUpdate`.
+//! - **ABI key bit stability:** `KEY_CODE_BITS` (`0..=81`) is frozen to match `crates/kratu`'s
+//!   `Key::*` bit indices.
+//!
+//! # Outcomes
+//!
+//! - Headless tests (with missing `ButtonInput`/`Window`/`Time` resources) degrade cleanly to zeroed
+//!   snapshots without panicking.
+//! - Host and guest name edits sync bidirectionally in `PostUpdate` without write ping-pong.
+//!
+//! # Examples
+//!
+//! Registering a host `SystemSet` so `.kratu` scripts can order systems `before` or `after` it:
+//!
+//! ```rust,ignore
+//! #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+//! struct PhysicsSet;
+//!
+//! app.add_plugins(KalpaPlugin::default())
+//!    .register_kalpa_external_set("FixedUpdate", "PhysicsSet", PhysicsSet);
+//! ```
 #![forbid(unsafe_code)]
 
 use bevy::app::{FixedFirst, FixedLast, MainScheduleOrder};
@@ -189,6 +220,7 @@ macro_rules! register_once_schedules {
 impl Plugin for KalpaPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(KalpaSyncPlugin)
+            .insert_resource(self.trust_mode.clone())
             .init_resource::<DynamicStates>()
             .init_resource::<SimTransport>()
             .init_resource::<ScheduleControl>()
@@ -413,6 +445,8 @@ fn sync_entity_names(
     }
 }
 
+/// Unit tests covering [`SimTransport`] stepping, contextual [`FrameTime`] switching,
+/// bidirectional [`EntityName`] <-> `Name` sync, and [`KEY_CODE_BITS`] ABI indices.
 #[cfg(test)]
 mod tests {
     use super::*;

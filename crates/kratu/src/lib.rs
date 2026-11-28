@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 //! Kratu v0.1 declarative Bevy-ECS compiler (`cranelift-jit` + standalone Bevy Rust transpiler).
 //!
-//! # Crate Invariants
-//! - **`#![forbid(unsafe_code)]`** across the entire crate (executable JIT memory ownership
-//!   is handed off safely via [`CompiledKratuModule`] to `kalpa_runtime::ffi::jit_loader`).
-//! - **Zero `bevy*` dependencies** so scripts compile and test in seconds without linking Bevy.
-//! - **Zero non-test panics**; every syntax, semantic, or codegen failure returns structured
-//!   [`Diagnostic`]s or [`KratuError`] so live hot-reloads roll back cleanly.
+//! # Intent
+//! Teach and implement a **zero-panic, live-hot-reloadable ECS scripting language** (`.kratu`)
+//! whose source compiles in milliseconds inside a running Bevy application—without linking Bevy
+//! into the compiler crate itself—and graduates cleanly to standalone, `#![forbid(unsafe_code)]`
+//! Bevy `0.20.1` Rust.
 //!
-//! # Compiler Pipeline Architecture
+//! # How It Delivers
+//! Compilation flows linearly through four explicit pipeline steps:
+//!
 //! ```text
 //!   source (&str)
 //!     │
@@ -30,8 +31,35 @@
 //!     ├──► crate::compile_jit()         [jit/]
 //!     │      -> CompiledKratuModule (zero-heap, zero-trap, fuel-bounded Cranelift JIT)
 //!     │
-//!     └──► crate::transpile_rust()      [Slice 3]
+//!     └──► crate::transpile_rust()      [transpile/]
 //!            -> Standalone #![forbid(unsafe_code)] Bevy 0.20.1 Rust (+ kalpa_sync)
+//! ```
+//!
+//! # Constraints & Order of Operations
+//! - **`#![forbid(unsafe_code)]`** across the entire crate; executable JIT memory ownership is
+//!   handed off via [`CompiledKratuModule`] to `kalpa_runtime::ffi::jit_loader`.
+//! - **Zero `bevy*` dependencies** so scripts compile and test in seconds without linking Bevy.
+//! - **Zero non-test panics** (`.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unreachable!()`
+//!   are forbidden outside tests); every syntax, semantic, or codegen failure returns structured
+//!   [`Diagnostic`]s or [`KratuError`] so live hot-reloads roll back cleanly.
+//! - **Strict pipeline order:** [`parse`] always yields a lossless CST even on syntax errors;
+//!   [`analyze`] rejects any parse-level [`Severity::Error`] before running its 5 semantic passes,
+//!   CST-to-MIR lowering, and the 4 MIR passes; backends ([`compile_jit`] / [`transpile_rust`])
+//!   consume only a validated [`MirModule`].
+//!
+//! # Outcomes
+//! - IDE tooling and visual editors retain byte-for-byte source fidelity (`@meta`, comments).
+//! - Both the Cranelift JIT and the Bevy Rust transpiler share one frozen MIR contract
+//!   ([`MirModule`]) with identical `#[repr(C)]` POD field offsets and ECS semantics.
+//!
+//! # Example
+//! ```
+//! let source = "module demo::hello;\nsys tick {}\nschedule Update { tick }\n";
+//! let parsed = kratu::parse(source);
+//! assert!(parsed.diagnostics.is_empty());
+//!
+//! let mir = kratu::analyze(&parsed, &kratu::HostSchema::default());
+//! assert!(mir.is_ok());
 //! ```
 //!
 //! # Module Guide
@@ -39,7 +67,8 @@
 //! - [`syntax`]: `logos` lexer, 13-tier Pratt EBNF parser, and lossless `rowan` CST.
 //! - [`sema`]: Type checker, POD `#[repr(C)]` layout solver, borrow/access checker, and `fsm` desugaring.
 //! - [`mir`]: Frozen MIR data structures (`mir::types`), CST lowering (`mir::lower`), and 4 ECS passes (`mir::passes`).
-//! - [`jit`]: In-memory `cranelift-jit` lowering, direct-linked C ABI leaves (`Seam 4`), and [`CompiledKratuModule`].
+//! - [`jit`]: In-memory `cranelift-jit` lowering, direct-linked C ABI leaf functions, and [`CompiledKratuModule`].
+//! - [`transpile`]: Standalone `#![forbid(unsafe_code)]` Bevy `0.20.1` Rust codegen.
 //!
 //! See `KRATU_SPEC.md` and `CONTRACTS.md` at the workspace root for full language and ABI contracts.
 
@@ -48,17 +77,39 @@ pub mod jit;
 pub mod mir;
 pub mod sema;
 pub mod syntax;
+pub mod transpile;
 
 pub use diagnostic::{Diagnostic, Severity};
 pub use jit::{CompiledKratuModule, KratuError, KratuModuleMeta};
-pub use mir::{HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirModule};
+pub use mir::{
+    HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirModule, standard_host_schema,
+};
 pub use syntax::ParseOutput;
 
 /// Parses a Kratu source string into a lossless `rowan` CST ([`ParseOutput`]).
 ///
+/// # Intent
+/// Produce a complete syntax tree and full UTF-8 byte spans in a single pass without ever
+/// panicking or discarding trivia.
+///
+/// # How It Delivers
+/// Delegates to [`syntax::parse`], which runs the `logos` DFA + stateful literal/comment scanners
+/// followed by the recursive-descent and 13-tier Pratt parser.
+///
+/// # Constraints & Order of Operations
 /// Lexing and parsing never abort on the first mistake: syntax errors are recorded in
 /// [`ParseOutput::diagnostics`] and wrapped in lossless error nodes so downstream analysis
-/// and IDE tooling still receive a complete tree.
+/// and IDE tooling still receive a complete tree whose text equals `source`.
+///
+/// # Outcomes
+/// Returns a [`ParseOutput`] ready for [`analyze`] or IDE inspection.
+///
+/// # Example
+/// ```
+/// let out = kratu::parse("module demo;\nconst N: u32 = 4;\n");
+/// assert!(out.diagnostics.is_empty());
+/// assert_eq!(out.source, "module demo;\nconst N: u32 = 4;\n");
+/// ```
 pub fn parse(source: &str) -> ParseOutput {
     syntax::parse(source)
 }
@@ -66,8 +117,29 @@ pub fn parse(source: &str) -> ParseOutput {
 /// Semantically analyzes a [`ParseOutput`] against [`HostSchema`], lowers it to MIR, and runs
 /// the 4 zero-magic ECS optimization passes.
 ///
+/// # Intent
+/// Transform a syntax tree into a verified, backend-ready [`MirModule`] whose POD layouts,
+/// borrows, schedules, and termination properties are statically proven safe.
+///
+/// # How It Delivers
+/// Delegates to [`sema::analyze`], running five semantic passes (declarations, POD layout +
+/// constants, helper recursion DFS, body/query checking, unused warnings), lowering CST +
+/// semantic side-tables to MIR, and running [`mir::passes::run_passes`].
+///
+/// # Constraints & Order of Operations
+/// Aborts early with `Err(parse_errors)` if [`ParseOutput::diagnostics`] contains any
+/// [`Severity::Error`], ensuring semantic passes never invent cascading errors on broken syntax.
+///
+/// # Outcomes
 /// Returns `Ok(MirModule)` when no fatal errors were encountered, or `Err(diagnostics)` with
 /// all collected syntax and semantic diagnostics (which can be formatted via [`Diagnostic::render`]).
+///
+/// # Example
+/// ```
+/// let parsed = kratu::parse("module demo;\nsys tick {}\nschedule Update { tick }\n");
+/// let mir = kratu::analyze(&parsed, &kratu::HostSchema::default());
+/// assert!(mir.is_ok());
+/// ```
 pub fn analyze(parse: &ParseOutput, schema: &HostSchema) -> Result<MirModule, Vec<Diagnostic>> {
     sema::analyze(parse, schema)
 }
@@ -88,9 +160,7 @@ pub fn compile_jit(
     jit::compile_jit(mir, host_api_syms)
 }
 
-/// Transpiles an analyzed [`MirModule`] to standalone idiomatic Bevy `0.20.1` Rust (Slice 3).
-pub fn transpile_rust(_mir: &MirModule) -> Result<String, KratuError> {
-    Err(KratuError::Unsupported(
-        "kratu::transpile_rust is scheduled for Slice 3".into(),
-    ))
+/// Transpiles an analyzed [`MirModule`] to standalone idiomatic Bevy `0.20.1` Rust.
+pub fn transpile_rust(mir: &MirModule) -> Result<String, KratuError> {
+    transpile::transpile_rust(mir)
 }

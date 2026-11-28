@@ -85,6 +85,8 @@
 
 ## Slice 3 — Standalone Idiomatic Bevy Rust Transpiler
 
+**Status: COMPLETE** — Verified on `main` (uncommitted working tree): `108` workspace tests passing (`kalpa_abi` 6, `kalpa_runtime` default 25 [19 unit + 5 `helper_dll_e2e` + 1 doctest], `kalpa_sync` 3, `kratu` 73 [28 unit + 3 `e2e_pipeline` + 20 `frontend_blueprints` + 15 `jit_codegen` + 7 `transpile_blueprints`], `kratu_lsp` 1, `sandbox` 0 default), `kalpa_runtime --features kratu-jit` `38` passing (19 unit + 5 `helper_dll_e2e` + 13 `kratu_e2e` + 1 doctest), and `sandbox --features kratu-jit --test parity` `3` passing (`transpiled_modules_are_standalone_and_match_live_mir`, `blueprint1_cube_10_tick_jit_vs_rust_parity`, `blueprint2_arena_10_tick_jit_vs_rust_parity`); `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p kalpa_runtime --features kratu-jit --lib --tests -- -D warnings`, `cargo clippy -p sandbox --features kratu-jit --all-targets -- -D warnings`, and standalone `rustc -D warnings` + `clippy-driver -W clippy::all -D warnings` on Blueprints 1–3 (`bp3_hologram` with `noise::fbm3` stub) clean; `#![forbid(unsafe_code)]` intact (`kratu`, `build.rs`, `parity.rs`, generated Rust), zero `bevy*` in `kratu`/`kalpa_abi`/`kratu_lsp`, zero `kalpa_runtime`/`CmdBuf` in generated Rust, zero `egui`/`syn`/`quote`/`prettyplease`/`criterion` added, Phase 0 diff `27` added lines (`<40`), `crates/kratu/src/transpile/mod.rs` = `695` LOC (`<700`), `examples/sandbox/tests/parity.rs` = `244` LOC (`<250`), `target/` = `31G`.
+
 ### Wave 0 (1 Worker, `workspace: "inherit"`)
 - **`kratu-transpile`** (`crates/kratu/src/transpile/**`, target `<450 LOC`)
   - **Read ONLY:** `crates/kratu/GEMINI.md`, `KRATU_SPEC.md`, `CONTRACTS.md §3.2`, `.agents/skills/kratu-compiler-and-transpile/SKILL.md`.
@@ -107,6 +109,9 @@
 ---
 
 ## Slice 5 (Last Rung) — Thin Synchronous `kratu-lsp` & Zed Syntax Highlighter (2 Parallel Workers)
+
+**Status: COMPLETE** — Verified on `main` (uncommitted working tree, zero overlap with concurrent Slice 3): `crates/kratu_lsp` (`548` LOC total: `401 main.rs` + `57 schema.rs` + `90 tests.rs`, strictly `<550`, `#![forbid(unsafe_code)]`, 0 non-test panics) passes `cargo fmt --check`, `cargo clippy -p kratu_lsp --all-targets -- -D warnings`, `cargo test -p kratu_lsp` (`1 passed; 0 failed`, median `didChange` latency `0.598 ms < 1.0 ms`), and forbidden-dep `cargo tree` (`bevy|tokio|salsa|tower-lsp|kalpa_runtime` absent). `editors/tree-sitter-kratu/` (`grammar.js` 120 rules matching `KRATU_SPEC.md §8` EBNF, `src/scanner.c` nested `/* ... */`, 4 `.scm` queries, Blueprints 1–3 corpus tests) passes `node --check`, `cc -Wall -Wextra -Werror`, and exact `diff -u` query sync with `editors/zed/languages/kratu/*.scm`; `editors/zed/` (`#![forbid(unsafe_code)]`, 0 non-test panics) passes `cargo fmt --check`, `cargo check --target wasm32-wasip1`, and `cargo clippy --target wasm32-wasip1 -- -D warnings`.
+
 **Read ONLY:** `crates/kratu_lsp/GEMINI.md`, `KRATU_SPEC.md §7–§8`, `CONTRACTS.md §4`, `.agents/skills/kratu-zed-tooling/SKILL.md`.
 1. **`kratu-lsp-server`** (`crates/kratu_lsp/**`, target `<450 LOC`): Synchronous `lsp-server` + `lsp-types` (zero `tokio`, zero `salsa`, zero `bevy*`): live `didChange`/`didSave` diagnostics (`KRATU_SPEC.md §7.4` codes `E0001`–`E0405`, `W0101`–`W0104`), hover cards (`#[repr(C)]` POD layouts, fluent chains, `state`/`fsm`), intellisense completions, go-to-def, document symbols. **No debugger / no IPC socket.**
 2. **`zed-extension`** (`editors/tree-sitter-kratu/**`, `editors/zed/**`): `tree-sitter-kratu` grammar matching `KRATU_SPEC.md §8` EBNF + `highlights.scm`/`brackets.scm`/`indents.scm` + Zed Wasm extension registering `.kratu` and launching `kratu-lsp`.

@@ -1,19 +1,26 @@
 //! Recursive-descent + 13-tier Pratt EBNF parser producing a lossless `rowan` CST.
 //!
-//! # Grammar & Lossless CST Architecture
-//! Implements the exact EBNF grammar in `KRATU_SPEC.md §8` in a single left-to-right pass over
-//! [`Token`]s from [`super::lexer::tokenize`]. Every input byte (whitespace, `//` line comments,
-//! nested `/* ... */` block comments, and `@meta(...)`) is written into a
-//! [`rowan::GreenNodeBuilder`] so the resulting tree reproduces the input source byte-for-byte.
+//! # Intent
+//! Build a complete, lossless Concrete Syntax Tree (`SyntaxKind::SourceFile`) in one linear
+//! pass over [`Token`]s—preserving all whitespace, comments, `@meta(...)`, and error tokens
+//! while enforcing Kratu's operator precedence and loop restrictions (`E0205`, `E0303`).
 //!
-//! Lookahead (`peek_tok`, `at`, `nth_is`, `at_ident`) skips trivia transparently, while `bump`
-//! and `checkpoint` flush pending leading trivia into the active CST node.
+//! # How It Delivers
+//! - **Recursive descent** handles top-level declarations (`module`, `use`, `extern`, `const`,
+//!   `struct`, `enum`, `component`, `tag`, `relation`, `resource`, `event`, `message`, `state`,
+//!   `substate`, `fsm`, `schedule`, `sys`, `on`, `fn`), statements, and fluent `query(...)` /
+//!   `messages<M>()` chains.
+//! - **13-tier Pratt expression loop** (`parse_expr_bp`) handles expressions using `(left_bp, right_bp)`
+//!   binding powers and `rowan::Checkpoint` retroactive wrapping (`in_node_at`) so left-recursive
+//!   postfix chains (`a.b(c)[i]`) and binary trees nest cleanly without backtracking.
+//! - **Transparent trivia flushing:** Lookahead (`peek_tok`, `at`, `nth_is`, `at_ident`) skips
+//!   whitespace/comments without consuming them, while `bump` and `checkpoint` flush pending
+//!   leading trivia into the active CST node so every byte lands in the tree.
 //!
 //! # 13-Tier Pratt Operator Precedence Table (`KRATU_SPEC.md §3.1`)
-//! Expressions use Pratt ("top-down operator precedence") parsing with `(left_bp, right_bp)`
-//! binding powers. Odd-left / even-right pairs (`l_bp < r_bp`) encode left-associativity;
-//! range ops (`..`, `..=`) and borrow prefixes (`&`, `&mut`) live only in dedicated syntactic
-//! productions (`for`, `spawn_batch`, `SysParam`, `QueryTerm`), never in the expression table:
+//! Odd-left / even-right pairs (`l_bp < r_bp`) encode left-associativity; range ops (`..`, `..=`)
+//! and borrow prefixes (`&`, `&mut`) live only in dedicated syntactic productions (`for`,
+//! `spawn_batch`, `SysParam`, `QueryTerm`), never in the expression table:
 //!
 //! ```text
 //! ┌──────┬───────────────────────────────────────────┬────────────┬──────────┬────────────────────────────────────────┐
@@ -35,20 +42,26 @@
 //! └──────┴───────────────────────────────────────────┴────────────┴──────────┴────────────────────────────────────────┘
 //! ```
 //!
-//! `allow_struct_lit: bool` distinguishes `Expr` (`true`) from `ExprNoStruct` (`false`): inside
-//! `if`, `match`, `for`, `when`, and `while` headers it is `false` so `if flag { ... }` parses
-//! `flag` followed by a `Block` instead of `StructLitExpr`.
+//! # Constraints & Order of Operations
+//! - **`allow_struct_lit` disambiguation:** `Expr` (`true`) allows `Path { ... }` struct
+//!   literals while `ExprNoStruct` (`false`) inside `if`, `match`, `for`, `when`, and `while`
+//!   headers disables them so `if flag { ... }` parses `flag` followed by a `Block`.
+//! - **Panic-free forward-progress recovery:** Missing-token `expect*` emits `E0002` at
+//!   `current_span()` *without* consuming the unexpected token so enclosing delimiters (`)`, `}`,
+//!   `;`) still sync; `bump_error` wraps one bad token in `Error` and advances.
+//! - **Early syntax diagnostics & pass-through recovery:** Emits `E0205` immediately on
+//!   forbidden `while`/`loop` and `E0303` on duplicate `module` headers; parses `SchedMod*`
+//!   after `once` so `sema` emits `E0208`, and recovers after bare `?T` in `query(...)` with
+//!   an `E0002` fix-it suggesting `?&T`/`?&mut T`.
 //!
-//! # Error-Recovery & Synchronization Strategy
-//! The parser never panics and never loops forever on malformed input:
-//! - **Missing token (`expect` / `expect_tok` / `expect_ctx`):** Emits `E0002` at `current_span()`
-//!   *without* consuming the unexpected token so enclosing delimiters (`)`, `}`, `;`) still sync.
-//! - **Unexpected token in loop (`bump_error`):** Wraps one offending token in an `Error` node and
-//!   advances by one token to guarantee forward progress.
-//! - **Dedicated syntax errors:** Emits `E0205` immediately on forbidden `while`/`loop` (wrapping
-//!   the full construct in `Error`) and `E0303` on duplicate `module` headers.
-//! - **Pass-through recovery for `sema`:** Parses `SchedMod*` after `once` so `sema` emits `E0208`,
-//!   and recovers after bare `?T` in `query(...)` with an `E0002` fix-it suggesting `?&T`/`?&mut T`.
+//! # Outcomes
+//! Returns `(GreenNode, Vec<Diagnostic>)` whose reconstructed text matches `source` verbatim.
+//!
+//! # Example
+//! ```text
+//! `-v.x`       ──▶  UnaryExpr('-', FieldExpr(Path("v"), "x"))     [Tier 13 > Tier 12]
+//! `-x as f32`  ──▶  CastExpr(UnaryExpr('-', Path("x")), Type("f32")) [Tier 12 > Tier 11]
+//! ```
 
 use core::ops::Range;
 use rowan::{Checkpoint, GreenNode, GreenNodeBuilder};
@@ -75,11 +88,17 @@ pub(crate) fn parse_tokens(source: &str, tokens: &[Token]) -> (GreenNode, Vec<Di
     (p.builder.finish(), p.diags)
 }
 
+/// Stateful recursive-descent and Pratt parser building a lossless `rowan::GreenNode`.
 struct Parser<'a> {
+    /// Original UTF-8 source text (sliced to feed token strings into `builder`).
     source: &'a str,
+    /// Full lossless token stream (including trivia and `Error` tokens).
     tokens: &'a [Token],
+    /// Index of the next unconsumed token in `tokens`.
     pos: usize,
+    /// Lossless `rowan` tree builder accumulating nodes and tokens.
     builder: GreenNodeBuilder<'static>,
+    /// Syntax diagnostics (`E0002`, `E0205`, `E0303`) accumulated during parsing.
     diags: Vec<Diagnostic>,
 }
 
@@ -88,6 +107,7 @@ impl<'a> Parser<'a> {
     // Token Stream, Trivia & CST Combinators
     // =========================================================================
 
+    /// Flushes all contiguous leading trivia tokens into the currently open CST node.
     fn eat_trivia(&mut self) {
         while let Some(tok) = self.tokens.get(self.pos) {
             if !tok.kind.is_trivia() {
@@ -101,6 +121,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Looks ahead to the `n`-th non-trivia token (0-based) without consuming trivia.
     fn peek_tok(&self, mut n: usize) -> Option<&'a Token> {
         for tok in self.tokens.get(self.pos..)? {
             if !tok.kind.is_trivia() {
@@ -113,37 +134,45 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Returns the [`SyntaxKind`] of the next non-trivia token, or `None` at EOF.
     fn current(&self) -> Option<SyntaxKind> {
         self.peek_tok(0).map(|t| t.kind)
     }
 
+    /// Returns `true` if the next non-trivia token has kind `kind`.
     fn at(&self, kind: SyntaxKind) -> bool {
         self.current() == Some(kind)
     }
 
+    /// Returns `true` if the `n`-th non-trivia lookahead token has kind `kind`.
     fn nth_is(&self, n: usize, kind: SyntaxKind) -> bool {
         self.peek_tok(n).is_some_and(|t| t.kind == kind)
     }
 
+    /// Returns the source slice of the `n`-th non-trivia lookahead token.
     fn text_at(&self, n: usize) -> &'a str {
         self.peek_tok(n)
             .and_then(|t| self.source.get(t.span.clone()))
             .unwrap_or("")
     }
 
+    /// Returns `true` if the next non-trivia token is an `Ident` matching contextual keyword `kw`.
     fn at_ident(&self, kw: &str) -> bool {
         self.at(Ident) && self.text_at(0) == kw
     }
 
+    /// Returns `true` if the `n`-th non-trivia token is an `Ident` matching `kw`.
     fn nth_ident(&self, n: usize, kw: &str) -> bool {
         self.nth_is(n, Ident) && self.text_at(n) == kw
     }
 
+    /// Returns the byte span of the next non-trivia token (or `len..len` at EOF).
     fn current_span(&self) -> Range<usize> {
         self.peek_tok(0)
             .map_or(self.source.len()..self.source.len(), |t| t.span.clone())
     }
 
+    /// Flushes leading trivia and consumes one non-trivia token into the active CST node.
     fn bump(&mut self) {
         self.eat_trivia();
         if let Some(tok) = self.tokens.get(self.pos) {
@@ -155,16 +184,19 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Consumes `n` non-trivia tokens (each preceded by any intervening trivia).
     fn bump_n(&mut self, n: usize) {
         for _ in 0..n {
             self.bump();
         }
     }
 
+    /// Consumes the next non-trivia token if it matches `kind`, returning whether it matched.
     fn eat(&mut self, kind: SyntaxKind) -> bool {
         self.at(kind).then(|| self.bump()).is_some()
     }
 
+    /// Consumes the next non-trivia token if its kind is in `kinds`.
     fn eat_any(&mut self, kinds: &[SyntaxKind]) -> bool {
         self.current()
             .is_some_and(|k| kinds.contains(&k))
@@ -172,10 +204,12 @@ impl<'a> Parser<'a> {
             .is_some()
     }
 
+    /// Consumes a contextual keyword identifier `kw` if present.
     fn eat_ctx(&mut self, kw: &str) -> bool {
         self.at_ident(kw).then(|| self.bump()).is_some()
     }
 
+    /// Expects `kind`; on mismatch records `E0002` at `current_span()` without consuming tokens.
     fn expect(&mut self, kind: SyntaxKind, what: &str) -> bool {
         if self.eat(kind) {
             true
@@ -190,10 +224,12 @@ impl<'a> Parser<'a> {
         self.expect(kind, token_label(kind))
     }
 
+    /// Expects an identifier token, emitting `E0002` with `what` on mismatch.
     fn expect_ident(&mut self, what: &str) -> bool {
         self.expect(Ident, what)
     }
 
+    /// Expects contextual keyword `kw`, emitting `E0002` on mismatch without advancing.
     fn expect_ctx(&mut self, kw: &str) -> bool {
         if self.eat_ctx(kw) {
             true
@@ -203,23 +239,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Expects either `..=` or `..` in `for` / `spawn_batch` range headers.
     fn expect_range_op(&mut self, what: &str) {
         if !self.eat(DotDotEq) {
             self.expect(DotDot, what);
         }
     }
 
+    /// Flushes leading trivia and captures a `rowan::Checkpoint` for retroactive node wrapping.
     fn checkpoint(&mut self) -> Checkpoint {
         self.eat_trivia();
         self.builder.checkpoint()
     }
 
+    /// Opens a composite CST node of `kind`, runs `f`, and finishes the node.
     fn in_node(&mut self, kind: SyntaxKind, f: impl FnOnce(&mut Self)) {
         self.builder.start_node(kind.into());
         f(self);
         self.builder.finish_node();
     }
 
+    /// Retroactively wraps tokens parsed since `cp` in a composite node of `kind`, then runs `f`.
     fn in_node_at(&mut self, cp: Checkpoint, kind: SyntaxKind, f: impl FnOnce(&mut Self)) {
         self.builder.start_node_at(cp, kind.into());
         f(self);
@@ -298,6 +338,7 @@ impl<'a> Parser<'a> {
         self.expect(RBrace, close_what);
     }
 
+    /// Records a diagnostic at `current_span()`.
     fn push_diag(
         &mut self,
         code: &'static str,
@@ -316,14 +357,17 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Emits a standard `E0002` syntax error at `current_span()`.
     fn err_e0002(&mut self, msg: impl Into<String>, label: impl Into<String>) {
         self.push_diag("E0002", msg, label, None);
     }
 
+    /// Emits an `E0002` syntax error with an actionable `= help:` suggestion.
     fn err_e0002_help(&mut self, msg: impl Into<String>, label: impl Into<String>, help: &str) {
         self.push_diag("E0002", msg, label, Some(help));
     }
 
+    /// Wraps a single unexpected token in an `Error` node and advances for guaranteed progress.
     fn bump_error(&mut self, msg: impl Into<String>) {
         self.err_e0002(msg, "unexpected token");
         self.in_node(Error, Self::bump);
@@ -333,6 +377,7 @@ impl<'a> Parser<'a> {
     // SourceFile, Attributes, Paths & Types
     // =========================================================================
 
+    /// Parses the root `SourceFile` (`Attr* module Path ; ItemDecl*`) and flushes trailing trivia.
     fn parse_source_file(&mut self) {
         self.in_node(SourceFile, |p| {
             p.parse_attrs();
@@ -352,6 +397,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses zero or more `@attr` or `@meta(key: val, ...)` attributes.
     fn parse_attrs(&mut self) {
         while self.at(At) {
             self.in_node(Attr, |p| {
@@ -371,6 +417,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a literal or nested literal-array value inside `@meta(...)`, rejecting runtime exprs.
     fn parse_meta_val(&mut self) {
         const META_HELP: &str =
             "`@meta` supports only literal ints, floats, strings, booleans, and arrays";
@@ -399,6 +446,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses a `::`-separated identifier path (`a::b::c`).
     fn parse_path(&mut self) {
         self.in_node(Path, |p| {
             p.expect_ident("identifier");
@@ -408,6 +456,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses a Kratu type annotation (`[T; N]`, `Option<T>`, `InlineStr<N>`, `()`, or `Path`).
     fn parse_type(&mut self) {
         self.in_node(Type, |p| {
             if p.at(LBracket) {
@@ -444,6 +493,7 @@ impl<'a> Parser<'a> {
     // Top-Level Item Declarations
     // =========================================================================
 
+    /// Parses one top-level declaration, wrapping leading `@attr`s via `checkpoint` into the item node.
     fn parse_item_decl(&mut self) {
         let cp = self.checkpoint();
         self.parse_attrs();
@@ -558,6 +608,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses `struct Name { ... }` or `resource Name { ... }`.
     fn parse_named_field_decl(&mut self, cp: Checkpoint, kind: SyntaxKind, what: &str) {
         self.in_node_at(cp, kind, |p| {
             p.bump();
@@ -566,6 +617,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `[entity] event Name (; | { ... })` or `message Name (; | { ... })`.
     fn parse_optional_field_decl(
         &mut self,
         cp: Checkpoint,
@@ -582,6 +634,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `extern (fn | [entity] event | component | resource | message | sys | set) ...;`.
     fn parse_extern_decl(&mut self, cp: Checkpoint) {
         self.in_node_at(cp, ExternDecl, |p| {
             p.bump(); // extern
@@ -609,6 +662,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `require(CompA, CompB, ...)` on `component` or `fsm` declarations.
     fn parse_require_clause(&mut self) {
         self.in_node(RequireClause, |p| {
             p.bump(); // require
@@ -618,6 +672,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `{ (@attr name: Type (= expr)?),* }` for POD declarations.
     fn parse_field_block(&mut self) {
         self.in_node(FieldBlock, |p| {
             p.delimited(LBrace, RBrace, |p| {
@@ -634,6 +689,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses one `(@default)? Variant` inside `state`, `substate`, or `fsm`.
     fn parse_state_variant(&mut self) {
         self.in_node(StateVariant, |p| {
             p.parse_attrs();
@@ -641,10 +697,12 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Lookahead check for `transition From -> To ...` inside an `fsm` block.
     fn at_fsm_transition(&self) -> bool {
         self.at_ident("transition") && self.nth_is(1, Ident) && self.nth_is(2, ThinArrow)
     }
 
+    /// Parses `fsm Name (SysParams)? for entity (require(...))? (query(...))? { variants; transitions }`.
     fn parse_fsm_decl(&mut self, cp: Checkpoint) {
         self.in_node_at(cp, FsmDecl, |p| {
             p.bump(); // fsm
@@ -688,6 +746,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `schedule Name(State::Var)? SchedMod* { SchedNode* }`.
     fn parse_sched_decl(&mut self, cp: Checkpoint) {
         self.in_node_at(cp, SchedDecl, |p| {
             p.bump(); // schedule
@@ -707,6 +766,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses zero or more `before(Set)`, `after(Set)`, or `when ExprNoStruct` schedule modifiers.
     fn parse_sched_mods(&mut self) {
         while self.at_ident("before") || self.at_ident("after") || self.at_ident("when") {
             self.in_node(SchedMod, |p| {
@@ -720,6 +780,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a `set`, `chain`, `once[(pre|post)]`, or system entry inside a `schedule` block.
     fn parse_sched_node(&mut self) {
         self.in_node(SchedNode, |p| {
             if p.at_ident("set") || p.at_ident("chain") {
@@ -751,12 +812,14 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `(param: &mut Res, ...)` for `sys` and `fsm` headers.
     fn parse_sys_param_list(&mut self) {
         self.in_node(SysParamList, |p| {
             p.delimited(LParen, RParen, Self::parse_sys_param);
         });
     }
 
+    /// Parses a single `name: &mut? Path` resource borrow parameter.
     fn parse_sys_param(&mut self) {
         self.in_node(SysParam, |p| {
             p.expect_ident("parameter name");
@@ -767,6 +830,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `on (add<C>(e: Entity, ...) | remove<C>(e: Entity, ...) | Event(ev[, target: Entity], ...))`.
     fn parse_obs_decl(&mut self, cp: Checkpoint) {
         self.in_node_at(cp, ObsDecl, |p| {
             p.bump(); // on
@@ -798,6 +862,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `(a: Type, b: Type)` parameter list on `fn` and `extern fn`.
     fn parse_param_list(&mut self) {
         self.in_node(ParamList, |p| {
             p.delimited(LParen, RParen, |p| {
@@ -814,12 +879,14 @@ impl<'a> Parser<'a> {
     // Blocks, Statements & Declarative Spawning
     // =========================================================================
 
+    /// Parses `{ stmt* tail_expr? }`.
     fn parse_block(&mut self) {
         self.in_node(Block, |p| {
             p.brace_items("`{`", "`}`", Self::parse_stmt_or_tail)
         });
     }
 
+    /// Parses one statement inside a block, or falls back to `parse_expr_or_assign_stmt` for tail exprs.
     fn parse_stmt_or_tail(&mut self) {
         match self.current() {
             Some(KwLet) => self.stmt_semi(LetStmt, "`;` after `let`", |p| {
@@ -876,6 +943,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Rejects unbounded `while` / `loop` immediately with `E0205` while recovering the block cleanly.
     fn parse_forbidden_loop(&mut self) {
         let is_while = self.at(KwWhile);
         self.push_diag(
@@ -900,6 +968,8 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Disambiguates contextual statement keywords (`insert`, `remove`, `despawn`, `send`,
+    /// `add_relation`, `remove_relation`, `trigger`, `info!`..`error!`, `assert!`) via lookahead.
     fn parse_ident_led_stmt(&mut self) {
         match self.text_at(0) {
             "insert" if self.nth_is(1, LParen) => self.stmt_semi(InsertStmt, "`;`", |p| {
@@ -1006,6 +1076,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses `{ CompInit*, (children [ (spawn { ... }),* ])? }` inside `spawn` or `spawn_batch`.
     fn parse_spawn_body(&mut self) {
         self.in_node(SpawnBody, |p| {
             p.expect(LBrace, "`{` in `spawn`");
@@ -1031,6 +1102,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses one component initializer: `Comp { fields }`, `EntityName("...")`, `Tag`, or `Fsm::Var`.
     fn parse_comp_init_entry(&mut self) {
         self.in_node(CompInitEntry, |p| {
             p.parse_path();
@@ -1048,6 +1120,7 @@ impl<'a> Parser<'a> {
     // Fluent Query & Message Chains
     // =========================================================================
 
+    /// Parses `(query(...) | messages<M>()) (.ChainOp)*`.
     fn parse_chain_expr(&mut self) {
         self.in_node(ChainExpr, |p| {
             if p.at_ident("query") {
@@ -1065,6 +1138,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `query(col: Entity | ?&mut? Comp, ...)` with dedicated `E0002` recovery for bare `?T`.
     fn parse_query_src(&mut self) {
         self.in_node(QuerySrc, |p| {
             p.bump(); // query
@@ -1092,6 +1166,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses one fluent chain clause after `.` (`.with<T>()`, `.filter(|c| ...)`, `.update(|c| ...)`, etc.).
     fn parse_chain_op(&mut self) {
         self.in_node(ChainOp, |p| match (p.current(), p.text_at(0)) {
             (_, "with" | "without" | "changed" | "added") => {
@@ -1137,6 +1212,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `|param1, ...| (Block | Expr)`.
     fn parse_closure(&mut self) {
         self.in_node(Closure, |p| {
             p.delimited(Pipe, Pipe, |p| {
@@ -1154,6 +1230,7 @@ impl<'a> Parser<'a> {
     // 13-Tier Pratt Expression & Pattern Parser
     // =========================================================================
 
+    /// Parses an expression starting at minimum binding power `1`.
     fn parse_expr(&mut self, allow_struct_lit: bool) -> bool {
         self.parse_expr_bp(1, allow_struct_lit)
     }
@@ -1224,6 +1301,7 @@ impl<'a> Parser<'a> {
         true
     }
 
+    /// Parses a prefix unary operator, literal, grouped expr, array, block, `if`, `match`, chain, or path.
     fn parse_primary(&mut self, allow_struct_lit: bool, is_path_base: &mut bool) -> bool {
         match self.current() {
             Some(Minus | Bang | Tilde) => self.in_node(UnaryExpr, |p| {
@@ -1294,6 +1372,7 @@ impl<'a> Parser<'a> {
         true
     }
 
+    /// Parses `if (let Pattern =)? ExprNoStruct Block (else (IfExpr | Block))?`.
     fn parse_if_expr(&mut self) {
         self.in_node(IfExpr, |p| {
             p.bump(); // if
@@ -1313,6 +1392,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `match ExprNoStruct { (Pattern => (Block | Expr),?)* }`.
     fn parse_match_expr(&mut self) {
         self.in_node(MatchExpr, |p| {
             p.bump(); // match
@@ -1338,6 +1418,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses an integer, boolean, `Some(pat)`, `None`, `_`, or `Enum::Variant` pattern.
     fn parse_pattern(&mut self) {
         self.in_node(Pattern, |p| {
             if p.eat(Minus) {
@@ -1353,6 +1434,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses `field: expr` or `field` shorthand entries inside `{ ... }`.
     fn parse_field_init_list(&mut self) {
         self.in_node(FieldInitList, |p| {
             p.comma_sep(RBrace, |p| {
@@ -1366,6 +1448,7 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses comma-separated argument expressions inside `(...)`.
     fn parse_arg_list(&mut self) {
         self.in_node(ArgList, |p| {
             p.comma_sep(RParen, |p| {

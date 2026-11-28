@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! Kalpa + Kratu 3D starter sandbox (`KalpaPlugin` + native `bevy_feathers` HUD + live `.kratu`/`.wesl`).
 //!
-//! # Beginner's Architecture Tour
+//! # Intent
+//! Demonstrate the canonical Kalpa developer workflow: start from a small, idiomatic native Bevy
+//! `0.20.1` application with a `bevy_feathers` HUD, attach [`KalpaPlugin`], and let live `.kratu`
+//! scripts and `.wesl` shaders drive and augment the 3D scene with sub-15 ms hot-reloads.
 //!
-//! This binary models the real-world Kalpa workflow: a game developer writes a minimal native Bevy
-//! app with a starter HUD (`bevy_feathers`), attaches [`KalpaPlugin`], and lets live `.kratu`
-//! scripts and `.wesl` shaders drive and augment the 3D world with sub-15 ms hot-reload:
+//! # How It Delivers
 //!
 //! ```text
 //!  ┌──────────────────────────┐        ┌────────────────────────────────────────────┐
@@ -24,21 +25,36 @@
 //!  └──────────────────────────┘
 //! ```
 //!
-//! ## Build & Run Modes
-//! - **Default (`cargo run -p sandbox`):** Runs a pure-Rust `OrbitCube` fallback so you can test
-//!   `KalpaPlugin`, `kalpa_sync`, the `bevy_feathers` HUD, and live `hologram.wesl` hot-reload
-//!   without the Kratu JIT compiler.
+//! - **Default (`cargo run -p sandbox`):** Spawns a pure-Rust `OrbitCube` fallback so you can
+//!   exercise [`KalpaPlugin`], `kalpa_sync` (`SurfaceParams` / `SurfaceAssets` / `ShaderUniforms`),
+//!   the `bevy_feathers` HUD, and live `hologram.wesl` hot-reload without `cranelift-jit`.
 //! - **Live Kratu JIT (`cargo run -p sandbox --features kratu-jit`):** Loads
-//!   `assets/scripts/cube.kratu` via `KalpaModuleAsset`. Saving `cube.kratu` or `hologram.wesl`
-//!   in your editor hot-reloads the running scene in place!
-//! - **Fast Dev Relink:** Combine with `--features dev-dylib` for fast local iteration.
+//!   `assets/scripts/cube.kratu` via `KalpaModuleAsset`. Editing `cube.kratu` or `hologram.wesl`
+//!   hot-reloads the running scene in place at `ModLifecycleFlush`.
+//! - **Fast Dev Relink:** Combine with `--features dev-dylib` for fast local Bevy relinking.
 //!
-//! ## Controls
-//! - `Space` — Play / Pause `FixedUpdate` simulation (`SimTransport`)
+//! # Constraints & Order of Operations
+//! - **Strict safety & UI isolation:** Enforces `#![forbid(unsafe_code)]`; `bevy_feathers` lives
+//!   strictly in this app crate (never inside `kalpa_sync` or `kalpa_runtime`).
+//! - **Hot/cold material split:** The HUD slider mutates `48 B` `SurfaceParams::roughness` and
+//!   `update_shader_uniforms` advances `ShaderUniforms::params[0][0]`, keeping `792 B`
+//!   [`SurfaceAssets`] untouched except when toggling `hologram.wesl` (`H` or button click).
+//! - **Deterministic simulation gating:** All `FixedUpdate` systems use `.run_if(sim_should_run)`
+//!   so [`SimTransport`] pause (`Space`) and single-tick stepping (`.`) govern both Rust and JIT.
+//!
+//! # Outcomes
+//! A self-contained interactive 3D sandbox showcasing:
+//! - `Space` — Play / Pause `FixedUpdate` simulation ([`SimTransport`])
 //! - `.` — Step exactly `+1` `FixedUpdate` tick while paused
 //! - `H` — Toggle custom `hologram.wesl` fragment shader on the hero cube
 //! - `O` — Trigger Kratu `once` verification systems (`--features kratu-jit`)
 //! - `R` — Reset cube material/slider state (or reload `.kratu` assets if `"hero_cube"` is missing)
+//!
+//! # Examples
+//!
+//! ```text
+//! cargo run -p sandbox --features kratu-jit
+//! ```
 
 use bevy::feathers::{
     FeathersPlugins,
@@ -63,14 +79,16 @@ use kalpa_runtime::{KalpaModuleAsset, KalpaWorldExt};
 const HOLOGRAM_SHADER: &str = "shaders/hologram.wesl";
 /// Default roughness shared by the hero cube and the Feathers HUD slider.
 const INITIAL_ROUGHNESS: f32 = 0.25;
+/// Default orbital radius (meters) for the pure-Rust fallback cube (`not(feature = "kratu-jit")`).
 #[cfg(not(feature = "kratu-jit"))]
 const CUBE_RADIUS: f32 = 1.6;
+/// Default vertical height (meters) for the pure-Rust fallback cube (`not(feature = "kratu-jit")`).
 #[cfg(not(feature = "kratu-jit"))]
 const CUBE_HEIGHT: f32 = 1.0;
 
 /// Marker & orbit phase (radians) used by the non-JIT Rust fallback cube.
 ///
-/// Kept compiled under `kratu-jit` so HUD/shortcut queries share one code path via `for_each_target_cube`.
+/// Kept compiled under `kratu-jit` so HUD/shortcut queries share one code path via [`for_each_target_cube`].
 #[derive(Component, Default)]
 struct OrbitCube(#[cfg_attr(feature = "kratu-jit", allow(dead_code))] f32);
 
@@ -86,12 +104,15 @@ struct ActiveKratuScript {
 type CubeQuery<'w, 's, D> =
     Query<'w, 's, (D, Option<&'static EntityName>, Option<&'static OrbitCube>)>;
 
+/// Query item tuple used by HUD/keyboard actions that update both material params and shader paths.
 type CubeSurfaceRow = (
     Entity,
     &'static mut SurfaceParams,
     &'static mut SurfaceAssets,
 );
 
+/// Builds and runs the Bevy `App` with [`DefaultPlugins`], [`KalpaPlugin`], `FeathersPlugins`,
+/// the dark `UiTheme`, `Startup` scene/HUD builders, and transport-gated `FixedUpdate` loops.
 fn main() {
     let mut app = App::new();
     app.add_plugins((DefaultPlugins, KalpaPlugin::default(), FeathersPlugins))
@@ -303,11 +324,13 @@ fn on_toggle_hologram(_ev: On<Activate>, mut query: CubeQuery<CubeSurfaceRow>) {
     });
 }
 
+/// Toggles [`SimTransport::paused`] and logs the updated simulation transport state.
 fn toggle_pause(transport: &mut SimTransport) {
     transport.paused = !transport.paused;
     bevy::log::info!(paused = transport.paused, "sandbox transport toggled");
 }
 
+/// Pauses continuous simulation and arms [`SimTransport::step_once`] for one `FixedUpdate` tick.
 fn trigger_step(transport: &mut SimTransport) {
     transport.paused = true;
     transport.step_once = true;

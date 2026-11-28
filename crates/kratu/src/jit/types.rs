@@ -1,6 +1,14 @@
-//! Safe JIT module output types, error definitions, and frozen `Seam 4` C ABI leaf conventions.
+//! Safe JIT module output types, error definitions, and C ABI leaf calling conventions.
 //!
-//! # Safe `CompiledKratuModule` Ownership Handoff
+//! # Intent
+//!
+//! Define the safe public boundary returned by [`crate::compile_jit`] and the canonical C ABI
+//! lowering contract ([`LeafCallConv`]) shared between Kratu JIT callers and host-resident
+//! `extern "C"` pure leaf functions.
+//!
+//! # How It Delivers
+//!
+//! ## 1. Safe `CompiledKratuModule` Ownership Handoff
 //! Because `crates/kratu` enforces `#![forbid(unsafe_code)]`, it **never** casts JIT code
 //! pointers to function pointers (`transmute`) and **never** calls `JITModule::free_memory()`.
 //! Instead, compilation and execution split cleanly across the crate boundary:
@@ -19,17 +27,7 @@
 //!                                                   • disarms systems -> calls unsafe { jit.free_memory() }
 //! ```
 //!
-//! # Zero-Heap, Zero-Trap & Fuel-Bounded JIT Invariants
-//! Every Cranelift function emitted by `crates/kratu` obeys three hard runtime safety rules:
-//! - **Zero-heap:** Kratu JIT never calls `KalpaHostApi` Slots 7–10 (`ModHeap` / async tasks);
-//!   log formatting uses a fixed stack buffer capped at [`JIT_STACK_LOG_CAP`] (`512 B`).
-//! - **Zero-trap:** Cranelift `trap`/`trapz`/`trapnz` and unguarded integer `sdiv`/`udiv`/
-//!   `srem`/`urem` are forbidden; division by zero, `MIN / -1`, and out-of-bounds array indexing
-//!   log via Slot 12 and clamp/yield safe fallback values instead of crashing the Bevy host.
-//! - **Fuel-bounded loops:** All bounded `for` loops across every nesting depth decrement a
-//!   single register-held `loop_fuel` counter initialized to [`JIT_LOOP_FUEL`] (`65_536`).
-//!
-//! # Frozen `Seam 4` Direct-Linked Leaf Calling Convention ([`LeafCallConv`])
+//! ## 2. Direct-Linked Leaf C ABI Calling Convention ([`LeafCallConv`])
 //! Pure host/helper math leaves (`host_sinf`, `host_cosf`, `host_quat_from_euler`, `extern fn`)
 //! are linked directly into the JIT symbol table (zero `libc`, zero Slot 11 overhead). To avoid
 //! x86-64 SysV vs. AArch64 AAPCS struct-return ABI divergence, [`LeafCallConv::plan`] enforces:
@@ -44,6 +42,42 @@
 //! | `f32` / `f64` | `F32` / `F64` | `Scalar(F32)` / `Scalar(F64)` |
 //! | `vec2`, `vec3`, `vec4`, `quat` | 2 / 3 / 4 scalar `F32` args | trailing `OutPtr` (`*mut [f32; N]`) + `void` |
 //! | `mat4`, `InlineStr<N>`, `[T; N]`, `struct`, `PodOption<T>` | `*const u8` (`Ptr`) | trailing `OutPtr` (`*mut u8`) + `void` |
+//!
+//! # Constraints & Order of Operations
+//!
+//! - **Zero-heap:** Kratu JIT never calls `KalpaHostApi` Slots 7–10 (`ModHeap` / async tasks);
+//!   log formatting uses a fixed stack buffer capped at [`JIT_STACK_LOG_CAP`] (`512 B`).
+//! - **Zero-trap:** Cranelift `trap`/`trapz`/`trapnz` and unguarded integer `sdiv`/`udiv`/
+//!   `srem`/`urem` are forbidden; division by zero, `MIN / -1`, and out-of-bounds array indexing
+//!   log via Slot 12 and clamp/yield safe fallback values instead of crashing the Bevy host.
+//! - **Fuel-bounded loops:** All bounded `for` loops across every nesting depth decrement a
+//!   single register-held `loop_fuel` counter initialized to [`JIT_LOOP_FUEL`] (`65_536`).
+//! - **Leaf argument flattening order:** Input `MirType` parameters are lowered left-to-right
+//!   first (`Unit` omitted, `vec*`/`quat` expanded into scalar `F32`s, aggregates as `Ptr`),
+//!   followed by the trailing `OutPtr` (`Ptr`) if the return type is non-scalar.
+//!
+//! # Outcomes
+//!
+//! Callers in `kalpa_runtime` receive an owned [`CompiledKratuModule`] + [`KratuModuleMeta`]
+//! and a deterministic C ABI layout guaranteed to match host `extern "C"` leaf functions across
+//! both x86-64 and AArch64.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! use kratu::jit::{LeafAbiScalar, LeafCallConv, LeafRetKind};
+//! use kratu::mir::MirType;
+//!
+//! // Before (Kratu signature): `extern fn math::quat_from_euler(v: vec3) -> quat;`
+//! let conv = LeafCallConv::plan(&[MirType::Vec3], &MirType::Quat)?;
+//!
+//! // After (C ABI signature): `extern "C" fn(x: f32, y: f32, z: f32, out: *mut [f32; 4])`
+//! assert_eq!(
+//!     conv.abi_params,
+//!     vec![LeafAbiScalar::F32, LeafAbiScalar::F32, LeafAbiScalar::F32, LeafAbiScalar::Ptr]
+//! );
+//! assert_eq!(conv.ret, LeafRetKind::OutPtr { size: 16, align: 16 });
+//! ```
 
 use crate::mir::{MirType, OptionLayout};
 
@@ -163,7 +197,7 @@ pub enum LeafRetKind {
     },
 }
 
-/// Frozen C ABI lowering plan for direct-linked pure leaf `extern fn`s (`Seam 4`).
+/// C ABI lowering plan for direct-linked pure leaf `extern fn`s.
 ///
 /// See the module-level table for the exact Kratu [`MirType`] -> C ABI mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +218,37 @@ enum AbiShape {
 }
 
 impl LeafCallConv {
-    /// Computes the canonical `Seam 4` C ABI calling convention for a Kratu `HostFnSig`.
+    /// Computes the canonical C ABI leaf calling convention for a Kratu `HostFnSig`.
+    ///
+    /// # Intent
+    ///
+    /// Produce a platform-neutral C signature shared verbatim by Cranelift leaf call-site
+    /// emitters (`eval_extern_call` / `require_leaf_func`) and host-side `extern "C"` leaf
+    /// functions.
+    ///
+    /// # How It Delivers
+    ///
+    /// Classifies every parameter and the return type via [`MirType`] layout rules: `vec2`/`vec3`/
+    /// `vec4`/`quat` arguments flatten into 2/3/4 `F32` arguments, other aggregates pass by
+    /// `*const u8` pointer, and any non-scalar return appends a trailing `*mut u8` `OutPtr`.
+    ///
+    /// # Constraints & Order of Operations
+    ///
+    /// - Input parameters appear in left-to-right declaration order (`Unit` omitted).
+    /// - When [`LeafCallConv::ret`] is [`LeafRetKind::OutPtr`], the caller allocates a stack
+    ///   buffer of `(size, align)` bytes and passes it as the **final** argument.
+    ///
+    /// # Outcomes
+    ///
+    /// Returns a [`LeafCallConv`] whose `abi_params` and `ret` can be mapped 1:1 to Cranelift IR
+    /// parameter/return types.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let conv = LeafCallConv::plan(&[MirType::Vec3, MirType::U32], &MirType::F32)?;
+    /// assert_eq!(conv.ret, LeafRetKind::Scalar(LeafAbiScalar::F32));
+    /// ```
     pub fn plan(params: &[MirType], ret: &MirType) -> Result<Self, KratuError> {
         let mut abi_params = Vec::new();
         for p in params {
@@ -264,7 +328,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leaf_call_conv_matches_seam4_signatures() {
+    fn leaf_call_conv_matches_c_abi_signatures() {
         // host_sinf / host_cosf: extern "C" fn(f32) -> f32
         let trig = LeafCallConv::plan(&[MirType::F32], &MirType::F32).unwrap();
         assert_eq!(trig.abi_params, vec![LeafAbiScalar::F32]);

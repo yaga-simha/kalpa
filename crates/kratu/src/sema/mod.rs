@@ -1,8 +1,13 @@
 //! Semantic analysis, deterministic `#[repr(C)]` POD layout solving, `fsm` desugaring,
 //! and MIR lowering handoff for Kratu v0.1.
 //!
-//! # Architecture Guide (for New Contributors)
+//! # Intent
+//! Transform a lossless syntax tree (`ParseOutput`) and host schema (`HostSchema`) into a
+//! statically verified `MirModule`—proving termination, ECS borrow disjointness, read-only host
+//! safety, `@par` data-race freedom, exhaustive pattern matching, and exact `#[repr(C)]` memory
+//! layouts before any JIT code or Rust code is emitted.
 //!
+//! # How It Delivers
 //! Parsing produces a **lossless Concrete Syntax Tree (CST)** (`rowan::SyntaxNode`) that knows
 //! *syntax* ("there is an identifier followed by `{ ... }`"), but not *meaning* ("is that
 //! identifier a declared component, what byte offset does each field live at, and is this `@par`
@@ -14,7 +19,7 @@
 //! ```text
 //! ParseOutput (lossless CST) + HostSchema (Bevy host components/resources/extern fns)
 //!   │
-//!   ├─► Pre-check: File length budget (W0101 if > 300 lines) + module name
+//!   ├─► Pre-check: Advisory script-length lint (`W0101`) + module name
 //!   ├─► Pass 1 (collect_pass_1): Forward declarations & shallow symbols
 //!   │     use, extern, tag, relation, enum, state/substate, fsm header, sys names
 //!   ├─► Pass 2 (collect_pass_2): Dependency-ordered POD layout & constant solving
@@ -24,6 +29,26 @@
 //!   ├─► Pass 4 (check::check_bodies): Full type, borrow, effect & chain checking
 //!   ├─► Pass 5 (emit_unused_warnings): Dead-code lint sweep (W0102)
 //!   └─► If 0 errors: mir::lower::lower_module(&root, &ctx) ─► mir::passes::run_passes(&mut mir)
+//! ```
+//!
+//! # Constraints & Order of Operations
+//! - **Parse-first gate:** [`analyze`] and [`analyze_with_warnings`] abort immediately if
+//!   `ParseOutput::diagnostics` contains any `Severity::Error` so sema never cascades on broken CSTs.
+//! - **Dependency order in Pass 2:** Scalar/array-length `const`s resolve *before* `struct`s (so
+//!   `[T; N]` fields can reference `N`), while struct-typed `const`s resolve *after* `struct` layouts.
+//! - **Zero-error MIR handoff:** If Pass 1–4 emitted any `Severity::Error`, [`analyze`] returns
+//!   `Err(errors)` without lowering partial/invalid IR to MIR.
+//!
+//! # Outcomes
+//! Returns `Ok((MirModule, Vec<Diagnostic>))` (warnings `W0101`–`W0104`) on success, or
+//! `Err(Vec<Diagnostic>)` with exact UTF-8 byte spans and fix-it hints (`E0101`–`E0405`).
+//!
+//! # Example
+//! ```
+//! let parsed = kratu::parse("module demo;\ncomponent Vel { v: f32 = 1.0 }\nsys go { query(v: &Vel).count(); }\nschedule Update { go }\n");
+//! let (mir, warnings) = kratu::sema::analyze_with_warnings(&parsed, &kratu::HostSchema::default()).unwrap();
+//! assert!(warnings.is_empty());
+//! assert_eq!(mir.components[0].size, 4);
 //! ```
 //!
 //! ## Submodule Map
@@ -123,7 +148,7 @@
 //! | `E0204` | Error | ECS query or command used inside a pure helper `fn` |
 //! | `E0205` | Error | Forbidden unbounded `while` / `loop` (`syntax::parser`) |
 //! | `E0206` | Error | Recursive helper `fn` call cycle |
-//! | `E0207` | Error | Malformed fluent chain (missing sink, multiple sinks, or out-of-order stage) |
+//! | `E0207` | Error | Malformed fluent chain (missing sink, multiple sinks, or out-of-order clause) |
 //! | `E0208` | Error | Invalid `once` placement inside `chain` or with `before`/`after`/`when` modifiers |
 //! | `E0301` | Error | Unresolved identifier, shorthand field, query column, or module self-import |
 //! | `E0302` | Error | Mutating an immutable local, `&T` borrow, or read-only host component/resource/relation |
@@ -132,7 +157,7 @@
 //! | `E0402` | Error | Invalid log format placeholder count/type or invalid `debug::gizmo_*` call |
 //! | `E0403` | Error | Global `event` vs targeted `entity event` mismatch in `on` or `trigger` |
 //! | `E0405` | Error | Internal frontend invariant failure (e.g. missing CST root) |
-//! | `W0101` | Warning | Script exceeds 300-line Kratu complexity ceiling |
+//! | `W0101` | Warning | Advisory script-length lint |
 //! | `W0102` | Warning | Unused local variable, declaration, or unscheduled `sys` |
 //! | `W0103` | Warning | `spawn { ... }` inside a `for` loop (prefer `spawn_batch`) |
 //! | `W0104` | Warning | Dense component exceeds 64-byte cache-line budget |
@@ -174,12 +199,42 @@ use crate::syntax::{
 };
 
 /// Analyzes a [`ParseOutput`] against [`HostSchema`] and produces an optimized [`MirModule`].
+///
+/// # Intent
+/// Convenience wrapper around [`analyze_with_warnings`] when the caller only needs fatal errors
+/// or the compiled [`MirModule`] (ignoring `W0101`–`W0104` lints).
+///
+/// # How It Delivers
+/// Delegates directly to [`analyze_with_warnings`] and discards the warning vector on `Ok`.
+///
+/// # Constraints & Order of Operations
+/// Aborts before semantic analysis if `parse.diagnostics` contains any [`Severity::Error`].
+///
+/// # Outcomes
+/// Returns `Ok(MirModule)` or `Err(Vec<Diagnostic>)`.
 pub fn analyze(parse: &ParseOutput, schema: &HostSchema) -> Result<MirModule, Vec<Diagnostic>> {
     analyze_with_warnings(parse, schema).map(|(mir, _)| mir)
 }
 
 /// Analyzes a [`ParseOutput`] against [`HostSchema`], returning both the optimized [`MirModule`]
 /// and any non-fatal compiler warnings (`W0101`–`W0104`).
+///
+/// # Intent
+/// Provide the full frontend-to-middle-end driver used by `kratu::analyze`, `kratu_lsp`, and
+/// test harnesses that inspect both errors and non-fatal lints.
+///
+/// # How It Delivers
+/// 1. Checks `parse.diagnostics` for parse errors; if non-empty, returns them immediately.
+/// 2. Extracts `parse.root()` (emitting `E0405` if missing).
+/// 3. Runs `SemaCtx::collect_and_check` (5 semantic passes).
+/// 4. If no `Severity::Error` was recorded, runs `mir::lower::lower_module` and `mir::passes::run_passes`.
+///
+/// # Constraints & Order of Operations
+/// Warnings (`W0101`–`W0104`) never block MIR lowering or live hot-reload; only `Severity::Error`
+/// aborts compilation.
+///
+/// # Outcomes
+/// Returns `Ok((MirModule, warnings))` or `Err(errors)`.
 pub fn analyze_with_warnings(
     parse: &ParseOutput,
     schema: &HostSchema,
@@ -230,19 +285,33 @@ pub fn analyze_with_warnings(
 /// Solved metadata for a local or host-extern component, tag, relation, resource, or message.
 #[derive(Clone, Debug)]
 pub(crate) struct TypeDefInfo {
+    /// Canonical Kratu type name.
     pub(crate) name: String,
+    /// `true` if imported from `HostSchema` via `extern`.
     pub(crate) is_extern: bool,
+    /// `true` for zero-sized `tag Name;` declarations.
     pub(crate) is_tag: bool,
+    /// `true` for user-declared `relation Name;` (`COMP_FLAG_RELATION`, 8 B `target: Entity`).
     pub(crate) is_relation: bool,
+    /// `true` for `@sparse` components (`COMP_FLAG_SPARSE`).
     pub(crate) sparse: bool,
+    /// `true` for immutable host types, `ChildOf`, and `relation`s (`E0302` on `&mut`).
     pub(crate) readonly: bool,
+    /// Total `#[repr(C)]` byte size (`0` for tags).
     pub(crate) size: u32,
+    /// Total `#[repr(C)]` alignment (`1` for tags).
     pub(crate) align: u32,
+    /// ABI `COMP_FLAG_*` bitflags.
     pub(crate) flags: u32,
+    /// Canonical 64-bit FNV-1a schema hash (`0` skips check on unpinned host externs).
     pub(crate) schema_hash: u64,
+    /// Solved fields including `_kalpa_pad_N` gaps.
     pub(crate) fields: Vec<MirField>,
+    /// Pre-baked `default_bytes` image of length `size` (or empty if ZST).
     pub(crate) default_bytes: Vec<u8>,
+    /// Component names listed in `require(...)` (`MirComponent::required_comps`).
     pub(crate) required_comps: Vec<String>,
+    /// Source span of the declaration (used for `W0102` and `E0303` secondary notes).
     pub(crate) decl_span: Range<usize>,
 }
 
@@ -302,6 +371,7 @@ impl TypeDefInfo {
             } else {
                 Vec::new()
             },
+            enum_variants: None,
         }
     }
 }
@@ -309,15 +379,20 @@ impl TypeDefInfo {
 /// Signature of a pure module-local helper `fn`.
 #[derive(Clone, Debug)]
 pub(crate) struct FnSigInfo {
+    /// Ordered `(param_name, param_type)` pairs.
     pub(crate) params: Vec<(String, MirType)>,
+    /// Return type (`MirType::Unit` for void helpers).
     pub(crate) ret: MirType,
+    /// Source span of the `fn` header (for `W0102` unused diagnostics).
     pub(crate) decl_span: Range<usize>,
 }
 
 /// Solved descriptor for a global `event` or targeted `entity event`.
 #[derive(Clone, Debug)]
 pub(crate) struct EventInfo {
+    /// Frozen MIR event descriptor (including `is_entity_event` and `default_bytes`).
     pub(crate) def: MirEvent,
+    /// Declaration span (for `W0102` unused-event warnings).
     pub(crate) decl_span: Range<usize>,
 }
 
@@ -336,30 +411,52 @@ impl EventInfo {
 /// Desugared enum metadata for an `fsm Name { ... }` declaration.
 #[derive(Clone, Debug)]
 pub(crate) struct FsmInfo {
+    /// `(variant_name, u8_discriminant)` pairs in declaration order.
     pub(crate) variants: Vec<(String, u8)>,
+    /// `@default` variant discriminant (or `0` when omitted).
     pub(crate) default_variant: u32,
+    /// Synthesized `MirType::Enum` shared by the 1-byte FSM component and `match` lowering.
     pub(crate) enum_ty: MirType,
 }
 
 /// Resolved target of a `CallExpr` recorded in `SemaCtx::call_targets` for zero-recomputation lowering.
 #[derive(Clone, Debug)]
 pub(crate) enum CallTarget {
+    /// One of the 12 built-in math intrinsics (`abs`, `sin`, `dot`, `mix`, ...).
     MathIntrinsic(crate::mir::IntrinsicKind),
+    /// Vector/quaternion constructor (`vec2`, `vec3`, `vec4`, `quat`).
     VecCtor(MirType),
+    /// Direct-linked C-ABI host leaf declared via `extern fn`.
     ExternFn(HostFnSig),
-    HelperFn { name: String, ret: MirType },
+    /// Module-local non-recursive pure helper `fn`.
+    HelperFn {
+        /// Helper function name.
+        name: String,
+        /// Return type.
+        ret: MirType,
+    },
 }
 
 /// Resolved target of a method call `FieldExpr` recorded in `SemaCtx::method_targets`.
 #[derive(Clone, Debug)]
 pub(crate) enum MethodTarget {
+    /// `Option<T>` method (`.is_some()`, `.is_none()`, `.unwrap_or(...)`).
     Option(crate::mir::OptionMethodKind, MirType),
+    /// `InlineStr<N>` method (`.len()`, `.is_empty()`).
     InlineStr(crate::mir::InlineStrMethodKind, u32),
+    /// `InputSnapshot` key/mouse query (`.is_pressed`, `.just_pressed`, `.mouse_pressed`).
     Input(u32, crate::mir::InputMethodKind, u32),
+    /// `GlobalTransform` read-only accessor (`.translation()`, `.forward()`, `.right()`, `.up()`).
     GlobalTransform(crate::mir::GlobalTransformMethodKind),
 }
 
 /// Central semantic-analysis context and side-table registry shared with `mir::lower`.
+///
+/// # Intent
+/// Hold every resolved declaration table (`components`, `resources`, `structs`, `enums`, `states`,
+/// `events`, `messages`, `consts`, `helper_fns`, `fsms`) alongside span-keyed expression side-tables
+/// so `mir::lower` can translate the CST in one deterministic pass without re-running type
+/// inference.
 pub(crate) struct SemaCtx<'a> {
     pub(crate) schema: &'a HostSchema,
     pub(crate) source: &'a str,
@@ -406,13 +503,18 @@ pub(crate) struct SemaCtx<'a> {
 /// Category of a `HostTypeSchema` imported via `extern` or pre-seeded as built-in (`ChildOf`).
 #[derive(Copy, Clone)]
 enum HostItemKind {
+    /// `extern component ...`
     Component,
+    /// `extern resource ...`
     Resource,
+    /// `extern [entity] event ...`
     Event { is_entity: bool },
+    /// `extern message ...`
     Message,
 }
 
 impl HostItemKind {
+    /// Maps an `extern` keyword token pair to its [`HostItemKind`].
     fn from_kw(kw: &str, is_entity_ev: bool) -> Option<Self> {
         Some(match kw {
             "component" => Self::Component,
@@ -425,6 +527,7 @@ impl HostItemKind {
         })
     }
 
+    /// Returns `(kratu_keyword, host_schema_field)` for clear `E0101` error messages.
     fn label_and_schema(self) -> (&'static str, &'static str) {
         match self {
             Self::Component => ("component", "HostSchema::components"),
@@ -434,6 +537,7 @@ impl HostItemKind {
         }
     }
 
+    /// Projects the matching slice from [`HostSchema`].
     fn schema_slice(self, schema: &HostSchema) -> &[HostTypeSchema] {
         match self {
             Self::Component => &schema.components,
@@ -456,11 +560,14 @@ enum PodDeclKind {
 /// 3-color DFS node state for helper-function recursion cycle detection (`E0206`).
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum VisitState {
+    /// Currently on the active DFS stack (re-entering indicates a cycle).
     Visiting,
+    /// Subgraph fully checked and known acyclic.
     Visited,
 }
 
 impl<'a> SemaCtx<'a> {
+    /// Initializes an empty `SemaCtx` and pre-seeds Bevy's built-in read-only `ChildOf` component.
     fn new(schema: &'a HostSchema, source: &'a str) -> Self {
         let mut ctx = Self {
             schema,
@@ -658,6 +765,7 @@ impl<'a> SemaCtx<'a> {
 
     // --- 5-Pass Pipeline Driver ---
 
+    /// Runs the advisory script-length lint (`W0101`) followed by Semantic Passes 1 through 5.
     fn collect_and_check(&mut self, root: &SyntaxNode) {
         let lines = self.source.lines().count();
         if lines > 300 {
@@ -727,6 +835,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Records a `use path;` import, rejecting self-imports (`E0301`).
     fn collect_use(&mut self, node: &SyntaxNode) {
         let Some(p) = first_child(node, SyntaxKind::Path) else {
             return;
@@ -744,6 +853,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Registers one or more zero-sized `tag A, B;` components (`size = 0, align = 1`).
     fn collect_tags(&mut self, node: &SyntaxNode) {
         for tok in tokens_non_trivia(node)
             .into_iter()
@@ -767,6 +877,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Registers a `relation Name;` as an immutable 8-byte `target: Entity` component (`COMP_FLAG_RELATION`).
     fn collect_relation(&mut self, node: &SyntaxNode) {
         let Some((name, sp)) = first_ident_name_span(node) else {
             return;
@@ -800,6 +911,7 @@ impl<'a> SemaCtx<'a> {
         self.relations.push(name);
     }
 
+    /// Imports `extern component/resource/event/message/sys/set/fn` symbols from [`HostSchema`].
     fn collect_extern(&mut self, node: &SyntaxNode) {
         let toks = tokens_non_trivia(node);
         let Some(second) = toks.get(1) else { return };
@@ -846,6 +958,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Validates an `extern fn` signature against `HostSchema::extern_fns` (`E0101` / `E0401`).
     fn collect_extern_fn(&mut self, node: &SyntaxNode) {
         let Some(p) = first_child(node, SyntaxKind::Path) else {
             return;
@@ -890,6 +1003,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Resolves a named host item from `HostSchema` into `SemaCtx` (`ChildOf` merges without duplicate errors).
     fn import_host_type(&mut self, name: &str, sp: Range<usize>, kind: HostItemKind) {
         let Some(ht) = kind
             .schema_slice(self.schema)
@@ -912,6 +1026,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Converts a [`HostTypeSchema`] into `TypeDefInfo` / `MirEvent` and records declaration order.
     fn insert_host_type(
         &mut self,
         ht: &HostTypeSchema,
@@ -993,6 +1108,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Collects a `#[repr(u8)]` `enum`, validating `0..=255` discriminants and uniqueness (`E0105`/`E0303`).
     fn collect_enum(&mut self, node: &SyntaxNode) {
         let Some((name, sp)) = first_ident_name_span(node) else {
             return;
@@ -1064,6 +1180,7 @@ impl<'a> SemaCtx<'a> {
             .insert(name.clone(), MirType::Enum { name, variants });
     }
 
+    /// Collects a `state` or `substate` declaration and its `@default` variant (`E0109`).
     fn collect_state(&mut self, node: &SyntaxNode, is_sub: bool) {
         let Some((name, sp)) = first_ident_name_span(node) else {
             return;
@@ -1088,6 +1205,7 @@ impl<'a> SemaCtx<'a> {
         self.state_order.push(name);
     }
 
+    /// Resolves `substate Sub of ParentState::Variant` against Pass 1 `states` (`E0107`).
     fn resolve_substate_parent(&mut self, p: &SyntaxNode) -> Option<(String, u32)> {
         let txt = path_text(p);
         let mut parts = txt.split("::");
@@ -1123,6 +1241,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Collects variant names and validates at most one `@default` attribute (`E0109`).
     fn collect_state_variants(&mut self, node: &SyntaxNode, owner: &str) -> (Vec<String>, u32) {
         let (mut variants, mut default_idx) = (Vec::new(), None);
         for (idx, v) in children_of(node, SyntaxKind::StateVariant)
@@ -1203,6 +1322,8 @@ impl<'a> SemaCtx<'a> {
 
     // --- Pass 2: Dependency-Ordered POD Layout, Constants & Helper Signatures ---
 
+    /// Pass 2: solves constants, structs, components, resources, events, messages, `require(...)`,
+    /// and pure helper `fn` signatures in strict dependency order.
     fn collect_pass_2(&mut self, root: &SyntaxNode) {
         let struct_nodes = children_of(root, SyntaxKind::StructDecl);
         let struct_names: HashSet<String> = struct_nodes
@@ -1250,6 +1371,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Solves a POD `struct` layout and caches its `default_bytes` for field defaults and literals.
     fn collect_struct(&mut self, node: &SyntaxNode) {
         let Some((name, sp)) = first_ident_name_span(node) else {
             return;
@@ -1271,6 +1393,7 @@ impl<'a> SemaCtx<'a> {
         );
     }
 
+    /// Solves a `component`, `resource`, `[entity] event`, or `message` block (`W0104` if dense > 64 B).
     fn collect_pod_decl(&mut self, node: &SyntaxNode, kind: PodDeclKind) {
         let toks = tokens_non_trivia(node);
         let is_entity_ev = matches!(kind, PodDeclKind::Event)
@@ -1360,6 +1483,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Collects a pure helper `fn` parameter list and return type for Pass 3/4 call checking.
     fn collect_fn_sig(&mut self, node: &SyntaxNode) {
         let Some((name, sp)) = first_ident_name_span(node) else {
             return;
@@ -1419,6 +1543,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
+    /// Recursive 3-color DFS helper rejecting direct and mutual `fn` recursion (`E0206`).
     fn dfs_cycle(
         &mut self,
         node: &str,
@@ -1453,6 +1578,8 @@ impl<'a> SemaCtx<'a> {
 
     // --- Pass 5: Dead-Code Warning Sweep (W0102) ---
 
+    /// Emits `W0102` warnings for unreferenced local declarations and unscheduled `sys` items
+    /// (unless prefixed with `_`), sorted deterministically by source byte offset.
     fn emit_unused_warnings(&mut self) {
         let mut unused: Vec<(Range<usize>, String, &'static str)> = Vec::new();
         let mut record = |name: &str, sp: &Range<usize>, kind: &'static str, used: bool| {
@@ -1517,6 +1644,7 @@ impl<'a> SemaCtx<'a> {
 
     // --- MIR Export Projection Helpers (consumed by `mir::lower`) ---
 
+    /// Projects local and extern components (including tags, relations, and FSM enums) into MIR order.
     pub(crate) fn mir_components(&self) -> Vec<MirComponent> {
         self.comp_order
             .iter()
@@ -1525,6 +1653,7 @@ impl<'a> SemaCtx<'a> {
             .collect()
     }
 
+    /// Projects local and extern singleton resources into MIR order.
     pub(crate) fn mir_resources(&self) -> Vec<MirResource> {
         self.res_order
             .iter()
@@ -1542,6 +1671,7 @@ impl<'a> SemaCtx<'a> {
             .collect()
     }
 
+    /// Projects local and extern double-buffered message schemas into MIR order.
     pub(crate) fn mir_messages(&self) -> Vec<MirComponent> {
         self.msg_order
             .iter()
@@ -1551,6 +1681,7 @@ impl<'a> SemaCtx<'a> {
     }
 }
 
+/// Extracts component names from a `require(...)` CST child node.
 fn collect_require_names(node: &SyntaxNode) -> Vec<String> {
     first_child(node, SyntaxKind::RequireClause)
         .into_iter()

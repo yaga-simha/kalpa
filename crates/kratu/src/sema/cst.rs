@@ -1,12 +1,35 @@
 //! Lightweight CST query helpers, span keys, and literal decoders shared by `sema` and `mir::lower`.
 //!
-//! Kratu parses source code into a lossless `rowan` concrete syntax tree (CST) that keeps all
-//! whitespace, comments, and `@meta(...)` attributes intact. Instead of mutating the CST or
-//! allocating a duplicate AST, semantic analysis records resolved types, call targets, and
-//! constant values in side-tables keyed by [`SpanKey`] (for nodes) or `(u32, u32)` (for tokens).
+//! # Intent
+//! Bridge the gap between `rowan`'s raw lossless CST (which mixes whitespace, comments, tokens,
+//! and composite nodes) and semantic analysis / MIR lowering without allocating a separate AST.
 //!
-//! This module gathers the small extraction helpers that both `sema` and `mir::lower` use to
-//! navigate those CST nodes cleanly without repeating `children_with_tokens()` boilerplate.
+//! # How It Delivers
+//! - **Side-table keys (`SpanKey`, `key_of`, `token_key`):** Because `rowan` green trees are
+//!   immutable, `sema` records resolved types, call targets, and constant values in hash maps
+//!   keyed by `(SyntaxKind as u16, start_byte, end_byte)` (or `(start, end)` for leaf tokens).
+//! - **Uniform expression view (`ExprRef`):** Treats both composite expression nodes (`BinaryExpr`,
+//!   `CallExpr`) and bare leaf literal tokens (`IntLit`, `FloatLit`, `StringLit`, `KwTrue`/`KwFalse`)
+//!   uniformly so type checking and lowering never duplicate literal-handling paths.
+//! - **Strict literal decoders (`parse_int_u64`, `parse_float_f64`, `unescape_str`):** Decode
+//!   radix prefixes (`0x`, `0b`, `0o`), underscore separators, explicit `_u32`/`_f64` suffixes,
+//!   and string escapes cleanly with zero panics.
+//!
+//! # Constraints & Order of Operations
+//! - Disambiguating `SpanKey` with `node.kind() as u16` is essential when a wrapper node (`LetStmt`
+//!   or `Block`) shares the exact byte range of its single inner `Path` child.
+//! - `expr_children_after_lparen` and `paths_before_lparen` prevent generic type arguments in
+//!   `remove<A, B>(entity)` and `add_relation<Rel>(src, dst)` from being confused with value args.
+//!
+//! # Outcomes
+//! Both `sema` and `mir::lower` navigate CST nodes through small, panic-free helpers without
+//! duplicating `children_with_tokens()` boilerplate.
+//!
+//! # Example
+//! ```rust,ignore
+//! // `0xDEAD_BEEF_u32` splits cleanly into magnitude + suffix:
+//! assert_eq!(parse_int_u64("0xDEAD_BEEF_u32"), Some((0xDEAD_BEEF, Some("_u32"))));
+//! ```
 
 use std::collections::HashSet;
 use std::ops::Range;

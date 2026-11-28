@@ -3,27 +3,53 @@
  * kalpa_abi.h — Frozen 13-Slot C99/C11 Narrow-Waist ABI for Kalpa
  * ============================================================================
  *
- * This header is the exact C99/C11 counterpart of `crates/kalpa_abi/src/{lib,cmd}.rs`.
- * Every struct has zero implicit padding and is verified by compile-time assertions
- * in both Rust (`assert_abi_layouts!`) and C (`KALPA_STATIC_ASSERT`).
+ * INTENT:
+ *   Provides the exact C99/C11 counterpart of `crates/kalpa_abi/src/{lib,cmd}.rs`
+ *   so native helper DLLs written in C, C++, or Zig can register ECS metadata,
+ *   process chunked archetype columns, and emit deferred commands without linking
+ *   Rust `std` or Bevy.
  *
- * Target Assumptions:
- *   - 64-bit little-endian platform (`sizeof(void *) == 8`, `sizeof(size_t) == 8`).
- *   - All callbacks and host slots use the platform C calling convention and MUST NOT
- *     unwind / throw exceptions across the ABI boundary.
+ * HOW IT DELIVERS:
+ *   Every struct is zero-implicit-padding `#[repr(C)]` in Rust and verified at
+ *   compile time on both sides (`assert_abi_layouts!` in Rust, `KALPA_STATIC_ASSERT`
+ *   at the bottom of this header).
  *
- * Lifecycle Overview:
- *   1. Host loads module and supplies a `KalpaHostApi` (13 frozen slots, 0..=12).
- *   2. Module calls Slot 0 (`register_module`) with its declarative `KalpaModuleDesc`
- *      and Slot 1 (`resolve_handle`) to bind host/external handles.
- *   3. During frames, Bevy invokes registered `KalpaSystemEntryFn` callbacks:
- *        - Slot 2 (`for_each_chunk`) pushes 64 B `KalpaChunkView` + 32 B `KalpaColView`
- *          batches sequentially (`KALPA_FOR_EACH_SEQ`) or in parallel (`KALPA_FOR_EACH_PAR`).
- *        - Slot 4 (`res_ptr`) and Slot 5 (`entity_get`) expose declared resources & O(1) lookups.
- *        - Deferred structural edits (spawn/insert/despawn/state/events/messages) are
- *          written into 16-byte-aligned `KalpaCmdBuf` slabs (grown via Slot 6).
- *   4. Stateful helper DLLs allocate strictly inside their isolated ModHeap (Slots 7..=9);
- *      the host reclaims all slabs in O(1) at `ModLifecycleFlush` on unload.
+ * CONSTRAINTS & ORDER OF OPERATIONS:
+ *   1. Target assumptions: 64-bit little-endian (`sizeof(void *) == 8`,
+ *      `sizeof(size_t) == 8`), platform C calling convention, strictly `nounwind`
+ *      (never throw C++ exceptions or `longjmp` across any callback).
+ *   2. Handshake: Verify `api->struct_size == sizeof(KalpaHostApi)` and
+ *      `api->abi_version == KALPA_ABI_VERSION` before calling any slot.
+ *   3. Load/Init: Call Slot 0 (`register_module`) with a static/persistent
+ *      `KalpaModuleDesc`, then Slot 1 (`resolve_handle`) to cache `KalpaHandleId`s.
+ *   4. Hot Frame Loop: Bevy invokes `KalpaSystemEntryFn`. Call Slot 2
+ *      (`for_each_chunk`) to receive 64 B `KalpaChunkView` + 32 B `KalpaColView`
+ *      batches (`KALPA_FOR_EACH_SEQ` or `KALPA_FOR_EACH_PAR`), Slot 4 (`res_ptr`)
+ *      for POD singletons, Slot 5 (`entity_get`) for O(1) random lookup, and
+ *      Slot 6 (`cmd_flush_or_grow`) when appending 16-byte-aligned commands to
+ *      `chunk->cmd_buf`.
+ *   5. Isolation & Unload: Stateful helper DLLs allocate strictly inside their
+ *      ModHeap (Slots 7..=9); host reclaims all slabs in O(1) at `ModLifecycleFlush`.
+ *
+ * MINIMAL C99 GUEST WALKTHROUGH:
+ *   static const KalpaHostApi *g_api = NULL;
+ *   static KalpaHandleId g_transform_layout_res = 0;
+ *
+ *   static uint64_t move_chunk(const KalpaChunkView *chunk, void *user_data) {
+ *       (void)user_data;
+ *       const KalpaTransformLayout *tl = (const KalpaTransformLayout *)
+ *           g_api->res_ptr(chunk->sys_ctx, 0, 0);
+ *       const KalpaColView *t_col = &chunk->cols[0];
+ *       for (size_t i = 0; i < chunk->len; ++i) {
+ *           uint8_t *elem = t_col->ptr + i * tl->size;
+ *           float *pos = (float *)(elem + tl->translation_offset);
+ *           pos[1] += 0.01f;
+ *           if (t_col->changed_ticks) {
+ *               t_col->changed_ticks[i] = chunk->this_run_tick;
+ *           }
+ *       }
+ *       return UINT64_C(1) << 0; // Column 0 dirty -> host bumps summary tick once.
+ *   }
  */
 
 #ifndef KALPA_ABI_H
@@ -64,7 +90,7 @@ enum {
     KALPA_ERR_OUT_OF_MEMORY     = 4, /* CmdBuf slab or ModHeap limit reached */
     KALPA_ERR_SCHEMA_MISMATCH   = 5, /* Component layout mismatch on live reload */
     KALPA_ERR_SCHEDULE_LEASED   = 6, /* Target schedule is currently executing */
-    KALPA_ERR_UNSUPPORTED       = 7, /* Reserved/disabled slot in Run 1 */
+    KALPA_ERR_UNSUPPORTED       = 7, /* Reserved or currently unsupported slot */
     KALPA_ERR_SIGNATURE_INVALID = 8, /* Ed25519 signature verification failed */
     KALPA_ERR_FAULT             = 9  /* Guest module triggered a runtime fault */
 };
@@ -223,7 +249,18 @@ typedef struct KalpaTransformLayout {
  * 4. Hot-Path Chunk & Command Buffer Views (Cache-Line Aligned)
  * ============================================================================ */
 
-/* Single query column view (`32 B` = half cache line, align `8`). */
+/*
+ * Single query column view (`32 B` = half cache line, align `8`).
+ *
+ * Indexing element `i` (`0 <= i < chunk->len`):
+ *   - Dense (`!(col->flags & KALPA_COL_FLAG_SPARSE)`):
+ *       `uint8_t *elem = col->ptr + i * col->stride;`
+ *   - Sparse (`col->flags & KALPA_COL_FLAG_SPARSE`):
+ *       `uint8_t * const *gather = (uint8_t * const *)col->ptr;`
+ *       `uint8_t *elem = gather[i];`
+ *   - Optional (`col->flags & KALPA_COL_FLAG_OPTIONAL`):
+ *       Check `col->ptr != NULL` before reading/writing this chunk.
+ */
 typedef struct KalpaColView {
     uint8_t *ptr;                /* Dense base ptr, or sparse gather array; NULL if absent optional */
     const uint32_t *added_ticks; /* Added-tick slice (NULL unless `KALPA_TERM_FILTER_ADDED`) */
@@ -232,14 +269,27 @@ typedef struct KalpaColView {
     uint32_t flags;              /* `KALPA_COL_FLAG_* | KALPA_TERM_FILTER_*` */
 } KalpaColView;
 
-/* 16-byte-aligned host-arena command buffer slab (`24 B`, align `8`). */
+/*
+ * 16-byte-aligned host-arena command buffer slab (`24 B`, align `8`).
+ *
+ * Before writing a record of `total_bytes` (a multiple of 16), verify
+ * `cmd_buf->cap - cmd_buf->cursor >= total_bytes`; otherwise call Slot 6
+ * (`cmd_flush_or_grow(chunk->sys_ctx, cmd_buf, total_bytes)`) and re-read
+ * `ptr`, `cursor`, and `cap`.
+ */
 typedef struct KalpaCmdBuf {
     uint8_t *ptr;  /* 16-byte-aligned slab base pointer */
     size_t cursor; /* Bytes written (always 16-byte aligned between records) */
     size_t cap;    /* Total slab capacity in bytes */
 } KalpaCmdBuf;
 
-/* Cache-line-sized query chunk pushed to `KalpaChunkCallbackFn` (`64 B`, align `8`). */
+/*
+ * Cache-line-sized query chunk pushed to `KalpaChunkCallbackFn` (`64 B`, align `8`).
+ *
+ * Covers one contiguous Bevy archetype table slice (or message queue slice
+ * when `flags & KALPA_QUERY_KIND_MESSAGE`). `col_count` never exceeds 63
+ * because bit 63 of the callback return value is `KALPA_CHUNK_STOP`.
+ */
 typedef struct KalpaChunkView {
     KalpaSysCtx *sys_ctx;            /* Per-worker context for nested Slot 4/5/6/11/12 calls */
     const KalpaEntityBits *entities; /* Contiguous `Table::entities()` slice (NULL for messages) */
@@ -257,16 +307,25 @@ typedef struct KalpaChunkView {
  * 5. Guest Callback Function Pointer Typedefs (All Strictly `nounwind`)
  * ============================================================================ */
 
-/* Returns dirty column mask in bits `0..=62`, optionally OR'd with `KALPA_CHUNK_STOP` (bit 63). */
+/*
+ * Invoked per chunk during Slot 2 (`for_each_chunk`).
+ * Return bits `0..=62` for every column written (the host bumps Bevy's
+ * `Column::get_summary_tick()` once per chunk), optionally OR'd with
+ * `KALPA_CHUNK_STOP` (bit 63) to halt iteration early without losing dirty bits.
+ */
 typedef uint64_t (*KalpaChunkCallbackFn)(const KalpaChunkView *chunk, void *user_data);
+/* Background task callback reserved for Slot 10 (`spawn_task`). */
 typedef void (*KalpaTaskFn)(KalpaModCtx *mod_ctx, const uint8_t *args_ptr, size_t args_len);
+/* System entry point invoked by the Bevy scheduler (`sys_ctx` scoped to call). */
 typedef void (*KalpaSystemEntryFn)(KalpaSysCtx *sys_ctx);
+/* Synchronous observer callback (`target == 0` for global events; `Add`/`Remove`/EntityEvent). */
 typedef void (*KalpaObserverEntryFn)(
     KalpaSysCtx *sys_ctx,
     KalpaEntityBits target,
     const uint8_t *event_ptr,
     size_t event_len
 );
+/* Cross-module / helper DLL function invoked via Slot 11 (`call_exported`). */
 typedef KalpaResult (*KalpaExportedEntryFn)(
     KalpaSysCtx *sys_ctx,
     const uint8_t *args_ptr,
@@ -280,7 +339,7 @@ typedef KalpaResult (*KalpaExportedEntryFn)(
  * 6. Declarative Module Registration Descriptors (Slot 0)
  * ============================================================================ */
 
-/* Single POD field metadata (`40 B`, align `8`). */
+/* Single POD field metadata (`40 B`, align `8`). Used for schema hashes and live resource migration. */
 typedef struct KalpaFieldDesc {
     KalpaStrView name;
     uint64_t type_hash; /* FNV-1a 64-bit hash of canonical recursive type */
@@ -290,7 +349,11 @@ typedef struct KalpaFieldDesc {
     uint32_t align;
 } KalpaFieldDesc;
 
-/* Component, resource, event, message, or relation descriptor (`64 B`, align `8`). */
+/*
+ * Component, resource, event, message, or relation descriptor (`64 B`, align `8`).
+ * Note: Changing an existing `component` size/schema during hot-reload returns
+ * `KALPA_ERR_SCHEMA_MISMATCH`; changing a `resource` schema migrates matching fields.
+ */
 typedef struct KalpaComponentDesc {
     KalpaStrView name;
     uint64_t schema_hash;
@@ -320,7 +383,7 @@ typedef struct KalpaQueryTermDesc {
     uint32_t flags; /* `KALPA_COL_FLAG_* | KALPA_TERM_FILTER_*` */
 } KalpaQueryTermDesc;
 
-/* Declarative query (`16 B`, align `8`). */
+/* Declarative query (`16 B`, align `8`). Registered upfront for Bevy `FilteredAccessSet` soundness. */
 typedef struct KalpaQueryDesc {
     const KalpaQueryTermDesc *terms;
     uint32_t term_count;
@@ -333,7 +396,11 @@ typedef struct KalpaResourceAccessDesc {
     uint32_t flags; /* `KALPA_COL_FLAG_READ` or `KALPA_COL_FLAG_WRITE` */
 } KalpaResourceAccessDesc;
 
-/* Dynamic system descriptor (`128 B`, align `8`). */
+/*
+ * Dynamic system descriptor (`128 B`, align `8`).
+ * `schedule_name` accepts `"Startup"`, `"PreUpdate"`, `"Update"`, `"FixedUpdate"`,
+ * `"PostUpdate"`, `"Last"`, `"OnEnter"`, or `"OnExit"`.
+ */
 typedef struct KalpaSystemDesc {
     KalpaStrView name;
     KalpaStrView schedule_name; /* Startup/PreUpdate/Update/FixedUpdate/PostUpdate/Last/OnEnter/OnExit */
@@ -398,7 +465,7 @@ typedef struct KalpaHostApi {
     uint32_t struct_size; /* Must equal `sizeof(KalpaHostApi)` (`112`) */
     uint32_t abi_version; /* Must equal `KALPA_ABI_VERSION` */
 
-    /* Slot 0: Declarative module registration. */
+    /* Slot 0: Declarative module registration (init-time only). */
     KalpaResult (*register_module)(KalpaLoadCtx *load_ctx, const KalpaModuleDesc *desc);
 
     /* Slot 1: Init-time name/hash -> dense `KalpaHandleId` lookup (`KALPA_RESOLVE_KIND_*`). */
@@ -419,7 +486,7 @@ typedef struct KalpaHostApi {
         void *user_data
     );
 
-    /* Slot 3: Reserved pull-iterator slot (returns `KALPA_ERR_UNSUPPORTED` in Run 1). */
+    /* Slot 3: Reserved pull-iterator slot (returns `KALPA_ERR_UNSUPPORTED`). */
     KalpaResult (*iter_next_chunk)(
         KalpaSysCtx *sys_ctx,
         uint32_t query_idx,
@@ -456,7 +523,7 @@ typedef struct KalpaHostApi {
     );
     void (*mem_dealloc)(KalpaModCtx *mod_ctx, uint8_t *ptr, size_t size, size_t align);
 
-    /* Slot 10: Reserved async task-pool slot (returns `KALPA_ERR_UNSUPPORTED` in Run 1). */
+    /* Slot 10: Reserved async task-pool slot (returns `KALPA_ERR_UNSUPPORTED`). */
     KalpaResult (*spawn_task)(
         KalpaModCtx *mod_ctx,
         uint32_t pool_kind,
@@ -489,11 +556,15 @@ typedef struct KalpaHostApi {
  * 8. 16-Byte-Aligned Command Buffer Framing & Opcodes (1..=14)
  * ============================================================================
  *
- * Every command record starts on a 16-byte offset with `KalpaCmdHeader` (16 B),
- * followed by `payload_len` bytes padded up to the next 16-byte boundary.
- * Component payloads inside SPAWN / SPAWN_BATCH / INSERT / INSERT_RES each start
- * after a 16 B `KalpaCmdCompHeader`, guaranteeing 16-byte alignment for zero-copy
- * Bevy insertion.
+ * WIRE FRAME LAYOUT (every record starts at `offset % 16 == 0`):
+ *   +0   KalpaCmdHeader (16 B): [opcode:u8, flags:u8, reserved:u16, payload_len:u32, aux:u64]
+ *   +16  Opcode payload (`payload_len` bytes, padded to next 16-byte boundary with zeros)
+ *
+ * COMPONENT BLOCK LAYOUT (inside SPAWN, INSERT, INSERT_RES):
+ *   +0   KalpaCmdCompHeader (16 B): [comp:u32, byte_len:u32, align:u32, _pad:u32]
+ *   +16  Raw POD bytes (`byte_len` bytes, padded to next 16-byte boundary with zeros)
+ *   Note: For SPAWN_BATCH, `byte_len == count * stride` (packed tightly at `stride`
+ *   with 16-byte padding ONLY at the end of the whole column array).
  */
 
 typedef struct KalpaCmdHeader {

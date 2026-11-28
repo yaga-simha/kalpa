@@ -11,7 +11,7 @@ description = "Living 3D Bevy + bevy_feathers starter app augmented live by Kalp
 default = []
 # Opt-in fast local relinking via Bevy dynamic_linking (never enable in release builds).
 dev-dylib = ["bevy/dynamic_linking"]
-# Enabled in Slice 2 to drive/augment sandbox live via .kratu scripts.
+# Enables live .kratu scripting via Cranelift JIT inside the sandbox.
 kratu-jit = ["kalpa_runtime/kratu-jit"]
 
 [dependencies]
@@ -31,6 +31,13 @@ bevy = { workspace = true, features = [
 ] }
 kalpa_abi.workspace = true
 kalpa_runtime.workspace = true
+kalpa_sync.workspace = true
+
+[build-dependencies]
+kratu.workspace = true
+
+[dev-dependencies]
+kratu.workspace = true
 
 [lints]
 workspace = true

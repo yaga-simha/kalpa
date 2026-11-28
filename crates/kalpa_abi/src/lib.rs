@@ -1,13 +1,25 @@
 #![no_std]
 //! Frozen 13-slot C99/C11 narrow-waist ABI for Kalpa (`#![no_std]`, zero external dependencies).
 //!
-//! # Architecture Overview
+//! # Intent
 //!
-//! `kalpa_abi` is the **only** binary contract shared between the Bevy host (`kalpa_runtime`) and
-//! live guest modules — both in-memory Cranelift-JITted Kratu scripts (`crates/kratu`) and native
-//! `.cdylib` helper DLLs (C, C++, Zig, or Rust). Keeping this crate `#![no_std]` with zero
-//! dependencies ensures guests compile standalone without touching Bevy or `std`, and guarantees
-//! a tiny, auditable FFI surface.
+//! `kalpa_abi` defines the **single** binary contract shared between the Bevy host runtime
+//! (`kalpa_runtime`) and live guest modules — both in-memory Cranelift-JITted Kratu scripts
+//! (`crates/kratu`) and ahead-of-time native `.cdylib` helper libraries written in C, C++, Zig,
+//! or Rust. Keeping this crate `#![no_std]` with zero dependencies ensures guests compile in
+//! complete isolation from `bevy` and `std`, while giving the host a small, auditable FFI surface.
+//!
+//! # How It Delivers
+//!
+//! The ABI is organized around three interlocking mechanisms:
+//!
+//! 1. **Frozen 13-slot vtable ([`KalpaHostApi`]):** A `112 B` struct of `Option<unsafe extern "C" fn>`
+//!    pointers (`0..=12`) handed to every guest at load time.
+//! 2. **Push-based cache-line chunk iteration ([`ChunkView`], [`ColView`]):** Instead of per-entity
+//!    FFI calls, Slot 2 (`for_each_chunk`) pushes contiguous ECS archetype slices (`64 B` chunk header,
+//!    `32 B` column descriptors) sequentially or across Bevy's `ComputeTaskPool`.
+//! 3. **16-byte-aligned deferred command slabs ([`CmdBuf`], [`cmd`]):** Workers record structural
+//!    world mutations into thread-local slabs replayed zero-copy inside `System::apply_deferred`.
 //!
 //! ```text
 //!  Guest Module (Kratu JIT or .cdylib)                Bevy Host (`kalpa_runtime`)
@@ -29,10 +41,10 @@
 //!     ├─ Slots 7..=9  mem_{alloc,realloc,dealloc}     ──► Per-module TalcLock ModHeap
 //!     ├─ Slot 11      call_exported(SysCtx, fn_id)    ──► Zero-atomic sync helper/mod call
 //!     ├─ Slot 12      log_or_fault(HostCtx, level)    ──► Tracing log or guest fault trigger
-//!     └─ Slots 3, 10  iter_next_chunk / spawn_task    ──► Reserved (`ERR_UNSUPPORTED` in Run 1)
+//!     └─ Slots 3, 10  iter_next_chunk / spawn_task    ──► Reserved (`ERR_UNSUPPORTED`)
 //! ```
 //!
-//! # Hard Invariants
+//! # Constraints & Order of Operations
 //!
 //! 1. **13-Slot Freeze:** [`KalpaHostApi`] has **exactly 13 function-pointer slots (`0..=12`,
 //!    `112 B` on 64-bit)**. Never add a 14th slot; extend behavior via [`cmd::CmdOpcode`] records,
@@ -43,7 +55,55 @@
 //! 3. **No Hardcoded `Transform`:** Bevy's `Transform` is `#[repr(Rust)]` and may reorder fields
 //!    across builds (e.g. `-Zrandomize-layout`). Guests read field offsets dynamically from the
 //!    built-in read-only [`TransformLayout`] resource via Slot 4.
-//! 4. **No Unwinding:** Every `extern "C"` callback or host slot is strictly `nounwind`.
+//! 4. **Init Before Run:** Guests must validate `KalpaHostApi::struct_size` / `abi_version`,
+//!    register their [`ModuleDesc`] via Slot 0, and cache [`HandleId`]s via Slot 1 during module
+//!    initialization before any system enters Slot 2/4/5/6/11.
+//! 5. **No Unwinding:** Every `extern "C"` callback or host slot is strictly `nounwind`.
+//!
+//! # Outcomes
+//!
+//! - Guest modules build with zero Bevy dependencies and zero heap allocation (for Kratu JIT).
+//! - Host change-detection stays accurate with one `Column::get_summary_tick()` bump per chunk
+//!   returned from [`ChunkCallbackFn`].
+//! - Hot-reloading or faulting a module tears down cleanly at `ModLifecycleFlush` without dangling
+//!   pointers or host crashes.
+//!
+//! # Examples
+//!
+//! Constructing core wire primitives safely in `#![no_std]` code:
+//!
+//! ```rust
+//! use kalpa_abi::{HandleId, InlineStr, KalpaResult, StrView};
+//!
+//! let label = InlineStr::<32>::from_str_trunc("spinner");
+//! assert_eq!(label.as_str(), "spinner");
+//!
+//! let view = StrView::from_static("spinner");
+//! assert_eq!(view.len, 7);
+//!
+//! assert_eq!(HandleId::INVALID.0, 0);
+//! assert_eq!(KalpaResult::OK.0, 0);
+//! ```
+//!
+//! Conceptual guest chunk callback processing a dense `f32` column and returning its dirty mask:
+//!
+//! ```rust,ignore
+//! use core::ffi::c_void;
+//! use kalpa_abi::{ChunkView, ColView};
+//!
+//! unsafe extern "C" fn scale_dt(chunk: *const ChunkView, _user_data: *mut c_void) -> u64 {
+//!     let c = &*chunk;
+//!     let col0: &ColView = &*c.cols;
+//!     for i in 0..c.len {
+//!         let val = &mut *(col0.ptr.add(i * col0.stride as usize) as *mut f32);
+//!         *val *= 2.0;
+//!         if !col0.changed_ticks.is_null() {
+//!             *col0.changed_ticks.add(i) = c.this_run_tick;
+//!         }
+//!     }
+//!     1u64 << 0 // Mark column 0 dirty so Bevy bumps Column::get_summary_tick() once for this chunk.
+//! }
+//! ```
 
 /// Compile-time ABI layout table asserting exact byte size, alignment, and field offsets.
 ///
@@ -74,22 +134,43 @@ use core::{
 // 1. ABI Version, Status Codes & Opaque Host Context Pointers
 // ============================================================================
 
-/// ABI wire version (`0x0001_0000`, major `1`, minor `0`).
+/// ABI wire version (`0x0001_0000`: major `1`, minor `0`).
 ///
-/// Checked by both host and guest via [`KalpaHostApi::abi_version`] and [`ModuleDesc::abi_version`].
+/// # Intent
+/// Guards binary compatibility across independently compiled guests and hosts.
+///
+/// # Constraints & Order of Operations
+/// Both [`KalpaHostApi::abi_version`] and [`ModuleDesc::abi_version`] must equal `ABI_VERSION`
+/// before any registration or dispatch occurs; mismatches return [`KalpaResult::ERR_INVALID_ARG`]
+/// or reject module loading.
 pub const ABI_VERSION: u32 = 0x0001_0000;
 
 /// Permanently frozen [`KalpaHostApi`] function-pointer slot count (`0..=12`).
+///
+/// New host capabilities must use [`cmd::CmdOpcode`] records, [`QUERY_KIND_MESSAGE`], or Slot 11
+/// exported functions instead of expanding this table.
 pub const KALPA_HOST_API_SLOT_COUNT: usize = 13;
 
 /// High bit flagging an intra-module component index in [`ComponentDesc::required_comps`].
 ///
-/// Because module-local components do not yet have global [`HandleId`]s when building
-/// [`ModuleDesc`], guests tag local indices with `index | LOCAL_COMP_HANDLE_BIT`; the host resolves
-/// them to global handles during Slot 0 (`register_module`).
+/// # Intent
+/// Allows a module to declare `require(...)` dependencies on its own newly registered components
+/// before global [`HandleId`]s have been assigned.
+///
+/// # How It Delivers
+/// Guests encode `local_comp_index as u32 | LOCAL_COMP_HANDLE_BIT` in `required_comps`; during
+/// Slot 0 (`register_module`), the host resolves each tagged entry to the newly allocated
+/// global [`HandleId`] and wires Bevy's `RequiredComponentsRegistrator`.
 pub const LOCAL_COMP_HANDLE_BIT: u32 = 1 << 31;
 
 /// Status and error codes returned across the Kalpa C ABI (`4 B`, `#[repr(transparent)]`).
+///
+/// # Intent
+/// Provides a `#[no_std]`, C-compatible return code enum without Rust `Result` ABI instability.
+///
+/// # Outcomes
+/// `KalpaResult::OK` (`0`) indicates success; non-zero values indicate deterministic failure
+/// reasons that allow the host or guest to recover cleanly without unwinding or panicking.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KalpaResult(pub u32);
@@ -97,21 +178,21 @@ pub struct KalpaResult(pub u32);
 impl KalpaResult {
     /// Operation succeeded (`0`).
     pub const OK: Self = Self(0);
-    /// Invalid argument, alignment, or wire payload passed across the ABI (`1`).
+    /// Invalid argument, alignment, enum discriminant, or wire payload passed across the ABI (`1`).
     pub const ERR_INVALID_ARG: Self = Self(1);
     /// Unexpected null or misaligned pointer passed across the ABI (`2`).
     pub const ERR_NULL_PTR: Self = Self(2);
-    /// Requested handle, symbol, resource, or component was not found (`3`).
+    /// Requested handle, symbol, resource, query, or component was not found (`3`).
     pub const ERR_NOT_FOUND: Self = Self(3);
-    /// Command buffer slab or per-module heap capacity exhausted (`4`).
+    /// Command buffer slab or per-module `ModHeap` capacity exhausted (`4`).
     pub const ERR_OUT_OF_MEMORY: Self = Self(4);
-    /// Component schema hash or layout mismatch during live reload (`5`).
+    /// Existing component schema hash or layout mismatch during live reload (`5`).
     pub const ERR_SCHEMA_MISMATCH: Self = Self(5);
-    /// Target schedule is currently leased by an active run (`6`).
+    /// Target Bevy schedule is currently leased by an active run (`6`).
     pub const ERR_SCHEDULE_LEASED: Self = Self(6);
-    /// Operation or reserved slot is unsupported in the current runtime configuration (`7`).
+    /// Operation or reserved ABI slot (`3` or `10`) is unsupported in the current runtime configuration (`7`).
     pub const ERR_UNSUPPORTED: Self = Self(7);
-    /// Module cryptographic signature verification failed (`8`).
+    /// Module Ed25519 cryptographic signature verification failed (`8`).
     pub const ERR_SIGNATURE_INVALID: Self = Self(8);
     /// Guest module triggered an unrecoverable runtime fault (`9`).
     pub const ERR_FAULT: Self = Self(9);
@@ -135,10 +216,10 @@ macro_rules! opaque_ctx {
 }
 
 opaque_ctx!(
-    LoadCtx => "Opaque host-owned module registration context (valid only during Slot 0 `register_module`).",
-    HostCtx => "Opaque host-owned general service context (Slots 1 `resolve_handle` and 12 `log_or_fault`).",
-    SysCtx  => "Opaque host-owned per-system / per-worker execution context (Slots 2..=6 and 11).",
-    ModCtx  => "Opaque host-owned per-module lifecycle & heap context (Slots 7..=10).",
+    LoadCtx => "Opaque host-owned module registration context (valid strictly during Slot 0 `register_module`).",
+    HostCtx => "Opaque host-owned general service context (valid during Slot 1 `resolve_handle` and Slot 12 `log_or_fault`).",
+    SysCtx  => "Opaque host-owned per-system / per-worker execution context (valid during Slots 2..=6 and 11; worker-local inside `for_each_chunk`).",
+    ModCtx  => "Opaque host-owned per-module lifecycle & `ModHeap` context (valid during Slots 7..=10 until module unload).",
 );
 
 // ============================================================================
@@ -147,8 +228,25 @@ opaque_ctx!(
 
 /// Borrowed UTF-8 string slice passed across the C ABI (`16 B`, align `8`).
 ///
-/// Mirrors `(const uint8_t *ptr, size_t len)` in C99. When `len == 0`, `ptr` may be null or
-/// dangling; host readers normalize `(NULL, 0)` before creating a Rust slice.
+/// # Intent
+/// Mirrors `(const uint8_t *ptr, size_t len)` without requiring NUL termination or heap allocation.
+///
+/// # Constraints & Order of Operations
+/// - When `len == 0`, `ptr` may be null or dangling; host readers normalize `(NULL, 0)` before
+///   constructing `&str`.
+/// - Borrowed bytes must remain valid for the duration of the FFI call.
+///
+/// # Examples
+///
+/// ```rust
+/// use kalpa_abi::StrView;
+///
+/// let empty = StrView::EMPTY;
+/// assert_eq!(empty.len, 0);
+///
+/// let name = StrView::from_static("Transform");
+/// assert_eq!(name.len, 9);
+/// ```
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct StrView {
@@ -174,6 +272,9 @@ impl StrView {
     }
 
     /// Creates a [`StrView`] from a raw pointer and byte length.
+    ///
+    /// If `len > 0`, `ptr` must point to `len` readable UTF-8 bytes for the duration of the call
+    /// that consumes this view.
     pub const fn from_raw(ptr: *const u8, len: usize) -> Self {
         Self { ptr, len }
     }
@@ -187,12 +288,27 @@ impl Default for StrView {
 
 /// Fixed-capacity POD UTF-8 string stored inline inside ECS components (`4 + N` bytes, align `4`).
 ///
-/// Unlike `String`, `InlineStr<N>` is `Copy`, heap-free, and safe to place inside Bevy ECS tables
-/// and `CmdBuf` slabs without destructors.
+/// # Intent
+/// Replaces heap-allocated `String` inside ECS components (`EntityName`, `SurfaceAssets`,
+/// `MeshSource`) so components remain `Copy`, destructor-free, and safe to store in `CmdBuf` slabs.
 ///
 /// # Layout Invariant
 /// `N` **must** be a multiple of `4` (e.g. `32`, `64`, `128`) so `size_of::<InlineStr<N>>() == 4 + N`
 /// with zero trailing padding.
+///
+/// # Outcomes
+/// - [`InlineStr::from_str_trunc`] truncates cleanly at a UTF-8 code-point boundary.
+/// - [`InlineStr::as_str`] clamps out-of-bounds `len` and invalid UTF-8 defensively without panicking.
+///
+/// # Examples
+///
+/// ```rust
+/// use kalpa_abi::InlineStr;
+///
+/// let s = InlineStr::<32>::from_str_trunc("kalpa_cube");
+/// assert_eq!(s.as_str(), "kalpa_cube");
+/// assert_eq!(s.len, 10);
+/// ```
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InlineStr<const N: usize> {
@@ -242,7 +358,10 @@ impl<const N: usize> Default for InlineStr<N> {
 }
 
 /// 1-based dense host handle identifying a component, resource, event, message, relation, state,
-/// or exported function (`4 B`, `0` = invalid).
+/// or exported function (`4 B`, `0` = [`HandleId::INVALID`]).
+///
+/// Resolved once at module initialization via Slot 1 (`resolve_handle`) and passed by value in hot
+/// descriptors and `CmdBuf` commands.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct HandleId(pub u32);
@@ -252,10 +371,11 @@ impl HandleId {
     pub const INVALID: Self = Self(0);
 }
 
-/// Exact Bevy `Entity::to_bits()` wire representation (`8 B`, `0` = invalid / null sentinel).
+/// Exact Bevy `Entity::to_bits()` wire representation (`8 B`, `0` = [`EntityBits::INVALID`]).
 ///
+/// # Constraints
 /// Host replay **must** decode this via `Entity::try_from_bits(bits.0)` (never `Entity::from_bits`,
-/// which panics on `0`).
+/// which panics on `0` or corrupt generation bits).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct EntityBits(pub u64);
@@ -268,10 +388,19 @@ impl EntityBits {
 /// Runtime layout descriptor for host-native `#[repr(Rust)]` `bevy::transform::components::Transform`
 /// (`24 B`, align `4`, zero padding).
 ///
-/// Because Bevy's `Transform` is `#[repr(Rust)]`, rustc reorders `Quat` (align 16) before `Vec3`
-/// and `-Zrandomize-layout` can permute fields between builds. The host measures `offset_of!` at
-/// startup and exposes this struct as a read-only Slot 4 resource so helper DLLs can read/write
-/// `Transform` columns directly without hardcoding offsets in C99.
+/// # Intent
+/// Enables zero-copy access to Bevy's native `Transform` component from Cranelift JIT and C/C++/Zig
+/// helper DLLs without mirroring `Transform` as a `#[repr(C)]` struct.
+///
+/// # How It Delivers
+/// Because Bevy's `Transform` is `#[repr(Rust)]`, rustc reorders `Quat` (align `16`) ahead of
+/// `Vec3` and `-Zrandomize-layout` can permute fields between builds. The host measures
+/// `offset_of!` at startup and publishes this struct as a read-only Slot 4 resource (`"TransformLayout"`).
+///
+/// # Constraints & Order of Operations
+/// Guests must resolve `"TransformLayout"` via Slot 1 (`RESOLVE_KIND_RES`), declare it read-only
+/// in `SystemDesc::resources`, fetch it via Slot 4 (`res_ptr(..., is_mut = 0)`), and index into
+/// `Transform` columns using `size` and `{translation,rotation,scale}_offset`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransformLayout {
@@ -438,9 +567,21 @@ pub const OBS_FLAG_ON_REMOVE: u32 = 1 << 2;
 
 /// Single query column view inside a [`ChunkView`] (`32 B` = half cache line, align `8`).
 ///
-/// For dense table columns, element `i` lives at `ptr.add(i * stride as usize)`.
-/// For sparse-set columns (`flags & COL_FLAG_SPARSE != 0`), `ptr` points to a host-owned scratch
-/// array of `*mut u8` pointers, so element `i` is `*(ptr as *const *mut u8).add(i)`.
+/// # Intent
+/// Exposes one ECS component column (or message slice) to guest callbacks without per-row FFI calls.
+///
+/// # How It Delivers
+/// - **Dense table columns (`flags & COL_FLAG_SPARSE == 0`):** Element `i` resides contiguously at
+///   `ptr.add(i * stride as usize)`.
+/// - **Sparse-set columns (`flags & COL_FLAG_SPARSE != 0`):** `ptr` points to a host-owned
+///   reusable gather table of `*mut u8`, so element `i` is `*(ptr as *const *mut u8).add(i)`.
+/// - **Optional columns (`flags & COL_FLAG_OPTIONAL != 0`):** `ptr` is null when the current
+///   archetype lacks this component.
+///
+/// # Constraints
+/// Guests reading `changed_ticks` or `added_ticks` must check for null first (`added_ticks` is
+/// populated only for [`TERM_FILTER_ADDED`]; `changed_ticks` only for [`COL_FLAG_WRITE`] or
+/// [`TERM_FILTER_CHANGED`]).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ColView {
@@ -458,9 +599,14 @@ pub struct ColView {
 
 /// 16-byte-aligned host-arena command buffer slab (`24 B`, align `8`).
 ///
-/// Guests encode deferred structural mutations (`Spawn`, `Insert`, `Despawn`, `SendMsg`, etc.) via
-/// [`CmdWriter`] (or direct JIT stores) and call Slot 6 (`cmd_flush_or_grow`) whenever
-/// `cap - cursor < needed_bytes`. The host replays all slabs during `System::apply_deferred`.
+/// # Intent
+/// Buffers deferred structural world mutations (`Spawn`, `Insert`, `Despawn`, `SendMsg`, etc.)
+/// produced during parallel or sequential query callbacks without mutating the Bevy `World` mid-query.
+///
+/// # Constraints & Order of Operations
+/// Guests encode records via [`CmdWriter`] (or inline Cranelift stores) and invoke Slot 6
+/// (`cmd_flush_or_grow`) whenever `cap - cursor < needed_bytes`. The host replays every slab in
+/// deterministic order inside `System::apply_deferred`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct CmdBuf {
@@ -474,8 +620,21 @@ pub struct CmdBuf {
 
 /// Cache-line-sized query chunk pushed to [`ChunkCallbackFn`] (`64 B` = 1 cache line, align `8`).
 ///
-/// Each invocation covers a contiguous slice of entities from a single Bevy archetype table (or a
-/// contiguous message slice when `flags & QUERY_KIND_MESSAGE != 0`).
+/// # Intent
+/// Packs every pointer, tick, and command slab a guest callback needs to process a contiguous
+/// Bevy archetype table slice (or message queue slice when `flags & QUERY_KIND_MESSAGE != 0`)
+/// inside a single cache line.
+///
+/// # Constraints & Order of Operations
+/// - `col_count` is capped at `63` because bit `63` of [`ChunkCallbackFn`]'s return value is
+///   reserved for [`CHUNK_STOP`].
+/// - `sys_ctx` is a thread-safe worker context valid for nested Slot 4/5/6/11/12 calls on the
+///   current callback thread; never stash it beyond the callback return.
+///
+/// # Outcomes
+/// When [`ChunkCallbackFn`] writes `this_run_tick` into modified rows' `changed_ticks[i]` and
+/// sets bit `k` in the returned `u64` mask, the host bumps Bevy's `Column::get_summary_tick()`
+/// once for the entire chunk instead of per entity.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ChunkView {
@@ -507,9 +666,10 @@ pub struct ChunkView {
 
 /// Callback invoked by the host for each chunk during Slot 2 (`for_each_chunk`).
 ///
-/// Returns a bitmask where bits `0..=62` mark columns modified during this chunk (prompting the
-/// host to bump Bevy's `Column::get_summary_tick()` once per chunk), optionally OR'd with
-/// [`CHUNK_STOP`] (bit `63`) to halt iteration early without losing dirty bits.
+/// # Intent & Outcomes
+/// Delivers one [`ChunkView`] batch to the guest and collects a `u64` dirty-column summary mask
+/// (bits `0..=62`), optionally OR'd with [`CHUNK_STOP`] (bit `63`) to halt iteration early (for
+/// example in `.any()`) without losing dirty bits for rows already modified in this chunk.
 ///
 /// # Safety
 /// - `chunk` MUST point to a valid, host-initialized [`ChunkView`] for the duration of the call.
@@ -528,12 +688,18 @@ pub type TaskFn = unsafe extern "C" fn(mod_ctx: *mut ModCtx, args_ptr: *const u8
 
 /// Entry point invoked by the Bevy scheduler for each registered dynamic system.
 ///
+/// Inside this callback, guests dispatch queries via Slot 2 (`for_each_chunk`), read/write
+/// declared resources via Slot 4 (`res_ptr`), and inspect individual entities via Slot 5 (`entity_get`).
+///
 /// # Safety
 /// - `sys_ctx` MUST point to a valid host-owned [`SysCtx`] scoped to this system execution.
 /// - Implementation MUST NOT unwind across the C ABI boundary.
 pub type SystemEntryFn = unsafe extern "C" fn(sys_ctx: *mut SysCtx);
 
 /// Entry point invoked synchronously on immediate `Event`, `EntityEvent`, `Add<C>`, or `Remove<C>` triggers.
+///
+/// Commands recorded during an observer execution are flushed inside a bounded re-entrant replay
+/// loop (`MAX_OBSERVER_DEPTH = 16`).
 ///
 /// # Safety
 /// - `sys_ctx` MUST point to a valid host-owned [`SysCtx`].
@@ -547,6 +713,10 @@ pub type ObserverEntryFn = unsafe extern "C" fn(
 );
 
 /// Exported cross-module or helper DLL function invoked via Slot 11 (`call_exported`).
+///
+/// # Intent
+/// Enables zero-atomic synchronous calls into native math/physics helper DLLs or sibling modules
+/// without polluting the frozen 13-slot ABI.
 ///
 /// # Safety
 /// - `sys_ctx` MUST point to a valid host-owned [`SysCtx`].
@@ -567,7 +737,11 @@ pub type ExportedEntryFn = unsafe extern "C" fn(
 // 6. Declarative Module Registration Descriptors (Slot 0)
 // ============================================================================
 
-/// POD struct/component field metadata used for schema hashing and live resource field migration (`40 B`, align `8`).
+/// POD struct/component field metadata used for schema hashing and live resource migration (`40 B`, align `8`).
+///
+/// # Intent
+/// Describes a single field's name, canonical recursive type fingerprint, tag, and byte layout so
+/// `kalpa_runtime` can perform field-wise live migration on reloaded `resource` singletons.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct FieldDesc {
@@ -586,6 +760,12 @@ pub struct FieldDesc {
 }
 
 /// Component, resource, event, message, or relation schema descriptor (`64 B` = 1 cache line, align `8`).
+///
+/// # Constraints
+/// - Changing a `resource`'s `schema_hash` on hot-reload triggers field-wise POD migration from
+///   `default_bytes` + matching `(name, type_hash, size)` fields.
+/// - Changing an existing `component`'s layout on hot-reload returns [`KalpaResult::ERR_SCHEMA_MISMATCH`]
+///   to avoid destructive multi-archetype migration and `Add`/`Remove` observer churn.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ComponentDesc {
@@ -612,6 +792,10 @@ pub struct ComponentDesc {
 }
 
 /// Dynamic state or substate machine descriptor (`48 B`, align `8`).
+///
+/// # How It Delivers
+/// Registered inside `DynamicStates` so Kratu scripts and DLLs can declare runtime `States` /
+/// `SubStates` enums without compile-time Rust monomorphization.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct StateDesc {
@@ -640,6 +824,11 @@ pub struct QueryTermDesc {
 }
 
 /// Declarative query specification registered ahead of time for Bevy `FilteredAccessSet` soundness (`16 B`, align `8`).
+///
+/// # Constraints
+/// Every ECS or message query executed via Slot 2 (`for_each_chunk`) or Slot 5 (`entity_get`)
+/// must be declared upfront in [`SystemDesc::queries`] or [`ObserverDesc::queries`] so Bevy's
+/// parallel scheduler can prove disjoint access across systems.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct QueryDesc {
@@ -662,6 +851,13 @@ pub struct ResourceAccessDesc {
 }
 
 /// Dynamic system registration descriptor (`128 B` = 2 cache lines, align `8`).
+///
+/// # Constraints & Order of Operations
+/// - `schedule_name` must name a supported Bevy schedule (`"Startup"`, `"PreUpdate"`, `"Update"`,
+///   `"FixedUpdate"`, `"PostUpdate"`, `"Last"`, `"OnEnter"`, or `"OnExit"`).
+/// - On live reload, if a module's system names, schedules, and `FilteredAccessSet`s are
+///   unchanged, the host swaps `entry_fn` pointers in-place at `ModLifecycleFlush` with zero
+///   Bevy `Schedule` rebuild.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct SystemDesc {
@@ -698,6 +894,11 @@ pub struct SystemDesc {
 }
 
 /// Dynamic observer registration descriptor (`64 B` = 1 cache line, align `8`).
+///
+/// # How It Delivers
+/// Supports global event observers (`target_entity == INVALID`), static entity-targeted observers,
+/// dynamic per-entity observers attached via `CmdOpcode::Observe`, and `Add<C>` / `Remove<C>`
+/// lifecycle hooks (`OBS_FLAG_ON_ADD` / `OBS_FLAG_ON_REMOVE`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ObserverDesc {
@@ -734,6 +935,11 @@ pub struct ExportedFnDesc {
 }
 
 /// Top-level declarative module manifest passed to Slot 0 (`register_module`) (`88 B`, align `8`).
+///
+/// # Constraints & Order of Operations
+/// Guests pass this once during module init via Slot 0 with `struct_size == size_of::<ModuleDesc>()`
+/// and `abi_version == ABI_VERSION`. All referenced descriptor arrays and strings are copied or
+/// validated by the host before Slot 0 returns.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ModuleDesc {
@@ -773,9 +979,17 @@ pub struct ModuleDesc {
 
 /// Permanently frozen 13-slot host function table (`0..=12`, `112 B` on 64-bit, align `8`).
 ///
-/// Handed to guest modules at load time. Every slot is an `Option<unsafe extern "C" fn(...)>` so
-/// null pointers are represented idiomatically without undefined behavior and callers verify
-/// `struct_size` / `abi_version` before dispatching.
+/// # Intent
+/// Constitutes the complete runtime host interface exposed to both Kratu JIT code and native
+/// `.cdylib` helper DLLs.
+///
+/// # Constraints
+/// - Handed to guest modules at load time; callers must verify `struct_size` (`112` on 64-bit)
+///   and `abi_version` (`ABI_VERSION`) before invoking any slot.
+/// - Every slot is `Option<unsafe extern "C" fn(...)>` so null function pointers cannot cause
+///   immediate UB in Rust and every callback strictly obeys `nounwind`.
+/// - Slot count (`13`) is permanently frozen; slots `3` and `10` are reserved and return
+///   [`KalpaResult::ERR_UNSUPPORTED`].
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct KalpaHostApi {
@@ -807,7 +1021,7 @@ pub struct KalpaHostApi {
             user_data: *mut c_void,
         ) -> KalpaResult,
     >,
-    /// **Slot 3:** Reserved pull-iterator slot (`ERR_UNSUPPORTED` in Run 1; Kratu uses Slot 2 push).
+    /// **Slot 3:** Reserved pull-iterator slot (returns [`KalpaResult::ERR_UNSUPPORTED`]; Kratu uses Slot 2 push).
     pub iter_next_chunk: Option<
         unsafe extern "C" fn(
             sys_ctx: *mut SysCtx,
@@ -852,7 +1066,7 @@ pub struct KalpaHostApi {
     /// **Slot 9:** Per-module isolated heap deallocation.
     pub mem_dealloc:
         Option<unsafe extern "C" fn(mod_ctx: *mut ModCtx, ptr: *mut u8, size: usize, align: usize)>,
-    /// **Slot 10:** Reserved async task-pool slot (`ERR_UNSUPPORTED` in Run 1).
+    /// **Slot 10:** Reserved async task-pool slot (returns [`KalpaResult::ERR_UNSUPPORTED`]).
     pub spawn_task: Option<
         unsafe extern "C" fn(
             mod_ctx: *mut ModCtx,

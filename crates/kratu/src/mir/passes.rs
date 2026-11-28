@@ -1,15 +1,16 @@
 //! Four zero-magic ECS MIR optimization passes and generic MIR traversal visitors.
 //!
-//! # Pipeline Overview
+//! # Intent
+//! Transform lowered structured MIR into an execution-ready ECS plan—hoisting invariant
+//! singleton loads, enabling safe `FOR_EACH_PAR` parallelism, computing exact `Changed<T>`
+//! dirty-column masks, detecting `ParamSet` conflicts, coalescing spawn loops, and indexing
+//! `TempSlot` parent-child trees—all transparently without hidden runtime magic.
 //!
+//! # How It Delivers
 //! After `crate::mir::lower` lowers the CST + semantic side-tables into a [`MirModule`],
 //! [`run_passes`] (or [`run_passes_with_profile`] for Release/transpile stripping) runs
 //! **four deterministic, zero-magic ECS passes** over every [`super::MirSystem`] and
-//! [`super::MirObserver`].
-//!
-//! After every pass, `sync_queries` mirrors each embedded [`MirStmt::QueryChain`] and
-//! [`MirExpr::QueryExpr`] back into the parent's flat `queries[q.query_idx]` table so
-//! downstream backends (`cranelift-jit` and Bevy Rust transpilation) never see stale metadata.
+//! [`super::MirObserver`], syncing `queries[q.query_idx]` after each pass via `sync_queries`:
 //!
 //! ```text
 //!   MirModule (from mir::lower)
@@ -19,6 +20,29 @@
 //!       ├──► Pass 2: Selective Changed<T> Dirty Mask & Lazy entity_get   ──► sync_queries
 //!       ├──► Pass 3: Static FilteredAccessSet / ParamSet & Disjointness  ──► sync_queries
 //!       └──► Pass 4: SpawnBatch Coalescing & 1-Based TempSlot Assignment ──► sync_queries
+//! ```
+//!
+//! # Constraints & Order of Operations
+//! - **Pass order is strict (`1 -> 2 -> 3 -> 4`):** Pass 1 sets `col_idx` (`<= 62`) and `parallel`
+//!   before Pass 2 records written `col_idx` bits into `selective_dirty_cols`, Pass 3 disables
+//!   `parallel` on conflicting `ParamSet` queries, and Pass 4 coalesces `ForRange` spawn loops
+//!   and assigns `TempSlot` IDs.
+//! - **Sync invariant:** `sync_queries` runs after every pass so embedded `QueryChain`/`QueryExpr`
+//!   nodes and `MirSystem::queries` / `MirObserver::queries` never diverge.
+//!
+//! # Outcomes
+//! Downstream backends (`cranelift-jit` and standalone Bevy Rust transpilation) read precomputed
+//! `parallel`, `selective_dirty_cols`, `lazy_mut`, `needs_param_set`, `SpawnBatch`, and
+//! `temp_slot` flags directly.
+//!
+//! # Example
+//! ```
+//! use kratu::mir::{BuildProfile, MirSink, passes};
+//!
+//! let parsed = kratu::parse("module ex;\ncomponent Hp { v: f32 = 100.0 }\nsys heal { query(h: &mut Hp).update(|c| { c.h.v += 1.0; }); }\nschedule Update { heal }\n");
+//! let mut mir = kratu::analyze(&parsed, &kratu::HostSchema::default()).unwrap();
+//! passes::run_passes_with_profile(&mut mir, BuildProfile::Release).unwrap();
+//! assert!(matches!(&mir.systems[0].queries[0].sink, MirSink::Update { selective_dirty_cols, .. } if selective_dirty_cols == &[0]));
 //! ```
 //!
 //! # The 4 Zero-Magic ECS Passes (Before / After Guide)
@@ -199,7 +223,7 @@ fn run_body_passes(
         ReleaseStripper.visit_stmts(body);
     }
 
-    Pass1 {
+    ChunkFusionAndHoistPass {
         ro_res: &ro_flags,
         has_mut_res,
         hoist_counter: 0,
@@ -209,17 +233,18 @@ fn run_body_passes(
     .visit_stmts(body);
     sync_queries(body, queries);
 
-    Pass2.visit_stmts(body);
+    SelectiveDirtyPass.visit_stmts(body);
     sync_queries(body, queries);
 
-    pass3_queries(body, queries, diags);
+    infer_param_sets_and_disjointness(body, queries, diags);
     sync_queries(body, queries);
 
-    Pass4 { next_slot: 1 }.visit_stmts(body);
+    SpawnBatchAndTempSlotPass { next_slot: 1 }.visit_stmts(body);
     sync_queries(body, queries);
 }
 
-fn err(code: &'static str, msg: impl Into<String>, label: impl Into<String>) -> Diagnostic {
+/// Constructs a pass-level `Diagnostic` (`E0201` / `E0203`) when a MIR invariant fails.
+fn pass_error(code: &'static str, msg: impl Into<String>, label: impl Into<String>) -> Diagnostic {
     Diagnostic {
         code,
         severity: Severity::Error,
@@ -531,7 +556,7 @@ impl MirVisitMut for ReleaseStripper {
 
 /// Pass 1 rewriter: validates column limits, hoists loop-invariant immutable resource reads
 /// before queries, and computes `FOR_EACH_PAR` eligibility.
-struct Pass1<'a> {
+struct ChunkFusionAndHoistPass<'a> {
     ro_res: &'a [bool],
     has_mut_res: bool,
     hoist_counter: u32,
@@ -540,7 +565,7 @@ struct Pass1<'a> {
     diags: &'a mut Vec<Diagnostic>,
 }
 
-impl Pass1<'_> {
+impl ChunkFusionAndHoistPass<'_> {
     /// Redirects `self.pre_hoist` to `buf` for the duration of `f`.
     fn with_hoist_buf<R>(&mut self, buf: &mut Vec<MirStmt>, f: impl FnOnce(&mut Self) -> R) -> R {
         std::mem::swap(&mut self.pre_hoist, buf);
@@ -581,7 +606,7 @@ impl Pass1<'_> {
     }
 }
 
-impl MirVisitMut for Pass1<'_> {
+impl MirVisitMut for ChunkFusionAndHoistPass<'_> {
     fn visit_stmts(&mut self, stmts: &mut Vec<MirStmt>) {
         let mut i = 0;
         while i < stmts.len() {
@@ -675,7 +700,7 @@ impl MirVisitMut for Pass1<'_> {
             }
         }
         if c_idx > 63 {
-            self.diags.push(err(
+            self.diags.push(pass_error(
                 "E0203",
                 format!("query accesses {c_idx} columns (> 63 ABI limit)"),
                 "exceeds 63-column limit",
@@ -840,12 +865,14 @@ impl MirVisit for ParBlockerFinder {
     }
 }
 
+/// Returns `true` if any statement inside `stmts` blocks `FOR_EACH_PAR` execution.
 fn stmts_block_par(stmts: &[MirStmt]) -> bool {
     let mut f = ParBlockerFinder::default();
     f.visit_stmts(stmts);
     f.0
 }
 
+/// Returns `true` if `expr` contains a nested query or mutable resource access blocking `@par`.
 fn expr_blocks_par(expr: &MirExpr) -> bool {
     let mut f = ParBlockerFinder::default();
     f.visit_expr(expr);
@@ -858,9 +885,9 @@ fn expr_blocks_par(expr: &MirExpr) -> bool {
 
 /// Pass 2 analyzer: populates `selective_dirty_cols` on `.update` sinks and sets `lazy_mut` on
 /// written `.entity(target)` columns.
-struct Pass2;
+struct SelectiveDirtyPass;
 
-impl MirVisitMut for Pass2 {
+impl MirVisitMut for SelectiveDirtyPass {
     fn visit_query(&mut self, q: &mut MirQueryChain) {
         if let Some(nt) = &mut q.named_target {
             self.visit_expr(nt);
@@ -926,7 +953,7 @@ impl MirVisit for WrittenColsCollector {
 
 /// Tags overlapping top-level queries for Bevy `ParamSet` lowering and enforces `E0201`
 /// borrow disjointness on nested `.entity(...)` queries.
-fn pass3_queries(
+fn infer_param_sets_and_disjointness(
     stmts: &mut Vec<MirStmt>,
     queries: &mut [MirQueryChain],
     diags: &mut Vec<Diagnostic>,
@@ -958,6 +985,7 @@ fn pass3_queries(
     .visit_stmts(stmts);
 }
 
+/// Collects component names whose `MirQueryAccess` satisfies `pred`.
 fn term_names(q: &MirQueryChain, pred: impl Fn(MirQueryAccess) -> bool) -> HashSet<&str> {
     q.terms
         .iter()
@@ -995,10 +1023,13 @@ fn queries_overlap(a: &MirQueryChain, b: &MirQueryChain) -> bool {
     })
 }
 
+/// Returns `true` for write-capable query access modes (`Write` or `OptWrite`).
 fn is_write_access(access: MirQueryAccess) -> bool {
     matches!(access, MirQueryAccess::Write | MirQueryAccess::OptWrite)
 }
 
+/// Tags every `MirQueryChain` whose `query_idx` appears in the conflict set with `needs_param_set = true`
+/// and clears `parallel = false` so sequential Bevy `ParamSet` execution stays deterministic.
 struct ParamSetApplier<'a>(&'a HashSet<u32>);
 
 impl MirVisitMut for ParamSetApplier<'_> {
@@ -1011,6 +1042,8 @@ impl MirVisitMut for ParamSetApplier<'_> {
     }
 }
 
+/// Verifies that nested `.entity(...)` queries never alias or write any component mutably
+/// borrowed by an enclosing query (`E0201`).
 struct NestedDisjointnessChecker<'a> {
     outer_muts: HashSet<String>,
     diags: &'a mut Vec<Diagnostic>,
@@ -1029,7 +1062,7 @@ impl MirVisit for NestedDisjointnessChecker<'_> {
                 if t.access != MirQueryAccess::Entity
                     && (is_write_access(t.access) || self.outer_muts.contains(&t.comp_name))
                 {
-                    self.diags.push(err(
+                    self.diags.push(pass_error(
                         "E0201",
                         format!(
                             "nested `.entity(...)` borrow conflicts on `{}`",
@@ -1070,11 +1103,11 @@ impl MirVisit for NestedDisjointnessChecker<'_> {
 
 /// Coalesces child-free `for` spawn loops into [`MirStmt::SpawnBatch`] and assigns monotonic
 /// 1-based `TempSlot` IDs to parent [`MirSpawn`] nodes with children.
-struct Pass4 {
+struct SpawnBatchAndTempSlotPass {
     next_slot: u32,
 }
 
-impl MirVisitMut for Pass4 {
+impl MirVisitMut for SpawnBatchAndTempSlotPass {
     fn visit_stmt(&mut self, stmt: &mut MirStmt) {
         match stmt {
             MirStmt::Spawn(sp) => {

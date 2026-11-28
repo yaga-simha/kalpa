@@ -1,33 +1,45 @@
 //! Module loading, shadow-copied `.cdylib` lifecycle, custom Bevy `System`, `ModLifecycleFlush`,
 //! and permanent `OncePre`/`OncePost` anchors.
 //!
-//! # Module Lifecycle & Safe-Point Rules
+//! # Intent
 //!
-//! Loading, hot-swapping, or unloading a module mutates Bevy schedules and releases executable
-//! memory (`libloading::Library` or Cranelift `JITModule`). Doing either while a schedule is
-//! leased or while another thread could still jump into old code pointers would cause UB.
-//! Therefore this module enforces four strict invariants:
+//! Manage the full runtime lifecycle of loaded `.cdylib` and Cranelift JIT modules—integrating
+//! dynamic guest systems into Bevy's parallel scheduler (`FilteredAccessSet`), hot-swapping code
+//! pointers with zero schedule rebuilds when topology is unchanged, and enforcing safe-point
+//! reclamation so executable pages and `ModHeap` slabs are never freed while in use.
+//!
+//! # How It Delivers
+//!
+//! - **Custom Bevy `System` ([`KalpaDynamicSystem`]):** Declares exact read/write/with/without
+//!   `FilteredAccessSet` bounds in `System::initialize`, calls `entry_ptr` in `run_unsafe`, and
+//!   replays collected `OwnedCmdSlab`s in `apply_deferred`.
+//! - **Unified loader ([`run_module_init_and_commit`]):** Runs `kalpa_module_init` for both
+//!   shadow-copied `.cdylib`s (`load_native_dll_impl`) and Cranelift JIT modules, rolling back on
+//!   any failure.
+//! - **Fast in-place hot-swap (`hot_swap_same_topology`):** When `SystemTopologyKey` lists match,
+//!   swaps `Arc<AtomicPtr<()>>` function pointers in place without touching Bevy `Schedule`s.
+//!
+//! # Constraints & Order of Operations
 //!
 //! 1. **Leased-schedule guard ([`is_lifecycle_safe_now`]):** Direct loads fail with
-//!    [`ModLoadError::ScheduleLeased`] unless `leased <= {ModLifecycleFlush, Main}` (and never
-//!    while `Main` is running outside `ModLifecycleFlush`). Unloads called while leased are queued
-//!    in [`PendingModLifecycleOps`] and drained at `ModLifecycleFlush` (after `Last`).
-//! 2. **Compile-before-swap + RAII init context ([`run_module_init_and_commit`]):** Both native
-//!    `.cdylib` modules and Cranelift JIT modules run `kalpa_module_init` through the same helper,
-//!    with [`InitRegistryGuard`] ensuring `HostCtxData::registry_during_init` is always cleared on
-//!    scope exit. Any init failure rolls back the new heap/backend cleanly while keeping the
-//!    last-known-good module running.
-//! 3. **Zero-rebuild in-place hot-swap ([`hot_swap_same_topology`]):** If a reloaded module keeps
-//!    the exact same [`SystemTopologyKey`] list (names, schedules, sets, queries, resources, state
-//!    predicates), we atomically swap each `KalpaDynamicSystem`'s `entry_ptr` (`Arc<AtomicPtr<()>>`)
-//!    without rebuilding any Bevy `Schedule`. Pending `OnceQueues` entries referencing the old
-//!    backend are purged BEFORE releasing old code pages.
-//! 4. **Mandatory 3-step eviction order ([`evict_module_with_preserved_exports`]):**
+//!    `ModLoadError::ScheduleLeased` unless `leased <= {ModLifecycleFlush, Main}` (and never while
+//!    `Main` is running outside `ModLifecycleFlush`). Unloads called while leased are queued in
+//!    `PendingModLifecycleOps` and drained at `ModLifecycleFlush` (after `Last`).
+//! 2. **RAII init pointer safety:** `InitRegistryGuard` guarantees `HostCtxData::registry_during_init`
+//!    returns to null on scope exit.
+//! 3. **Pending `OnceQueues` purge:** In-place hot-swaps purge queued `OnceEntry` items referencing
+//!    the old backend *before* freeing old executable code pages.
+//! 4. **Mandatory 3-step eviction order (`evict_module_with_preserved_exports`):**
 //!    - Step 1: Disarm systems, observers, state-transition systems, `OnceQueues`, and non-reexported
 //!      Slot 11 functions, and remove `KalpaModSet(mod_id)` from all 6 dynamic schedules.
 //!    - Step 2: Drop `ModCtxData` (`ModHeap` frees all host slabs in O(1)) and `HostCtxData`.
 //!    - Step 3: Free executable pages (`ModuleBackend::free` -> `drop(Library)` + remove shadow file,
 //!      or `unsafe { jit.free_memory() }`).
+//!
+//! # Outcomes
+//!
+//! - Unchanged-topology edits preserve `ModId`, entity state, and Bevy's compiled schedule graph.
+//! - Topology-changing reloads of an already-started module suppress duplicate `Startup` runs.
 //!
 //! # Why `unsafe` Is Needed Here
 //!
@@ -37,6 +49,14 @@
 //! - Implementing Bevy's `System::run_unsafe` over `UnsafeWorldCell` (disjointness proved in
 //!   `System::initialize` via `FilteredAccessSet`).
 //! - Calling `cranelift_jit::JITModule::free_memory()` once all code pointers are disarmed.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! // Enqueue a one-shot hook and trigger all module `once` entries on demand:
+//! world.enqueue_once_fn("Update", OncePhase::Pre, my_once_fn);
+//! let count = world.trigger_once_systems();
+//! ```
 
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -78,7 +98,9 @@ use crate::types::{
     ScheduleControl, SystemControlEntry,
 };
 
+/// Monotonic generator for [`ModId`] handles.
 static NEXT_MOD_ID: AtomicU64 = AtomicU64::new(1);
+/// Monotonic sequence suffix for shadow-copied `.dylib`/`.so`/`.dll` temp filenames.
 static NEXT_SHADOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical list of Bevy schedules that host dynamic Kalpa systems and `OncePre`/`OncePost` anchors.
@@ -91,6 +113,7 @@ const DYNAMIC_SCHEDULES: [&str; 6] = [
     "Last",
 ];
 
+/// Maps a schedule string to its canonical `'static` name (defaulting unknown names to `"Update"`).
 fn intern_schedule_name(schedule: &str) -> &'static str {
     match schedule {
         "Startup" => "Startup",
@@ -102,6 +125,7 @@ fn intern_schedule_name(schedule: &str) -> &'static str {
     }
 }
 
+/// Maps a schedule name to Bevy's [`InternedScheduleLabel`].
 fn intern_schedule_label(schedule: &str) -> InternedScheduleLabel {
     match schedule {
         "Startup" => Startup.intern(),
@@ -113,10 +137,12 @@ fn intern_schedule_label(schedule: &str) -> InternedScheduleLabel {
     }
 }
 
+/// Returns `true` for state-transition hook schedules (`"OnEnter"` / `"OnExit"`).
 fn is_state_transition(schedule: &str) -> bool {
     schedule == "OnEnter" || schedule == "OnExit"
 }
 
+/// Extracts `OncePhase` from `SystemDesc.flags`, or `None` for normal repeating systems.
 fn once_phase_of(flags: u32) -> Option<OncePhase> {
     if (flags & SYS_FLAG_ONCE_PRE) != 0 {
         Some(OncePhase::Pre)
@@ -127,10 +153,12 @@ fn once_phase_of(flags: u32) -> Option<OncePhase> {
     }
 }
 
+/// Returns `true` if `sys` installs into one of the 6 repeating dynamic Bevy schedules.
 fn is_scheduled_system(sys: &StagedSystem) -> bool {
     once_phase_of(sys.flags).is_none() && !is_state_transition(&sys.schedule_name)
 }
 
+/// Converts a [`SystemEntryFn`] function pointer into `*mut ()` for lock-free `AtomicPtr` storage.
 #[inline]
 fn entry_fn_to_ptr(entry: SystemEntryFn) -> *mut () {
     (entry as *const ()).cast_mut()
@@ -171,6 +199,7 @@ pub(crate) struct CompiledObserver {
     pub(crate) faulted: Arc<AtomicBool>,
 }
 
+/// Converts a staged [`StagedObserver`] into a live [`CompiledObserver`] bound to `mod_id`.
 fn compile_observer(
     mod_id: ModId,
     mod_name: &str,
@@ -256,6 +285,7 @@ pub(crate) struct OnceEntry {
     pub(crate) faulted: Arc<AtomicBool>,
 }
 
+/// Builds an [`OnceEntry`] for a `once(pre)`/`once(post)` or deferred `Startup` invocation.
 fn build_once_entry(
     mod_name: &str,
     sys: &StagedSystem,
@@ -289,6 +319,7 @@ struct LoadedModule {
     backend: Option<ModuleBackend>,
 }
 
+/// Comparable structural signature of a scheduled system used to detect zero-rebuild hot-swaps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SystemTopologyKey {
     name: String,
@@ -306,6 +337,7 @@ struct SystemTopologyKey {
 }
 
 impl SystemTopologyKey {
+    /// Extracts the structural key from a staged system (excluding the volatile `entry_fn` address).
     fn from_staged(s: &StagedSystem) -> Self {
         Self {
             name: s.name.clone(),
@@ -338,6 +370,7 @@ pub(crate) struct KalpaRuntimeState {
 }
 
 impl KalpaRuntimeState {
+    /// Returns all active, non-faulted observers matching `(event_handle, required_flag, target_bits)`.
     pub(crate) fn matching_observers(
         &self,
         event_handle: HandleId,
@@ -359,6 +392,7 @@ impl KalpaRuntimeState {
             .collect()
     }
 
+    /// Binds an entity-scoped observer slot (`CmdOpcode::Observe`) to `target` and activates it.
     pub(crate) fn attach_observer_index(&mut self, observer_idx: u32, target: EntityBits) {
         if let Some(obs) = self.observers.get_mut(observer_idx as usize) {
             obs.target_entity = target;
@@ -366,6 +400,7 @@ impl KalpaRuntimeState {
         }
     }
 
+    /// Registers an observer directly during unit tests.
     #[cfg(test)]
     pub(crate) fn push_test_observer(&mut self, obs: CompiledObserver) {
         self.observers.push(obs);
@@ -385,27 +420,32 @@ pub(crate) struct OnceQueues {
 }
 
 impl OnceQueues {
+    /// Canonicalizes `(schedule, phase)` for map lookup.
     fn key(schedule: &str, phase: OncePhase) -> (&'static str, OncePhase) {
         (intern_schedule_name(schedule), phase)
     }
 
+    /// Appends a one-shot entry to the tail of its `(schedule, phase)` FIFO queue.
     pub(crate) fn push_entry(&mut self, entry: OnceEntry) {
         let key = Self::key(&entry.schedule_name, entry.phase);
         self.queues.entry(key).or_default().push_back(entry);
     }
 
+    /// Purges all queued one-shot entries belonging to a disarmed or hot-swapped module.
     pub(crate) fn remove_for_mod(&mut self, mod_name: &str, faulted: &Arc<AtomicBool>) {
         for q in self.queues.values_mut() {
             q.retain(|e| !Arc::ptr_eq(&e.faulted, faulted) && e.mod_name != mod_name);
         }
     }
 
+    /// Returns `true` when at least one entry is pending for `(schedule, phase)`.
     pub(crate) fn non_empty(&self, schedule: &'static str, phase: OncePhase) -> bool {
         self.queues
             .get(&(schedule, phase))
             .is_some_and(|q| !q.is_empty())
     }
 
+    /// Drains all pending entries for `(schedule, phase)` in FIFO order.
     pub(crate) fn drain_for(&mut self, schedule: &'static str, phase: OncePhase) -> Vec<OnceEntry> {
         self.queues
             .get_mut(&(schedule, phase))
@@ -607,7 +647,8 @@ pub(crate) fn is_lifecycle_safe_now(world: &World) -> bool {
 
 /// Initializes host FFI resources, built-in handles, and permanent maintenance systems on `app`.
 pub(crate) fn init_ffi_resources(app: &mut App) {
-    app.init_resource::<KalpaHostRegistry>()
+    app.init_resource::<crate::types::TrustMode>()
+        .init_resource::<KalpaHostRegistry>()
         .init_resource::<KalpaRuntimeState>()
         .init_resource::<DynamicMessageQueues>()
         .init_resource::<OnceQueues>()
@@ -625,10 +666,12 @@ pub(crate) fn init_ffi_resources(app: &mut App) {
         .add_systems(Last, swap_message_queues_system);
 }
 
+/// Records in `Startup` (after `KalpaDynamicSet`) that initial startup has already executed.
 fn mark_startup_ran_system(mut rt: bevy::prelude::ResMut<KalpaRuntimeState>) {
     rt.startup_ran = true;
 }
 
+/// Rotates double-buffered `DynamicMessageQueues` (`buf_a <-> buf_b`) at the end of `Last`.
 fn swap_message_queues_system(world: &mut World) {
     if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
         queues.swap_all();
@@ -733,6 +776,9 @@ pub(crate) fn load_native_dll_impl(
         return Err(ModLoadError::ScheduleLeased);
     }
 
+    let trust_mode = crate::trust::current_trust_mode(world);
+    crate::trust::verify_native_library(&trust_mode, path)?;
+
     let shadow_path = shadow_copy_library(path)?;
     // SAFETY: `shadow_path` is a freshly copied dynamic library owned exclusively by this process.
     let lib = match unsafe { libloading::Library::new(&shadow_path) } {
@@ -761,6 +807,7 @@ pub(crate) fn load_native_dll_impl(
     )
 }
 
+/// Maps a Slot 0 failure (`KalpaResult` + optional detail) to a user-facing [`ModLoadError`].
 fn map_init_error(res: KalpaResult, last_err: Option<(KalpaResult, String)>) -> ModLoadError {
     if let Some((code, name)) = last_err {
         if code == KalpaResult::ERR_SCHEMA_MISMATCH {
@@ -778,6 +825,8 @@ fn map_init_error(res: KalpaResult, last_err: Option<(KalpaResult, String)>) -> 
     ModLoadError::InitFailed(res)
 }
 
+/// Copies a `.cdylib` to a unique process/sequence temp path so the original file stays unlocked
+/// for recompilation on Windows/macOS/Linux while loaded.
 fn shadow_copy_library(src: &Path) -> Result<PathBuf, ModLoadError> {
     if !src.exists() {
         return Err(ModLoadError::Library(format!(
@@ -796,6 +845,7 @@ fn shadow_copy_library(src: &Path) -> Result<PathBuf, ModLoadError> {
     Ok(dst)
 }
 
+/// Commits a validated [`StagedModule`], taking the zero-rebuild hot-swap path when topology matches.
 pub(crate) fn commit_staged_module(
     world: &mut World,
     staged: StagedModule,
@@ -835,6 +885,8 @@ pub(crate) fn commit_staged_module(
     )
 }
 
+/// Fast path: atomically swaps `SystemEntryFn` pointers in-place with zero Bevy `Schedule` rebuild,
+/// purges stale `OnceQueues`, replaces observers/state hooks/exports, and frees the old backend.
 fn hot_swap_same_topology(
     world: &mut World,
     idx: usize,
@@ -923,6 +975,8 @@ fn hot_swap_same_topology(
     mod_id
 }
 
+/// Fresh install or topology-changing reload: evicts any same-named predecessor (preserving
+/// re-exported Slot 11 handles) and installs systems into their target Bevy schedules.
 fn install_fresh_module(
     world: &mut World,
     staged: StagedModule,
@@ -1050,6 +1104,7 @@ fn install_fresh_module(
     Ok(mod_id)
 }
 
+/// Clears Slot 11 dispatch slots for exports removed across a reload and refreshes the snapshot.
 fn clear_stale_exports(world: &mut World, stale_exports: &[HandleId]) {
     if !stale_exports.is_empty()
         && let Some(mut reg) = world.get_resource_mut::<KalpaHostRegistry>()
@@ -1061,6 +1116,7 @@ fn clear_stale_exports(world: &mut World, stale_exports: &[HandleId]) {
     }
 }
 
+/// Begins deferring newly-loaded modules' `Startup` entries during an atomic DAG cascade.
 #[cfg(feature = "kratu-jit")]
 pub(crate) fn begin_startup_batch(world: &mut World) {
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
@@ -1069,6 +1125,7 @@ pub(crate) fn begin_startup_batch(world: &mut World) {
     }
 }
 
+/// Discards deferred `Startup` entries if a DAG cascade rolls back mid-batch.
 #[cfg(feature = "kratu-jit")]
 pub(crate) fn discard_startup_batch(world: &mut World) {
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
@@ -1077,6 +1134,7 @@ pub(crate) fn discard_startup_batch(world: &mut World) {
     }
 }
 
+/// Flushes all deferred `Startup` entries after every module in a DAG cascade commits cleanly.
 #[cfg(feature = "kratu-jit")]
 pub(crate) fn commit_startup_batch(world: &mut World) {
     let entries = if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
@@ -1088,6 +1146,7 @@ pub(crate) fn commit_startup_batch(world: &mut World) {
     run_once_entries(world, entries);
 }
 
+/// Installs `OnEnter`/`OnExit` systems from `systems` into `KalpaRuntimeState` and `ScheduleControl`.
 fn push_state_systems_into(
     world: &mut World,
     mod_id: ModId,
@@ -1126,6 +1185,8 @@ fn push_state_systems_into(
     }
 }
 
+/// Inserts `dyn_sys` into its target Bevy schedule with `KalpaDynamicSet`, `KalpaModSet`, and
+/// `before`/`after` ordering against `ExternalSetRegistry` or `KalpaNamedSet`.
 fn add_dynamic_system_to_schedule(
     world: &mut World,
     mod_id: ModId,
@@ -1169,6 +1230,7 @@ fn add_dynamic_system_to_schedule(
     });
 }
 
+/// Temporarily removes `schedule_name` from Bevy's `Schedules` resource to mutate it and reinserts it.
 fn with_schedule_mut(
     world: &mut World,
     schedule_name: &str,
@@ -1210,6 +1272,7 @@ fn evict_module_now(world: &mut World, mod_id: ModId) {
     evict_module_with_preserved_exports(world, mod_id, &[]);
 }
 
+/// Evicts `mod_id` in strict 3-step order while preserving any Slot 11 handles in `preserved_exports`.
 fn evict_module_with_preserved_exports(
     world: &mut World,
     mod_id: ModId,
@@ -1275,12 +1338,14 @@ fn evict_module_with_preserved_exports(
 // Permanent `OncePre`/`OncePost` Anchors & `OnEnter`/`OnExit` Dispatch
 // ---------------------------------------------------------------------------
 
+/// Appends a compiled [`OnceEntry`] onto [`OnceQueues`].
 pub(crate) fn enqueue_once_entry_impl(world: &mut World, entry: OnceEntry) {
     if let Some(mut queues) = world.get_resource_mut::<OnceQueues>() {
         queues.push_entry(entry);
     }
 }
 
+/// Implements `KalpaWorldExt::enqueue_once_fn` for a raw [`SystemEntryFn`].
 pub(crate) fn enqueue_once_fn_impl(
     world: &mut World,
     schedule: &str,
@@ -1302,6 +1367,7 @@ pub(crate) fn enqueue_once_fn_impl(
     );
 }
 
+/// Implements `KalpaWorldExt::trigger_once_systems`: re-enqueues all non-faulted modules' `once` entries.
 pub(crate) fn trigger_once_systems_impl(world: &mut World) -> usize {
     let entries: Vec<OnceEntry> = world
         .get_resource::<KalpaRuntimeState>()
@@ -1320,6 +1386,7 @@ pub(crate) fn trigger_once_systems_impl(world: &mut World) -> usize {
     count
 }
 
+/// Returns `true` if `(schedule_name, phase)` has queued one-shot entries.
 pub(crate) fn once_queue_non_empty_impl(
     world: &World,
     schedule_name: &'static str,
@@ -1330,6 +1397,7 @@ pub(crate) fn once_queue_non_empty_impl(
         .is_some_and(|q| q.non_empty(schedule_name, phase))
 }
 
+/// Drains and runs all one-shot entries queued for `(schedule_name, phase)`.
 pub(crate) fn run_once_queue_impl(
     world: &mut World,
     schedule_name: &'static str,
@@ -1342,6 +1410,7 @@ pub(crate) fn run_once_queue_impl(
     run_once_entries(world, entries);
 }
 
+/// Runs registered `OnExit` hooks for `exited`, followed by `OnEnter` hooks for `entered`.
 pub(crate) fn dispatch_state_transition_systems_impl(
     world: &mut World,
     exited: &[(HandleId, u32)],
@@ -1375,6 +1444,7 @@ pub(crate) fn dispatch_state_transition_systems_impl(
     }
 }
 
+/// Executes a list of non-faulted [`OnceEntry`] hooks in order.
 fn run_once_entries(world: &mut World, entries: Vec<OnceEntry>) {
     for entry in entries {
         if !entry.faulted.load(Ordering::Relaxed) {
@@ -1391,6 +1461,8 @@ fn run_once_entries(world: &mut World, entries: Vec<OnceEntry>) {
     }
 }
 
+/// Runs a single one-shot (`Once` / `OnEnter` / `OnExit`) function pointer against `&mut World`
+/// and immediately replays any emitted `CmdBuf` slabs.
 fn run_one_shot_entry(
     world: &mut World,
     mod_name: &str,

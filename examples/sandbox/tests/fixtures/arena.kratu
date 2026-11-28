@@ -1,0 +1,141 @@
+@meta(title: "Combat Arena", color: "#f97316")
+module demo::arena;
+
+extern resource FrameTime, InputSnapshot;
+extern component Transform, EntityName, DespawnOnExit;
+
+state MatchState { @default Ready, Active }
+substate WavePhase of MatchState::Active { @default Fighting }
+
+tag Raider, Defeated;
+relation TargetOf;
+
+component Health { current: f32 = 100.0, max: f32 = 100.0 }
+@sparse component Shield { points: f32 = 30.0 }
+component TargetPos { pos: vec3 = vec3::ZERO }
+component AttackCooldown { remaining: f32 = 0.0 }
+resource ArenaScore { points: i32 = 0, eliminations: u32 = 0 }
+
+entity event Damaged { amount: f32 }
+message ScoreDelta { points: i32 }
+
+@meta(visual: "state_diagram")
+fsm AiState for entity require(Transform, Health)
+    query(tf: &Transform, target: &TargetPos, rel: ?&TargetOf, cd: ?&AttackCooldown)
+{
+    @default Idle,
+    Chase,
+    Attack,
+
+    transition Idle -> Chase
+        when |c| length(c.target.pos - c.tf.translation) < 12.0;
+
+    transition Chase -> Attack
+        when |c| length(c.target.pos - c.tf.translation) < 2.2
+        do |c| {
+            if let Some(r) = c.rel {
+                trigger(r.target, Damaged { amount: 15.0 });
+            }
+            insert(c.entity, { AttackCooldown { remaining: 0.75 } });
+        };
+
+    transition Attack -> Idle
+        when |c| if let Some(timer) = c.cd { timer.remaining <= 0.0 } else { true };
+}
+
+sys spawn_wave {
+    spawn {
+        EntityName("arena_boss"),
+        DespawnOnExit(MatchState::Active),
+        Transform { translation: vec3::ZERO },
+        Health { current: 250.0, max: 250.0 },
+        Shield { points: 40.0 },
+    };
+    spawn_batch(0..4, |i| {
+        Raider,
+        DespawnOnExit(MatchState::Active),
+        AiState::Idle,
+        TargetPos { pos: vec3::ZERO },
+        Transform { translation: vec3((i as f32) * 0.5, 0.0, 1.5) },
+        Health { current: 40.0, max: 40.0 },
+    });
+}
+
+on add<Raider>(raider: Entity) {
+    query(boss: Entity).named("arena_boss").for_each(|c| {
+        add_relation<TargetOf>(raider, c.boss);
+    });
+}
+
+sys begin_match(input: &InputSnapshot) {
+    if input.just_pressed(Key::Enter) {
+        set_state(MatchState::Active);
+    }
+}
+
+sys tick_cooldowns(time: &FrameTime) {
+    let dt = time.fixed_dt;
+    query(cd: &mut AttackCooldown)
+        .filter(|c| c.cd.remaining > 0.0)
+        .update(|c| { c.cd.remaining = max(0.0, c.cd.remaining - dt); });
+}
+
+on Damaged(ev, target: Entity) {
+    query(hp: &mut Health, sh: ?&mut Shield)
+        .entity(target)
+        .update(|c| {
+            let mut dmg = ev.amount;
+            if let Some(shield) = c.sh {
+                if dmg > 0.0 && shield.points > 0.0 {
+                    let absorbed = min(shield.points, dmg);
+                    shield.points -= absorbed;
+                    dmg -= absorbed;
+                    if shield.points <= 0.0 {
+                        remove<Shield>(target);
+                    }
+                }
+            }
+            if dmg > 0.0 {
+                c.hp.current = max(0.0, c.hp.current - dmg);
+                if c.hp.current <= 0.0 {
+                    insert(target, { Defeated });
+                }
+            }
+        });
+}
+
+on remove<Shield>(target: Entity) {
+    info!("Shield shattered on entity {}", target);
+}
+
+sys reap_defeated(score: &mut ArenaScore) {
+    let removed = query(e: Entity)
+        .with<Raider>()
+        .with<Defeated>()
+        .for_each(|c| {
+            send(ScoreDelta { points: 50 });
+            despawn(c.e);
+        });
+    if removed > 0 {
+        score.eliminations += removed as u32;
+    }
+}
+
+sys tally_scores(score: &mut ArenaScore) {
+    let delta = messages<ScoreDelta>().reduce(0, |acc, m| acc + m.points);
+    if delta != 0 {
+        score.points += delta;
+        info!("Score updated: {}", score.points);
+    }
+}
+
+schedule OnEnter(MatchState::Active) { spawn_wave }
+schedule Update when in_state(MatchState::Ready) { begin_match }
+schedule FixedUpdate when in_state(WavePhase::Fighting) {
+    chain CombatTick {
+        tick_cooldowns,
+        AiState,
+        reap_defeated,
+        tally_scores,
+    }
+}

@@ -1,0 +1,32 @@
+{
+  "name": "tree-sitter-kratu",
+  "version": "0.1.0",
+  "description": "Kratu (.kratu) declarative ECS DSL grammar for Tree-sitter",
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "kratu",
+    "kalpa",
+    "bevy"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "main": "bindings/node",
+  "files": [
+    "grammar.js",
+    "queries",
+    "src"
+  ],
+  "tree-sitter": [
+    {
+      "scope": "source.kratu",
+      "file-types": [
+        "kratu"
+      ],
+      "highlights": "queries/highlights.scm",
+      "brackets": "queries/brackets.scm",
+      "indents": "queries/indents.scm",
+      "outline": "queries/outline.scm"
+    }
+  ]
+}

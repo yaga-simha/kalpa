@@ -1,42 +1,64 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_macros)]
-//! Shared test harness, canonical Blueprint fixtures, and fluent MIR builders
+//! Shared test harness, canonical showcase scripts, and fluent MIR builders
 //! for the `kratu` integration test suite.
 //!
-//! # Architecture of `crates/kratu/tests/`
+//! # Intent
 //!
-//! The `kratu` compiler pipeline is verified across three integration test binaries:
+//! Provide one single-source-of-truth test harness (`standard_host_schema`,
+//! `CUBE_SANDBOX_SCRIPT`, `COMBAT_ARENA_SCRIPT`, `HOLOGRAM_FIELD_SCRIPT`,
+//! safe `CmdBufCapture`/`LogCapture`, CLIF auditors, and fluent MIR builders) shared across
+//! all four `kratu` integration test binaries without duplicating schema boilerplate or
+//! introducing `unsafe` code.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //!  .kratu source ──▶ [frontend_blueprints.rs] ──▶ MirModule ──▶ [jit_codegen.rs] ──▶ CLIF + Machine Code
-//!                         │  parse (lossless CST)                      │  cranelift-jit codegen
-//!                         │  sema (types, POD layout, ECS rules)       │  zero-trap & zero-libc CLIF audit
-//!                         │  4 ECS MIR optimization passes             │  < 15 ms compile latency budget
+//!                         │  parse (lossless CST)           │        │  cranelift-jit codegen
+//!                         │  sema (types, POD, ECS rules)   │        │  zero-trap & zero-libc CLIF audit
+//!                         │  4 ECS MIR optimization passes  │        │  < 15 ms compile latency budget
+//!                         │                                 ▼
+//!                         │                       [transpile_blueprints.rs] ──▶ Standalone Bevy 0.20.1 Rust
+//!                         │
 //!                         └─────────────── [e2e_pipeline.rs] ──────────┘
 //!                                  full parse -> analyze -> compile_jit
 //! ```
 //!
-//! # Why `#![forbid(unsafe_code)]`?
+//! # Constraints & Order of Operations
 //!
-//! Per `crates/kratu/GEMINI.md`, the entire `kratu` crate—including its tests—has
-//! **zero `unsafe` code** and **zero `bevy*` dependencies**. Raw function-pointer
-//! execution lives in `crates/kalpa_runtime/src/ffi/`. Inside `kratu`, tests prove:
-//! - Lossless CST parsing, semantic diagnostics (`E0001`–`E0405`, `W0101`–`W0104`),
-//!   POD layouts, `Option<T>` niches, DoS bounds, and all 4 ECS MIR passes.
-//! - Verified Cranelift CLIF IR (zero traps, zero `libc` libcalls, null-pointer
-//!   guards, saturating casts, loop fuel, stack-only logs, 16 B `CmdBuf` framing).
-//! - Wire-level `kalpa_abi` framing parity via safe [`CmdBufCapture`] and [`LogCapture`].
+//! - **Zero `unsafe` & zero `bevy*`:** Per `crates/kratu/GEMINI.md`, the entire `kratu` crate
+//!   and its test harness keep `#![forbid(unsafe_code)]` and zero Bevy dependencies.
+//! - **MIR query sync invariant:** `SystemBuilder` and `verify_query_sync` enforce that
+//!   `MirSystem::queries[q.query_idx]` stays identical to embedded `MirStmt::QueryChain` /
+//!   `MirExpr::QueryExpr` nodes before `compile_jit_with_clif` runs.
+//! - **CLIF audit order:** `compile_clean_clif` compiles via `compile_jit_with_clif` and
+//!   runs `assert_clif_clean` (zero `trap`/`trapz`/`trapnz`, zero `libc` libcalls) before
+//!   returning CLIF IR to any test.
 //!
-//! # How to Add a New Test
+//! # Outcomes
 //!
-//! 1. **Syntax / sema / layout / MIR passes:** Add a `#[test]` in
-//!    `frontend_blueprints.rs` using [`assert_compiles_clean!`], [`analyze_err`],
-//!    and [`assert_has_diag_code!`].
-//! 2. **Cranelift IR / JIT invariants:** Add a `#[test]` in `jit_codegen.rs`
-//!    using [`MirModuleBuilder`], [`SystemBuilder`], [`QueryBuilder`], and
-//!    [`compile_clean_clif`].
-//! 3. **End-to-end script compilation:** Add a `#[test]` in `e2e_pipeline.rs`
-//!    using [`run_full_pipeline`].
+//! Keeps host schemas, showcase scripts, and wire-framing assertions synchronized across the
+//! frontend, JIT, transpiler, and end-to-end test suites.
+//!
+//! # Examples
+//!
+//! Adding a new test in any integration binary:
+//!
+//! ```rust,ignore
+//! // 1. Syntax / sema / layout / MIR passes -> `frontend_blueprints.rs`:
+//! let mir = assert_compiles_clean!(src);
+//!
+//! // 2. Cranelift IR / JIT invariants -> `jit_codegen.rs`:
+//! let mir = MirModuleBuilder::new("test::my_case")
+//!     .system(SystemBuilder::new("s").stmt(let_val("x", lit(MirConst::F32(1.0)))))
+//!     .build();
+//! let (compiled, clif, elapsed_ms) = compile_clean_clif(&mir);
+//! assert_clif_has!(clif_fn_section(&clif, "s"), "f32const", "expected float constant");
+//!
+//! // 3. End-to-end script compilation -> `e2e_pipeline.rs`:
+//! let (compiled, clif) = run_full_pipeline("my_label", src);
+//! ```
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -117,14 +139,14 @@ pub(crate) use {
 };
 
 // ============================================================================
-// Section 2: Canonical Blueprint Scripts (Single Source of Truth)
+// Section 2: Canonical Showcase Scripts (Single Source of Truth)
 // ============================================================================
 
-/// **Blueprint 1 — Live Cube Sandbox (`sandbox::cube`):**
+/// **Cube Sandbox (`sandbox::cube`):**
 /// `@meta`, `require(Transform)`, nested `spawn { children [...] }`, `spawn_batch(0..12)`,
 /// hot/cold `SurfaceParams` vs. `SurfaceAssets`, `@par`, `.probe`, `debug::gizmo_sphere`,
 /// `assert!`, and `OncePost`.
-pub(crate) const BLUEPRINT_1: &str = r##"
+pub(crate) const CUBE_SANDBOX_SCRIPT: &str = r##"
 @meta(title: "Kalpa Live Cube Sandbox", color: "#38bdf8")
 module sandbox::cube;
 
@@ -224,11 +246,11 @@ schedule FixedUpdate {
 }
 "##;
 
-/// **Blueprint 2 — Combat Arena (`demo::arena`):**
+/// **Combat Arena (`demo::arena`):**
 /// `state`/`substate`, `@sparse`, `relation`, `entity event`, `message`, `fsm`
 /// desugaring, lifecycle observers (`on add`/`on remove`), lazy `.entity(target)`,
 /// and `OnEnter` / `when in_state`.
-pub(crate) const BLUEPRINT_2: &str = r##"
+pub(crate) const COMBAT_ARENA_SCRIPT: &str = r##"
 @meta(title: "Combat Arena", color: "#f97316")
 module demo::arena;
 
@@ -372,10 +394,10 @@ schedule FixedUpdate when in_state(WavePhase::Fighting) {
 }
 "##;
 
-/// **Blueprint 3 — Procedural Hologram Field (`demo::hologram_field`):**
+/// **Procedural Hologram Field (`demo::hologram_field`):**
 /// Direct-linked `extern fn noise::fbm3`, `ShaderUniforms` array indexing,
 /// `InputSnapshot` toggle, `OncePre` (`once(pre)`), and `extern sys` ordering.
-pub(crate) const BLUEPRINT_3: &str = r##"
+pub(crate) const HOLOGRAM_FIELD_SCRIPT: &str = r##"
 @meta(title: "Procedural Hologram Field", color: "#a855f7")
 module demo::hologram_field;
 
@@ -669,19 +691,25 @@ impl HostSymTable {
     }
 }
 
-/// Frozen `kalpa_abi::KalpaHostApi` byte size (`112 B`) and slot count (`13`).
+/// Frozen `kalpa_abi::KalpaHostApi` byte size (`112 B`).
 pub(crate) const HOST_API_BYTE_SIZE: usize = core::mem::size_of::<KalpaHostApi>();
+/// Frozen `kalpa_abi::KalpaHostApi` function-table slot count (`13`).
 pub(crate) const HOST_API_SLOT_COUNT: usize = KALPA_HOST_API_SLOT_COUNT;
 
+/// 16-byte-aligned backing slab for safe `CmdBuf` capture in tests.
 #[repr(align(16))]
 struct AlignedSlab<const N: usize>([u8; N]);
 
 /// Decoded 16-byte `CmdHeader` record extracted by [`CmdBufCapture::decode_headers`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DecodedCmdRecord {
+    /// 16-byte-aligned byte offset inside the captured `CmdBuf` slab.
     pub(crate) offset: usize,
+    /// Decoded `kalpa_abi::CmdOpcode`.
     pub(crate) opcode: CmdOpcode,
+    /// `CmdHeader.flags` byte (`ENTITY_REF_*` or `0`).
     pub(crate) flags: u8,
+    /// Unpadded payload byte length stored in `CmdHeader.payload_len`.
     pub(crate) payload_len: u32,
 }
 
@@ -692,6 +720,7 @@ pub(crate) struct CmdBufCapture<const N: usize = 1024> {
 }
 
 impl<const N: usize> CmdBufCapture<N> {
+    /// Creates an empty zeroed `CmdBufCapture` slab.
     pub(crate) fn new() -> Self {
         Self {
             slab: AlignedSlab([0u8; N]),
@@ -752,6 +781,7 @@ impl<const N: usize> CmdBufCapture<N> {
 pub(crate) struct LogCapture(Vec<(u8, String)>);
 
 impl LogCapture {
+    /// Creates an empty log capture buffer.
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -765,6 +795,7 @@ impl LogCapture {
         self.0.push((level, msg[..end].to_owned()));
     }
 
+    /// Returns all captured `(level, truncated_utf8_message)` entries.
     pub(crate) fn entries(&self) -> &[(u8, String)] {
         &self.0
     }
@@ -819,7 +850,7 @@ pub(crate) fn compile_clean_clif(mir: &MirModule) -> (CompiledKratuModule, Strin
 }
 
 /// Runs the full `parse -> analyze -> verify_query_sync -> compile_jit_with_clif`
-/// pipeline, printing per-stage timings and auditing zero-trap/zero-libc CLIF.
+/// pipeline, printing per-step timings and auditing zero-trap/zero-libc CLIF.
 pub(crate) fn run_full_pipeline(label: &str, src: &str) -> (CompiledKratuModule, String) {
     let t_parse = Instant::now();
     let parsed = parse(src);
@@ -1015,6 +1046,7 @@ pub(crate) fn mir_field(name: &str, ty: MirType, offset: u32) -> MirField {
     }
 }
 
+/// Constructs a `MirType::Struct` descriptor from pre-solved layout fields.
 pub(crate) fn struct_ty(name: &str, size: u32, align: u32, fields: Vec<MirField>) -> MirType {
     MirType::Struct {
         name: name.into(),
@@ -1024,6 +1056,7 @@ pub(crate) fn struct_ty(name: &str, size: u32, align: u32, fields: Vec<MirField>
     }
 }
 
+/// Constructs a `MirType::Enum` from `(variant_name, discriminant)` pairs.
 pub(crate) fn enum_ty(name: &str, variants: &[(&str, u8)]) -> MirType {
     MirType::Enum {
         name: name.into(),
@@ -1031,18 +1064,22 @@ pub(crate) fn enum_ty(name: &str, variants: &[(&str, u8)]) -> MirType {
     }
 }
 
+/// Wraps `inner` in `MirType::Option`.
 pub(crate) fn opt_ty(inner: MirType) -> MirType {
     MirType::Option(Box::new(inner))
 }
 
+/// Wraps `elem` in a fixed-length `MirType::Array`.
 pub(crate) fn arr_ty(elem: MirType, len: u32) -> MirType {
     MirType::Array(Box::new(elem), len)
 }
 
+/// Shorthand for `MirExpr::Literal`.
 pub(crate) fn lit(c: MirConst) -> MirExpr {
     MirExpr::Literal(c)
 }
 
+/// Shorthand for `MirExpr::Local`.
 pub(crate) fn local(name: &str, ty: MirType) -> MirExpr {
     MirExpr::Local {
         name: name.into(),
@@ -1050,6 +1087,7 @@ pub(crate) fn local(name: &str, ty: MirType) -> MirExpr {
     }
 }
 
+/// Shorthand for `MirLValue::Local`.
 pub(crate) fn lv_local(name: &str, ty: MirType) -> MirLValue {
     MirLValue::Local {
         name: name.into(),
@@ -1089,10 +1127,12 @@ pub(crate) fn let_typed(name: &str, ty: MirType, expr: MirExpr) -> MirStmt {
     }
 }
 
+/// Shorthand for `MirStmt::Assign`.
 pub(crate) fn assign(target: MirLValue, op: AssignOp, expr: MirExpr) -> MirStmt {
     MirStmt::Assign { target, op, expr }
 }
 
+/// Shorthand for `MirExpr::Binary`.
 pub(crate) fn bin(op: BinOp, lhs: MirExpr, rhs: MirExpr, ty: MirType) -> MirExpr {
     MirExpr::Binary {
         op,
@@ -1112,6 +1152,7 @@ pub(crate) fn cast(expr: MirExpr, to: MirType) -> MirExpr {
     }
 }
 
+/// Shorthand for `MirExpr::Field`.
 pub(crate) fn field_get(base: MirExpr, offset: u32, ty: MirType) -> MirExpr {
     MirExpr::Field {
         base: Box::new(base),
@@ -1120,10 +1161,12 @@ pub(crate) fn field_get(base: MirExpr, offset: u32, ty: MirType) -> MirExpr {
     }
 }
 
+/// Shorthand for `MirExpr::MathIntrinsic`.
 pub(crate) fn intrinsic(kind: IntrinsicKind, args: Vec<MirExpr>, ty: MirType) -> MirExpr {
     MirExpr::MathIntrinsic { kind, args, ty }
 }
 
+/// Shorthand for a repeat-array `MirExpr::ConstructArray` (`[elem; len]`).
 pub(crate) fn arr_repeat(elem: MirExpr, len: u32) -> MirExpr {
     let elem_ty = elem.ty();
     MirExpr::ConstructArray {
@@ -1133,6 +1176,7 @@ pub(crate) fn arr_repeat(elem: MirExpr, len: u32) -> MirExpr {
     }
 }
 
+/// Shorthand for `MirExpr::OptionSome` inferring `inner_ty` from `expr.ty()`.
 pub(crate) fn opt_some(expr: MirExpr) -> MirExpr {
     let inner_ty = expr.ty();
     MirExpr::OptionSome {
@@ -1141,6 +1185,7 @@ pub(crate) fn opt_some(expr: MirExpr) -> MirExpr {
     }
 }
 
+/// Shorthand for `MirExpr::GlobalTransformMethod`.
 pub(crate) fn gt_method(expr: MirExpr, kind: GlobalTransformMethodKind) -> MirExpr {
     MirExpr::GlobalTransformMethod {
         expr: Box::new(expr),
@@ -1148,6 +1193,7 @@ pub(crate) fn gt_method(expr: MirExpr, kind: GlobalTransformMethodKind) -> MirEx
     }
 }
 
+/// Shorthand for `MirStmt::Log`.
 pub(crate) fn log_stmt(level: u32, fmt: &str, args: Vec<MirExpr>) -> MirStmt {
     MirStmt::Log {
         level: level as u8,
@@ -1156,6 +1202,7 @@ pub(crate) fn log_stmt(level: u32, fmt: &str, args: Vec<MirExpr>) -> MirStmt {
     }
 }
 
+/// Shorthand for `MirExpr::QueryColRead`.
 pub(crate) fn query_col_read(
     query_idx: u32,
     term_idx: u32,
@@ -1174,6 +1221,7 @@ pub(crate) fn query_col_read(
     }
 }
 
+/// Shorthand for `MirLValue::QueryCol`.
 pub(crate) fn query_col_lv(
     query_idx: u32,
     term_idx: u32,
@@ -1610,6 +1658,7 @@ impl MirModuleBuilder {
             fields,
             default_bytes,
             required_comps: required_comps.iter().map(|&s| s.into()).collect(),
+            enum_variants: None,
         });
         self
     }
@@ -1647,6 +1696,7 @@ impl MirModuleBuilder {
             fields,
             default_bytes,
             required_comps: Vec::new(),
+            enum_variants: None,
         });
         self
     }
@@ -1674,6 +1724,7 @@ impl MirModuleBuilder {
             fields,
             default_bytes: vec![0; size as usize],
             required_comps: Vec::new(),
+            enum_variants: None,
         });
         self
     }
@@ -1790,6 +1841,7 @@ impl MirModuleBuilder {
             fields,
             default_bytes: vec![0; size as usize],
             required_comps: Vec::new(),
+            enum_variants: None,
         });
         self
     }

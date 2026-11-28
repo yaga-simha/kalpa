@@ -1,6 +1,14 @@
 //! Expression, l-value, vector/matrix/quaternion, POD memory, and zero-fault guard lowering.
 //!
-//! # Value Representation in Scalar Cranelift IR (Slice 2)
+//! # Intent
+//!
+//! Lower Kratu's expression AST/MIR (`MirExpr`, `MirLValue`, `MirConst`, `IntrinsicKind`,
+//! `ExternFnCall`, `HelperFnCall`) into safe, zero-heap, zero-trap Cranelift IR (with `F32X4`
+//! SIMD lowering for `vec*`/`quat`/`mat4` and strict `8 B + 4 B` loads/stores for `vec3`).
+//!
+//! # How It Delivers
+//!
+//! ## Value Representation in Scalar Cranelift IR
 //!
 //! | Kratu Type | Cranelift Representation | Notes |
 //! |---|---|---|
@@ -17,39 +25,75 @@
 //! | `InlineStr<N>` | `ptr_ty` | `[len: u32, bytes: [u8; N]]` (`4 + N` bytes, align 4) |
 //! | `struct`, `[T; N]` | `ptr_ty` | Exact `#[repr(C)]` POD layout matching `kalpa_abi` |
 //!
-//! # Zero-Fault Safety Guards Implemented Here
+//! ## Zero-Fault Safety Guards & Zero-Libcall Memory Ops
 //!
-//! - **Guarded integer `/` and `%` ([`FnEmitCtx::emit_guarded_div_rem`]):**
+//! - **Guarded integer `/` and `%` (`FnEmitCtx::emit_guarded_div_rem`):**
 //!   On x86_64, `IDIV`/`DIV` raises hardware `SIGFPE` on **two** inputs: (1) `divisor == 0`,
 //!   and (2) signed `T::MIN / -1` (whose quotient `+2^(N-1)` overflows signed `N`-bit two's
 //!   complement). Both are guarded *before* executing any divide instruction: division or
 //!   remainder by zero logs a Slot 12 error and returns `0`; signed `MIN / -1` wraps cleanly
 //!   to `MIN` (quotient) or `0` (remainder).
-//! - **Guarded array indexing ([`FnEmitCtx::emit_bounds_guard`]):**
+//! - **Guarded array indexing (`FnEmitCtx::emit_bounds_guard`):**
 //!   A single unsigned compare `idx64 >= len` catches both high indices and negative signed
 //!   indices (which sign-extend to `>= 2^63`). Out-of-bounds accesses log a Slot 12 error
 //!   and clamp to `0` (negative) or `len - 1` (high).
-//! - **Saturating float-to-int casts ([`FnEmitCtx::eval_cast`]):**
+//! - **Saturating float-to-int casts (`FnEmitCtx::eval_cast`):**
 //!   Always uses `fcvt_to_sint_sat` / `fcvt_to_uint_sat`, clamping `I32` intermediates before
 //!   `ireduce` for `i8`/`u8`/`i16`/`u16`.
-//! - **Zero-libcall POD memory ops ([`emit_mem_zero`], [`emit_mem_copy`]):**
+//! - **Zero-libcall POD memory ops (`emit_mem_zero`, `emit_mem_copy`):**
 //!   Emits inline 8/4/2/1-byte operations (counted loop for `> 64 B`) instead of `libc`.
+//!
+//! # Constraints & Order of Operations
+//!
+//! - **Short-circuit logical ops:** `BinOp::And` / `BinOp::Or` branch on `lhs` before
+//!   evaluating `rhs`.
+//! - **Destination-capacity `InlineStr<N>` widening:** `eval_expr_for_type` and
+//!   `eval_into_mem` write string literals directly into full `(4 + N)`-byte zero-padded
+//!   buffers so callees and `PodOption` fields never read short literals out of bounds.
+//! - **Lazy `.entity(id)` write checks:** `eval_lvalue_addr` calls `entity_get(..., is_mut=1)`
+//!   only on actual write targets, keeping filter/guard reads `is_mut=0`.
+//!
+//! # Outcomes
+//!
+//! Every Kratu expression lowers into verified, self-contained Cranelift SSA instructions with
+//! deterministic C-ABI layout and zero dependency on `libc`.
+//!
+//! # Examples
+//!
+//! ```text
+//! Before (Kratu expression):
+//!   let q: quat = math::quat_from_euler(vec3(0.0, sin(t), 0.0));
+//!   let safe_elem: f32 = arr[idx];
+//!
+//! After (lowered Cranelift IR pattern):
+//!   1. `sin(t)` lowers inline via Cody-Waite range reduction + branchless minimax polynomial IR
+//!   2. `math::quat_from_euler(...)` flattens `vec3` -> 3 `f32` args + stack `out_ptr`
+//!   3. `arr[idx]` runs unsigned `idx64 >= len` check -> Slot 12 error + clamp before load
+//! ```
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::ir::{
+    self, Endianness, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value,
+};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module};
 use kalpa_abi::{LOG_LEVEL_ERROR, RESOLVE_KIND_STATE};
 
 use super::emit::{FnEmitCtx, emit_counted_loop};
 use super::make_sig;
-use super::types::{
-    HOST_COSF_SYM, HOST_SINF_SYM, KratuError, LeafAbiScalar, LeafCallConv, LeafRetKind,
-};
+use super::types::{KratuError, LeafAbiScalar, LeafCallConv, LeafRetKind};
 use crate::mir::{
     BinOp, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind, IntrinsicKind,
     MirConst, MirExpr, MirLValue, MirType, OptionLayout, OptionMethodKind, UnaryOp, align_up,
 };
+
+/// Native byte-order flags required by Cranelift's `bitcast` across differing vector lane counts.
+const BITCAST_FLAGS: MemFlagsData =
+    MemFlagsData::new().with_endianness(if cfg!(target_endian = "big") {
+        Endianness::Big
+    } else {
+        Endianness::Little
+    });
 
 /// `(query_idx, term_idx, col_idx)` returned from l-value address resolution so assignments
 /// mark the mutated ECS column dirty after writing.
@@ -189,6 +233,7 @@ pub(crate) fn emit_mem_copy(
     );
 }
 
+/// Stores either a register scalar or an aggregate byte copy into `dst` (no-op for ZSTs).
 pub(crate) fn store_val_to_mem(
     builder: &mut FunctionBuilder<'_>,
     ptr_ty: ir::Type,
@@ -203,6 +248,7 @@ pub(crate) fn store_val_to_mem(
     }
 }
 
+/// Loads a register scalar from `src`, or forwards `src` directly when `ty` is an aggregate/ZST.
 pub(crate) fn load_val_from_mem(
     builder: &mut FunctionBuilder<'_>,
     src: Value,
@@ -214,6 +260,7 @@ pub(crate) fn load_val_from_mem(
     }
 }
 
+/// Maps a [`LeafAbiScalar`] classification to its Cranelift IR [`ir::Type`].
 fn leaf_scalar_to_clif(s: LeafAbiScalar, ptr_ty: ir::Type) -> ir::Type {
     match s {
         LeafAbiScalar::I8 => ir::types::I8,
@@ -229,6 +276,7 @@ fn leaf_scalar_to_clif(s: LeafAbiScalar, ptr_ty: ir::Type) -> ir::Type {
 impl FnEmitCtx<'_, '_> {
     // --- Shared Integer & Scalar-Vector Lane Primitives ---
 
+    /// Sign- or zero-extends an integer SSA value to `I64`.
     pub(crate) fn extend_to_i64(&mut self, val: Value, signed: bool) -> Value {
         if self.builder.func.dfg.value_type(val) == ir::types::I64 {
             val
@@ -239,43 +287,337 @@ impl FnEmitCtx<'_, '_> {
         }
     }
 
+    // --- `f32x4` SIMD Vector Primitives (16 B on `vec4`/`quat`/`mat4`, strict `8 B + 4 B` on `vec3`) ---
+
+    /// Materializes a constant `[f32; 4]` as an `F32X4` SIMD register via `vconst`.
+    pub(crate) fn f32x4_const(&mut self, lanes: [f32; 4]) -> Value {
+        let mut bytes = [0u8; 16];
+        for (i, f) in lanes.iter().enumerate() {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let cid = self
+            .builder
+            .func
+            .dfg
+            .constants
+            .insert(ir::ConstantData::from(&bytes[..]));
+        self.builder.ins().vconst(ir::types::F32X4, cid)
+    }
+
+    /// Materializes a constant `[i32; 4]` mask as an `I32X4` SIMD register via `vconst`.
+    pub(crate) fn i32x4_const(&mut self, lanes: [i32; 4]) -> Value {
+        let mut bytes = [0u8; 16];
+        for (i, v) in lanes.iter().enumerate() {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let cid = self
+            .builder
+            .func
+            .dfg
+            .constants
+            .insert(ir::ConstantData::from(&bytes[..]));
+        self.builder.ins().vconst(ir::types::I32X4, cid)
+    }
+
+    /// Returns a zeroed `F32X4` register `[0.0, 0.0, 0.0, 0.0]`.
+    pub(crate) fn zero_f32x4(&mut self) -> Value {
+        self.f32x4_const([0.0; 4])
+    }
+
+    /// Broadcasts a scalar `F32` value across all 4 lanes of an `F32X4` register.
+    pub(crate) fn splat_f32x4(&mut self, scalar: Value) -> Value {
+        self.builder.ins().splat(ir::types::F32X4, scalar)
+    }
+
+    /// Permutes 32-bit lanes across `(a, b)` where `lane_indices[dst] in 0..=3` selects from `a`
+    /// and `4..=7` selects from `b`.
+    pub(crate) fn shuffle_f32x4(&mut self, a: Value, b: Value, lane_indices: [u8; 4]) -> Value {
+        let mut mask = [0u8; 16];
+        for (dst_lane, &src_lane) in lane_indices.iter().enumerate() {
+            let base = src_lane.min(7) * 4;
+            for byte_i in 0..4 {
+                mask[dst_lane * 4 + byte_i] = base + byte_i as u8;
+            }
+        }
+        let imm = self
+            .builder
+            .func
+            .dfg
+            .immediates
+            .push(ir::ConstantData::from(&mask[..]));
+        let ab = self
+            .builder
+            .ins()
+            .bitcast(ir::types::I8X16, BITCAST_FLAGS, a);
+        let bb = self
+            .builder
+            .ins()
+            .bitcast(ir::types::I8X16, BITCAST_FLAGS, b);
+        let shuf = self.builder.ins().shuffle(ab, bb, imm);
+        self.builder
+            .ins()
+            .bitcast(ir::types::F32X4, BITCAST_FLAGS, shuf)
+    }
+
+    /// Loads a `vec2`/`vec3`/`vec4`/`quat` into an `F32X4` register with zero unused-lane garbage.
+    ///
+    /// - `vec4`/`quat`: full 16 B `F32X4` load.
+    /// - `vec3`: strictly `8 B + 4 B` (`F64` + `F32`) — zero tail overread past 12 bytes.
+    /// - `vec2`: strictly `8 B` (`F64`).
+    pub(crate) fn load_f32x4(&mut self, ptr: Value, ty: &MirType) -> Value {
+        match ty {
+            MirType::Vec4 | MirType::Quat => self.load(ir::types::F32X4, ptr, 0),
+            MirType::Vec3 => {
+                let lo64 = self.load(ir::types::F64, ptr, 0);
+                let z = self.load(ir::types::F32, ptr, 8);
+                let v64 = self.builder.ins().scalar_to_vector(ir::types::F64X2, lo64);
+                let v32 = self
+                    .builder
+                    .ins()
+                    .bitcast(ir::types::F32X4, BITCAST_FLAGS, v64);
+                self.builder.ins().insertlane(v32, z, 2)
+            }
+            MirType::Vec2 => {
+                let lo64 = self.load(ir::types::F64, ptr, 0);
+                let v64 = self.builder.ins().scalar_to_vector(ir::types::F64X2, lo64);
+                self.builder
+                    .ins()
+                    .bitcast(ir::types::F32X4, BITCAST_FLAGS, v64)
+            }
+            _ => self.zero_f32x4(),
+        }
+    }
+
+    /// Stores an `F32X4` register to `dst` honoring exact component byte widths.
+    ///
+    /// - `vec4`/`quat`: full 16 B `F32X4` store.
+    /// - `vec3`: strictly `8 B + 4 B` (`F64` + `F32`) — zero adjacent-field clobbers past 12 bytes.
+    /// - `vec2`: strictly `8 B` (`F64`).
+    pub(crate) fn store_f32x4_to_mem(&mut self, dst: Value, ty: &MirType, vec_val: Value) {
+        match ty {
+            MirType::Vec4 | MirType::Quat => self.store(vec_val, dst, 0),
+            MirType::Vec3 => {
+                let as_f64x2 = self
+                    .builder
+                    .ins()
+                    .bitcast(ir::types::F64X2, BITCAST_FLAGS, vec_val);
+                let lo64 = self.builder.ins().extractlane(as_f64x2, 0);
+                let z = self.builder.ins().extractlane(vec_val, 2);
+                self.store(lo64, dst, 0);
+                self.store(z, dst, 8);
+            }
+            MirType::Vec2 => {
+                let as_f64x2 = self
+                    .builder
+                    .ins()
+                    .bitcast(ir::types::F64X2, BITCAST_FLAGS, vec_val);
+                let lo64 = self.builder.ins().extractlane(as_f64x2, 0);
+                self.store(lo64, dst, 0);
+            }
+            _ => {}
+        }
+    }
+
+    /// Allocates a stack vector/quaternion buffer matching `ty.layout()` and stores `vec_val`.
+    pub(crate) fn alloc_and_store_f32x4(&mut self, ty: &MirType, vec_val: Value) -> Value {
+        let (sz, al) = ty.layout();
+        let dst = self.alloc_stack_buf(sz, al);
+        self.store_f32x4_to_mem(dst, ty, vec_val);
+        dst
+    }
+
+    /// Loads `f32` lane `lane` (`0..=15`) from a vector/quaternion/matrix pointer.
     pub(crate) fn load_f32_lane(&mut self, ptr: Value, lane: i32) -> Value {
         self.load(ir::types::F32, ptr, lane * 4)
     }
 
+    /// Stores an `f32` value into lane `lane` at `ptr + lane * 4`.
     pub(crate) fn store_f32_lane(&mut self, val: Value, ptr: Value, lane: i32) {
         self.store(val, ptr, lane * 4);
     }
 
-    pub(crate) fn load_f32_lanes<const N: usize>(&mut self, ptr: Value) -> [Value; N] {
-        std::array::from_fn(|i| self.load_f32_lane(ptr, i as i32))
+    /// Evaluates a `vec2`/`vec3`/`vec4`/`quat` expression directly into an `F32X4` SSA register
+    /// without allocating intermediate stack slots for nested arithmetic or swizzles.
+    pub(crate) fn eval_vec_simd(&mut self, expr: &MirExpr) -> Result<Value, KratuError> {
+        match expr {
+            MirExpr::Literal(MirConst::Vec2([x, y])) => Ok(self.f32x4_const([*x, *y, 0.0, 0.0])),
+            MirExpr::Literal(MirConst::Vec3([x, y, z])) => Ok(self.f32x4_const([*x, *y, *z, 0.0])),
+            MirExpr::Literal(MirConst::Vec4(a) | MirConst::Quat(a)) => Ok(self.f32x4_const(*a)),
+            MirExpr::ConstructVec { elems, .. } => {
+                let mut acc = self.zero_f32x4();
+                for (i, e) in elems.iter().take(4).enumerate() {
+                    let v = self.eval_expr(e)?;
+                    acc = self.builder.ins().insertlane(acc, v, i as u8);
+                }
+                Ok(acc)
+            }
+            MirExpr::Swizzle { base, indices, .. } => {
+                let bv = self.eval_vec_simd(base)?;
+                let zero = self.zero_f32x4();
+                let mask = [
+                    indices.first().copied().unwrap_or(4),
+                    indices.get(1).copied().unwrap_or(4),
+                    indices.get(2).copied().unwrap_or(4),
+                    indices.get(3).copied().unwrap_or(4),
+                ];
+                Ok(self.shuffle_f32x4(bv, zero, mask))
+            }
+            MirExpr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } => {
+                let v = self.eval_vec_simd(expr)?;
+                Ok(self.builder.ins().fneg(v))
+            }
+            MirExpr::Binary { op, lhs, rhs, .. } => {
+                let (lty, rty) = (lhs.ty(), rhs.ty());
+                if *op == BinOp::Mul {
+                    match (&lty, &rty) {
+                        (MirType::Quat, MirType::Quat) => {
+                            let (q1, q2) = (self.eval_vec_simd(lhs)?, self.eval_vec_simd(rhs)?);
+                            return Ok(self.emit_quat_mul_simd(q1, q2));
+                        }
+                        (MirType::Quat, MirType::Vec3) => {
+                            let (q, v) = (self.eval_vec_simd(lhs)?, self.eval_vec_simd(rhs)?);
+                            return Ok(self.emit_quat_mul_vec3_simd(q, v));
+                        }
+                        (MirType::Mat4, MirType::Vec4) => {
+                            let (m, v) = (self.eval_expr(lhs)?, self.eval_vec_simd(rhs)?);
+                            return Ok(self.emit_mat4_mul_vec4_simd(m, v));
+                        }
+                        _ => {}
+                    }
+                }
+                self.eval_vec_binary_simd(*op, lhs, rhs)
+            }
+            MirExpr::MathIntrinsic { kind, args, ty } => {
+                self.eval_vec_intrinsic_simd(*kind, args, ty)
+            }
+            MirExpr::GlobalTransformMethod { expr, kind } => {
+                let gt_ptr = self.eval_expr(expr)?;
+                let off = match kind {
+                    GlobalTransformMethodKind::Right => 0,
+                    GlobalTransformMethodKind::Up => 16,
+                    GlobalTransformMethodKind::Forward => 32,
+                    GlobalTransformMethodKind::Translation => 48,
+                };
+                let src = self.ptr_add(gt_ptr, i64::from(off));
+                let v = self.load_f32x4(src, &MirType::Vec3);
+                Ok(if *kind == GlobalTransformMethodKind::Forward {
+                    self.builder.ins().fneg(v)
+                } else {
+                    v
+                })
+            }
+            _ => {
+                let ptr = self.eval_expr(expr)?;
+                Ok(self.load_f32x4(ptr, &expr.ty()))
+            }
+        }
     }
 
-    pub(crate) fn store_f32_lanes<const N: usize>(
+    /// Applies a binary operator (`+`, `-`, `*`, `/`) in `F32X4` given a preloaded `lv_simd`
+    /// register and an unevaluated `rhs` expression (used by compound assignments `+=`, etc.).
+    pub(crate) fn apply_vec_binary_rhs_simd(
         &mut self,
-        align: u32,
-        vals: [Value; N],
-    ) -> Value {
-        let dst = self.alloc_stack_buf((N * 4) as u32, align);
-        for (i, v) in vals.into_iter().enumerate() {
-            self.store_f32_lane(v, dst, i as i32);
-        }
-        dst
+        op: BinOp,
+        lv_simd: Value,
+        rty: &MirType,
+        rhs: &MirExpr,
+    ) -> Result<Value, KratuError> {
+        let rv_simd = if vec_lanes(rty).is_some() {
+            self.eval_vec_simd(rhs)?
+        } else {
+            let rs = self.eval_expr(rhs)?;
+            self.splat_f32x4(rs)
+        };
+        self.apply_f32x4_binop(op, lv_simd, rv_simd)
     }
 
-    fn build_vec_lanes<F>(&mut self, ty: &MirType, lanes: i32, mut lane_fn: F) -> Value
-    where
-        F: FnMut(&mut Self, i32) -> Value,
-    {
-        let (sz, al) = ty.layout();
-        let dst = self.alloc_stack_buf(sz, al);
-        for i in 0..lanes {
-            let v = lane_fn(self, i);
-            self.store_f32_lane(v, dst, i);
-        }
-        dst
+    /// Evaluates a vector/scalar binary arithmetic op directly in `F32X4` registers.
+    fn eval_vec_binary_simd(
+        &mut self,
+        op: BinOp,
+        lhs: &MirExpr,
+        rhs: &MirExpr,
+    ) -> Result<Value, KratuError> {
+        let (lty, rty) = (lhs.ty(), rhs.ty());
+        let lv_simd = if vec_lanes(&lty).is_some() {
+            self.eval_vec_simd(lhs)?
+        } else {
+            let ls = self.eval_expr(lhs)?;
+            self.splat_f32x4(ls)
+        };
+        self.apply_vec_binary_rhs_simd(op, lv_simd, &rty, rhs)
     }
 
+    fn apply_f32x4_binop(&mut self, op: BinOp, lv: Value, rv: Value) -> Result<Value, KratuError> {
+        Ok(match op {
+            BinOp::Add => self.builder.ins().fadd(lv, rv),
+            BinOp::Sub => self.builder.ins().fsub(lv, rv),
+            BinOp::Mul => self.builder.ins().fmul(lv, rv),
+            BinOp::Div => self.builder.ins().fdiv(lv, rv),
+            _ => return Err(KratuError::Codegen(format!("invalid vec binop {op:?}"))),
+        })
+    }
+
+    fn eval_vec_intrinsic_simd(
+        &mut self,
+        kind: IntrinsicKind,
+        args: &[MirExpr],
+        ty: &MirType,
+    ) -> Result<Value, KratuError> {
+        match kind {
+            IntrinsicKind::Abs => {
+                let v = self.eval_vec_simd(&args[0])?;
+                Ok(self.builder.ins().fabs(v))
+            }
+            IntrinsicKind::Min | IntrinsicKind::Max => {
+                let (a, b) = (self.eval_vec_simd(&args[0])?, self.eval_vec_simd(&args[1])?);
+                Ok(if kind == IntrinsicKind::Min {
+                    self.builder.ins().fmin(a, b)
+                } else {
+                    self.builder.ins().fmax(a, b)
+                })
+            }
+            IntrinsicKind::Clamp => {
+                let (x, lo, hi) = (
+                    self.eval_vec_simd(&args[0])?,
+                    self.eval_vec_simd(&args[1])?,
+                    self.eval_vec_simd(&args[2])?,
+                );
+                let m = self.builder.ins().fmax(x, lo);
+                Ok(self.builder.ins().fmin(m, hi))
+            }
+            IntrinsicKind::Mix => {
+                let (a, b) = (self.eval_vec_simd(&args[0])?, self.eval_vec_simd(&args[1])?);
+                let t = if vec_lanes(&args[2].ty()).is_some() {
+                    self.eval_vec_simd(&args[2])?
+                } else {
+                    let ts = self.eval_expr(&args[2])?;
+                    self.splat_f32x4(ts)
+                };
+                let d = self.builder.ins().fsub(b, a);
+                let s = self.builder.ins().fmul(d, t);
+                Ok(self.builder.ins().fadd(a, s))
+            }
+            IntrinsicKind::Cross => {
+                let (a, b) = (self.eval_vec_simd(&args[0])?, self.eval_vec_simd(&args[1])?);
+                Ok(self.cross3_simd(a, b))
+            }
+            IntrinsicKind::Normalize => {
+                let lanes = vec_lanes(ty).unwrap_or(3);
+                let v = self.eval_vec_simd(&args[0])?;
+                Ok(self.emit_normalize_simd(v, lanes))
+            }
+            _ => Err(KratuError::Codegen(format!(
+                "invalid vector intrinsic {kind:?}"
+            ))),
+        }
+    }
+
+    /// Returns `eq` unchanged for `BinOp::Eq`, or `!eq` for `BinOp::Ne`.
     fn maybe_negate_eq(&mut self, op: BinOp, eq: Value) -> Value {
         if op == BinOp::Eq {
             eq
@@ -286,6 +628,8 @@ impl FnEmitCtx<'_, '_> {
 
     // --- Core Expression Evaluation ---
 
+    /// Evaluates a [`MirExpr`] into either a Cranelift scalar register `Value` or a stack/ECS
+    /// memory address (`ptr_ty`) for aggregate types.
     pub(crate) fn eval_expr(&mut self, expr: &MirExpr) -> Result<Value, KratuError> {
         match expr {
             MirExpr::Literal(c) => self.eval_const(c, None),
@@ -372,23 +716,33 @@ impl FnEmitCtx<'_, '_> {
             MirExpr::Swizzle {
                 base, indices, ty, ..
             } => {
-                let bp = self.eval_expr(base)?;
                 if indices.len() == 1 {
-                    Ok(self.load_f32_lane(bp, i32::from(indices[0])))
+                    if matches!(
+                        base.as_ref(),
+                        MirExpr::Local { .. }
+                            | MirExpr::QueryColRead { .. }
+                            | MirExpr::Field { .. }
+                            | MirExpr::Index { .. }
+                            | MirExpr::ResRead { .. }
+                            | MirExpr::EventPayload(_)
+                    ) {
+                        let bp = self.eval_expr(base)?;
+                        Ok(self.load_f32_lane(bp, i32::from(indices[0])))
+                    } else {
+                        let bv = self.eval_vec_simd(base)?;
+                        Ok(self.builder.ins().extractlane(bv, indices[0]))
+                    }
                 } else {
-                    Ok(
-                        self.build_vec_lanes(ty, indices.len() as i32, |ctx, dst_i| {
-                            ctx.load_f32_lane(bp, i32::from(indices[dst_i as usize]))
-                        }),
-                    )
+                    let v = self.eval_vec_simd(expr)?;
+                    Ok(self.alloc_and_store_f32x4(ty, v))
                 }
             }
             MirExpr::Unary { op, expr, ty } => self.eval_unary(*op, expr, ty),
             MirExpr::Binary { op, lhs, rhs, ty } => self.eval_binary(*op, lhs, rhs, ty),
             MirExpr::Cast { expr, from, to } => self.eval_cast(expr, from, to),
-            MirExpr::ConstructVec { ty, elems } => {
-                let (sz, al) = ty.layout();
-                self.eval_f32_construct(sz, al, elems)
+            MirExpr::ConstructVec { ty, .. } => {
+                let v = self.eval_vec_simd(expr)?;
+                Ok(self.alloc_and_store_f32x4(ty, v))
             }
             MirExpr::ConstructMat { elems } => self.eval_f32_construct(64, 16, elems),
             MirExpr::ConstructArray {
@@ -467,27 +821,10 @@ impl FnEmitCtx<'_, '_> {
                 kind,
                 code,
             } => self.eval_input_method(*res_idx, *kind, *code),
-            MirExpr::GlobalTransformMethod { expr, kind } => {
+            MirExpr::GlobalTransformMethod { .. } => {
                 // `glam::Affine3A` (64 B): Right (+0), Up (+16), Back (+32; Forward = -Back), Translation (+48).
-                let gt_ptr = self.eval_expr(expr)?;
-                let off = match kind {
-                    GlobalTransformMethodKind::Right => 0,
-                    GlobalTransformMethodKind::Up => 16,
-                    GlobalTransformMethodKind::Forward => 32,
-                    GlobalTransformMethodKind::Translation => 48,
-                };
-                if *kind == GlobalTransformMethodKind::Forward {
-                    let base_lane = off / 4;
-                    Ok(self.build_vec_lanes(&MirType::Vec3, 3, |ctx, i| {
-                        let f = ctx.load_f32_lane(gt_ptr, base_lane + i);
-                        ctx.builder.ins().fneg(f)
-                    }))
-                } else {
-                    let dst = self.alloc_stack_buf(12, 4);
-                    let src = self.ptr_add(gt_ptr, i64::from(off));
-                    emit_mem_copy(&mut self.builder, self.ptr_ty, dst, src, 12);
-                    Ok(dst)
-                }
+                let v = self.eval_vec_simd(expr)?;
+                Ok(self.alloc_and_store_f32x4(&MirType::Vec3, v))
             }
             MirExpr::IfExpr {
                 cond,
@@ -577,6 +914,8 @@ impl FnEmitCtx<'_, '_> {
         Ok(dst)
     }
 
+    /// Evaluates `expr`, widening/materializing string literals to `expected_ty`'s
+    /// `InlineStr<cap>` capacity when `expected_ty` is `MirType::InlineStr(cap)`.
     pub(crate) fn eval_expr_for_type(
         &mut self,
         expr: &MirExpr,
@@ -601,6 +940,8 @@ impl FnEmitCtx<'_, '_> {
         self.eval_expr(expr)
     }
 
+    /// Evaluates `expr` directly into destination memory `dst`, widening `InlineStr` when needed
+    /// and storing `vec2`/`vec3`/`vec4`/`quat` directly from `F32X4` without stack spills.
     pub(crate) fn eval_into_mem(
         &mut self,
         expr: &MirExpr,
@@ -613,8 +954,13 @@ impl FnEmitCtx<'_, '_> {
             self.write_str_literal_to_inline(dst, s, *cap);
             return Ok(());
         }
-        let val = self.eval_expr(expr)?;
         let ty = expr.ty();
+        if vec_lanes(&ty).is_some() {
+            let v = self.eval_vec_simd(expr)?;
+            self.store_f32x4_to_mem(dst, &ty, v);
+            return Ok(());
+        }
+        let val = self.eval_expr(expr)?;
         if let (Some(MirType::InlineStr(dst_cap)), MirType::InlineStr(src_cap)) = (expected_ty, &ty)
             && dst_cap != src_cap
         {
@@ -625,6 +971,7 @@ impl FnEmitCtx<'_, '_> {
         Ok(())
     }
 
+    /// Zero-pads `dst` (`4 + dst_cap` bytes) and copies `min(src.len, dst_cap, src_cap)` bytes.
     pub(crate) fn copy_inline_str(&mut self, dst: Value, dst_cap: u32, src: Value, src_cap: u32) {
         emit_mem_zero(&mut self.builder, self.ptr_ty, dst, 4 + dst_cap);
         let raw_len = self.load(ir::types::I32, src, 0);
@@ -642,6 +989,7 @@ impl FnEmitCtx<'_, '_> {
         });
     }
 
+    /// Writes a UTF-8 literal into `InlineStr<cap>` at `dst`, clamping on a char boundary.
     pub(crate) fn write_str_literal_to_inline(&mut self, dst: Value, s: &str, cap: u32) {
         emit_mem_zero(&mut self.builder, self.ptr_ty, dst, 4 + cap);
         let mut end = s.len().min(cap as usize);
@@ -657,6 +1005,8 @@ impl FnEmitCtx<'_, '_> {
         }
     }
 
+    /// Copies a POD struct/component's `default_bytes` image from `__kalpa_defaults` into `dst`
+    /// and zero-fills any remaining tail bytes up to `size`.
     pub(crate) fn init_bytes_into(&mut self, dst: Value, size: u32, default_bytes: &[u8]) {
         if size == 0 {
             return;
@@ -685,6 +1035,7 @@ impl FnEmitCtx<'_, '_> {
         }
     }
 
+    /// Evaluates a constant [`MirConst`] (stack-allocating vector/matrix/string literals).
     pub(crate) fn eval_const(
         &mut self,
         c: &MirConst,
@@ -720,13 +1071,37 @@ impl FnEmitCtx<'_, '_> {
 
     fn alloc_f32_array(&mut self, arr: &[f32], align: u32) -> Value {
         let dst = self.alloc_stack_buf((arr.len() * 4) as u32, align);
-        for (i, &f) in arr.iter().enumerate() {
-            let fv = self.builder.ins().f32const(f);
-            self.store_f32_lane(fv, dst, i as i32);
+        match arr.len() {
+            2 => {
+                let v = self.f32x4_const([arr[0], arr[1], 0.0, 0.0]);
+                self.store_f32x4_to_mem(dst, &MirType::Vec2, v);
+            }
+            3 => {
+                let v = self.f32x4_const([arr[0], arr[1], arr[2], 0.0]);
+                self.store_f32x4_to_mem(dst, &MirType::Vec3, v);
+            }
+            4 => {
+                let v = self.f32x4_const([arr[0], arr[1], arr[2], arr[3]]);
+                self.store(v, dst, 0);
+            }
+            16 => {
+                for col in 0..4 {
+                    let b = col * 4;
+                    let v = self.f32x4_const([arr[b], arr[b + 1], arr[b + 2], arr[b + 3]]);
+                    self.store(v, dst, (col * 16) as i32);
+                }
+            }
+            _ => {
+                for (i, &f) in arr.iter().enumerate() {
+                    let fv = self.builder.ins().f32const(f);
+                    self.store_f32_lane(fv, dst, i as i32);
+                }
+            }
         }
         dst
     }
 
+    /// Produces a zero-initialized SSA scalar or stack buffer for fallback branches.
     pub(crate) fn zero_val(&mut self, ty: &MirType) -> Value {
         if let Some(cty) = clif_scalar_type(ty) {
             match cty {
@@ -768,6 +1143,7 @@ impl FnEmitCtx<'_, '_> {
 
     // --- POD `Option<T>` Niche & Tag Helpers ---
 
+    /// Materializes `None` for any [`OptionLayout`] (`0` / `2` / `255` / zeroed `PodTag`).
     fn eval_option_none(&mut self, inner_ty: &MirType) -> Result<Value, KratuError> {
         Ok(match MirType::option_niche_layout(inner_ty) {
             OptionLayout::EntityNiche => self.i64(0),
@@ -781,6 +1157,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Returns a `bool` (`I8` `0`/`1`) indicating whether `opt_val` holds `Some(...)`.
     pub(crate) fn option_is_some_val(&mut self, inner_ty: &MirType, opt_val: Value) -> Value {
         match MirType::option_niche_layout(inner_ty) {
             OptionLayout::EntityNiche => self.builder.ins().icmp_imm_u(IntCC::NotEqual, opt_val, 0),
@@ -793,6 +1170,7 @@ impl FnEmitCtx<'_, '_> {
         }
     }
 
+    /// Extracts the inner payload from an `Option<T>` known to be `Some(...)`.
     pub(crate) fn option_unwrap_val(&mut self, inner_ty: &MirType, opt_val: Value) -> Value {
         match MirType::option_niche_layout(inner_ty) {
             OptionLayout::EntityNiche | OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
@@ -840,24 +1218,30 @@ impl FnEmitCtx<'_, '_> {
         expr: &MirExpr,
         ty: &MirType,
     ) -> Result<Value, KratuError> {
-        let v = self.eval_expr(expr)?;
         match op {
             UnaryOp::Neg => {
                 if ty.is_float() {
+                    let v = self.eval_expr(expr)?;
                     Ok(self.builder.ins().fneg(v))
                 } else if ty.is_int() {
+                    let v = self.eval_expr(expr)?;
                     Ok(self.builder.ins().ineg(v))
-                } else if let Some(lanes) = vec_lanes(ty) {
-                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
-                        let f = ctx.load_f32_lane(v, i);
-                        ctx.builder.ins().fneg(f)
-                    }))
+                } else if vec_lanes(ty).is_some() {
+                    let v = self.eval_vec_simd(expr)?;
+                    let neg = self.builder.ins().fneg(v);
+                    Ok(self.alloc_and_store_f32x4(ty, neg))
                 } else {
                     Err(KratuError::Codegen(format!("unsupported Neg on {ty:?}")))
                 }
             }
-            UnaryOp::Not => Ok(self.bool_not(v)),
-            UnaryOp::BitNot => Ok(self.builder.ins().bnot(v)),
+            UnaryOp::Not => {
+                let v = self.eval_expr(expr)?;
+                Ok(self.bool_not(v))
+            }
+            UnaryOp::BitNot => {
+                let v = self.eval_expr(expr)?;
+                Ok(self.builder.ins().bnot(v))
+            }
         }
     }
 
@@ -877,10 +1261,42 @@ impl FnEmitCtx<'_, '_> {
             };
         }
         let (lty, rty) = (lhs.ty(), rhs.ty());
+        if vec_lanes(ty).is_some() {
+            if op == BinOp::Mul {
+                match (&lty, &rty) {
+                    (MirType::Quat, MirType::Quat) => {
+                        let (q1, q2) = (self.eval_vec_simd(lhs)?, self.eval_vec_simd(rhs)?);
+                        let res = self.emit_quat_mul_simd(q1, q2);
+                        return Ok(self.alloc_and_store_f32x4(ty, res));
+                    }
+                    (MirType::Quat, MirType::Vec3) => {
+                        let (q, v) = (self.eval_vec_simd(lhs)?, self.eval_vec_simd(rhs)?);
+                        let res = self.emit_quat_mul_vec3_simd(q, v);
+                        return Ok(self.alloc_and_store_f32x4(ty, res));
+                    }
+                    (MirType::Mat4, MirType::Vec4) => {
+                        let (m, v) = (self.eval_expr(lhs)?, self.eval_vec_simd(rhs)?);
+                        let res = self.emit_mat4_mul_vec4_simd(m, v);
+                        return Ok(self.alloc_and_store_f32x4(ty, res));
+                    }
+                    _ => {}
+                }
+            }
+            let res = self.eval_vec_binary_simd(op, lhs, rhs)?;
+            return Ok(self.alloc_and_store_f32x4(ty, res));
+        }
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && let Some(lanes) = vec_lanes(&lty).or_else(|| vec_lanes(&rty))
+        {
+            let (lv, rv) = (self.eval_vec_simd(lhs)?, self.eval_vec_simd(rhs)?);
+            return Ok(self.emit_vec_eq_simd(op, lv, rv, lanes));
+        }
         let (lv, rv) = (self.eval_expr(lhs)?, self.eval_expr(rhs)?);
         self.apply_binary_vals(op, &lty, lv, &rty, rv, ty)
     }
 
+    /// Applies a binary operator to already-evaluated operand `Value`s (shared by `eval_binary`
+    /// and compound assignment `+=`, `-=`, etc.).
     pub(crate) fn apply_binary_vals(
         &mut self,
         op: BinOp,
@@ -892,10 +1308,22 @@ impl FnEmitCtx<'_, '_> {
     ) -> Result<Value, KratuError> {
         if op == BinOp::Mul {
             match (lty, rty) {
-                (MirType::Quat, MirType::Quat) => return Ok(self.emit_quat_mul(lv, rv)),
-                (MirType::Quat, MirType::Vec3) => return Ok(self.emit_quat_mul_vec3(lv, rv)),
-                (MirType::Mat4, MirType::Vec4) => return Ok(self.emit_mat4_mul_vec4(lv, rv)),
-                (MirType::Mat4, MirType::Mat4) => return Ok(self.emit_mat4_mul_mat4(lv, rv)),
+                (MirType::Quat, MirType::Quat) => {
+                    let (q1, q2) = (self.load_f32x4(lv, lty), self.load_f32x4(rv, rty));
+                    let res = self.emit_quat_mul_simd(q1, q2);
+                    return Ok(self.alloc_and_store_f32x4(out_ty, res));
+                }
+                (MirType::Quat, MirType::Vec3) => {
+                    let (q, v) = (self.load_f32x4(lv, lty), self.load_f32x4(rv, rty));
+                    let res = self.emit_quat_mul_vec3_simd(q, v);
+                    return Ok(self.alloc_and_store_f32x4(out_ty, res));
+                }
+                (MirType::Mat4, MirType::Vec4) => {
+                    let v = self.load_f32x4(rv, rty);
+                    let res = self.emit_mat4_mul_vec4_simd(lv, v);
+                    return Ok(self.alloc_and_store_f32x4(out_ty, res));
+                }
+                (MirType::Mat4, MirType::Mat4) => return Ok(self.emit_mat4_mul_mat4_simd(lv, rv)),
                 _ => {}
             }
         }
@@ -1073,6 +1501,23 @@ impl FnEmitCtx<'_, '_> {
         ))
     }
 
+    fn emit_vec_eq_simd(&mut self, op: BinOp, lv: Value, rv: Value, lanes: i32) -> Value {
+        let cmp = self.builder.ins().fcmp(FloatCC::Equal, lv, rv);
+        let masked = match lanes {
+            2 => {
+                let m = self.i32x4_const([0, 0, -1, -1]);
+                self.builder.ins().bor(cmp, m)
+            }
+            3 => {
+                let m = self.i32x4_const([0, 0, 0, -1]);
+                self.builder.ins().bor(cmp, m)
+            }
+            _ => cmp,
+        };
+        let eq = self.builder.ins().vall_true(masked);
+        self.maybe_negate_eq(op, eq)
+    }
+
     fn eval_vec_binary(
         &mut self,
         op: BinOp,
@@ -1083,117 +1528,136 @@ impl FnEmitCtx<'_, '_> {
         out_ty: &MirType,
     ) -> Result<Value, KratuError> {
         let lanes = vec_lanes(lty).or_else(|| vec_lanes(rty)).unwrap_or(4);
-        let (l_vec, r_vec) = (vec_lanes(lty).is_some(), vec_lanes(rty).is_some());
+        let lv_simd = if vec_lanes(lty).is_some() {
+            self.load_f32x4(lv, lty)
+        } else {
+            self.splat_f32x4(lv)
+        };
+        let rv_simd = if vec_lanes(rty).is_some() {
+            self.load_f32x4(rv, rty)
+        } else {
+            self.splat_f32x4(rv)
+        };
         if matches!(op, BinOp::Eq | BinOp::Ne) {
-            let mut acc = self.i8(1);
-            for i in 0..lanes {
-                let (lf, rf) = (self.load_f32_lane(lv, i), self.load_f32_lane(rv, i));
-                let eq = self.builder.ins().fcmp(FloatCC::Equal, lf, rf);
-                acc = self.builder.ins().band(acc, eq);
-            }
-            return Ok(self.maybe_negate_eq(op, acc));
+            return Ok(self.emit_vec_eq_simd(op, lv_simd, rv_simd, lanes));
         }
-        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
-            return Err(KratuError::Codegen(format!("invalid vec binop {op:?}")));
-        }
-        Ok(self.build_vec_lanes(out_ty, lanes, |ctx, i| {
-            let lf = if l_vec { ctx.load_f32_lane(lv, i) } else { lv };
-            let rf = if r_vec { ctx.load_f32_lane(rv, i) } else { rv };
-            match op {
-                BinOp::Add => ctx.builder.ins().fadd(lf, rf),
-                BinOp::Sub => ctx.builder.ins().fsub(lf, rf),
-                BinOp::Mul => ctx.builder.ins().fmul(lf, rf),
-                _ => ctx.builder.ins().fdiv(lf, rf),
-            }
-        }))
+        let res = self.apply_f32x4_binop(op, lv_simd, rv_simd)?;
+        Ok(self.alloc_and_store_f32x4(out_ty, res))
     }
 
-    /// Hamilton product of two `(x, y, z, w)` quaternions:
+    /// Hamilton product of two `(x, y, z, w)` quaternions in `F32X4`:
     /// `x = w1*x2 + x1*w2 + y1*z2 - z1*y2`, `y = w1*y2 - x1*z2 + y1*w2 + z1*x2`,
     /// `z = w1*z2 + x1*y2 - y1*x2 + z1*w2`, `w = w1*w2 - x1*x2 - y1*y2 - z1*z2`.
-    fn emit_quat_mul(&mut self, q1: Value, q2: Value) -> Value {
-        type QuatLaneSpec = ([(usize, usize); 4], [bool; 3]);
-        const TERMS: [QuatLaneSpec; 4] = [
-            ([(3, 0), (0, 3), (1, 2), (2, 1)], [true, true, false]), // x
-            ([(3, 1), (0, 2), (1, 3), (2, 0)], [false, true, true]), // y
-            ([(3, 2), (0, 1), (1, 0), (2, 3)], [true, false, true]), // z
-            ([(3, 3), (0, 0), (1, 1), (2, 2)], [false, false, false]), // w
-        ];
-        let (a, b) = (self.load_f32_lanes::<4>(q1), self.load_f32_lanes::<4>(q2));
-        let out: [Value; 4] = std::array::from_fn(|lane| {
-            let (pairs, adds) = TERMS[lane];
-            let p = pairs.map(|(i, j)| self.builder.ins().fmul(a[i], b[j]));
-            let mut acc = p[0];
-            for k in 0..3 {
-                acc = if adds[k] {
-                    self.builder.ins().fadd(acc, p[k + 1])
-                } else {
-                    self.builder.ins().fsub(acc, p[k + 1])
-                };
-            }
-            acc
-        });
-        self.store_f32_lanes(16, out)
+    fn emit_quat_mul_simd(&mut self, q1: Value, q2: Value) -> Value {
+        let (x1, y1, z1, w1) = (
+            self.builder.ins().extractlane(q1, 0),
+            self.builder.ins().extractlane(q1, 1),
+            self.builder.ins().extractlane(q1, 2),
+            self.builder.ins().extractlane(q1, 3),
+        );
+        let (x1s, y1s, z1s, w1s) = (
+            self.splat_f32x4(x1),
+            self.splat_f32x4(y1),
+            self.splat_f32x4(z1),
+            self.splat_f32x4(w1),
+        );
+        let q2_wzyx = self.shuffle_f32x4(q2, q2, [3, 2, 1, 0]);
+        let q2_zwxy = self.shuffle_f32x4(q2, q2, [2, 3, 0, 1]);
+        let q2_yxwz = self.shuffle_f32x4(q2, q2, [1, 0, 3, 2]);
+        let s1 = self.f32x4_const([1.0, -1.0, 1.0, -1.0]);
+        let s2 = self.f32x4_const([1.0, 1.0, -1.0, -1.0]);
+        let s3 = self.f32x4_const([-1.0, 1.0, 1.0, -1.0]);
+
+        let (x1_s, y1_s, z1_s) = (
+            self.builder.ins().fmul(x1s, s1),
+            self.builder.ins().fmul(y1s, s2),
+            self.builder.ins().fmul(z1s, s3),
+        );
+        let p0 = self.builder.ins().fmul(w1s, q2);
+        let p1 = self.builder.ins().fmul(x1_s, q2_wzyx);
+        let p2 = self.builder.ins().fmul(y1_s, q2_zwxy);
+        let p3 = self.builder.ins().fmul(z1_s, q2_yxwz);
+
+        let sum01 = self.builder.ins().fadd(p0, p1);
+        let sum012 = self.builder.ins().fadd(sum01, p2);
+        self.builder.ins().fadd(sum012, p3)
     }
 
-    /// Rotates a `vec3` by a unit quaternion: `t = 2 * cross(q.xyz, v); v + q.w * t + cross(q.xyz, t)`.
-    fn emit_quat_mul_vec3(&mut self, q: Value, v: Value) -> Value {
-        let [qx, qy, qz, qw] = self.load_f32_lanes::<4>(q);
-        let vv = self.load_f32_lanes::<3>(v);
-        let two = self.builder.ins().f32const(2.0);
-        let t = self
-            .cross3([qx, qy, qz], vv)
-            .map(|c| self.builder.ins().fmul(two, c));
-        let c2 = self.cross3([qx, qy, qz], t);
-        let out: [Value; 3] = std::array::from_fn(|i| {
-            let wt = self.builder.ins().fmul(qw, t[i]);
-            let s = self.builder.ins().fadd(vv[i], wt);
-            self.builder.ins().fadd(s, c2[i])
-        });
-        self.store_f32_lanes(4, out)
+    /// Rotates a `vec3` by a unit quaternion in `F32X4`:
+    /// `t = 2 * cross(q.xyz, v); v + q.w * t + cross(q.xyz, t)`.
+    fn emit_quat_mul_vec3_simd(&mut self, q: Value, v: Value) -> Value {
+        let two_f = self.builder.ins().f32const(2.0);
+        let two = self.splat_f32x4(two_f);
+        let c1 = self.cross3_simd(q, v);
+        let t = self.builder.ins().fmul(two, c1);
+        let c2 = self.cross3_simd(q, t);
+        let qw = self.builder.ins().extractlane(q, 3);
+        let qw_s = self.splat_f32x4(qw);
+        let wt = self.builder.ins().fmul(qw_s, t);
+        let s = self.builder.ins().fadd(v, wt);
+        self.builder.ins().fadd(s, c2)
     }
 
-    fn emit_mat4_mul_vec4(&mut self, m: Value, v: Value) -> Value {
-        let vs = self.load_f32_lanes::<4>(v);
-        let out: [Value; 4] = std::array::from_fn(|r| {
-            let mut sum = self.builder.ins().f32const(0.0);
-            for (c, &vc) in vs.iter().enumerate() {
-                let mc = self.load_f32_lane(m, (c * 4 + r) as i32);
-                let prod = self.builder.ins().fmul(mc, vc);
+    fn emit_mat4_mul_vec4_simd(&mut self, m: Value, v: Value) -> Value {
+        let col0 = self.load(ir::types::F32X4, m, 0);
+        let v0 = self.builder.ins().extractlane(v, 0);
+        let v0s = self.splat_f32x4(v0);
+        let mut acc = self.builder.ins().fmul(col0, v0s);
+        for c in 1..4i32 {
+            let col = self.load(ir::types::F32X4, m, c * 16);
+            let vc = self.builder.ins().extractlane(v, c as u8);
+            let vs = self.splat_f32x4(vc);
+            let prod = self.builder.ins().fmul(col, vs);
+            acc = self.builder.ins().fadd(acc, prod);
+        }
+        acc
+    }
+
+    fn emit_mat4_mul_mat4_simd(&mut self, a: Value, b: Value) -> Value {
+        let dst = self.alloc_stack_buf(64, 16);
+        let a_cols: [Value; 4] =
+            std::array::from_fn(|k| self.load(ir::types::F32X4, a, (k * 16) as i32));
+        for c in 0..4i32 {
+            let b_col = self.load(ir::types::F32X4, b, c * 16);
+            let b0 = self.builder.ins().extractlane(b_col, 0);
+            let b0s = self.splat_f32x4(b0);
+            let mut sum = self.builder.ins().fmul(a_cols[0], b0s);
+            for (k, &a_col) in a_cols.iter().enumerate().skip(1) {
+                let bk = self.builder.ins().extractlane(b_col, k as u8);
+                let bks = self.splat_f32x4(bk);
+                let prod = self.builder.ins().fmul(a_col, bks);
                 sum = self.builder.ins().fadd(sum, prod);
             }
-            sum
-        });
-        self.store_f32_lanes(16, out)
-    }
-
-    fn emit_mat4_mul_mat4(&mut self, a: Value, b: Value) -> Value {
-        let dst = self.alloc_stack_buf(64, 16);
-        for c in 0..4 {
-            for r in 0..4 {
-                let mut sum = self.builder.ins().f32const(0.0);
-                for k in 0..4 {
-                    let av = self.load_f32_lane(a, k * 4 + r);
-                    let bv = self.load_f32_lane(b, c * 4 + k);
-                    let prod = self.builder.ins().fmul(av, bv);
-                    sum = self.builder.ins().fadd(sum, prod);
-                }
-                self.store_f32_lane(sum, dst, c * 4 + r);
-            }
+            self.store(sum, dst, c * 16);
         }
         dst
     }
 
-    fn cross3(&mut self, a: [Value; 3], b: [Value; 3]) -> [Value; 3] {
-        [(1, 2), (2, 0), (0, 1)].map(|(i, j)| {
-            let p0 = self.builder.ins().fmul(a[i], b[j]);
-            let p1 = self.builder.ins().fmul(a[j], b[i]);
-            self.builder.ins().fsub(p0, p1)
-        })
+    fn cross3_simd(&mut self, a: Value, b: Value) -> Value {
+        let zero = self.zero_f32x4();
+        let a_yzx = self.shuffle_f32x4(a, zero, [1, 2, 0, 4]);
+        let b_zxy = self.shuffle_f32x4(b, zero, [2, 0, 1, 4]);
+        let a_zxy = self.shuffle_f32x4(a, zero, [2, 0, 1, 4]);
+        let b_yzx = self.shuffle_f32x4(b, zero, [1, 2, 0, 4]);
+        let p0 = self.builder.ins().fmul(a_yzx, b_zxy);
+        let p1 = self.builder.ins().fmul(a_zxy, b_yzx);
+        self.builder.ins().fsub(p0, p1)
+    }
+
+    fn emit_normalize_simd(&mut self, v: Value, lanes: i32) -> Value {
+        let d = self.emit_dot_simd(v, v, lanes);
+        let len = self.builder.ins().sqrt(d);
+        let eps = self.builder.ins().f32const(1e-12);
+        let ok = self.builder.ins().fcmp(FloatCC::GreaterThan, len, eps);
+        let len_s = self.splat_f32x4(len);
+        let norm = self.builder.ins().fdiv(v, len_s);
+        let zero = self.zero_f32x4();
+        self.builder.ins().select(ok, norm, zero)
     }
 
     // --- Type Casts & Math Intrinsics ---
 
+    /// Lowers a Kratu `as` cast; float-to-int casts always use Cranelift saturating ops.
     fn eval_cast(
         &mut self,
         expr: &MirExpr,
@@ -1273,37 +1737,56 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Lowers built-in scalar/vector math intrinsics (`sin`/`cos` via inline Cody-Waite +
+    /// minimax polynomial IR, vector intrinsics in `F32X4` SIMD, others inline with zero `libc`).
     fn eval_intrinsic(
         &mut self,
         kind: IntrinsicKind,
         args: &[MirExpr],
         ty: &MirType,
     ) -> Result<Value, KratuError> {
+        if vec_lanes(ty).is_some()
+            && matches!(
+                kind,
+                IntrinsicKind::Abs
+                    | IntrinsicKind::Min
+                    | IntrinsicKind::Max
+                    | IntrinsicKind::Clamp
+                    | IntrinsicKind::Mix
+                    | IntrinsicKind::Cross
+                    | IntrinsicKind::Normalize
+            )
+        {
+            let v = self.eval_vec_intrinsic_simd(kind, args, ty)?;
+            return Ok(self.alloc_and_store_f32x4(ty, v));
+        }
+        match kind {
+            IntrinsicKind::Dot => {
+                let lanes = vec_lanes(&args[0].ty()).unwrap_or(3);
+                let (a, b) = (self.eval_vec_simd(&args[0])?, self.eval_vec_simd(&args[1])?);
+                return Ok(self.emit_dot_simd(a, b, lanes));
+            }
+            IntrinsicKind::Length => {
+                let lanes = vec_lanes(&args[0].ty()).unwrap_or(3);
+                let a = self.eval_vec_simd(&args[0])?;
+                let d = self.emit_dot_simd(a, a, lanes);
+                return Ok(self.builder.ins().sqrt(d));
+            }
+            _ => {}
+        }
+
         let av: Vec<Value> = args
             .iter()
             .map(|a| self.eval_expr(a))
             .collect::<Result<_, _>>()?;
         match kind {
             IntrinsicKind::Sin | IntrinsicKind::Cos => {
-                let sym = if kind == IntrinsicKind::Sin {
-                    HOST_SINF_SYM
-                } else {
-                    HOST_COSF_SYM
-                };
-                let fid = self.require_leaf_func(sym, &[MirType::F32], &MirType::F32)?;
-                let fref = self.module.declare_func_in_func(fid, self.builder.func);
-                let call = self.builder.ins().call(fref, &[av[0]]);
-                Ok(self.builder.inst_results(call)[0])
+                Ok(self.emit_sin_cos_minimax(av[0], kind == IntrinsicKind::Cos))
             }
             IntrinsicKind::Sqrt => Ok(self.builder.ins().sqrt(av[0])),
             IntrinsicKind::Abs => {
                 if ty.is_float() {
                     Ok(self.builder.ins().fabs(av[0]))
-                } else if let Some(lanes) = vec_lanes(ty) {
-                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
-                        let x = ctx.load_f32_lane(av[0], i);
-                        ctx.builder.ins().fabs(x)
-                    }))
                 } else if ty.is_signed_int() {
                     let zero = self
                         .builder
@@ -1324,15 +1807,6 @@ impl FnEmitCtx<'_, '_> {
                     } else {
                         self.builder.ins().fmax(av[0], av[1])
                     })
-                } else if let Some(lanes) = vec_lanes(ty) {
-                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
-                        let (a, b) = (ctx.load_f32_lane(av[0], i), ctx.load_f32_lane(av[1], i));
-                        if is_min {
-                            ctx.builder.ins().fmin(a, b)
-                        } else {
-                            ctx.builder.ins().fmax(a, b)
-                        }
-                    }))
                 } else if ty.is_signed_int() {
                     Ok(if is_min {
                         self.builder.ins().smin(av[0], av[1])
@@ -1352,16 +1826,6 @@ impl FnEmitCtx<'_, '_> {
                 if ty.is_float() {
                     let m = self.builder.ins().fmax(x, lo);
                     Ok(self.builder.ins().fmin(m, hi))
-                } else if let Some(lanes) = vec_lanes(ty) {
-                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
-                        let (xv, lv, hv) = (
-                            ctx.load_f32_lane(x, i),
-                            ctx.load_f32_lane(lo, i),
-                            ctx.load_f32_lane(hi, i),
-                        );
-                        let m = ctx.builder.ins().fmax(xv, lv);
-                        ctx.builder.ins().fmin(m, hv)
-                    }))
                 } else if ty.is_signed_int() {
                     let m = self.builder.ins().smax(x, lo);
                     Ok(self.builder.ins().smin(m, hi))
@@ -1376,60 +1840,97 @@ impl FnEmitCtx<'_, '_> {
                     let d = self.builder.ins().fsub(b, a);
                     let s = self.builder.ins().fmul(d, t);
                     Ok(self.builder.ins().fadd(a, s))
-                } else if let Some(lanes) = vec_lanes(ty) {
-                    let t_vec = vec_lanes(&args[2].ty()).is_some();
-                    Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
-                        let (al, bl) = (ctx.load_f32_lane(a, i), ctx.load_f32_lane(b, i));
-                        let tl = if t_vec { ctx.load_f32_lane(t, i) } else { t };
-                        let d = ctx.builder.ins().fsub(bl, al);
-                        let s = ctx.builder.ins().fmul(d, tl);
-                        ctx.builder.ins().fadd(al, s)
-                    }))
                 } else {
                     Err(KratuError::Codegen(format!("invalid Mix type {ty:?}")))
                 }
             }
-            IntrinsicKind::Dot => {
-                let lanes = vec_lanes(&args[0].ty()).unwrap_or(3);
-                Ok(self.emit_dot(av[0], av[1], lanes))
-            }
-            IntrinsicKind::Cross => {
-                let (a, b) = (
-                    self.load_f32_lanes::<3>(av[0]),
-                    self.load_f32_lanes::<3>(av[1]),
-                );
-                let c = self.cross3(a, b);
-                Ok(self.store_f32_lanes(4, c))
-            }
-            IntrinsicKind::Length => {
-                let lanes = vec_lanes(&args[0].ty()).unwrap_or(3);
-                let d = self.emit_dot(av[0], av[0], lanes);
-                Ok(self.builder.ins().sqrt(d))
-            }
-            IntrinsicKind::Normalize => {
-                let lanes = vec_lanes(ty).unwrap_or(3);
-                let d = self.emit_dot(av[0], av[0], lanes);
-                let len = self.builder.ins().sqrt(d);
-                let (eps, zero) = (
-                    self.builder.ins().f32const(1e-12),
-                    self.builder.ins().f32const(0.0),
-                );
-                let ok = self.builder.ins().fcmp(FloatCC::GreaterThan, len, eps);
-                Ok(self.build_vec_lanes(ty, lanes, |ctx, i| {
-                    let c = ctx.load_f32_lane(av[0], i);
-                    let div = ctx.builder.ins().fdiv(c, len);
-                    ctx.builder.ins().select(ok, div, zero)
-                }))
-            }
+            IntrinsicKind::Dot
+            | IntrinsicKind::Cross
+            | IntrinsicKind::Length
+            | IntrinsicKind::Normalize => Err(KratuError::Codegen(format!(
+                "unexpected vector intrinsic {kind:?} on {ty:?}"
+            ))),
         }
     }
 
-    fn emit_dot(&mut self, a: Value, b: Value, lanes: i32) -> Value {
-        let mut sum = self.builder.ins().f32const(0.0);
-        for i in 0..lanes {
-            let (al, bl) = (self.load_f32_lane(a, i), self.load_f32_lane(b, i));
-            let prod = self.builder.ins().fmul(al, bl);
-            sum = self.builder.ins().fadd(sum, prod);
+    /// Branchless, trap-free inline minimax polynomial `sin(x)` / `cos(x)` (`f32`) with
+    /// 3-step Cody-Waite `pi/2` range reduction to `[-pi/4, pi/4]` (`max abs err < 2e-7`).
+    fn emit_sin_cos_minimax(&mut self, x: Value, is_cos: bool) -> Value {
+        let inv_pi_2 = self.builder.ins().f32const(core::f32::consts::FRAC_2_PI);
+        let scaled = self.builder.ins().fmul(x, inv_pi_2);
+        let q_f = self.builder.ins().nearest(scaled);
+
+        // 3-step Cody-Waite split of PI/2 (12-bit masked mantissas for exact integer products).
+        let p1 = self.builder.ins().f32const(f32::from_bits(0x3fc9_0000));
+        let p2 = self.builder.ins().f32const(f32::from_bits(0x39fd_a000));
+        let p3 = self.builder.ins().f32const(f32::from_bits(0x33a2_2169));
+
+        let q_p1 = self.builder.ins().fmul(q_f, p1);
+        let r1 = self.builder.ins().fsub(x, q_p1);
+        let q_p2 = self.builder.ins().fmul(q_f, p2);
+        let r2_rem = self.builder.ins().fsub(r1, q_p2);
+        let q_p3 = self.builder.ins().fmul(q_f, p3);
+        let r = self.builder.ins().fsub(r2_rem, q_p3);
+
+        let r2 = self.builder.ins().fmul(r, r);
+        let r3 = self.builder.ins().fmul(r, r2);
+        let r4 = self.builder.ins().fmul(r2, r2);
+
+        // Odd minimax polynomial for sin(r) on [-pi/4, pi/4]: r + r^3 * (S1 + r^2 * (S2 + r^2 * S3)).
+        let s1 = self.builder.ins().f32const(-1.666_665_5e-1);
+        let s2 = self.builder.ins().f32const(8.332_161e-3);
+        let s3 = self.builder.ins().f32const(-1.951_529_6e-4);
+        let s_t0 = self.builder.ins().fmul(r2, s3);
+        let s_t1 = self.builder.ins().fadd(s2, s_t0);
+        let s_t2 = self.builder.ins().fmul(r2, s_t1);
+        let s_t3 = self.builder.ins().fadd(s1, s_t2);
+        let s_t4 = self.builder.ins().fmul(r3, s_t3);
+        let sin_r = self.builder.ins().fadd(r, s_t4);
+
+        // Even minimax polynomial for cos(r) on [-pi/4, pi/4]: 1 - 0.5*r^2 + r^4 * (C1 + r^2 * (C2 + r^2 * C3)).
+        let one = self.builder.ins().f32const(1.0);
+        let half = self.builder.ins().f32const(0.5);
+        let c1 = self.builder.ins().f32const(4.166_664_6e-2);
+        let c2 = self.builder.ins().f32const(-1.388_731_6e-3);
+        let c3 = self.builder.ins().f32const(2.443_315_7e-5);
+        let c_t0 = self.builder.ins().fmul(r2, c3);
+        let c_t1 = self.builder.ins().fadd(c2, c_t0);
+        let c_t2 = self.builder.ins().fmul(r2, c_t1);
+        let c_t3 = self.builder.ins().fadd(c1, c_t2);
+        let c_t4 = self.builder.ins().fmul(r4, c_t3);
+        let half_r2 = self.builder.ins().fmul(half, r2);
+        let cos_base = self.builder.ins().fsub(one, half_r2);
+        let cos_r = self.builder.ins().fadd(cos_base, c_t4);
+
+        // Quadrant selection (`q_eff = q_i + is_cos`): bit 0 picks cos vs sin, bit 1 flips sign.
+        let q_i = self.builder.ins().fcvt_to_sint_sat(ir::types::I32, q_f);
+        let q_eff = if is_cos {
+            self.builder.ins().iadd_imm_s(q_i, 1)
+        } else {
+            q_i
+        };
+        let q_bit0 = self.builder.ins().band_imm_s(q_eff, 1);
+        let use_cos = self.builder.ins().icmp_imm_u(IntCC::NotEqual, q_bit0, 0);
+        let mag = self.builder.ins().select(use_cos, cos_r, sin_r);
+
+        let q_bit1 = self.builder.ins().band_imm_s(q_eff, 2);
+        let sign_bit = self.builder.ins().ishl_imm_u(q_bit1, 30);
+        let mag_bits = self
+            .builder
+            .ins()
+            .bitcast(ir::types::I32, BITCAST_FLAGS, mag);
+        let res_bits = self.builder.ins().bxor(mag_bits, sign_bit);
+        self.builder
+            .ins()
+            .bitcast(ir::types::F32, BITCAST_FLAGS, res_bits)
+    }
+
+    fn emit_dot_simd(&mut self, a: Value, b: Value, lanes: i32) -> Value {
+        let prod = self.builder.ins().fmul(a, b);
+        let mut sum = self.builder.ins().extractlane(prod, 0);
+        for i in 1..lanes {
+            let lane = self.builder.ins().extractlane(prod, i as u8);
+            sum = self.builder.ins().fadd(sum, lane);
         }
         sum
     }
@@ -1455,6 +1956,7 @@ impl FnEmitCtx<'_, '_> {
         }
     }
 
+    /// Lowers an `extern fn` call according to the C ABI leaf convention ([`LeafCallConv::plan`]).
     fn eval_extern_call(
         &mut self,
         symbol: &str,
@@ -1466,15 +1968,16 @@ impl FnEmitCtx<'_, '_> {
         let func_id = self.require_leaf_func(symbol, params, ret)?;
         let mut call_args = Vec::with_capacity(conv.abi_params.len());
         for (p_ty, arg_expr) in params.iter().zip(args.iter()) {
-            let v = self.eval_expr_for_type(arg_expr, p_ty)?;
             if *p_ty == MirType::Unit {
+                let _ = self.eval_expr_for_type(arg_expr, p_ty)?;
                 continue;
             } else if let Some(lanes) = vec_lanes(p_ty) {
+                let v_simd = self.eval_vec_simd(arg_expr)?;
                 for i in 0..lanes {
-                    call_args.push(self.load_f32_lane(v, i));
+                    call_args.push(self.builder.ins().extractlane(v_simd, i as u8));
                 }
             } else {
-                call_args.push(v);
+                call_args.push(self.eval_expr_for_type(arg_expr, p_ty)?);
             }
         }
         let out_ptr = match conv.ret {
@@ -1604,6 +2107,8 @@ impl FnEmitCtx<'_, '_> {
         ))
     }
 
+    /// Resolves the writable memory address of a [`MirLValue`] plus an optional `QueryColRef`
+    /// so assignments can stamp selective `changed_ticks` and set the `dirty_mask` bit.
     pub(crate) fn eval_lvalue_addr(
         &mut self,
         lv: &MirLValue,
@@ -1773,6 +2278,8 @@ impl FnEmitCtx<'_, '_> {
         acc
     }
 
+    /// Imports a direct-linked host pure leaf symbol on first use using [`LeafCallConv::plan`],
+    /// returning `Err(KratuError::MissingHostSymbol)` if absent or null.
     pub(crate) fn require_leaf_func(
         &mut self,
         symbol: &str,

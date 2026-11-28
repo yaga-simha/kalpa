@@ -1,14 +1,16 @@
-//! 16-byte-aligned `CmdBuf` emission, `TempSlot` spawn trees, `SpawnBatch`, and Seam 3 sync.
+//! 16-byte-aligned `CmdBuf` emission, `TempSlot` spawn trees, `SpawnBatch`, and stack command scopes.
 //!
-//! # Why 16-Byte Framing Matters
+//! # Intent
 //!
-//! Structural ECS mutations (`spawn`, `spawn_batch`, `insert`, `remove`, `despawn`,
-//! `set_state`, relations, event triggers, messages, debug gizmos) cannot mutate Bevy
-//! archetypes while queries iterate. Instead, JIT code writes binary command records into a
-//! host-owned [`CmdBuf`] arena slab replayed by `kalpa_runtime` in `System::apply_deferred`.
+//! Lower every structural ECS mutation (`spawn`, `spawn_batch`, `insert`, `remove`, `despawn`,
+//! `set_state`, relations, event triggers, messages, debug gizmos) into zero-copy binary
+//! records inside a host-owned [`CmdBuf`] arena slab replayed by `kalpa_runtime` at
+//! `System::apply_deferred`.
+//!
+//! # How It Delivers
 //!
 //! Every record and every embedded component payload begins on a **16-byte boundary** so
-//! host replay passes zero-copy `OwningPtr` pointers straight into Bevy's
+//! host replay passes aligned `OwningPtr` pointers straight into Bevy's
 //! `EntityWorldMut::insert_by_ids` without copying (even for 16 B-aligned `Transform`/`Quat`):
 //!
 //! ```text
@@ -25,16 +27,46 @@
 //!
 //!   SpawnBatch component block:
 //!     [CmdCompHeader (16 B)]
-//!     [count * size_of::<T>() tightly strided + zero pad to 16 B at slice end only]
+//!     [count * size_of::<T>() tightly strided + zero pad to 16 B at buffer end only]
 //! ```
 //!
-//! # Command Scopes (`ChunkView.cmd_buf` vs. Seam 3 Standalone Sync)
+//! ## Command Scopes (`ChunkView.cmd_buf` vs. Stack-Scoped Command Buffer)
 //!
-//! - **Inside a Slot 2 `ChunkCallbackFn`:** writes into `ChunkView.cmd_buf`, calling Slot 6
-//!   (`cmd_flush_or_grow`) whenever `cap - cursor < total_bytes`.
-//! - **Outside a chunk callback (Seam 3):** [`FnEmitCtx::with_cmd_scope`] allocates a zeroed
-//!   24 B stack [`CmdBuf`], lets Slot 6 lease a slab on first write, and syncs the final
-//!   cursor back to `WorkerSysCtx` via `cmd_flush_or_grow(sys_ctx, &mut cmd_buf, 0)`.
+//! - **Inside a Slot 2 `ChunkCallbackFn`:** writes directly into `ChunkView.cmd_buf`, calling
+//!   Slot 6 (`cmd_flush_or_grow`) whenever `cap - cursor < total_bytes`.
+//! - **Outside a chunk callback (standalone command scope):** `FnEmitCtx::with_cmd_scope`
+//!   allocates a zeroed 24 B stack [`CmdBuf`], lets Slot 6 lease a slab on first write, and
+//!   syncs the final cursor back to `WorkerSysCtx` via `cmd_flush_or_grow(sys_ctx, &mut cmd_buf, 0)`.
+//!
+//! # Constraints & Order of Operations
+//!
+//! 1. **Reserve before writing:** `with_cmd_record` checks `cap - cursor < total_bytes` and
+//!    calls Slot 6 before obtaining `rec_ptr`; if Slot 6 fails, the write block is skipped.
+//! 2. **Zero-fill padding:** Static command records zero-initialize the full aligned record
+//!    range; `SpawnBatch` zeroes only the tail padding after `count * size_of::<T>()` bytes.
+//! 3. **Pre-order `TempSlot` trees:** `emit_spawn_node` emits parent `Spawn` records before
+//!    children, assigning 1-based `temp_slot` indices so child `Spawn` records resolve
+//!    `ENTITY_REF_TEMP(slot)` in a single forward replay pass.
+//! 4. **Fuel-bounded `SpawnBatch`:** `consume_batch_fuel` clamps `count` to remaining
+//!    `loop_fuel` (`65_536`) before computing payload size or writing component slices.
+//!
+//! # Outcomes
+//!
+//! Emits wire-identical binary records matching `kalpa_abi::CmdWriter`, enabling safe parallel
+//! command recording on Bevy `ComputeTaskPool` workers with zero runtime allocations in JIT code.
+//!
+//! # Examples
+//!
+//! ```text
+//! Before (Kratu):
+//!   spawn { Transform { translation: vec3(0.0, 1.0, 0.0) }, children [ spawn { Tag } ] };
+//!
+//! After (two 16 B-aligned CmdBuf records emitted in pre-order):
+//!   Record 0 @ +0 : CmdOpcode::Spawn (flags=ENTITY_REF_ROOT, temp_slot=1, comp_count=1)
+//!                     -> CmdCompHeader(Transform, 48 B, align=16) + 48 B POD bytes
+//!   Record 1 @ +96: CmdOpcode::Spawn (flags=ENTITY_REF_TEMP, parent_ref=1, comp_count=1)
+//!                     -> CmdCompHeader(Tag, 0 B, align=1)
+//! ```
 
 use std::mem::{offset_of, size_of};
 
@@ -56,6 +88,7 @@ const _: () = {
     assert!(size_of::<CmdHeader>() == 16 && size_of::<CmdCompHeader>() == 16);
 };
 
+/// Active command buffer target (borrowed chunk buffer or stack-local scoped command buffer).
 struct CmdScope {
     cmd_buf_ptr: Value,
     is_standalone: bool,
@@ -66,25 +99,30 @@ struct CmdScope {
 struct CmdRecord(Value);
 
 impl CmdRecord {
+    /// Stores an SSA value at byte offset `off` within this record.
     fn store(self, ctx: &mut FnEmitCtx<'_, '_>, off: i32, val: Value) {
         ctx.store(val, self.0, off);
     }
 
+    /// Writes a constant `u8` at byte offset `off`.
     fn u8(self, ctx: &mut FnEmitCtx<'_, '_>, off: i32, v: u8) {
         let iv = ctx.i8(i64::from(v));
         self.store(ctx, off, iv);
     }
 
+    /// Writes a constant `u32` at byte offset `off`.
     fn u32(self, ctx: &mut FnEmitCtx<'_, '_>, off: i32, v: u32) {
         let iv = ctx.i32(i64::from(v));
         self.store(ctx, off, iv);
     }
 
+    /// Writes a constant `u64` at byte offset `off`.
     fn u64(self, ctx: &mut FnEmitCtx<'_, '_>, off: i32, v: u64) {
         let iv = ctx.i64(v as i64);
         self.store(ctx, off, iv);
     }
 
+    /// Copies `count` contiguous `f32` lanes from `src` into record offset `off`.
     fn f32_lanes(self, ctx: &mut FnEmitCtx<'_, '_>, off: i32, src: Value, count: i32) {
         for i in 0..count {
             let f = ctx.load_f32_lane(src, i);
@@ -92,17 +130,21 @@ impl CmdRecord {
         }
     }
 
+    /// Computes a pointer at byte offset `off` relative to this record's start.
     fn ptr_at(self, ctx: &mut FnEmitCtx<'_, '_>, off: i64) -> Value {
         ctx.ptr_add(self.0, off)
     }
 }
 
+/// Computes the payload byte length (`16 B` sub-header + 16 B-aligned component blocks) for
+/// `CmdOpcode::Spawn` / `CmdOpcode::Insert`.
 fn comps_payload_len(comps: &[MirSpawnComp]) -> u32 {
     comps.iter().fold(16u32, |acc, c| {
         acc.saturating_add(16).saturating_add(align_up(c.size, 16))
     })
 }
 
+/// Rounds an SSA pointer-width byte count up to the next 16-byte boundary.
 fn align16_ir(ctx: &mut FnEmitCtx<'_, '_>, val: Value) -> Value {
     let plus15 = ctx.builder.ins().iadd_imm_s(val, 15);
     let mask = ctx.ptr_const(!15i64);
@@ -110,6 +152,7 @@ fn align16_ir(ctx: &mut FnEmitCtx<'_, '_>, val: Value) -> Value {
 }
 
 impl FnEmitCtx<'_, '_> {
+    /// Runs `body` against an active `CmdScope`, flushing stack-scoped buffers back to the host.
     fn with_cmd_scope<F>(&mut self, body: F) -> Result<(), KratuError>
     where
         F: FnOnce(&mut Self, &CmdScope) -> Result<(), KratuError>,
@@ -123,6 +166,8 @@ impl FnEmitCtx<'_, '_> {
         Ok(())
     }
 
+    /// Reuses `ChunkView.cmd_buf` inside a chunk callback, or allocates a zeroed 24 B stack
+    /// `CmdBuf` outside chunk callbacks.
     fn enter_cmd_scope(&mut self) -> CmdScope {
         if let Some(cb) = self.chunk_cmd_buf {
             CmdScope {
@@ -194,6 +239,7 @@ impl FnEmitCtx<'_, '_> {
         Ok(())
     }
 
+    /// Allocates and zero-initializes a fixed-size 16 B-aligned command record and writes `CmdHeader`.
     fn emit_static_cmd_record<F>(
         &mut self,
         scope: &CmdScope,
@@ -217,6 +263,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Writes the 16-byte `kalpa_abi::CmdHeader` at offset `0` of `rec`.
     fn write_cmd_header(&mut self, rec: CmdRecord, op: CmdOpcode, flags: u8, payload_len: Value) {
         let rsv = self.builder.ins().iconst(ir::types::I16, 0);
         rec.u8(self, offset_of!(CmdHeader, opcode) as i32, op as u8);
@@ -226,6 +273,7 @@ impl FnEmitCtx<'_, '_> {
         rec.u64(self, offset_of!(CmdHeader, aux) as i32, 0);
     }
 
+    /// Writes a 16-byte `kalpa_abi::CmdCompHeader` (`comp`, `byte_len`, `align`, `_pad`).
     fn write_comp_header(&mut self, hdr_ptr: Value, comp: Value, byte_len: Value, align: u32) {
         let hdr = CmdRecord(hdr_ptr);
         hdr.store(self, offset_of!(CmdCompHeader, comp) as i32, comp);
@@ -234,6 +282,7 @@ impl FnEmitCtx<'_, '_> {
         hdr.u32(self, offset_of!(CmdCompHeader, _pad) as i32, 0);
     }
 
+    /// Initializes `dst` from `comp.default_bytes`, then applies explicit field overrides.
     fn materialize_spawn_comp(
         &mut self,
         comp: &MirSpawnComp,
@@ -251,6 +300,7 @@ impl FnEmitCtx<'_, '_> {
         Ok(())
     }
 
+    /// Emits sequential `[CmdCompHeader (16 B) + payload (16 B padded)]` entries starting at `start_off`.
     fn emit_comp_entries(
         &mut self,
         rec: CmdRecord,
@@ -271,6 +321,8 @@ impl FnEmitCtx<'_, '_> {
         Ok(())
     }
 
+    /// Looks up the expected `MirType` of a component/message field at `offset` (used so
+    /// string literals widen cleanly into `InlineStr<N>` slots).
     fn lookup_comp_field_type(&self, comp_name: &str, offset: u32) -> Option<MirType> {
         self.mir
             .components
@@ -287,6 +339,7 @@ impl FnEmitCtx<'_, '_> {
 
     // --- Command Emitters ---
 
+    /// Emits a `spawn { ... children [...] }` tree using a stack-scoped command buffer.
     pub(crate) fn emit_cmd_spawn(&mut self, spawn: &MirSpawn) -> Result<(), KratuError> {
         self.with_cmd_scope(|ctx, scope| {
             let mut next_slot = 1u32;
@@ -294,12 +347,14 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits a `spawn` tree directly into the active `ChunkView.cmd_buf` (no standalone flush).
     pub(crate) fn emit_spawn_in_chunk(&mut self, spawn: &MirSpawn) -> Result<(), KratuError> {
         let scope = self.enter_cmd_scope();
         let mut next_slot = 1u32;
         self.emit_spawn_node(&scope, spawn, ENTITY_REF_ROOT, 0, &mut next_slot)
     }
 
+    /// Recursively emits one `CmdOpcode::Spawn` node and its `ENTITY_REF_TEMP` children in pre-order.
     fn emit_spawn_node(
         &mut self,
         scope: &CmdScope,
@@ -470,6 +525,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits `CmdOpcode::Insert` (`ENTITY_REF_EXISTING`) to attach/overwrite components on `entity`.
     pub(crate) fn emit_cmd_insert(
         &mut self,
         entity: &MirExpr,
@@ -492,6 +548,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits one `CmdOpcode::Remove` record per component name on `entity`.
     pub(crate) fn emit_cmd_remove(
         &mut self,
         entity: &MirExpr,
@@ -518,6 +575,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits `CmdOpcode::Despawn` for a pre-evaluated `EntityBits` SSA value.
     pub(crate) fn emit_cmd_despawn_val(&mut self, ent: Value) -> Result<(), KratuError> {
         self.with_cmd_scope(|ctx, scope| {
             ctx.emit_static_cmd_record(
@@ -533,6 +591,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits `CmdOpcode::SetState` to queue a `NextState` transition for `(state, variant)`.
     pub(crate) fn emit_cmd_set_state(
         &mut self,
         state: &str,
@@ -549,6 +608,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits `CmdOpcode::AddRelation` or `CmdOpcode::RemoveRelation` between `src` and `dst`.
     pub(crate) fn emit_cmd_relation(
         &mut self,
         add: bool,
@@ -576,6 +636,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits `CmdOpcode::Trigger` for a global (`target = None`) or entity-targeted event.
     pub(crate) fn emit_cmd_trigger(
         &mut self,
         target: Option<&MirExpr>,
@@ -586,6 +647,7 @@ impl FnEmitCtx<'_, '_> {
         self.emit_cmd_trigger_val(tgt_v, event, payload)
     }
 
+    /// Emits `CmdOpcode::Trigger` from an already-evaluated optional `EntityBits` target.
     pub(crate) fn emit_cmd_trigger_val(
         &mut self,
         target_val: Option<Value>,
@@ -607,6 +669,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits `CmdOpcode::SendMsg` carrying a POD message payload.
     pub(crate) fn emit_cmd_send_msg(
         &mut self,
         message: &str,
@@ -620,6 +683,8 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Shared helper for payload-carrying `Trigger` and `SendMsg` records (16 B sub-header +
+    /// raw POD payload at offset `+32`).
     fn emit_payload_cmd<F>(
         &mut self,
         opcode: CmdOpcode,
@@ -645,6 +710,7 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Emits `CmdOpcode::DebugGizmo` (`48 B` payload) in `BuildProfile::Dev`.
     pub(crate) fn emit_cmd_debug_gizmo(
         &mut self,
         kind: u8,

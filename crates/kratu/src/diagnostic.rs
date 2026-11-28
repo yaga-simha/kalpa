@@ -1,24 +1,33 @@
 //! Structured compiler diagnostics and pure-Rust Rustc-style snippet rendering.
 //!
-//! # Why Pure Rust (Zero Extra Crates)?
-//! `kratu` already holds the raw UTF-8 `source: &str` and lossless `rowan` byte spans.
-//! Rendering directly with [`core::fmt::Write`] avoids pulling heavyweight diagnostic crates
-//! (`ariadne`, `miette`, `annotate-snippets`) into compile times while producing identical
-//! structured [`Diagnostic`] values for both live `kalpa_runtime` terminal logs and Slice 5
-//! `kratu-lsp`.
+//! # Intent
+//! Provide a single, panic-free [`Diagnostic`] representation shared by the lexer, parser,
+//! semantic analyzer, MIR passes, `kalpa_runtime` live-reload logs, and `kratu_lsp`—with zero
+//! heavyweight formatting dependencies.
 //!
-//! # Byte-Span to Line/Column Mapping
-//! Every [`Diagnostic::span`] is a UTF-8 byte range (`Range<usize>`) into `source`:
+//! # How It Delivers
+//! `kratu` already holds the raw UTF-8 `source: &str` and lossless `rowan` byte spans.
+//! Rendering directly with [`core::fmt::Write`] avoids pulling diagnostic crates (`ariadne`,
+//! `miette`, `annotate-snippets`) into compile times while producing Rustc-style underlined
+//! snippets:
+//!
 //! 1. `LineIndex::new` scans `source` once for `b'\n'` bytes, storing the byte offset where
 //!    each 1-based line begins (`starts[0] == 0`).
 //! 2. `LineIndex::resolve` clamps out-of-bounds offsets to `source.len()` and walks back to
 //!    the nearest UTF-8 character boundary (`is_char_boundary`), guaranteeing panics are
-//!    impossible even on malformed or EOF spans.
+//!    impossible even on malformed, inverted, or EOF spans.
 //! 3. `LineIndex::byte_to_line_col` binary-searches `starts` (`partition_point`) to find the
 //!    1-based line number, then counts Unicode scalar values (`chars().count() + 1`) from the
 //!    start of that line to produce a 1-based visual column.
 //!
-//! # Rendered Output Layout
+//! # Constraints & Order of Operations
+//! - **Panic-free span clamping:** [`Diagnostic::render`] must never slice mid-codepoint or
+//!   beyond `source.len()`, even if a caller constructs a synthetic or out-of-bounds span.
+//! - **Two-span layout selection:** Disjoint spans on the same single line merge onto one
+//!   source line (`render_same_line_pair`); spans on different lines render in ascending
+//!   line order with `... |` elision when non-adjacent.
+//!
+//! # Outcomes
 //! ```text
 //! error[E0201]: conflicting resource borrow on `ArenaScore`
 //!  --> arena.kratu:1:27
@@ -30,24 +39,51 @@
 //!   |
 //!   = help: merge both parameters into a single `score: &mut ArenaScore` parameter
 //! ```
-//! Primary spans are underlined with `^`, optional secondary spans with `-` (merged onto the
-//! same line when non-overlapping, or separated by `... |` when non-adjacent lines), and
-//! optional fix-it hints appear after `= help:`.
+//! Primary spans are underlined with `^`, optional secondary spans with `-`, and optional
+//! fix-it hints appear after `= help:`.
+//!
+//! # Example
+//! ```
+//! use kratu::{Diagnostic, Severity};
+//!
+//! let src = "module demo;\nsys f() { while true {} }\n";
+//! let pos = src.find("while").unwrap_or(0);
+//! let diag = Diagnostic {
+//!     code: "E0205",
+//!     severity: Severity::Error,
+//!     span: pos..pos + 5,
+//!     message: "unbounded `while` loop is forbidden in Kratu".into(),
+//!     label: "unbounded loops can freeze a live Bevy frame".into(),
+//!     secondary: None,
+//!     help: Some("use a bounded `for i in 0..N` loop".into()),
+//! };
+//! let rendered = diag.render("demo.kratu", src);
+//! assert!(rendered.contains("--> demo.kratu:2:11"));
+//! ```
 
 use core::fmt::Write as _;
 use core::ops::Range;
 
-/// Diagnostic severity level.
+/// Severity level of a compiler [`Diagnostic`].
+///
+/// # Intent
+/// Distinguish fatal mistakes that must abort hot-reload module swaps from non-fatal lints
+/// that guide authors toward cache-friendly ECS patterns.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Severity {
     /// Fatal compilation error (prevents module swap/execution; live hot-reload rolls back).
     Error,
-    /// Non-fatal lint or budget warning (e.g. `W0101` >300-line ceiling, `W0104` >64 B component).
+    /// Non-fatal advisory lint or budget warning (e.g. `W0101` script-length lint, `W0104` >64 B component).
     Warning,
 }
 
-/// Structured compiler diagnostic emitted by `kratu::parse` / `kratu::analyze` and consumed by
-/// runtime logs and `kratu-lsp`.
+/// Structured compiler diagnostic emitted by [`crate::parse`] / [`crate::analyze`] and consumed
+/// by runtime logs and `kratu_lsp`.
+///
+/// # Intent
+/// Keep raw byte spans, diagnostic codes, labels, secondary conflict spans, and fix-it hints
+/// structured so terminals render Rustc-style snippets while LSP maps the exact same spans to
+/// editor squiggles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     /// Stable diagnostic code from `KRATU_SPEC.md §7.5` (e.g. `"E0205"`, `"W0101"`).
@@ -70,8 +106,17 @@ impl Diagnostic {
     /// Formats a Rustc-style error or warning with `file:line:col`, captured source line(s),
     /// `^^^^` primary span, optional `----` secondary span, and optional `= help:` hint.
     ///
-    /// Out-of-bounds, inverted, empty, or mid-UTF-8-codepoint spans are clamped safely rather
-    /// than panicking.
+    /// # How It Delivers
+    /// Builds a `LineIndex` for `source`, clamps and resolves `self.span` (and optional
+    /// `self.secondary`), computes the line-number gutter width, then dispatches to either
+    /// single-line paired rendering or multi-line span rendering.
+    ///
+    /// # Constraints & Order of Operations
+    /// Out-of-bounds, inverted (`start > end`), empty, or mid-UTF-8-codepoint spans are clamped
+    /// safely via `clamp_char_boundary` rather than panicking.
+    ///
+    /// # Outcomes
+    /// Returns a human-readable multi-line diagnostic string ending with a newline.
     pub fn render(&self, file_name: &str, source: &str) -> String {
         let index = LineIndex::new(source);
         let primary = index.resolve(&self.span);
@@ -146,9 +191,13 @@ impl Diagnostic {
 /// 1-based line and column bounds resolved from a UTF-8 byte range.
 #[derive(Copy, Clone, Debug)]
 struct ResolvedSpan {
+    /// 1-based line number of the span's start byte.
     start_line: usize,
+    /// 1-based Unicode scalar column of the span's start byte.
     start_col: usize,
+    /// 1-based line number of the span's end byte.
     end_line: usize,
+    /// 1-based Unicode scalar column of the span's end byte.
     end_col: usize,
 }
 
@@ -158,7 +207,7 @@ impl ResolvedSpan {
         self.end_col.saturating_sub(self.start_col).max(1)
     }
 
-    /// True if `self` ends at or before `other` starts on the same single line.
+    /// Returns `true` if `self` ends at or before `other` starts on the same single line.
     fn is_strictly_before_on_line(self, other: Self) -> bool {
         self.start_line == self.end_line
             && other.start_line == other.end_line
@@ -167,7 +216,7 @@ impl ResolvedSpan {
             && self.start_col + self.single_line_width() <= other.start_col
     }
 
-    /// True if both spans live on the same single line and do not overlap visually.
+    /// Returns `true` if both spans live on the same single line and do not overlap visually.
     fn is_disjoint_same_line(self, other: Self) -> bool {
         self.is_strictly_before_on_line(other) || other.is_strictly_before_on_line(self)
     }
@@ -175,12 +224,14 @@ impl ResolvedSpan {
 
 /// Precomputed newline byte-offset index for `O(log lines)` byte-to-line/column lookup.
 struct LineIndex<'a> {
+    /// Full source string slice.
     source: &'a str,
     /// Byte offsets where each 1-based line starts (`starts[0] == 0`).
     starts: Vec<usize>,
 }
 
 impl<'a> LineIndex<'a> {
+    /// Scans `source` once to record the starting byte offset of every line.
     fn new(source: &'a str) -> Self {
         let starts = core::iter::once(0)
             .chain(
@@ -207,6 +258,7 @@ impl<'a> LineIndex<'a> {
         }
     }
 
+    /// Maps a clamped UTF-8 byte offset to a 1-based `(line, column)` pair.
     fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
         // `partition_point` finds the first line starting strictly after `byte`;
         // stepping back by 1 lands on the line containing `byte`.

@@ -1,39 +1,58 @@
 //! Lossless `logos` + `rowan` CST lexer and 13-tier Pratt EBNF parser (`KRATU_SPEC.md §8`).
 //!
-//! # Why a Lossless Concrete Syntax Tree (CST)?
-//! Unlike a traditional lossy AST that discards whitespace and comments during parsing, a
-//! `rowan` **lossless CST** stores every single input byte — spaces, newlines, `//` line
-//! comments, arbitrarily nested `/* ... */` block comments, and `@meta(x: 120.0, y: 80.0)`
-//! attributes — as first-class tokens in the tree. The fundamental invariant is:
+//! # Intent
+//! Parse `.kratu` source text into a **lossless Concrete Syntax Tree (CST)** that preserves every
+//! byte of user input—whitespace, comments, `@meta(...)` visual node coordinates, and even
+//! unparsed error tokens—so compiler diagnostics, LSP refactoring, and future visual editors
+//! share one exact syntax representation.
 //!
-//! > `parse(src).root().unwrap().text() == src` (even when `src` contains syntax errors!)
+//! # How It Delivers
+//! 1. **Lexing (`lexer::tokenize`):** Uses a `logos` DFA for whitespace, `//` line comments,
+//!    38 hard keywords, identifiers, and punctuation, while delegating nested `/* ... */` block
+//!    comments, escape-validated `"..."` strings, and strict numeric literals to stateful scanners.
+//! 2. **Parsing (`parser::parse_tokens`):** Walks the non-trivia tokens via recursive descent
+//!    for declarations/statements and a 13-tier Pratt loop for expressions, flushing trivia into
+//!    a `rowan::GreenNodeBuilder` so nothing is ever dropped.
+//! 3. **Green/Red `rowan` Tree:** [`ParseOutput`] stores an immutable, offset-free
+//!    `rowan::GreenNode`. Calling `ParseOutput::root` wraps it in a lightweight `SyntaxNode`
+//!    ("red" façade) that computes parent links and exact UTF-8 byte offsets on demand.
 //!
-//! Keeping the CST lossless serves three goals at once:
-//! 1. **Visual Graph Metadata (`@meta`):** Future visual graph editors can read and rewrite
-//!    `@meta(...)` node positions without mangling surrounding formatting or comments.
-//! 2. **Exact Diagnostics:** Every CST node knows its exact UTF-8 byte range (`span_of`) for
-//!    [`Diagnostic::render`](crate::Diagnostic::render) without maintaining side tables.
-//! 3. **IDE & Formatter Ready (Slice 5):** `kratu-lsp` can inspect trivia, comments, and
-//!    error-recovered partial trees directly over [`ParseOutput`].
+//! # Constraints & Order of Operations
+//! - **Lossless invariant:** `parse(src).root().unwrap().text() == src` holds unconditionally,
+//!   even when `src` contains lexical (`E0001`) or syntactic (`E0002`, `E0205`, `E0303`) errors.
+//! - **Non-aborting recovery:** Lexing and parsing always finish the entire file and collect all
+//!   diagnostics into [`ParseOutput::diagnostics`]; downstream `sema` halts before pass 1 if any
+//!   `Severity::Error` is present.
 //!
-//! # Green Tree vs. Red Tree (`rowan`)
-//! `parser::parse_tokens` builds an immutable, offset-free `rowan::GreenNode` (stored inside
-//! [`ParseOutput`]). Calling `ParseOutput::root` wraps that green root in a lightweight
-//! `SyntaxNode` ("red" façade) that lazily computes parent links and absolute byte offsets
-//! during `sema` and `mir::lower` traversals.
+//! # Outcomes
+//! Produces [`ParseOutput`] containing the original `source`, all accumulated [`Diagnostic`]s,
+//! and the `rowan` green tree, plus lightweight CST query helpers (`span_of`, `children_of`,
+//! `first_child`, `tokens_non_trivia`, `has_token`, `path_text`) shared with `sema` and
+//! `mir::lower`.
+//!
+//! # Example
+//! ```
+//! let out = kratu::parse("/* kept */ @meta(x: 1) module demo;\nconst K: u32 = 4;\n");
+//! assert!(out.diagnostics.is_empty());
+//! assert_eq!(out.source, "/* kept */ @meta(x: 1) module demo;\nconst K: u32 = 4;\n");
+//! ```
 
 mod lexer;
 mod parser;
 
 use crate::diagnostic::Diagnostic;
 
+/// Generates `pub(crate) enum SyntaxKind` alongside a safe `from_u16` lookup table.
+///
+/// Keeping all token and composite node kinds in one macro guarantees `rowan::SyntaxKind(u16)`
+/// round-trips in `O(1)` without `transmute` (`#![forbid(unsafe_code)]`).
 macro_rules! syntax_kinds {
     ($($variant:ident),* $(,)?) => {
         /// Concrete syntax tree token and composite node kinds (1-to-1 with `KRATU_SPEC.md §8`).
         ///
         /// Both leaf tokens (trivia, literals, 38 hard keywords, punctuation) and interior
         /// composite nodes (`SourceFile` through `ArgList`) share one compact `#[repr(u16)]`
-        /// enum as required by [`rowan::Language`].
+        /// enum as required by `rowan::Language`.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(u16)]
         pub(crate) enum SyntaxKind {
@@ -41,7 +60,7 @@ macro_rules! syntax_kinds {
         }
 
         impl SyntaxKind {
-            /// Converts a raw `u16` tag back into a [`SyntaxKind`], returning `None` if out of range.
+            /// Converts a raw `u16` tag back into a `SyntaxKind`, returning `None` if out of range.
             pub(crate) fn from_u16(raw: u16) -> Option<Self> {
                 const ALL: &[SyntaxKind] = &[$(SyntaxKind::$variant,)*];
                 ALL.get(raw as usize).copied()

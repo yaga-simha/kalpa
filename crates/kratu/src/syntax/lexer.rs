@@ -1,25 +1,44 @@
 //! `logos`-powered Kratu lexer with nested block comments and strict literal validation.
 //!
-//! # Lexing Strategy
-//! `logos` handles fast DFA matching for whitespace, `//` comments, 38 hard keywords,
+//! # Intent
+//! Convert raw UTF-8 `.kratu` source text into a **lossless token stream** where every input
+//! byte belongs to exactly one `Token` (including whitespace, comments, and `Error` tokens),
+//! enforcing Kratu's unambiguous numeric and string literal rules at lex time.
+//!
+//! # How It Delivers
+//! `logos` handles fast DFA matching for whitespace, `//` line comments, 38 hard keywords,
 //! identifiers, and longest-match punctuation. Three constructs require stateful or
 //! lookahead-sensitive scanning and delegate to dedicated scanners right after `logos`
 //! matches their opening prefix:
 //!
-//! 1. **Nested block comments (`/* ... */`):** Tracks nesting depth so `/* outer /* inner */ */`
-//!    lexes as a single [`SyntaxKind::BlockComment`] trivia token (emitting `E0001` if unclosed).
-//! 2. **String literals (`"..."`):** Validates escape sequences (`\"`, `\\`, `\n`, `\r`, `\t`,
-//!    `\0`, `\'`) and reports unknown escapes or unterminated strings as `E0001`.
-//! 3. **Numbers (`IntLit` / `FloatLit`):** Disambiguates:
-//!    - `0..16` -> `IntLit("0")`, `DotDot`, `IntLit("16")` (never mis-lexed as `0.`).
+//! 1. **Nested block comments (`/* ... */`):** `scan_block_comment` tracks nesting depth so
+//!    `/* outer /* inner */ */` lexes as a single `SyntaxKind::BlockComment` trivia token
+//!    (emitting `E0001` if unclosed at EOF).
+//! 2. **String literals (`"..."`):** `scan_string_literal` validates escapes (`\"`, `\\`, `\n`,
+//!    `\r`, `\t`, `\0`, `\'`) and reports unknown escapes or unterminated strings as `E0001`.
+//! 3. **Numbers (`IntLit` / `FloatLit`):** `scan_number` splits cleanly between:
+//!    - `0..16` -> `IntLit("0")`, `DotDot`, `IntLit("16")` (stops before `..`, never `0.`).
 //!    - `1.` (bare trailing dot without fractional digit) -> `E0001` error.
 //!    - Lowercase radix prefixes (`0x`, `0b`, `0o`) vs. invalid uppercase (`0X`, `0B`, `0O`).
-//!    - Underscore-prefixed type suffixes (`_u8`..`_i64`, `_f32`, `_f64`), ensuring `0x10_f32`
-//!      splits cleanly at `_f32` instead of absorbing `f32` as hex digits, while `0xdead_beef`
-//!      stays a valid hex literal.
+//!    - Underscore-prefixed suffixes (`_u8`..`_i64`, `_f32`, `_f64`), checking known suffixes
+//!      *before* hex digits so `0x10_f32` splits at `_f32` (error) while `0xdead_beef` stays valid.
 //!
-//! Every input byte is accounted for in the output [`Token`] stream (including whitespace,
-//! comments, and [`SyntaxKind::Error`] tokens), preserving the parser's lossless CST invariant.
+//! # Constraints & Order of Operations
+//! - **Zero silent drops:** Unrecognized bytes become `SyntaxKind::Error` tokens plus `E0001`
+//!   so `rowan` always reconstructs the exact original input bytes.
+//! - **No bare numeric suffixes:** `16u32` (missing `_`) is rejected as `E0001` in
+//!   `scan_num_suffix` so Kratu suffixes stay visually uniform (`16_u32`, `0.5_f32`).
+//!
+//! # Outcomes
+//! `tokenize(source)` returns `(Vec<Token>, Vec<Diagnostic>)` covering `0..source.len()` without
+//! gaps, ready for `parser::parse_tokens`.
+//!
+//! # Example
+//! ```text
+//! Input:  "0..16 0xdead_beef_u32 /* a /* b */ c */"
+//! Tokens: [IntLit("0"), DotDot(".."), IntLit("16"), Whitespace(" "),
+//!          IntLit("0xdead_beef_u32"), Whitespace(" "), BlockComment("/* a /* b */ c */")]
+//! ```
 
 use core::ops::Range;
 use logos::Logos;
@@ -27,10 +46,12 @@ use logos::Logos;
 use super::SyntaxKind;
 use crate::diagnostic::{Diagnostic, Severity};
 
-/// Single lexed token carrying its [`SyntaxKind`] and UTF-8 byte `span` into the source text.
+/// Single lexed token carrying its `SyntaxKind` and UTF-8 byte `span` into the source text.
 #[derive(Debug, Clone)]
 pub(crate) struct Token {
+    /// Lexical kind (trivia, keyword, identifier, literal, punctuation, or `Error`).
     pub(crate) kind: SyntaxKind,
+    /// UTF-8 byte range in the original `source` string.
     pub(crate) span: Range<usize>,
 }
 
@@ -166,6 +187,7 @@ define_raw_tokens! {
 /// Static diagnostic payload `(message, caret_label, optional_help)` for numeric literal errors.
 type LexErrInfo = (&'static str, &'static str, Option<&'static str>);
 
+/// Builds an `E0001` lexical diagnostic at `span`.
 fn lex_err(
     span: Range<usize>,
     msg: impl Into<String>,
@@ -305,6 +327,7 @@ fn scan_string_literal(
     (i, false)
 }
 
+/// Returns `true` if `s` is one of Kratu's 10 underscore-prefixed numeric type suffixes.
 fn is_known_num_suffix(s: &str) -> bool {
     matches!(
         s,
@@ -312,6 +335,7 @@ fn is_known_num_suffix(s: &str) -> bool {
     )
 }
 
+/// Returns `true` if ASCII byte `b` is a valid digit for radix prefix `'x'`, `'b'`, or `'o'`.
 fn is_valid_radix_digit(prefix: u8, b: u8) -> bool {
     match prefix.to_ascii_lowercase() {
         b'x' => b.is_ascii_hexdigit(),

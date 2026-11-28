@@ -1,7 +1,13 @@
 //! Structured logging layer bridging host `tracing` events and Slot 12 guest logs into
 //! [`LogRingBuffer`].
 //!
-//! # Log Flow
+//! # Intent
+//!
+//! Give a host application (for example, an in-game HUD or headless test runner) one bounded,
+//! thread-safe log stream combining Rust engine events and guest script diagnostics (`info!`,
+//! `warn!`, `error!`, `LOG_LEVEL_FAULT`) with zero UI crate dependencies.
+//!
+//! # How It Delivers
 //!
 //! ```text
 //! Host Rust (`tracing::info!`, `warn!`, ...) ──┐
@@ -11,9 +17,35 @@
 //!                                                                 └─► drain_into(&mut world_ring)
 //! ```
 //!
-//! Registering [`KalpaLogLayer`] on the application's `tracing_subscriber` lets a host app inspect
-//! both Rust engine logs and `.kratu` / `.cdylib` script diagnostics in one bounded FIFO buffer
-//! without coupling `kalpa_runtime` to any UI framework.
+//! [`KalpaLogLayer`] implements `tracing_subscriber::Layer<S>`, formats each event's `message`
+//! plus structured `key=value` fields via `EventVisitor`, maps `tracing::Level` to
+//! `kalpa_abi::LOG_LEVEL_*`, and pushes the resulting [`LogEntry`] into a shared
+//! `Arc<Mutex<LogRingBuffer>>`.
+//!
+//! # Constraints & Order of Operations
+//!
+//! - Buffer capacity defaults to [`LogRingBuffer::DEFAULT_CAPACITY`] (`512`); pushing past capacity
+//!   evicts the oldest entry FIFO so long-running sessions stay bounded in memory.
+//! - Register the layer on your `tracing_subscriber::Registry` **before** loading modules or calling
+//!   `app.update()`, then drain into the Bevy `LogRingBuffer` resource once per frame.
+//!
+//! # Outcomes
+//!
+//! Host and guest logs appear in oldest-first order inside a single [`LogRingBuffer`] resource
+//! without allocating unbounded history or pulling UI crates into `kalpa_runtime`.
+//!
+//! # Examples
+//!
+//! ```rust,ignore
+//! use kalpa_runtime::{KalpaLogLayer, KalpaPlugin, LogRingBuffer};
+//! use tracing_subscriber::prelude::*;
+//!
+//! let log_layer = KalpaLogLayer::default();
+//! tracing_subscriber::registry().with(log_layer.clone()).init();
+//!
+//! // Each frame in a Bevy system:
+//! // log_layer.drain_into(&mut world_log_ring);
+//! ```
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
@@ -32,9 +64,16 @@ use crate::types::{LogEntry, LogRingBuffer};
 
 /// `tracing_subscriber::Layer` capturing structured events into a shared [`LogRingBuffer`].
 ///
-/// Cloning [`KalpaLogLayer`] shares the same underlying `Arc<Mutex<LogRingBuffer>>`, so a host app
-/// can pass one clone to `tracing_subscriber::registry().with(...)` and keep another to drain into
-/// its Bevy [`LogRingBuffer`] resource each frame.
+/// # Intent
+///
+/// Bridge synchronous `tracing` events from any thread (including parallel `ComputeTaskPool`
+/// workers and Slot 12 guest callbacks) into a host-readable FIFO buffer.
+///
+/// # How It Delivers
+///
+/// Cloning [`KalpaLogLayer`] clones only the inner `Arc<Mutex<LogRingBuffer>>`, so a host app can
+/// pass one clone to `tracing_subscriber::registry().with(...)` and retain another clone to drain
+/// into its Bevy [`LogRingBuffer`] resource each frame.
 #[derive(Default, Debug, Clone)]
 pub struct KalpaLogLayer {
     buffer: Arc<Mutex<LogRingBuffer>>,
@@ -52,6 +91,8 @@ impl KalpaLogLayer {
     }
 
     /// Drains all currently buffered entries into `dst`, preserving oldest-first order.
+    ///
+    /// Clears the shared backing buffer while holding the mutex once so no events are duplicated.
     pub fn drain_into(&self, dst: &mut LogRingBuffer) {
         let mut guard = self.buffer.lock();
         for entry in guard.entries().iter().cloned() {
@@ -69,6 +110,7 @@ struct EventVisitor {
 }
 
 impl EventVisitor {
+    /// Appends one structured `name=value` pair, comma-separated from prior fields.
     fn push_field(&mut self, name: &str, value: fmt::Arguments<'_>) {
         if !self.fields.is_empty() {
             self.fields.push_str(", ");
@@ -76,6 +118,7 @@ impl EventVisitor {
         let _ = write!(self.fields, "{name}={value}");
     }
 
+    /// Combines the primary `message` and extra structured fields into one display string.
     fn finish(mut self) -> String {
         match (self.message.is_empty(), self.fields.is_empty()) {
             (_, true) => self.message,
@@ -133,6 +176,7 @@ impl<S: Subscriber> Layer<S> for KalpaLogLayer {
     }
 }
 
+/// Unit tests for [`KalpaLogLayer`] structured event capture and ring-buffer draining.
 #[cfg(test)]
 mod tests {
     use super::*;
