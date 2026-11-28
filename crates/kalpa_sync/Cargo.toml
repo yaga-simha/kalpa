@@ -6,9 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 description = "Shared UI-free Bevy 0.20 hot/cold PBR & WESL sync plugin (48B SurfaceParams, AbstractMaterial COW cache) used by kalpa_runtime and graduated Kratu plugins"
 
+[features]
+default = []
+# Opt-in hotpath profiling (ZERO compile cost in normal builds).
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
+profiling-callgrind = ["profiling", "hotpath/hotpath-callgrind"]
+
 [dependencies]
 kalpa_abi.workspace = true
 bevy.workspace = true
+hotpath = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bevy = { workspace = true, features = ["multi_threaded", "file_watcher"] }

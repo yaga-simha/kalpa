@@ -526,38 +526,64 @@ impl KalpaCmd<'_> {
 // 4. Scoped Record Encoder & Zero-Alloc `CmdWriter`
 // ============================================================================
 
-/// Zero-filled slice scoped to a single 16-byte-aligned command record (`[0..total_bytes]`).
+/// Slice scoped to a single 16-byte-aligned command record (`[0..total_bytes]`).
 ///
 /// Scoping every write to the exact record window eliminates `start + offset` arithmetic across
-/// opcodes and guarantees out-of-record writes are structurally impossible.
+/// opcodes and guarantees out-of-record writes are structurally impossible. Each field and trailing
+/// `<16 B` alignment pad is written explicitly so large bulk payloads (e.g. `SpawnBatch`) avoid
+/// redundant full-buffer zeroing before copy.
 struct RecordSlice<'a>(&'a mut [u8]);
 
 impl<'a> RecordSlice<'a> {
+    #[inline]
     fn new(buf: &'a mut [u8]) -> Self {
-        buf.fill(0);
         Self(buf)
     }
 
+    #[inline]
     fn header(&mut self, op: CmdOpcode, flags: u8, payload_len: u32) {
         self.0[0] = u8::from(op);
         self.0[1] = flags;
+        self.0[2] = 0;
+        self.0[3] = 0;
         self.u32(4, payload_len);
+        self.u64(8, 0);
     }
 
+    #[inline]
+    fn zero_range(&mut self, start: usize, end: usize) {
+        self.0[start..end].fill(0);
+    }
+
+    #[inline]
     fn u8(&mut self, off: usize, val: u8) {
         self.0[off] = val;
     }
 
+    #[inline]
     fn u32(&mut self, off: usize, val: u32) {
         self.0[off..off + 4].copy_from_slice(&val.to_ne_bytes());
     }
 
+    #[inline]
     fn u64(&mut self, off: usize, val: u64) {
         self.0[off..off + 8].copy_from_slice(&val.to_ne_bytes());
     }
 
+    #[inline]
     fn bytes(&mut self, off: usize, src: &[u8]) {
         self.0[off..off + src.len()].copy_from_slice(src);
+    }
+
+    /// Copies `src` at `off` and zeroes only the trailing `<16 B` alignment padding.
+    #[inline]
+    fn bytes_padded_16(&mut self, off: usize, src: &[u8]) -> usize {
+        self.bytes(off, src);
+        let aligned = align_up_16(src.len());
+        if aligned > src.len() {
+            self.zero_range(off + src.len(), off + aligned);
+        }
+        off + aligned
     }
 
     fn f32s(&mut self, off: usize, vals: &[f32]) {
@@ -566,13 +592,14 @@ impl<'a> RecordSlice<'a> {
         }
     }
 
-    /// Writes `[CmdCompHeader (16 B), data]` at `off` and returns the next 16-byte-aligned offset.
+    /// Writes `[CmdCompHeader (16 B), data, <16 B pad]` at `off` and returns the next 16-byte-aligned offset.
+    #[inline]
     fn comp_entry(&mut self, off: usize, comp: HandleId, align: u32, data: &[u8]) -> usize {
         self.u32(off, comp.0);
         self.u32(off + 4, data.len() as u32);
         self.u32(off + 8, align);
-        self.bytes(off + 16, data);
-        off + 16 + align_up_16(data.len())
+        self.u32(off + 12, 0);
+        self.bytes_padded_16(off + 16, data)
     }
 
     /// Writes a sequence of 16-byte-aligned component entries starting at `off`.
@@ -601,6 +628,7 @@ impl<'a> RecordSlice<'a> {
         self.u32(32, rel.0);
         self.u8(36, s_kind);
         self.u8(37, t_kind);
+        self.zero_range(38, 48);
     }
 }
 
@@ -743,18 +771,21 @@ impl<'a> CmdWriter<'a> {
                 rec.header(CmdOpcode::SpawnBatch, 0, payload_len_u32);
                 rec.u32(16, count);
                 rec.u32(20, comps.len() as u32);
+                rec.u64(24, 0);
                 rec.comp_entries(32, comps.iter().map(|c| (c.comp, c.align, c.bytes)));
             }
             KalpaCmd::Despawn { target } => {
                 let (kind, bits) = target.encode();
                 rec.header(CmdOpcode::Despawn, kind, 16);
                 rec.u64(16, bits);
+                rec.u64(24, 0);
             }
             KalpaCmd::Insert { target, comps } => {
                 let (kind, bits) = target.encode();
                 rec.header(CmdOpcode::Insert, kind, payload_len_u32);
                 rec.u64(16, bits);
                 rec.u32(24, comps.len() as u32);
+                rec.u32(28, 0);
                 rec.comp_entries(32, comps.iter().map(|c| (c.comp, c.align, c.bytes)));
             }
             KalpaCmd::Remove { target, comp } => {
@@ -762,6 +793,7 @@ impl<'a> CmdWriter<'a> {
                 rec.header(CmdOpcode::Remove, kind, 16);
                 rec.u64(16, bits);
                 rec.u32(24, comp.0);
+                rec.u32(28, 0);
             }
             KalpaCmd::InsertRes { comp } => {
                 rec.header(CmdOpcode::InsertRes, 0, payload_len_u32);
@@ -770,6 +802,7 @@ impl<'a> CmdWriter<'a> {
             KalpaCmd::RemoveRes { res } => {
                 rec.header(CmdOpcode::RemoveRes, 0, 16);
                 rec.u32(16, res.0);
+                rec.zero_range(20, 32);
             }
             KalpaCmd::SetState {
                 state,
@@ -779,6 +812,7 @@ impl<'a> CmdWriter<'a> {
                 rec.header(CmdOpcode::SetState, u8::from(force), 16);
                 rec.u32(16, state.0);
                 rec.u32(20, next_variant);
+                rec.u64(24, 0);
             }
             KalpaCmd::Trigger {
                 target,
@@ -790,13 +824,14 @@ impl<'a> CmdWriter<'a> {
                 rec.u64(16, bits);
                 rec.u32(24, event.0);
                 rec.u32(28, bytes.len() as u32);
-                rec.bytes(32, bytes);
+                rec.bytes_padded_16(32, bytes);
             }
             KalpaCmd::SendMsg { msg, bytes } => {
                 rec.header(CmdOpcode::SendMsg, 0, payload_len_u32);
                 rec.u32(16, msg.0);
                 rec.u32(20, bytes.len() as u32);
-                rec.bytes(32, bytes);
+                rec.u64(24, 0);
+                rec.bytes_padded_16(32, bytes);
             }
             KalpaCmd::Observe {
                 target,
@@ -807,6 +842,7 @@ impl<'a> CmdWriter<'a> {
                 rec.u64(16, bits);
                 rec.u32(24, observer_idx);
                 rec.u8(28, kind);
+                rec.zero_range(29, 32);
             }
             KalpaCmd::AddRelation {
                 source,
@@ -827,6 +863,7 @@ impl<'a> CmdWriter<'a> {
             } => {
                 rec.header(CmdOpcode::DebugGizmo, 0, 48);
                 rec.u8(16, kind);
+                rec.zero_range(17, 20);
                 rec.u32(20, radius.to_bits());
                 rec.f32s(24, &p0);
                 rec.f32s(36, &p1);

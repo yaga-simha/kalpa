@@ -60,20 +60,21 @@
 //! ```
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use core::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use bevy::asset::{AssetId, StrongHandle};
 use bevy::pbr::{
     ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
 };
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError,
 };
 use bevy::shader::{Shader, ShaderDefVal};
 
-use crate::SurfaceMaterialKey;
+use crate::{MeshSource, SurfaceMaterialKey, norm_f32_bits};
 
 /// Single-struct extended PBR material combining [`StandardMaterial`] with [`KalpaShaderExt`].
 pub type AbstractMaterial = ExtendedMaterial<StandardMaterial, KalpaShaderExt>;
@@ -103,7 +104,7 @@ type ShaderHandleMap = HashMap<AssetId<Shader>, Weak<StrongHandle>>;
 fn lock_shader_cache() -> MutexGuard<'static, ShaderHandleMap> {
     static CACHE: OnceLock<Mutex<ShaderHandleMap>> = OnceLock::new();
     CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
+        .get_or_init(|| Mutex::new(HashMap::default()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -252,6 +253,64 @@ pub(crate) fn cull_mode_from_u8(cull_mode: u8) -> Option<Face> {
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnedMaterialHandle;
 
+/// Shared weak-reference `AssetId` cache with geometric-backoff opportunistic stale pruning.
+#[derive(Debug)]
+struct WeakAssetCache<K, A: Asset> {
+    entries: HashMap<K, AssetId<A>>,
+    prune_threshold: usize,
+}
+
+impl<K, A: Asset> Default for WeakAssetCache<K, A> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::default(),
+            prune_threshold: 64,
+        }
+    }
+}
+
+impl<K: Eq + Hash, A: Asset> WeakAssetCache<K, A> {
+    #[inline]
+    fn get_or_insert_by_ref(
+        &mut self,
+        key: &K,
+        assets: &mut Assets<A>,
+        to_owned: impl FnOnce() -> K,
+        build: impl FnOnce() -> A,
+    ) -> Handle<A> {
+        if let Some(handle) = self
+            .entries
+            .get(key)
+            .copied()
+            .and_then(|id| assets.get_strong_handle(id))
+        {
+            return handle;
+        }
+        if self.entries.len() >= self.prune_threshold {
+            self.prune_stale(assets);
+        }
+        let handle = assets.add(build());
+        // Overwrites any stale AssetId left behind after Bevy freed an unreferenced asset.
+        self.entries.insert(to_owned(), handle.id());
+        handle
+    }
+
+    fn prune_stale(&mut self, assets: &Assets<A>) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, id| assets.contains(*id));
+        self.prune_threshold = self.entries.len().saturating_mul(2).max(64);
+        before.saturating_sub(self.entries.len())
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Weak-reference deduplication cache for static/shared [`AbstractMaterial`] handles.
 ///
 /// # Intent
@@ -260,11 +319,11 @@ pub struct OwnedMaterialHandle;
 ///
 /// # How It Delivers
 /// Stores `AssetId<AbstractMaterial>` and upgrades live entries on demand via
-/// `Assets::get_strong_handle`, automatically replacing or pruning stale IDs once all entities
-/// referencing an asset have dropped or forked it.
+/// `Assets::get_strong_handle`, automatically replacing or opportunistically pruning stale IDs
+/// once all entities referencing an asset have dropped or forked it.
 #[derive(Resource, Default, Debug)]
 pub struct SurfaceMaterialCache {
-    entries: HashMap<SurfaceMaterialKey, AssetId<AbstractMaterial>>,
+    inner: WeakAssetCache<SurfaceMaterialKey, AbstractMaterial>,
 }
 
 impl SurfaceMaterialCache {
@@ -272,41 +331,135 @@ impl SurfaceMaterialCache {
     ///
     /// If `key` previously pointed to an `AssetId` whose asset was already freed, the stale ID
     /// is overwritten cleanly with the newly allocated handle.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn get_or_insert(
         &mut self,
         key: SurfaceMaterialKey,
         assets: &mut Assets<AbstractMaterial>,
         build: impl FnOnce() -> AbstractMaterial,
     ) -> Handle<AbstractMaterial> {
-        if let Some(handle) = self
-            .entries
-            .get(&key)
-            .copied()
-            .and_then(|id| assets.get_strong_handle(id))
-        {
+        // Look up by ref first, then move `key` only on miss.
+        let mut key_opt = Some(key);
+        let key_ref = key_opt.as_ref();
+        if let Some(handle) = key_ref.and_then(|k| {
+            self.inner
+                .entries
+                .get(k)
+                .copied()
+                .and_then(|id| assets.get_strong_handle(id))
+        }) {
             return handle;
         }
+        if self.inner.entries.len() >= self.inner.prune_threshold {
+            self.inner.prune_stale(assets);
+        }
         let handle = assets.add(build());
-        // Overwrites any stale AssetId left behind after Bevy freed an unreferenced material.
-        self.entries.insert(key, handle.id());
+        if let Some(owned_key) = key_opt.take() {
+            self.inner.entries.insert(owned_key, handle.id());
+        }
         handle
     }
 
+    /// Borrow-keyed lookup/insert that avoids moving `SurfaceMaterialKey` on cache hits.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    #[cfg_attr(not(feature = "profiling"), inline)]
+    pub(crate) fn get_or_insert_ref(
+        &mut self,
+        key: &SurfaceMaterialKey,
+        assets: &mut Assets<AbstractMaterial>,
+        build: impl FnOnce() -> AbstractMaterial,
+    ) -> Handle<AbstractMaterial> {
+        self.inner
+            .get_or_insert_by_ref(key, assets, || key.clone(), build)
+    }
+
     /// Removes all cached entries whose underlying asset has already been dropped; returns how many were pruned.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn prune_stale(&mut self, assets: &Assets<AbstractMaterial>) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|_, id| assets.contains(*id));
-        before.saturating_sub(self.entries.len())
+        self.inner.prune_stale(assets)
     }
 
     /// Number of keys currently tracked by the cache.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.len()
     }
 
     /// Returns `true` when the cache holds no keys.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.inner.is_empty()
+    }
+}
+
+/// Canonical hashable deduplication key for procedural [`MeshSource`] primitives.
+///
+/// Normalizes IEEE-754 `-0.0 -> +0.0` and zeroes unused dimension slots per `kind` (`0..=3`) so
+/// identical primitive shapes share one GPU [`Mesh`] handle.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MeshKey {
+    /// Procedural primitive kind (`0 = Cuboid`, `1 = Sphere`, `2 = Plane3d`, `3 = Cylinder`).
+    pub kind: u8,
+    /// Canonical `u32` IEEE-754 dimension bits (`-0.0 -> +0.0`, unused dimensions zeroed).
+    pub dims: [u32; 4],
+}
+
+impl MeshKey {
+    /// Builds a normalized [`MeshKey`] for procedural primitives (`0..=3`), returning `None` for
+    /// asset-backed (`4`) or unknown kinds.
+    #[inline]
+    pub fn from_mesh_source(src: &MeshSource) -> Option<Self> {
+        let z = norm_f32_bits(0.0);
+        let dims = match src.kind {
+            0 => [
+                norm_f32_bits(src.dims[0]),
+                norm_f32_bits(src.dims[1]),
+                norm_f32_bits(src.dims[2]),
+                z,
+            ],
+            1 => [norm_f32_bits(src.dims[0]), z, z, z],
+            2 => [norm_f32_bits(src.dims[0]), z, norm_f32_bits(src.dims[2]), z],
+            3 => [norm_f32_bits(src.dims[0]), norm_f32_bits(src.dims[1]), z, z],
+            _ => return None,
+        };
+        Some(Self {
+            kind: src.kind,
+            dims,
+        })
+    }
+}
+
+/// Weak-reference deduplication cache for procedural [`Mesh`] handles keyed by normalized `(kind, dims)`.
+#[derive(Resource, Default, Debug)]
+pub struct MeshCache {
+    inner: WeakAssetCache<MeshKey, Mesh>,
+}
+
+impl MeshCache {
+    /// Returns a live cached procedural mesh matching `key`, or calls `build` once and caches its `AssetId`.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    #[cfg_attr(not(feature = "profiling"), inline)]
+    pub fn get_or_insert(
+        &mut self,
+        key: MeshKey,
+        assets: &mut Assets<Mesh>,
+        build: impl FnOnce() -> Mesh,
+    ) -> Handle<Mesh> {
+        self.inner.get_or_insert_by_ref(&key, assets, || key, build)
+    }
+
+    /// Removes all cached entries whose underlying [`Mesh`] asset has been dropped; returns how many were pruned.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    pub fn prune_stale(&mut self, assets: &Assets<Mesh>) -> usize {
+        self.inner.prune_stale(assets)
+    }
+
+    /// Number of procedural mesh keys currently tracked by the cache.
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` when the cache holds no keys.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 }
 
@@ -315,8 +468,13 @@ mod tests {
     use super::*;
     use bevy::render::render_resource::{FragmentState, VertexState};
 
+    static SHADER_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn kalpa_shader_key_from_ext_captures_uuid_strong_and_flags() {
+        let _lock = SHADER_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut shaders = Assets::<Shader>::default();
         let uuid_handle = Handle::<Shader>::default();
         let strong_handle = shaders.add(Shader::from_wgsl("", "test_vert.wgsl"));
@@ -344,6 +502,9 @@ mod tests {
 
     #[test]
     fn resolve_shader_handle_distinguishes_uuid_and_indexed_lifetime() {
+        let _lock = SHADER_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let uuid_id = Handle::<Shader>::default().id();
         assert!(matches!(uuid_id, AssetId::Uuid { .. }));
         let resolved_uuid = resolve_shader_handle(uuid_id).expect("uuid handle resolves");
@@ -367,6 +528,9 @@ mod tests {
 
     #[test]
     fn weak_shader_cache_prunes_dead_entries_at_64_plus() {
+        let _lock = SHADER_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let shaders = Assets::<Shader>::default();
         let mut live_handles = Vec::with_capacity(65);
         let mut dead_ids = Vec::with_capacity(65);
@@ -492,5 +656,87 @@ mod tests {
         let h1_rebuilt = cache.get_or_insert(key1, &mut assets, AbstractMaterial::default);
         assert_ne!(h1_rebuilt.id(), h1_id);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn surface_material_cache_opportunistically_prunes_at_threshold() {
+        let mut assets = Assets::<AbstractMaterial>::default();
+        let mut cache = SurfaceMaterialCache::default();
+
+        for i in 0..64 {
+            let key = SurfaceMaterialKey::from_components(
+                &crate::SurfaceParams {
+                    metallic: i as f32,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            let handle = cache.get_or_insert(key, &mut assets, AbstractMaterial::default);
+            let id = handle.id();
+            drop(handle);
+            assets.remove(id);
+        }
+        assert_eq!(cache.len(), 64);
+
+        // Next cache miss crosses threshold (64) and opportunistically sweeps all 64 dead keys.
+        let fresh_key = SurfaceMaterialKey::from_components(
+            &crate::SurfaceParams {
+                metallic: 999.0,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let _live = cache.get_or_insert(fresh_key, &mut assets, AbstractMaterial::default);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn mesh_key_normalizes_neg_zero_and_unused_dims_and_mesh_cache_dedups() {
+        let s1 = MeshSource {
+            kind: 1,
+            dims: [-0.0, 99.0, -5.0, 42.0],
+            ..Default::default()
+        };
+        let s2 = MeshSource {
+            kind: 1,
+            dims: [0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(
+            MeshKey::from_mesh_source(&s1),
+            MeshKey::from_mesh_source(&s2)
+        );
+        assert!(
+            MeshKey::from_mesh_source(&MeshSource {
+                kind: 4,
+                ..Default::default()
+            })
+            .is_none()
+        );
+
+        let mut meshes = Assets::<Mesh>::default();
+        let mut cache = MeshCache::default();
+        let k_cube = MeshKey::from_mesh_source(&MeshSource {
+            kind: 0,
+            dims: [1.0, 2.0, 3.0, 999.0],
+            ..Default::default()
+        })
+        .expect("cuboid key");
+
+        let h1 = cache.get_or_insert(k_cube, &mut meshes, || Cuboid::new(1.0, 2.0, 3.0).into());
+        let h2 = cache.get_or_insert(k_cube, &mut meshes, || {
+            panic!("should hit cached cuboid handle")
+        });
+        assert_eq!(h1.id(), h2.id());
+        assert_eq!(cache.len(), 1);
+
+        let id = h1.id();
+        drop(h1);
+        drop(h2);
+        meshes.remove(id);
+        assert_eq!(cache.prune_stale(&meshes), 1);
+        assert!(cache.is_empty());
     }
 }

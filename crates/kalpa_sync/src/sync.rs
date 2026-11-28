@@ -28,16 +28,69 @@
 #![forbid(unsafe_code)]
 
 use bevy::camera::Projection;
+use bevy::ecs::bundle::NoBundleEffect;
 use bevy::prelude::*;
 use bevy::shader::Shader;
 
 use crate::material::{
-    AbstractMaterial, KalpaShaderExt, OwnedMaterialHandle, SurfaceMaterialCache,
+    AbstractMaterial, KalpaShaderExt, MeshCache, MeshKey, OwnedMaterialHandle, SurfaceMaterialCache,
 };
 use crate::{
     CameraParams, LightParams, MeshSource, ShaderUniforms, SurfaceAssets, SurfaceMaterialKey,
     SurfaceParams,
 };
+
+const DEFAULT_SURFACE: SurfaceParams = SurfaceParams {
+    base_color: [1.0, 1.0, 1.0, 1.0],
+    emissive: [0.0, 0.0, 0.0, 0.0],
+    metallic: 0.0,
+    roughness: 0.5,
+    unlit: 0,
+    alpha_mode: 0,
+    cull_mode: 0,
+    _pad: 0,
+    shader_defs: 0,
+};
+
+/// Accumulates component inserts, staying zero-alloc for 0 or 1 entity and batching via
+/// `Commands::insert_batch` when 2+ entities are updated in the same frame.
+struct DeferredInserts<B> {
+    single: Option<(Entity, B)>,
+    batch: Vec<(Entity, B)>,
+}
+
+impl<B> Default for DeferredInserts<B> {
+    fn default() -> Self {
+        Self {
+            single: None,
+            batch: Vec::new(),
+        }
+    }
+}
+
+impl<B: Bundle<Effect: NoBundleEffect>> DeferredInserts<B> {
+    #[inline]
+    fn push(&mut self, entity: Entity, bundle: B) {
+        if !self.batch.is_empty() {
+            self.batch.push((entity, bundle));
+        } else if let Some(first) = self.single.take() {
+            self.batch.reserve(16);
+            self.batch.push(first);
+            self.batch.push((entity, bundle));
+        } else {
+            self.single = Some((entity, bundle));
+        }
+    }
+
+    #[inline]
+    fn flush(self, commands: &mut Commands) {
+        if let Some((entity, bundle)) = self.single {
+            commands.entity(entity).insert(bundle);
+        } else if !self.batch.is_empty() {
+            commands.insert_batch(self.batch);
+        }
+    }
+}
 
 // ============================================================================
 // 1. Shared Sync Helpers & Query Aliases
@@ -71,6 +124,7 @@ fn apply_or_insert<C: Component + Default>(
 
 /// Applies hot [`SurfaceParams`], optional [`ShaderUniforms`], and (when `reload_assets` is true)
 /// cold [`SurfaceAssets`] handles onto an [`AbstractMaterial`].
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn apply_surface_to_material(
     mat: &mut AbstractMaterial,
     surface: &SurfaceParams,
@@ -114,6 +168,7 @@ fn apply_surface_to_material(
 }
 
 /// Allocates a fresh [`AbstractMaterial`] populated from all present surface/uniform/asset components.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 fn build_abstract_material(
     surface: &SurfaceParams,
     uniforms: Option<&ShaderUniforms>,
@@ -128,30 +183,43 @@ fn build_abstract_material(
     mat
 }
 
-/// Builds or loads a [`Mesh`] handle from a [`MeshSource`] descriptor.
+/// Builds a procedural [`Mesh`] from a [`MeshSource`] primitive (`kind` in `0..=3`).
+#[inline]
+fn build_primitive_mesh(src: &MeshSource) -> Option<Mesh> {
+    match src.kind {
+        0 => Some(Cuboid::new(src.dims[0], src.dims[1], src.dims[2]).into()),
+        1 => Some(Sphere::new(src.dims[0]).into()),
+        2 => Some(
+            Plane3d::default()
+                .mesh()
+                .size(src.dims[0], src.dims[2])
+                .build(),
+        ),
+        3 => Some(Cylinder::new(src.dims[0], src.dims[1]).into()),
+        _ => None,
+    }
+}
+
+/// Resolves or caches a [`Mesh`] handle from a [`MeshSource`] descriptor.
 ///
-/// Discriminants `0..=3` synthesize procedural meshes; `4` loads an external asset when
-/// `AssetServer` is present; unknown discriminants return `None`.
+/// Discriminants `0..=3` deduplicate procedural meshes through [`MeshCache`]; `4` loads an
+/// external asset when `AssetServer` is present; unknown discriminants return `None`.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+#[cfg_attr(not(feature = "profiling"), inline)]
 fn build_mesh_handle(
     src: &MeshSource,
+    mesh_cache: &mut MeshCache,
     meshes: &mut Assets<Mesh>,
     server: Option<&AssetServer>,
 ) -> Option<Handle<Mesh>> {
-    match src.kind {
-        0 => Some(meshes.add(Cuboid::new(src.dims[0], src.dims[1], src.dims[2]))),
-        1 => Some(meshes.add(Sphere::new(src.dims[0]))),
-        2 => Some(
-            meshes.add(
-                Plane3d::default()
-                    .mesh()
-                    .size(src.dims[0], src.dims[2])
-                    .build(),
-            ),
-        ),
-        3 => Some(meshes.add(Cylinder::new(src.dims[0], src.dims[1]))),
-        4 => load_opt_asset::<Mesh>(server, &src.path),
-        _ => None,
+    if src.kind == 4 {
+        return load_opt_asset::<Mesh>(server, &src.path);
     }
+    let key = MeshKey::from_mesh_source(src)?;
+    let handle = mesh_cache.get_or_insert(key, meshes, || {
+        build_primitive_mesh(src).unwrap_or_else(|| Cuboid::default().into())
+    });
+    Some(handle)
 }
 
 /// Change-filtered ECS query matching entities with modified surface, uniform, or asset components.
@@ -216,6 +284,7 @@ type CameraSyncQuery<'w, 's> = Query<
 ///    [`OwnedMaterialHandle`] so sibling static entities stay untouched.
 /// 3. **Owned (`MeshMaterial3d` + [`OwnedMaterialHandle`] present):** Mutates the owned material
 ///    **in-place** inside `Assets<AbstractMaterial>` (zero allocations on animated frames).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn sync_surface_materials(
     mut commands: Commands,
     mut cache: ResMut<SurfaceMaterialCache>,
@@ -223,13 +292,18 @@ pub(crate) fn sync_surface_materials(
     asset_server: Option<Res<AssetServer>>,
     mut query: SurfaceSyncQuery,
 ) {
+    if query.is_empty() {
+        return;
+    }
     let Some(ref mut materials) = materials else {
         return;
     };
     let server = asset_server.as_deref();
+    let mut new_attachments = DeferredInserts::<MeshMaterial3d<AbstractMaterial>>::default();
+    let mut new_owned = DeferredInserts::<OwnedMaterialHandle>::default();
 
     for (entity, surface, uniforms, assets_ref, mat_handle, owned) in &mut query {
-        let surface_val = surface.copied().unwrap_or_default();
+        let surface_val = surface.unwrap_or(&DEFAULT_SURFACE);
         let assets_val = assets_ref.as_deref();
         let assets_changed = assets_ref.as_ref().is_some_and(Ref::is_changed);
 
@@ -239,7 +313,7 @@ pub(crate) fn sync_surface_materials(
                 if let Some(mut mat) = materials.get_mut(&handle_comp.0) {
                     apply_surface_to_material(
                         &mut mat,
-                        &surface_val,
+                        surface_val,
                         uniforms,
                         assets_val,
                         assets_changed,
@@ -247,7 +321,7 @@ pub(crate) fn sync_surface_materials(
                     );
                 } else {
                     handle_comp.0 = materials.add(build_abstract_material(
-                        &surface_val,
+                        surface_val,
                         uniforms,
                         assets_val,
                         server,
@@ -257,51 +331,66 @@ pub(crate) fn sync_surface_materials(
             // State 2 (Shared -> Owned): COW-fork once on first mutation to preserve static siblings.
             (Some(mut handle_comp), None) => {
                 handle_comp.0 = materials.add(build_abstract_material(
-                    &surface_val,
+                    surface_val,
                     uniforms,
                     assets_val,
                     server,
                 ));
-                commands.entity(entity).insert(OwnedMaterialHandle);
+                new_owned.push(entity, OwnedMaterialHandle);
             }
             // State 1 (Unattached -> Shared): look up or allocate in the weak deduplication cache.
             (None, _) => {
-                let key = SurfaceMaterialKey::from_components(&surface_val, uniforms, assets_val);
-                let handle = cache.get_or_insert(key, materials, || {
-                    build_abstract_material(&surface_val, uniforms, assets_val, server)
+                let key = SurfaceMaterialKey::from_components(surface_val, uniforms, assets_val);
+                let handle = cache.get_or_insert_ref(&key, materials, || {
+                    build_abstract_material(surface_val, uniforms, assets_val, server)
                 });
-                commands.entity(entity).insert(MeshMaterial3d(handle));
+                new_attachments.push(entity, MeshMaterial3d(handle));
             }
         }
     }
+
+    new_attachments.flush(&mut commands);
+    new_owned.flush(&mut commands);
 }
 
 /// Synchronizes changed [`MeshSource`] components into native Bevy [`Mesh3d`] handles.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn sync_meshes(
     mut commands: Commands,
+    mut mesh_cache: ResMut<MeshCache>,
     mut meshes: Option<ResMut<Assets<Mesh>>>,
     asset_server: Option<Res<AssetServer>>,
     mut query: Query<(Entity, &MeshSource, Option<&mut Mesh3d>), Changed<MeshSource>>,
 ) {
+    if query.is_empty() {
+        return;
+    }
     let Some(ref mut meshes) = meshes else {
         return;
     };
     let server = asset_server.as_deref();
+    let mut new_meshes = DeferredInserts::<Mesh3d>::default();
 
     for (entity, src, existing) in &mut query {
-        let Some(handle) = build_mesh_handle(src, meshes, server) else {
+        let Some(handle) = build_mesh_handle(src, &mut mesh_cache, meshes, server) else {
             continue;
         };
         if let Some(mut mesh3d) = existing {
             mesh3d.0 = handle;
         } else {
-            commands.entity(entity).insert(Mesh3d(handle));
+            new_meshes.push(entity, Mesh3d(handle));
         }
     }
+
+    new_meshes.flush(&mut commands);
 }
 
 /// Synchronizes changed [`LightParams`] into Bevy [`PointLight`], [`DirectionalLight`], or [`SpotLight`].
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn sync_lights(mut commands: Commands, mut query: LightSyncQuery) {
+    if query.is_empty() {
+        return;
+    }
     for (entity, lp, point, dir, spot) in &mut query {
         let color = lp.color_bevy();
         let shadows = lp.shadows_enabled != 0;
@@ -329,7 +418,11 @@ pub(crate) fn sync_lights(mut commands: Commands, mut query: LightSyncQuery) {
 }
 
 /// Synchronizes changed [`CameraParams`] into Bevy [`Camera3d`], [`Camera`], and [`Projection`].
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn sync_cameras(mut commands: Commands, mut query: CameraSyncQuery) {
+    if query.is_empty() {
+        return;
+    }
     for (entity, cp, cam, proj, cam3d) in &mut query {
         let clear_color = cp.clear_color_config();
         let is_active = cp.active != 0;

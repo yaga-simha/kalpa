@@ -94,7 +94,8 @@ pub mod material;
 mod sync;
 
 pub use material::{
-    AbstractMaterial, KalpaShaderExt, KalpaShaderKey, OwnedMaterialHandle, SurfaceMaterialCache,
+    AbstractMaterial, KalpaShaderExt, KalpaShaderKey, MeshCache, MeshKey, OwnedMaterialHandle,
+    SurfaceMaterialCache,
 };
 
 use bevy::camera::{ClearColorConfig, PerspectiveProjection};
@@ -246,7 +247,7 @@ pub struct SurfaceAssets {
 
 /// Normalizes IEEE-754 `-0.0` to `+0.0` before bit-casting so visually identical floats hash equally.
 #[inline]
-fn norm_f32_bits(v: f32) -> u32 {
+pub(crate) fn norm_f32_bits(v: f32) -> u32 {
     if v == 0.0 {
         0.0_f32.to_bits()
     } else {
@@ -286,6 +287,7 @@ pub struct SurfaceMaterialKey {
 impl SurfaceMaterialKey {
     /// Constructs a canonical key from optional surface, uniform, and asset components,
     /// normalizing `-0.0 -> 0.0` before calling `f32::to_bits()`.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn from_components(
         surface: &SurfaceParams,
         uniforms: Option<&ShaderUniforms>,
@@ -454,15 +456,17 @@ impl Plugin for KalpaSyncPlugin {
         if app.world().contains_resource::<AssetServer>() {
             app.add_plugins(MaterialPlugin::<AbstractMaterial>::default());
         }
-        app.init_resource::<SurfaceMaterialCache>().add_systems(
-            PostUpdate,
-            (
-                sync::sync_surface_materials,
-                sync::sync_meshes,
-                sync::sync_lights,
-                sync::sync_cameras,
-            ),
-        );
+        app.init_resource::<SurfaceMaterialCache>()
+            .init_resource::<MeshCache>()
+            .add_systems(
+                PostUpdate,
+                (
+                    sync::sync_surface_materials,
+                    sync::sync_meshes,
+                    sync::sync_lights,
+                    sync::sync_cameras,
+                ),
+            );
     }
 }
 
