@@ -91,7 +91,7 @@ fn write_f32s(b: &mut [u8], o: usize, vs: &[f32]) {
 /// # Outcomes
 /// Returns a complete [`HostSchema`] ready for `kratu::sema::analyze_with_warnings`, hover
 /// inspection, and completion generation.
-pub(crate) fn default_host_schema() -> HostSchema {
+pub fn default_host_schema() -> HostSchema {
     use MirType::*;
     let ef = HostFnSig {
         path: "math::quat_from_euler".into(),

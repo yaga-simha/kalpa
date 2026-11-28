@@ -1,37 +1,25 @@
-//! End-to-end in-memory LSP roundtrip, latency, and hover-coverage tests for `kratu-lsp`.
-//!
-//! # Intent
-//! Verify that the synchronous `kratu-lsp` server delivers responsive IDE support without a
-//! real editor process: accurate diagnostics, `< 1 ms` `didChange` turnaround, complete hover
-//! documentation, completions, go-to-definition, and document symbols.
-//!
-//! # How It Delivers
-//! Connects a test client to [`run_server`] over `lsp_server::Connection::memory()`, drives
-//! standard LSP JSON-RPC messages with [`cursor_pos`], [`send_note`], [`send_request`], and
-//! [`publish_diags`], and asserts responses against both `cube.kratu` and synthetic showcase buffers.
-//!
-//! # Constraints & Order of Operations
-//! - Follows strict LSP lifecycle order: `initialize` -> `initialized` -> `didOpen`/`didChange`
-//!   -> queries (`hover`/`completion`/`definition`/`documentSymbol`) -> `shutdown` -> `exit`.
-//! - Joins the server thread at the end of each test to ensure clean shutdown without hangs.
-//!
-//! # Outcomes
-//! Guarantees sub-millisecond diagnostic latency and rich hover cards across user types, host
-//! types, keywords, attributes, macros, and fluent query methods.
+//! Unit tests for `kratu_lsp` internals: hover cards (`docs.rs`), UTF-8/UTF-16 position
+//! mapping, comment/string masking, declaration scanning, and `HostSchema` parity.
 
 use std::time::Instant;
 
+use kratu::mir::{HostSchema, HostTypeSchema};
 use lsp_server::{Connection, Message, Notification, Request};
 use lsp_types::{SymbolKind as S, *};
 use serde_json::{Value, json};
 
-use crate::{run_server, schema::default_host_schema};
+use crate::{
+    byte_to_position, code_context_start,
+    docs::{
+        attr_doc, builtin_symbol_doc, contextual_keyword_doc, hard_keyword_doc, host_type_extra,
+        macro_doc, method_doc,
+    },
+    extract_doc_comment, hover_token, position_to_byte, run_server, scan_decls,
+    schema::default_host_schema,
+    span_to_range,
+};
 
 /// Computes the 0-based LSP `{ line, character }` UTF-16 position of the first occurrence of `n` in `s`.
-///
-/// # Intent
-/// Allows tests to pinpoint cursor locations in `.kratu` fixtures by readable snippet text
-/// instead of brittle hardcoded line/column numbers.
 fn cursor_pos(s: &str, n: &str) -> Value {
     let o = s.find(n).unwrap();
     let ls = s[..o].rfind('\n').map_or(0, |i| i + 1);
@@ -45,17 +33,13 @@ fn send_note(c: &Connection, m: &str, p: Value) {
 }
 
 /// Sends a synchronous LSP JSON-RPC request over `c` and returns its `response_result` payload.
-///
-/// # How It Delivers
-/// Prefixes `textDocument/` automatically for document requests while leaving lifecycle methods
-/// (`initialize`, `shutdown`) unprefixed.
 fn send_request(c: &Connection, m: &str, p: Value) -> Value {
     let td = format!("textDocument/{m}");
     let nm = [&td, m][usize::from(m == "initialize" || m == "shutdown")];
     let rq = Request::new(1.into(), nm.into(), p);
     c.sender.send(rq.into()).unwrap();
     let Message::Response(r) = c.receiver.recv().unwrap() else {
-        panic!()
+        panic!("expected LSP Response")
     };
     r.response_result.unwrap()
 }
@@ -65,10 +49,100 @@ fn publish_diags(c: &Connection, m: &str, u: &str, t: &str) -> Vec<Diagnostic> {
     let p = json!({"textDocument":{"uri":u,"languageId":"kratu","version":1,"text":t},"contentChanges":[{"text":t}]});
     send_note(c, &format!("textDocument/{m}"), p);
     let Message::Notification(n) = c.receiver.recv().unwrap() else {
-        panic!()
+        panic!("expected PublishDiagnostics notification")
     };
     let d: PublishDiagnosticsParams = serde_json::from_value(n.params).unwrap();
     d.diagnostics
+}
+
+fn assert_host_type_eq(lhs: &HostTypeSchema, rhs: &HostTypeSchema) {
+    assert_eq!(lhs.name, rhs.name, "host type name mismatch");
+    assert_eq!(
+        lhs.schema_hash, rhs.schema_hash,
+        "schema_hash mismatch for `{}`",
+        lhs.name
+    );
+    assert_eq!(lhs.size, rhs.size, "size mismatch for `{}`", lhs.name);
+    assert_eq!(lhs.align, rhs.align, "align mismatch for `{}`", lhs.name);
+    assert_eq!(
+        lhs.readonly, rhs.readonly,
+        "readonly mismatch for `{}`",
+        lhs.name
+    );
+    assert_eq!(
+        lhs.default_bytes, rhs.default_bytes,
+        "default_bytes mismatch for `{}`",
+        lhs.name
+    );
+    assert_eq!(
+        lhs.fields.len(),
+        rhs.fields.len(),
+        "field count mismatch for `{}`",
+        lhs.name
+    );
+    for (lf, rf) in lhs.fields.iter().zip(&rhs.fields) {
+        assert_eq!(lf.name, rf.name, "field name mismatch in `{}`", lhs.name);
+        assert_eq!(
+            lf.ty, rf.ty,
+            "field type mismatch in `{}.{}`",
+            lhs.name, lf.name
+        );
+        assert_eq!(
+            lf.offset, rf.offset,
+            "field offset mismatch in `{}.{}`",
+            lhs.name, lf.name
+        );
+        assert_eq!(
+            lf.size, rf.size,
+            "field size mismatch in `{}.{}`",
+            lhs.name, lf.name
+        );
+        assert_eq!(
+            lf.align, rf.align,
+            "field align mismatch in `{}.{}`",
+            lhs.name, lf.name
+        );
+        assert_eq!(
+            lf.readonly, rf.readonly,
+            "field readonly mismatch in `{}.{}`",
+            lhs.name, lf.name
+        );
+    }
+}
+
+/// Verifies exact structural, hash, field, and default-byte parity between
+/// `schema::default_host_schema()` and `kratu::HostSchema::standard()`.
+#[test]
+fn default_host_schema_matches_kratu_standard_schema() {
+    let lsp = default_host_schema();
+    let std_schema = HostSchema::standard();
+
+    assert_eq!(lsp.components.len(), std_schema.components.len());
+    for (l, r) in lsp.components.iter().zip(&std_schema.components) {
+        assert_host_type_eq(l, r);
+    }
+
+    assert_eq!(lsp.resources.len(), std_schema.resources.len());
+    for (l, r) in lsp.resources.iter().zip(&std_schema.resources) {
+        assert_host_type_eq(l, r);
+    }
+
+    assert_eq!(lsp.events.len(), std_schema.events.len());
+    assert_eq!(lsp.messages.len(), std_schema.messages.len());
+    for (l, r) in lsp.messages.iter().zip(&std_schema.messages) {
+        assert_host_type_eq(l, r);
+    }
+
+    assert_eq!(lsp.extern_fns.len(), std_schema.extern_fns.len());
+    for (l, r) in lsp.extern_fns.iter().zip(&std_schema.extern_fns) {
+        assert_eq!(l.path, r.path);
+        assert_eq!(l.symbol, r.symbol);
+        assert_eq!(l.params, r.params);
+        assert_eq!(l.ret, r.ret);
+    }
+
+    assert_eq!(lsp.extern_systems.len(), std_schema.extern_systems.len());
+    assert_eq!(lsp.extern_sets.len(), std_schema.extern_sets.len());
 }
 
 /// Verifies `default_host_schema()` parity on `cube.kratu`, `< 1 ms` median `didChange` latency,
@@ -128,197 +202,349 @@ fn default_schema_and_lsp_roundtrip() {
     th.join().unwrap();
 }
 
-/// Verifies rich hover cards across user declarations (including `///` comments), custom/host
-/// types, keywords, `@` attributes, `!` macros, and fluent query / `InputSnapshot` methods.
+/// Verifies UTF-8 / UTF-16 position conversion across multi-byte Unicode, emoji (`🦀`), CJK,
+/// accented characters, CRLF lines, empty files, EOF, and out-of-bounds lines/columns.
 #[test]
-fn hover_covers_user_types_custom_types_and_keywords_with_examples() {
-    let (cli, srv) = Connection::memory();
-    let th = std::thread::spawn(move || run_server(&srv).unwrap());
-    send_request(&cli, "initialize", json!({}));
-    send_note(&cli, "initialized", json!({}));
+fn utf8_utf16_position_edge_cases() {
+    // Empty file
+    let empty_ls = vec![0];
+    assert_eq!(byte_to_position(&empty_ls, "", 0), Position::new(0, 0));
+    assert_eq!(byte_to_position(&empty_ls, "", 99), Position::new(0, 0));
+    assert_eq!(position_to_byte(&empty_ls, "", Position::new(0, 0)), 0);
+    assert_eq!(position_to_byte(&empty_ls, "", Position::new(5, 12)), 0);
 
-    let uri = "file:///hover_rich.kratu";
-    let src = r#"@meta(title: "Hover Demo")
-module demo::hover;
+    // Multi-byte text:
+    // Line 0: `let s = "🦀"; // 中文`
+    //   `🦀` = 4 UTF-8 bytes, 2 UTF-16 code units!
+    //   `中`, `文` = 3 UTF-8 bytes each, 1 UTF-16 code unit each.
+    // Line 1 (CRLF): `let café = 1;` (`é` = 2 UTF-8 bytes, 1 UTF-16 code unit)
+    // Line 2 (EOF without trailing newline): `let x = 2;`
+    let text = "let s = \"🦀\"; // 中文\r\nlet café = 1;\r\nlet x = 2;";
+    let mut ls = vec![0];
+    text.match_indices('\n').for_each(|(i, _)| ls.push(i + 1));
 
-extern resource FrameTime, InputSnapshot;
-extern component Transform, SurfaceParams, MeshSource;
+    let crab_byte = text.find('🦀').unwrap();
+    let after_crab_byte = crab_byte + '🦀'.len_utf8();
+    let cjk_byte = text.find('中').unwrap();
+    let cafe_e_byte = text.find('é').unwrap();
+    let eof_byte = text.len();
 
-/// Custom orbit parameters shared across entities.
-struct OrbitSpec {
-    radius: f32 = 2.0,
-    label: InlineStr<16> = "ring",
-}
-
-/// Faction alignment tag enum.
-enum Faction {
-    Neutral = 0,
-    Solar = 1,
-}
-
-/// Zero-byte hero marker.
-tag Hero;
-
-/// Tracks lock-on target entity.
-relation LockedOnto;
-
-/// Transient energy shield stored in SparseSet.
-@sparse
-component EnergyShield {
-    hp: f32 = 50.0,
-    owner: Option<Entity> = None,
-}
-
-/// Global match configuration resource.
-resource MatchRules {
-    gravity: vec3 = vec3(0.0, -9.81, 0.0),
-}
-
-state GameMode {
-    @default Warmup,
-    Live,
-}
-
-entity event HitEvent {
-    dmg: f32 = 10.0,
-}
-
-message PointsMsg {
-    delta: i32 = 5,
-}
-
-fsm SentinelAi for entity query(sh: &EnergyShield) {
-    @default Guard,
-    Alert,
-    transition Guard -> Alert when |c| c.sh.hp < 25.0;
-}
-
-@par
-sys tick_shields(time: &FrameTime, input: &InputSnapshot, rules: &MatchRules) {
-    if input.just_pressed(Key::Space) {
-        info!("gravity {}", rules.gravity);
-    }
-    let _dt = time.fixed_dt;
-    query(sh: &mut EnergyShield)
-        .with<Hero>()
-        .filter(|c| c.sh.hp > 0.0)
-        .update(|c| { c.sh.hp += 1.0; });
-}
-
-schedule FixedUpdate when in_state(GameMode::Live) {
-    spawn_batch_dummy,
-}
-
-sys spawn_batch_dummy {
-    spawn { Hero, Transform {} };
-    assert!(true, "ok");
-}
-"#;
-    let ds = publish_diags(&cli, "didOpen", uri, src);
-    assert!(
-        ds.iter()
-            .all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
-        "unexpected error diags: {ds:?}"
+    // `let s = "` is 9 ASCII chars -> UTF-16 col 9; `🦀` occupies cols 9..11.
+    assert_eq!(byte_to_position(&ls, text, crab_byte), Position::new(0, 9));
+    assert_eq!(
+        byte_to_position(&ls, text, after_crab_byte),
+        Position::new(0, 11)
+    );
+    // Mid-emoji byte clamps down to `crab_byte` via `floor_char_boundary` without panicking.
+    assert_eq!(
+        byte_to_position(&ls, text, crab_byte + 2),
+        Position::new(0, 9)
+    );
+    assert_eq!(position_to_byte(&ls, text, Position::new(0, 9)), crab_byte);
+    assert_eq!(
+        position_to_byte(&ls, text, Position::new(0, 11)),
+        after_crab_byte
+    );
+    // Mid-surrogate column (10) lands at `after_crab_byte` once `utf16_col` exceeds 10.
+    assert_eq!(
+        position_to_byte(&ls, text, Position::new(0, 10)),
+        after_crab_byte
     );
 
-    let hover_at = |needle: &str| -> String {
-        let p = json!({"textDocument": {"uri": uri}, "position": cursor_pos(src, needle)});
-        send_request(&cli, "hover", p)["contents"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    };
+    // CJK characters on line 0 (`"; // ` is 6 chars -> 11 + 6 = 17)
+    let cjk_pos = byte_to_position(&ls, text, cjk_byte);
+    assert_eq!(cjk_pos, Position::new(0, 17));
+    assert_eq!(position_to_byte(&ls, text, cjk_pos), cjk_byte);
 
-    // 1. User-defined types (including extracted `///` doc comments + Example blocks)
-    for (needle, expected_snippet, expected_doc) in [
-        ("OrbitSpec {", "User POD Struct", "Custom orbit parameters"),
-        ("Faction {", "User POD Enum", "Faction alignment tag enum"),
-        ("Hero;", "User Marker Tag", "Zero-byte hero marker"),
-        (
-            "LockedOnto;",
-            "User Entity Relationship",
-            "Tracks lock-on target",
-        ),
-        (
-            "EnergyShield {",
-            "@sparse component EnergyShield",
-            "Transient energy shield",
-        ),
-        (
-            "MatchRules {",
-            "User ECS Resource",
-            "Global match configuration",
-        ),
-        ("GameMode {", "User World State", "**Example**"),
-        ("HitEvent {", "entity event HitEvent", "**Example**"),
-        ("PointsMsg {", "User Message Stream", "**Example**"),
-        ("SentinelAi for", "User Entity FSM Component", "**Example**"),
+    // Accented char on line 1 (`let caf` is 7 chars)
+    let e_pos = byte_to_position(&ls, text, cafe_e_byte);
+    assert_eq!(e_pos, Position::new(1, 7));
+    assert_eq!(position_to_byte(&ls, text, e_pos), cafe_e_byte);
+
+    // Out-of-bounds column on CRLF line clamps before `\r\n`
+    let line1_end = text.find("\r\nlet x").unwrap();
+    assert_eq!(
+        position_to_byte(&ls, text, Position::new(1, 500)),
+        line1_end
+    );
+
+    // EOF and out-of-bounds line clamp cleanly
+    let eof_pos = byte_to_position(&ls, text, eof_byte);
+    assert_eq!(eof_pos, Position::new(2, 10));
+    assert_eq!(position_to_byte(&ls, text, Position::new(99, 99)), eof_byte);
+    assert_eq!(byte_to_position(&ls, text, eof_byte + 50), eof_pos);
+
+    // Inverted span (`end < start`) clamps end to start
+    let range = span_to_range(&ls, text, &(after_crab_byte..crab_byte));
+    assert_eq!(range["start"], json!({"line": 0, "character": 11}));
+    assert_eq!(range["end"], json!({"line": 0, "character": 11}));
+}
+
+/// Verifies `code_context_start`, `hover_token`, `extract_doc_comment`, and `scan_decls`
+/// across comments, nested block comments, strings, block doc comments, and raw Unicode.
+#[test]
+fn lexer_helpers_and_scan_decls_edge_cases() {
+    let src = concat!(
+        "// --- Banner ---\n",
+        "/* outer /* nested module */ still comment */\n",
+        "/*\n * Block documented struct.\n * Second line.\n */\n",
+        "struct DocBox { label: InlineStr<16> = \"escaped \\\"module\\\" 🦀\" }\n",
+        "// trailing line comment\n",
+        "tag Alpha, Beta;\n",
+        "// 🦀 raw emoji in malformed code below:\n",
+        "🦀 component Broken { x: f32\n",
+    );
+
+    // Inside line comment -> None
+    assert!(code_context_start(src, src.find("Banner").unwrap()).is_none());
+    // Inside nested block comment -> None
+    assert!(code_context_start(src, src.find("nested").unwrap()).is_none());
+    assert!(code_context_start(src, src.find("still comment").unwrap()).is_none());
+    // Inside string literal with escaped quotes -> None
+    assert!(hover_token(src, src.find("escaped").unwrap()).is_none());
+    assert!(hover_token(src, src.find("\\\"module").unwrap() + 2).is_none());
+    // Whitespace / punctuation -> None
+    assert!(hover_token(src, src.find("{ label").unwrap()).is_none());
+
+    // Block doc comment extracted cleanly; banner skipped
+    let struct_pos = src.find("struct DocBox").unwrap();
+    let doc = extract_doc_comment(src, struct_pos).unwrap();
+    assert_eq!(doc, "Block documented struct.\nSecond line.");
+
+    let decls = scan_decls(src);
+    assert!(
+        decls
+            .iter()
+            .any(|d| d.name == "DocBox" && d.kind == "struct")
+    );
+    assert!(decls.iter().any(|d| d.name == "Alpha" && d.kind == "tag"));
+    assert!(decls.iter().any(|d| d.name == "Beta" && d.kind == "tag"));
+    assert!(
+        decls
+            .iter()
+            .any(|d| d.name == "Broken" && d.kind == "component")
+    );
+}
+
+/// Exhaustively exercises every match arm in `docs.rs` (`attr_doc`, `macro_doc`,
+/// `hard_keyword_doc`, `contextual_keyword_doc`, `method_doc`, `host_type_extra`, and
+/// `builtin_symbol_doc` including math intrinsics, schedules, namespaces, and scalars).
+#[test]
+fn docs_module_exhaustive_coverage() {
+    for attr in ["meta", "default", "sparse", "no_pad", "par"] {
+        let md = attr_doc(attr).unwrap_or_else(|| panic!("missing attr `{attr}`"));
+        assert!(md.contains("**Example**") && md.contains(&format!("@{attr}")));
+    }
+    assert!(attr_doc("nonexistent_attr").is_none());
+
+    for mac in ["trace", "debug", "info", "warn", "error", "assert"] {
+        let md = macro_doc(mac).unwrap_or_else(|| panic!("missing macro `{mac}`"));
+        assert!(md.contains("**Example**") && md.contains(&format!("{mac}!")));
+    }
+    assert!(macro_doc("println").is_none());
+
+    // Multi-word `entity event` from either token
+    let ee1 = hard_keyword_doc("entity", None, Some("event")).unwrap();
+    let ee2 = hard_keyword_doc("event", Some("entity"), None).unwrap();
+    assert_eq!(ee1, ee2);
+    assert!(ee1.contains("EntityEvent"));
+
+    for kw in [
+        "module",
+        "use",
+        "extern",
+        "const",
+        "struct",
+        "enum",
+        "component",
+        "tag",
+        "resource",
+        "state",
+        "substate",
+        "fsm",
+        "relation",
+        "event",
+        "message",
+        "schedule",
+        "sys",
+        "on",
+        "fn",
+        "let",
+        "mut",
+        "if",
+        "else",
+        "for",
+        "in",
+        "match",
+        "return",
+        "break",
+        "continue",
+        "as",
+        "true",
+        "false",
+        "spawn",
+        "spawn_batch",
+        "set_state",
+        "once",
+        "while",
+        "loop",
     ] {
-        let md = hover_at(needle);
+        let md = hard_keyword_doc(kw, None, None)
+            .unwrap_or_else(|| panic!("missing hard keyword `{kw}`"));
+        assert!(md.contains("**Example**"), "keyword `{kw}` missing example");
+    }
+    assert!(hard_keyword_doc("entity", None, None).is_none());
+
+    for ckw in [
+        "query",
+        "messages",
+        "require",
+        "of",
+        "transition",
+        "when",
+        "do",
+        "set",
+        "chain",
+        "before",
+        "after",
+        "pre",
+        "post",
+        "children",
+        "in_state",
+        "insert",
+        "remove",
+        "despawn",
+        "add",
+        "add_relation",
+        "remove_relation",
+        "trigger",
+        "send",
+        "Some",
+        "None",
+    ] {
+        let md = contextual_keyword_doc(ckw)
+            .unwrap_or_else(|| panic!("missing contextual keyword `{ckw}`"));
         assert!(
-            md.contains(expected_snippet)
-                && md.contains(expected_doc)
-                && md.contains("**Example**"),
-            "hover on `{needle}` missing `{expected_snippet}` or `{expected_doc}`:\n{md}"
+            md.contains("**Example**"),
+            "contextual keyword `{ckw}` missing example"
         );
     }
+    assert!(contextual_keyword_doc("not_a_keyword").is_none());
 
-    // 2. Custom & built-in host types (`InlineStr`, `Option`, `Entity`, `vec3`, `SurfaceParams`, `MeshSource`, `FrameTime`, `Key::Space`)
-    for (needle, expected) in [
-        ("InlineStr<16>", "Custom POD Type"),
-        ("Option<Entity>", "Custom POD Type"),
-        ("Entity> = None", "Built-in ECS Handle"),
-        ("vec3 = vec3", "Built-in Math Vector"),
-        ("SurfaceParams", "Hot Render Sync Component"),
-        ("MeshSource;", "Render Sync Mesh Component"),
-        ("FrameTime,", "Read-Only Host Resource"),
-        ("Space)", "Built-in Enum"),
-        ("f32 = 2.0", "Primitive Scalar Type"),
+    for m in [
+        "with",
+        "without",
+        "changed",
+        "added",
+        "entity",
+        "named",
+        "filter",
+        "probe",
+        "update",
+        "for_each",
+        "spawn",
+        "despawn",
+        "trigger",
+        "send",
+        "reduce",
+        "count",
+        "any",
+        "is_pressed",
+        "just_pressed",
+        "mouse_pressed",
+        "translation",
+        "forward",
+        "right",
+        "up",
+        "is_some",
+        "is_none",
+        "unwrap_or",
+        "len",
+        "is_empty",
     ] {
-        let md = hover_at(needle);
+        let md = method_doc(m).unwrap_or_else(|| panic!("missing method `{m}`"));
+        assert!(md.contains("**Example**"), "method `{m}` missing example");
+    }
+    assert!(method_doc("unknown_method").is_none());
+
+    for ht in [
+        "Transform",
+        "GlobalTransform",
+        "SurfaceParams",
+        "ShaderUniforms",
+        "SurfaceAssets",
+        "MeshSource",
+        "LightParams",
+        "CameraParams",
+        "EntityName",
+        "DespawnOnExit",
+        "ChildOf",
+        "FrameTime",
+        "InputSnapshot",
+        "TransformLayout",
+        "AppExit",
+    ] {
+        let (sum, ex) = host_type_extra(ht).unwrap_or_else(|| panic!("missing host type `{ht}`"));
+        assert!(!sum.is_empty() && !ex.is_empty());
+    }
+    assert!(host_type_extra("UnknownHostType").is_none());
+
+    for (sym, ns) in [
+        ("Key", None),
+        ("Space", Some("Key")),
+        ("MouseButton", None),
+        ("Left", Some("MouseButton")),
+        ("debug", None),
+        ("gizmo_line", Some("debug")),
+        ("gizmo_sphere", None),
+        ("gizmo_aabb", None),
+        ("InlineStr", None),
+        ("Option", None),
+        ("Entity", None),
+        ("vec2", None),
+        ("vec3", None),
+        ("vec4", None),
+        ("quat", None),
+        ("mat4", None),
+        ("Startup", None),
+        ("PreUpdate", None),
+        ("Update", None),
+        ("FixedUpdate", None),
+        ("PostUpdate", None),
+        ("Last", None),
+        ("OnEnter", None),
+        ("OnExit", None),
+        ("abs", None),
+        ("min", None),
+        ("max", None),
+        ("clamp", None),
+        ("mix", None),
+        ("sqrt", None),
+        ("sin", None),
+        ("cos", None),
+        ("dot", None),
+        ("cross", None),
+        ("length", None),
+        ("normalize", None),
+        ("bool", None),
+        ("u8", None),
+        ("i8", None),
+        ("u16", None),
+        ("i16", None),
+        ("u32", None),
+        ("i32", None),
+        ("u64", None),
+        ("i64", None),
+        ("usize", None),
+        ("f32", None),
+        ("f64", None),
+    ] {
+        let md = builtin_symbol_doc(sym, ns)
+            .unwrap_or_else(|| panic!("missing builtin `{sym}` ({ns:?})"));
         assert!(
-            md.contains(expected) && md.contains("**Example**"),
-            "hover on custom/host type `{needle}` missing `{expected}` or Example:\n{md}"
+            md.contains("**Example**"),
+            "builtin `{sym}` missing example"
         );
     }
-
-    // 3. Language keywords, `@` attributes, `!` macros, and `.fluent` methods
-    for (needle, expected) in [
-        ("module demo", "**Keyword** `module`"),
-        ("struct OrbitSpec", "**Keyword** `struct`"),
-        ("component EnergyShield", "**Keyword** `component`"),
-        ("resource MatchRules", "**Keyword** `resource`"),
-        ("relation LockedOnto", "**Keyword** `relation`"),
-        ("entity event HitEvent", "**Keyword** `entity event`"),
-        ("fsm SentinelAi", "**Keyword** `fsm`"),
-        ("schedule FixedUpdate", "**Keyword** `schedule`"),
-        ("spawn { Hero", "**Keyword** `spawn`"),
-        ("query(sh: &mut", "**Keyword** `query`"),
-        ("in_state(GameMode", "**Keyword** `in_state`"),
-        ("@meta(title", "**Attribute** `@meta`"),
-        ("@sparse", "**Attribute** `@sparse`"),
-        ("@par", "**Attribute** `@par`"),
-        ("info!(\"gravity", "**Built-in Macro** `info!`"),
-        ("assert!(true", "**Built-in Macro** `assert!`"),
-        ("with<Hero>()", "**Fluent Query Filter** `.with`"),
-        ("filter(|c|", "**Row Predicate Filter** `.filter`"),
-        (
-            "update(|c|",
-            "**Parallel-Capable Mutable Query Sink** `.update`",
-        ),
-        (
-            "just_pressed(Key",
-            "**InputSnapshot Keyboard Method** `.just_pressed`",
-        ),
-    ] {
-        let md = hover_at(needle);
-        assert!(
-            md.contains(expected) && md.contains("**Example**"),
-            "hover on keyword/construct `{needle}` missing `{expected}` or Example:\n{md}"
-        );
-    }
-
-    send_request(&cli, "shutdown", json!(null));
-    send_note(&cli, "exit", json!(null));
-    th.join().unwrap();
+    assert!(builtin_symbol_doc("totally_unknown_symbol", None).is_none());
 }
