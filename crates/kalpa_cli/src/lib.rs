@@ -591,4 +591,133 @@ mod tests {
             Err(2)
         );
     }
+
+    #[test]
+    fn cli_help_version_and_scaffold_flag_parsing_edge_cases() {
+        assert_eq!(run_cli(Vec::<String>::new()), Ok(()));
+        assert_eq!(run_cli(["--help".to_string()]), Ok(()));
+        assert_eq!(run_cli(["-V".to_string()]), Ok(()));
+        assert_eq!(run_cli(["help".to_string()]), Ok(()));
+        for sub in ["new", "init", "run", "fmt", "lint", "transpile", "doctor"] {
+            assert_eq!(run_cli(["help".to_string(), sub.to_string()]), Ok(()));
+        }
+        assert_eq!(
+            run_cli(["help".to_string(), "new".to_string(), "extra".to_string()]),
+            Err(2)
+        );
+        assert_eq!(run_cli(["help".to_string(), "bogus".to_string()]), Err(2));
+
+        // Missing option values & invalid templates
+        for args in [
+            vec!["new", "demo", "-t"],
+            vec!["new", "demo", "--template", "2d"],
+            vec!["new", "demo", "--template=2d"],
+            vec!["new", "demo", "--kalpa-path"],
+            vec!["new", "demo", "--kalpa-git"],
+            vec!["new", "demo", "--kalpa-git="],
+            vec!["new", "demo", "--branch"],
+            vec!["new", "demo", "--rev"],
+            vec!["new", "demo", "--tag"],
+            vec!["new", "demo", "--unknown"],
+            vec!["new", "a", "b", "c"],
+            vec!["init", "--name"],
+            vec!["init", "dir1", "dir2"],
+            vec![
+                "new",
+                "demo",
+                "--kalpa-git",
+                "https://example.com/k.git",
+                "--branch",
+                "main",
+                "--tag",
+                "v1",
+            ],
+            vec!["new", "demo", "--rev", "abc"],
+            vec!["new", "demo", "--tag", "v1"],
+        ] {
+            let owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                run_cli(owned.clone()),
+                Err(2),
+                "expected Err(2) for {owned:?}"
+            );
+        }
+
+        // `--` separator passes `-invalid-name` as positional name (rejected with Err(1) by validate_package_name)
+        assert_eq!(
+            run_cli([
+                "new".to_string(),
+                "--kalpa-git=https://example.com/kalpa.git".to_string(),
+                "--".to_string(),
+                "-leading-dash".to_string(),
+            ]),
+            Err(1)
+        );
+
+        // `parse_scaffold_flags` accepts `--flag=value` syntax for `init`
+        let parsed = parse_scaffold_flags(
+            vec![
+                "--name=custom-app".to_string(),
+                "--template=hud".to_string(),
+                "--kalpa-git=https://example.com/kalpa.git".to_string(),
+                "--branch=dev".to_string(),
+                "--no-git".to_string(),
+                "--force".to_string(),
+                "--".to_string(),
+                "target-dir".to_string(),
+            ],
+            true,
+            INIT_HELP,
+            "init",
+        )
+        .expect("parse flags")
+        .expect("not help");
+        assert_eq!(parsed.explicit_name.as_deref(), Some("custom-app"));
+        assert_eq!(parsed.template, Some(TemplateKind::Hud));
+        assert_eq!(
+            parsed.kalpa_git.as_deref(),
+            Some("https://example.com/kalpa.git")
+        );
+        assert_eq!(parsed.branch.as_deref(), Some("dev"));
+        assert!(!parsed.init_git);
+        assert!(parsed.force);
+        assert_eq!(parsed.positionals, vec!["target-dir"]);
+
+        // `--rev=` and `--tag=` and `--kalpa-path=` parsing
+        let parsed_rev = parse_scaffold_flags(
+            vec![
+                "--kalpa-git=https://example.com/k.git".to_string(),
+                "--rev=deadbeef".to_string(),
+            ],
+            false,
+            NEW_HELP,
+            "new",
+        )
+        .expect("parse")
+        .expect("not help");
+        assert_eq!(parsed_rev.rev.as_deref(), Some("deadbeef"));
+
+        let parsed_tag = parse_scaffold_flags(
+            vec![
+                "--kalpa-git=https://example.com/k.git".to_string(),
+                "--tag=v0.1.0".to_string(),
+            ],
+            false,
+            NEW_HELP,
+            "new",
+        )
+        .expect("parse")
+        .expect("not help");
+        assert_eq!(parsed_tag.tag.as_deref(), Some("v0.1.0"));
+
+        let parsed_path = parse_scaffold_flags(
+            vec!["--kalpa-path=/tmp/kalpa".to_string()],
+            false,
+            NEW_HELP,
+            "new",
+        )
+        .expect("parse")
+        .expect("not help");
+        assert_eq!(parsed_path.kalpa_path, Some(PathBuf::from("/tmp/kalpa")));
+    }
 }

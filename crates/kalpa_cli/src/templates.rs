@@ -1161,3 +1161,187 @@ schedule FixedUpdate {{
     };
     kratu::fmt::format_kratu(&raw).unwrap_or(raw)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kratu::HostSchema;
+    use kratu::lint::{LintConfig, lint_kratu};
+    use std::path::Path;
+
+    fn dep_variants() -> Vec<(&'static str, KalpaDepSource, &'static str)> {
+        vec![
+            (
+                "path",
+                KalpaDepSource::Path(PathBuf::from("/tmp/kalpa-ws")),
+                "path = \"/tmp/kalpa-ws/crates/",
+            ),
+            (
+                "git-none",
+                KalpaDepSource::Git {
+                    url: "https://example.com/kalpa.git".to_string(),
+                    branch: None,
+                    rev: None,
+                    tag: None,
+                },
+                "{ git = \"https://example.com/kalpa.git\" }",
+            ),
+            (
+                "git-branch",
+                KalpaDepSource::Git {
+                    url: "https://example.com/kalpa.git".to_string(),
+                    branch: Some("main".to_string()),
+                    rev: None,
+                    tag: None,
+                },
+                "branch = \"main\"",
+            ),
+            (
+                "git-rev",
+                KalpaDepSource::Git {
+                    url: "https://example.com/kalpa.git".to_string(),
+                    branch: None,
+                    rev: Some("deadbeef".to_string()),
+                    tag: None,
+                },
+                "rev = \"deadbeef\"",
+            ),
+            (
+                "git-tag",
+                KalpaDepSource::Git {
+                    url: "https://example.com/kalpa.git".to_string(),
+                    branch: None,
+                    rev: None,
+                    tag: Some("v0.2.0".to_string()),
+                },
+                "tag = \"v0.2.0\"",
+            ),
+        ]
+    }
+
+    #[test]
+    fn template_matrix_renders_all_files_and_dependency_variants() {
+        let schema = HostSchema::standard();
+        for template in [
+            TemplateKind::ThreeD,
+            TemplateKind::Hud,
+            TemplateKind::Headless,
+        ] {
+            for (variant_label, dep_source, expected_dep_substr) in dep_variants() {
+                let opts = ScaffoldOptions {
+                    name: "My-Game".to_string(),
+                    target_dir: PathBuf::from("/tmp/My-Game"),
+                    template,
+                    dep_source,
+                    init_git: false,
+                    force: false,
+                    is_init: false,
+                };
+                let files = render_template_files(&opts);
+
+                let expected_len = if template == TemplateKind::Hud { 8 } else { 7 };
+                assert_eq!(
+                    files.len(),
+                    expected_len,
+                    "unexpected file count for {} / {variant_label}",
+                    template.as_str()
+                );
+
+                let find = |rel: &str| -> &str {
+                    &files
+                        .iter()
+                        .find(|f| f.rel_path == Path::new(rel))
+                        .unwrap_or_else(|| {
+                            panic!("missing {rel} for {} / {variant_label}", template.as_str())
+                        })
+                        .contents
+                };
+
+                let cargo_toml = find("Cargo.toml");
+                assert!(cargo_toml.contains("name = \"My-Game\""));
+                assert!(cargo_toml.contains("version = \"0.20.1\", default-features = false"));
+                assert!(cargo_toml.contains("kalpa_abi ="));
+                assert!(cargo_toml.contains("kalpa_runtime ="));
+                assert!(cargo_toml.contains(expected_dep_substr));
+                assert!(!cargo_toml.contains("bevy_egui"));
+                assert_eq!(
+                    cargo_toml.contains("kalpa_sync ="),
+                    matches!(template, TemplateKind::ThreeD | TemplateKind::Hud)
+                );
+                assert_eq!(
+                    cargo_toml.contains("\"bevy_feathers\""),
+                    template == TemplateKind::Hud
+                );
+
+                let gitignore = find(".gitignore");
+                assert!(gitignore.contains("/target"));
+                assert!(gitignore.contains("**/*.rs.bk"));
+
+                let cargo_cfg = find(".cargo/config.toml");
+                assert!(cargo_cfg.contains("split-debuginfo=unpacked"));
+
+                let toolchain = find("rust-toolchain.toml");
+                assert!(toolchain.contains("channel = \"stable\""));
+
+                let readme = find("README.md");
+                assert!(readme.contains("# My-Game"));
+                assert!(readme.contains(template.as_str()));
+                assert!(readme.contains("kalpa run"));
+
+                let main_rs = find("src/main.rs");
+                assert!(main_rs.contains("#![forbid(unsafe_code)]"));
+                assert!(!main_rs.contains(".unwrap("));
+                assert!(!main_rs.contains(".expect("));
+                assert!(!main_rs.contains("panic!("));
+                assert_eq!(
+                    main_rs.contains("FeathersPlugins"),
+                    template == TemplateKind::Hud
+                );
+                assert_eq!(
+                    main_rs.contains("MinimalPlugins"),
+                    template == TemplateKind::Headless
+                );
+
+                let kratu_src = find("assets/scripts/main.kratu");
+                assert!(kratu_src.contains("module my_game::main;"));
+                let parsed = kratu::parse(kratu_src);
+                assert!(parsed.diagnostics.is_empty());
+                assert_eq!(
+                    kratu::fmt::format_kratu(kratu_src).expect("format"),
+                    kratu_src
+                );
+                let lint = lint_kratu(kratu_src, &schema, &LintConfig::default());
+                assert!(lint.diagnostics.is_empty());
+                let mir = kratu::analyze(&parsed, &schema).expect("analyze");
+                let rust_out = kratu::transpile_rust(&mir).expect("transpile");
+                assert!(rust_out.contains("#![forbid(unsafe_code)]"));
+
+                let shader = files
+                    .iter()
+                    .find(|f| f.rel_path == Path::new("assets/shaders/hologram.wesl"));
+                if template == TemplateKind::Hud {
+                    let shader = shader.expect("hud template must include hologram.wesl");
+                    assert!(shader.contents.contains("@fragment"));
+                } else {
+                    assert!(shader.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toml_escaping_and_dep_formatting_handle_special_characters() {
+        assert_eq!(
+            escape_toml_str("a\\b\"c\nd\re\tf"),
+            "a\\\\b\\\"c\\nd\\re\\tf"
+        );
+        let line = format_kalpa_dep_line(
+            "kalpa_abi",
+            &KalpaDepSource::Path(PathBuf::from("C:\\work\\kalpa\"ws")),
+        );
+        assert_eq!(
+            line,
+            "kalpa_abi = { path = \"C:/work/kalpa\\\"ws/crates/kalpa_abi\" }"
+        );
+    }
+}

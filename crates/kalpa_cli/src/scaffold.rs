@@ -386,3 +386,258 @@ fn maybe_init_git(target_dir: &Path) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "kalpa_cli_scaffold_test_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn template_kind_parse_name_and_metadata() {
+        assert_eq!(TemplateKind::parse_name("3d"), Ok(TemplateKind::ThreeD));
+        assert_eq!(TemplateKind::parse_name(" 3D "), Ok(TemplateKind::ThreeD));
+        assert_eq!(TemplateKind::parse_name("hud"), Ok(TemplateKind::Hud));
+        assert_eq!(TemplateKind::parse_name("HUD"), Ok(TemplateKind::Hud));
+        assert_eq!(
+            TemplateKind::parse_name("headless"),
+            Ok(TemplateKind::Headless)
+        );
+        assert!(TemplateKind::parse_name("2d").is_err());
+        assert!(TemplateKind::parse_name("").is_err());
+
+        assert_eq!(TemplateKind::ThreeD.as_str(), "3d");
+        assert_eq!(TemplateKind::Hud.as_str(), "hud");
+        assert_eq!(TemplateKind::Headless.as_str(), "headless");
+        assert!(!TemplateKind::ThreeD.description().is_empty());
+        assert!(!TemplateKind::Hud.description().is_empty());
+        assert!(!TemplateKind::Headless.description().is_empty());
+    }
+
+    #[test]
+    fn validate_package_name_edge_cases() {
+        // Valid names
+        assert!(validate_package_name("a").is_ok());
+        assert!(validate_package_name("my-game").is_ok());
+        assert!(validate_package_name("_demo_2").is_ok());
+        assert!(validate_package_name("StarRunner").is_ok());
+        let max_len = "a".repeat(64);
+        assert!(validate_package_name(&max_len).is_ok());
+
+        // Length limits
+        assert!(validate_package_name("").is_err());
+        let too_long = "a".repeat(65);
+        assert!(validate_package_name(&too_long).is_err());
+
+        // Invalid starting chars & characters
+        assert!(validate_package_name("1game").is_err());
+        assert!(validate_package_name("-game").is_err());
+        assert!(validate_package_name("my game").is_err());
+        assert!(validate_package_name("my_game!").is_err());
+        assert!(validate_package_name("café").is_err());
+        assert!(validate_package_name("🦀").is_err());
+        assert!(validate_package_name("___").is_err());
+        assert!(validate_package_name("_-").is_err());
+
+        // Rust keywords (2024 + reserved)
+        for kw in [
+            "match", "async", "await", "dyn", "gen", "try", "crate", "self", "Self", "super",
+            "virtual", "yield", "final", "override",
+        ] {
+            assert!(
+                validate_package_name(kw).is_err(),
+                "keyword `{kw}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn to_kratu_module_ident_normalizes_hyphens_digits_and_keywords() {
+        assert_eq!(to_kratu_module_ident("My-Game"), "my_game");
+        assert_eq!(to_kratu_module_ident("123app"), "_123app");
+        assert_eq!(to_kratu_module_ident("match"), "match_app");
+        assert_eq!(to_kratu_module_ident(""), "_app");
+    }
+
+    #[test]
+    fn infer_package_name_from_dir_handles_edge_cases() {
+        assert_eq!(
+            infer_package_name_from_dir(Path::new("/tmp/my-cool-game")).expect("normal dir"),
+            "my-cool-game"
+        );
+        assert_eq!(
+            infer_package_name_from_dir(Path::new("/tmp/My Cool 🚀 App")).expect("unicode/space"),
+            "my-cool---app"
+        );
+        assert_eq!(
+            infer_package_name_from_dir(Path::new("/tmp/42-arena")).expect("leading digit"),
+            "app-42-arena"
+        );
+        assert_eq!(
+            infer_package_name_from_dir(Path::new("/tmp/match")).expect("keyword dir"),
+            "match-app"
+        );
+        assert_eq!(
+            infer_package_name_from_dir(Path::new("/tmp/---___")).expect("only punctuation"),
+            "kalpa-app"
+        );
+        assert!(infer_package_name_from_dir(Path::new("/")).is_err());
+        assert!(infer_package_name_from_dir(Path::new(".")).is_ok());
+    }
+
+    #[test]
+    fn workspace_detection_and_validation_work() {
+        let detected = detect_kalpa_workspace_root().expect("detect kalpa workspace in repo");
+        assert!(is_kalpa_workspace_root(&detected));
+
+        let tmp = TestTempDir::new("ws_check");
+        assert!(!is_kalpa_workspace_root(tmp.path()));
+
+        for crate_name in ["kalpa_abi", "kalpa_sync", "kalpa_runtime", "kratu"] {
+            let dir = tmp.path().join("crates").join(crate_name);
+            fs::create_dir_all(&dir).expect("create fake crate dir");
+            fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n")
+                .expect("write fake Cargo.toml");
+        }
+        assert!(is_kalpa_workspace_root(tmp.path()));
+    }
+
+    #[test]
+    fn plan_and_scaffold_project_enforce_paths_and_overwrite_rules() {
+        let tmp = TestTempDir::new("scaffold_rules");
+        let bad_ws_opts = ScaffoldOptions {
+            name: "valid-name".to_string(),
+            target_dir: tmp.path().join("proj1"),
+            template: TemplateKind::Headless,
+            dep_source: KalpaDepSource::Path(tmp.path().join("not_a_workspace")),
+            init_git: false,
+            force: false,
+            is_init: false,
+        };
+        assert!(plan_project_files(&bad_ws_opts).is_err());
+
+        let bad_name_opts = ScaffoldOptions {
+            name: "1bad".to_string(),
+            dep_source: KalpaDepSource::Git {
+                url: "https://example.com/kalpa.git".to_string(),
+                branch: None,
+                rev: None,
+                tag: None,
+            },
+            ..bad_ws_opts.clone()
+        };
+        assert!(plan_project_files(&bad_name_opts).is_err());
+
+        // File blocking target_dir for `new` and `init`
+        let file_blocker = tmp.path().join("blocker");
+        fs::write(&file_blocker, "not a dir").expect("write blocker");
+        let file_blocker_opts = ScaffoldOptions {
+            name: "valid-name".to_string(),
+            target_dir: file_blocker,
+            dep_source: KalpaDepSource::Git {
+                url: "https://example.com/kalpa.git".to_string(),
+                branch: None,
+                rev: None,
+                tag: None,
+            },
+            ..bad_ws_opts
+        };
+        assert!(scaffold_project(&file_blocker_opts).is_err());
+        assert!(
+            scaffold_project(&ScaffoldOptions {
+                is_init: true,
+                ..file_blocker_opts
+            })
+            .is_err()
+        );
+
+        // Non-empty directory blocked for `new` unless `--force`
+        let proj_dir = tmp.path().join("demo-proj");
+        fs::create_dir_all(&proj_dir).expect("create demo dir");
+        fs::write(proj_dir.join("README.md"), "existing").expect("write existing file");
+
+        let new_opts = ScaffoldOptions {
+            name: "demo-proj".to_string(),
+            target_dir: proj_dir.clone(),
+            template: TemplateKind::ThreeD,
+            dep_source: KalpaDepSource::Git {
+                url: "https://example.com/kalpa.git".to_string(),
+                branch: Some("main".to_string()),
+                rev: None,
+                tag: None,
+            },
+            init_git: false,
+            force: false,
+            is_init: false,
+        };
+        assert!(scaffold_project(&new_opts).is_err());
+
+        // `init` without `--force` refuses when a target file (`README.md`) already exists
+        let init_opts = ScaffoldOptions {
+            is_init: true,
+            ..new_opts
+        };
+        assert!(scaffold_project(&init_opts).is_err());
+
+        // `init` with `--force` succeeds and overwrites
+        let forced = scaffold_project(&ScaffoldOptions {
+            force: true,
+            ..init_opts
+        })
+        .expect("forced init should succeed");
+        assert_eq!(forced.len(), 7);
+        assert!(proj_dir.join("Cargo.toml").is_file());
+        assert!(!proj_dir.join(".git").exists());
+    }
+
+    #[test]
+    fn scaffold_project_with_init_git_initializes_repo_outside_worktree() {
+        let tmp = TestTempDir::new("init_git");
+        let proj_dir = tmp.path().join("git-demo");
+        let opts = ScaffoldOptions {
+            name: "git-demo".to_string(),
+            target_dir: proj_dir.clone(),
+            template: TemplateKind::Headless,
+            dep_source: KalpaDepSource::Git {
+                url: "https://example.com/kalpa.git".to_string(),
+                branch: None,
+                rev: None,
+                tag: Some("v0.1.0".to_string()),
+            },
+            init_git: true,
+            force: false,
+            is_init: false,
+        };
+        let written = scaffold_project(&opts).expect("scaffold with git init");
+        assert_eq!(written.len(), 7);
+        assert!(proj_dir.join(".git").is_dir());
+    }
+}

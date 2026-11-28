@@ -599,7 +599,7 @@ pub fn cmd_transpile(args: Vec<String>) -> Result<(), u8> {
 }
 
 /// Recursively collects all `*.kratu` files under `dir`, skipping `target` and `.git`.
-pub(crate) fn collect_kratu_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), u8> {
+pub fn collect_kratu_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), u8> {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) => {
@@ -959,4 +959,450 @@ fn write_output_file(path: &Path, content: &str) -> Result<(), ()> {
         return Err(());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WORKFLOW_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct WorkflowTempDir {
+        path: PathBuf,
+    }
+
+    impl WorkflowTempDir {
+        fn new(tag: &str) -> Self {
+            let id = WORKFLOW_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kalpa_cli_workflow_test_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn s(&self, rel: &str) -> String {
+            self.path.join(rel).to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for WorkflowTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    const CLEAN_SCRIPT: &str = "\
+module test::clean;
+
+tag Marker;
+
+sys setup {
+    spawn { Marker };
+}
+
+schedule Startup {
+    setup,
+}
+";
+
+    const UNFORMATTED_SCRIPT: &str = "module   test::clean ;\n\ntag   Marker ;\n\nsys  setup{spawn{Marker};}\n\nschedule Startup{setup,}\n";
+
+    const WARN_SCRIPT: &str = "\
+module test::warn_demo;
+
+component UnusedComp {
+    val: f32 = 0.0,
+}
+
+sys empty_sys {
+}
+
+schedule Startup {
+    empty_sys,
+}
+";
+
+    const SYNTAX_BROKEN_SCRIPT: &str = "module test::broken;\nsys {\n";
+
+    #[test]
+    fn collect_kratu_files_recurses_and_skips_target_and_git() {
+        let tmp = WorkflowTempDir::new("collect");
+        fs::create_dir_all(tmp.path().join("sub/nested")).expect("mkdir");
+        fs::create_dir_all(tmp.path().join("target/debug")).expect("mkdir target");
+        fs::create_dir_all(tmp.path().join(".git/objects")).expect("mkdir .git");
+
+        fs::write(tmp.path().join("a.kratu"), CLEAN_SCRIPT).expect("write a");
+        fs::write(tmp.path().join("sub/nested/b.kratu"), CLEAN_SCRIPT).expect("write b");
+        fs::write(tmp.path().join("ignore.txt"), "text").expect("write txt");
+        fs::write(tmp.path().join("target/debug/skip.kratu"), CLEAN_SCRIPT).expect("write target");
+        fs::write(tmp.path().join(".git/objects/skip.kratu"), CLEAN_SCRIPT).expect("write git");
+
+        let mut found = Vec::new();
+        collect_kratu_files(tmp.path(), &mut found).expect("collect");
+        found.sort();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].ends_with("a.kratu"));
+        assert!(found[1].ends_with("b.kratu"));
+
+        let mut missing = Vec::new();
+        assert_eq!(
+            collect_kratu_files(&tmp.path().join("does_not_exist"), &mut missing),
+            Err(1)
+        );
+    }
+
+    #[test]
+    fn render_unified_diff_formats_modifications_additions_and_removals() {
+        let diff = render_unified_diff("demo.kratu", "a\nb\nc\n", "a\nB\n");
+        assert!(diff.contains("--- demo.kratu\n"));
+        assert!(diff.contains("+++ demo.kratu (formatted)\n"));
+        assert!(diff.contains(" a\n-b\n+B\n-c\n"));
+
+        let added = render_unified_diff("demo.kratu", "a\n", "a\nb\n");
+        assert!(added.contains(" a\n+b\n"));
+    }
+
+    #[test]
+    fn apply_lint_override_handles_codes_names_and_errors() {
+        let mut cfg = LintConfig::default();
+        apply_lint_override(&mut cfg, "W0202", LintLevel::Allow).expect("allow by code");
+        apply_lint_override(&mut cfg, "unused_declaration", LintLevel::Warn).expect("warn by name");
+        apply_lint_override(&mut cfg, "W0203", LintLevel::Deny).expect("deny by code");
+        assert!(apply_lint_override(&mut cfg, "", LintLevel::Allow).is_err());
+        assert!(apply_lint_override(&mut cfg, "W9999", LintLevel::Deny).is_err());
+    }
+
+    #[test]
+    fn cmd_fmt_covers_check_in_place_stdout_diff_recursion_and_errors() {
+        assert_eq!(cmd_fmt(vec!["--help".into()]), Ok(()));
+        assert_eq!(cmd_fmt(vec!["--bogus".into()]), Err(2));
+        assert_eq!(cmd_fmt(vec!["--check".into(), "--diff".into()]), Err(2));
+
+        let tmp = WorkflowTempDir::new("fmt");
+        let empty_dir = tmp.path().join("empty");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty");
+        assert_eq!(
+            cmd_fmt(vec![empty_dir.to_string_lossy().into_owned()]),
+            Err(1)
+        );
+        assert_eq!(cmd_fmt(vec![tmp.s("missing.kratu")]), Err(1));
+
+        let nested = tmp.path().join("scripts/sub");
+        fs::create_dir_all(&nested).expect("mkdir scripts");
+        let file_a = tmp.path().join("scripts/a.kratu");
+        let file_b = nested.join("b.kratu");
+        let dashed = tmp.path().join("scripts/-dash.kratu");
+        fs::write(&file_a, UNFORMATTED_SCRIPT).expect("write a");
+        fs::write(&file_b, UNFORMATTED_SCRIPT).expect("write b");
+        fs::write(&dashed, UNFORMATTED_SCRIPT).expect("write dash");
+
+        // `--check` fails before formatting
+        assert_eq!(cmd_fmt(vec!["--check".into(), tmp.s("scripts")]), Err(1));
+        // `--diff` fails with exit 1 when changes exist
+        assert_eq!(
+            cmd_fmt(vec!["--diff".into(), tmp.s("scripts/a.kratu")]),
+            Err(1)
+        );
+        // `--stdout` succeeds without modifying the file
+        assert_eq!(
+            cmd_fmt(vec!["--stdout".into(), tmp.s("scripts/a.kratu")]),
+            Ok(())
+        );
+        assert_eq!(
+            fs::read_to_string(&file_a).expect("read a"),
+            UNFORMATTED_SCRIPT
+        );
+
+        // In-place directory recursion formats all nested scripts
+        assert_eq!(cmd_fmt(vec![tmp.s("scripts")]), Ok(()));
+        // `--check` now passes
+        assert_eq!(cmd_fmt(vec!["--check".into(), tmp.s("scripts")]), Ok(()));
+        // `--diff` now returns Ok(())
+        assert_eq!(cmd_fmt(vec!["--diff".into(), tmp.s("scripts")]), Ok(()));
+
+        // `--` separator allows dash-prefixed path
+        fs::write(&dashed, UNFORMATTED_SCRIPT).expect("re-dirty dash");
+        assert_eq!(
+            cmd_fmt(vec!["--".into(), dashed.to_string_lossy().into_owned()]),
+            Ok(())
+        );
+        assert_eq!(
+            cmd_fmt(vec![
+                "--check".into(),
+                "--".into(),
+                dashed.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+
+        // Syntax error fails with Err(1)
+        let broken = tmp.path().join("broken.kratu");
+        fs::write(&broken, SYNTAX_BROKEN_SCRIPT).expect("write broken");
+        assert_eq!(cmd_fmt(vec![broken.to_string_lossy().into_owned()]), Err(1));
+    }
+
+    #[test]
+    fn cmd_lint_covers_clean_warnings_overrides_and_errors() {
+        assert_eq!(cmd_lint(vec!["--help".into()]), Ok(()));
+        assert_eq!(cmd_lint(vec!["--list-lints".into()]), Ok(()));
+        assert_eq!(cmd_lint(vec!["--bogus".into()]), Err(2));
+        for flag in ["-D", "--allow", "--warn", "--deny"] {
+            assert_eq!(cmd_lint(vec![flag.into()]), Err(2));
+        }
+        assert_eq!(cmd_lint(vec!["--allow=".into()]), Err(2));
+        assert_eq!(cmd_lint(vec!["--warn=W9999".into()]), Err(2));
+        assert_eq!(cmd_lint(vec!["--deny=unknown_rule".into()]), Err(2));
+        assert_eq!(cmd_lint(vec!["-D".into(), "unknown_rule".into()]), Err(2));
+
+        let tmp = WorkflowTempDir::new("lint");
+        let clean = tmp.path().join("clean.kratu");
+        let warn = tmp.path().join("warn.kratu");
+        let broken = tmp.path().join("broken.kratu");
+        fs::write(&clean, CLEAN_SCRIPT).expect("write clean");
+        fs::write(&warn, WARN_SCRIPT).expect("write warn");
+        fs::write(&broken, SYNTAX_BROKEN_SCRIPT).expect("write broken");
+
+        assert_eq!(cmd_lint(vec![clean.to_string_lossy().into_owned()]), Ok(()));
+        assert_eq!(
+            cmd_lint(vec![
+                "--no-std-schema".into(),
+                clean.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+
+        // Warning script passes without --deny-warnings, fails with --deny-warnings or -D warnings
+        assert_eq!(
+            cmd_lint(vec!["--quiet".into(), warn.to_string_lossy().into_owned()]),
+            Ok(())
+        );
+        assert_eq!(
+            cmd_lint(vec![
+                "--deny-warnings".into(),
+                "--quiet".into(),
+                warn.to_string_lossy().into_owned()
+            ]),
+            Err(1)
+        );
+        assert_eq!(
+            cmd_lint(vec![
+                "-D".into(),
+                "warnings".into(),
+                "-q".into(),
+                warn.to_string_lossy().into_owned()
+            ]),
+            Err(1)
+        );
+
+        // Individual rule overrides
+        assert_eq!(
+            cmd_lint(vec![
+                "-D".into(),
+                "W0202".into(),
+                "-q".into(),
+                warn.to_string_lossy().into_owned()
+            ]),
+            Err(1)
+        );
+        assert_eq!(
+            cmd_lint(vec![
+                "--deny=W0202".into(),
+                "-q".into(),
+                warn.to_string_lossy().into_owned()
+            ]),
+            Err(1)
+        );
+        assert_eq!(
+            cmd_lint(vec![
+                "--allow".into(),
+                "W0202".into(),
+                "--allow=W0102".into(),
+                "--warn=W0203".into(),
+                "--deny-warnings".into(),
+                warn.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+
+        // Syntax error fails with Err(1)
+        assert_eq!(
+            cmd_lint(vec![broken.to_string_lossy().into_owned()]),
+            Err(1)
+        );
+    }
+
+    #[test]
+    fn cmd_transpile_covers_check_outputs_flags_and_errors() {
+        assert_eq!(cmd_transpile(vec!["--help".into()]), Ok(()));
+        assert_eq!(cmd_transpile(vec!["--bogus".into()]), Err(2));
+        assert_eq!(cmd_transpile(vec!["-o".into()]), Err(2));
+        assert_eq!(cmd_transpile(vec!["--output=".into()]), Err(2));
+        assert_eq!(cmd_transpile(vec!["--out-dir".into()]), Err(2));
+        assert_eq!(cmd_transpile(vec!["--out-dir=".into()]), Err(2));
+        assert_eq!(
+            cmd_transpile(vec![
+                "-o".into(),
+                "a.rs".into(),
+                "--out-dir".into(),
+                "out".into(),
+                "in.kratu".into(),
+            ]),
+            Err(2)
+        );
+        assert_eq!(
+            cmd_transpile(vec![
+                "-o".into(),
+                "a.rs".into(),
+                "one.kratu".into(),
+                "two.kratu".into(),
+            ]),
+            Err(2)
+        );
+
+        let tmp = WorkflowTempDir::new("transpile");
+        let scripts_dir = tmp.path().join("scripts");
+        let empty_dir = tmp.path().join("empty");
+        fs::create_dir_all(&scripts_dir).expect("mkdir scripts");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty");
+
+        let clean = scripts_dir.join("clean.kratu");
+        let warn = tmp.path().join("warn.kratu");
+        let broken = tmp.path().join("broken.kratu");
+        fs::write(&clean, CLEAN_SCRIPT).expect("write clean");
+        fs::write(&warn, WARN_SCRIPT).expect("write warn");
+        fs::write(&broken, SYNTAX_BROKEN_SCRIPT).expect("write broken");
+
+        // Missing file & empty directory errors
+        assert_eq!(cmd_transpile(vec![tmp.s("missing.kratu")]), Err(1));
+        assert_eq!(
+            cmd_transpile(vec![
+                "--check".into(),
+                empty_dir.to_string_lossy().into_owned()
+            ]),
+            Err(1)
+        );
+
+        // Directory without --out-dir or --check, and directory with -o
+        assert_eq!(
+            cmd_transpile(vec![scripts_dir.to_string_lossy().into_owned()]),
+            Err(2)
+        );
+        assert_eq!(
+            cmd_transpile(vec![
+                "-o".into(),
+                tmp.s("out.rs"),
+                scripts_dir.to_string_lossy().into_owned()
+            ]),
+            Err(2)
+        );
+
+        // `--check`, `--no-std-schema`, `-o` / `--output=`, `--out-dir` / `--out-dir=`, `--no-fmt`
+        assert_eq!(
+            cmd_transpile(vec![
+                "--check".into(),
+                "--no-std-schema".into(),
+                clean.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+
+        let single_out = tmp.path().join("nested_out/single.rs");
+        assert_eq!(
+            cmd_transpile(vec![
+                "-o".into(),
+                single_out.to_string_lossy().into_owned(),
+                clean.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+        let generated = fs::read_to_string(&single_out).expect("read single.rs");
+        assert!(generated.contains("#![forbid(unsafe_code)]"));
+        assert!(generated.contains("Marker"));
+
+        let unformatted_out = tmp.path().join("unfmt.rs");
+        assert_eq!(
+            cmd_transpile(vec![
+                format!("--output={}", unformatted_out.display()),
+                "--no-fmt".into(),
+                clean.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+        assert!(
+            fs::read_to_string(&unformatted_out)
+                .expect("read unfmt.rs")
+                .contains("#![forbid(unsafe_code)]")
+        );
+
+        let dir_out = tmp.path().join("gen_dir");
+        assert_eq!(
+            cmd_transpile(vec![
+                format!("--out-dir={}", dir_out.display()),
+                scripts_dir.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+        assert!(dir_out.join("clean.rs").is_file());
+
+        // Warnings & --deny-warnings
+        assert_eq!(
+            cmd_transpile(vec![
+                "--check".into(),
+                "--quiet".into(),
+                warn.to_string_lossy().into_owned()
+            ]),
+            Ok(())
+        );
+        assert_eq!(
+            cmd_transpile(vec![
+                "--check".into(),
+                "--deny-warnings".into(),
+                "-q".into(),
+                warn.to_string_lossy().into_owned()
+            ]),
+            Err(1)
+        );
+
+        // Syntax error fails with Err(1)
+        assert_eq!(
+            cmd_transpile(vec![
+                "--check".into(),
+                broken.to_string_lossy().into_owned()
+            ]),
+            Err(1)
+        );
+    }
+
+    #[test]
+    fn cmd_run_validates_flags_and_missing_manifests_without_building() {
+        assert_eq!(cmd_run(vec!["--help".into()]), Ok(()));
+        assert_eq!(cmd_run(vec!["--bogus".into()]), Err(2));
+        assert_eq!(cmd_run(vec!["unexpected".into()]), Err(2));
+        assert_eq!(cmd_run(vec!["--manifest-path".into()]), Err(2));
+        assert_eq!(cmd_run(vec!["--manifest-path=".into()]), Err(2));
+
+        let tmp = WorkflowTempDir::new("run");
+        assert_eq!(
+            cmd_run(vec![
+                "--manifest-path".into(),
+                tmp.s("nonexistent/Cargo.toml")
+            ]),
+            Err(1)
+        );
+        assert_eq!(
+            cmd_run(vec![format!(
+                "--manifest-path={}",
+                tmp.s("missing/Cargo.toml")
+            )]),
+            Err(1)
+        );
+    }
 }

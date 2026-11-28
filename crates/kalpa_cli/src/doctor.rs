@@ -299,3 +299,56 @@ fn is_on_path(bin: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rustc_version_handles_stable_nightly_and_invalid_inputs() {
+        assert_eq!(
+            parse_rustc_major_minor("rustc 1.98.1 (abcd1234 2026-10-01)"),
+            Some((1, 98))
+        );
+        assert_eq!(
+            parse_rustc_major_minor("rustc 1.97.0-nightly (deadbeef 2026-08-15)"),
+            Some((1, 97))
+        );
+        assert_eq!(parse_rustc_major_minor("rustc 2.0.0"), Some((2, 0)));
+        assert_eq!(parse_rustc_major_minor("rustc"), None);
+        assert_eq!(parse_rustc_major_minor("rustc foo.bar"), None);
+        assert_eq!(parse_rustc_major_minor(""), None);
+    }
+
+    #[test]
+    fn check_status_tags_and_summary_counts_are_accurate() {
+        assert_eq!(CheckStatus::Ok.tag(), "[ok]  ");
+        assert_eq!(CheckStatus::Warn.tag(), "[warn]");
+        assert_eq!(CheckStatus::Fail.tag(), "[fail]");
+
+        let mut summary = DoctorSummary::new();
+        summary.record(CheckStatus::Ok, "rustc", "1.98");
+        summary.record(CheckStatus::Ok, "cargo", "1.98");
+        summary.record(CheckStatus::Warn, "kratu-fmt", "missing");
+        summary.record(CheckStatus::Fail, "script", "bad syntax");
+        assert_eq!(summary.ok, 2);
+        assert_eq!(summary.warn, 1);
+        assert_eq!(summary.fail, 1);
+    }
+
+    #[test]
+    fn path_and_version_helpers_detect_cargo_and_reject_missing_tools() {
+        assert!(is_on_path("cargo"));
+        assert!(!is_on_path("definitely_nonexistent_kalpa_tool_xyz_12345"));
+        assert!(run_version_cmd("cargo", &["--version"]).is_some());
+        assert!(run_version_cmd("definitely_nonexistent_kalpa_tool_xyz_12345", &[]).is_none());
+    }
+
+    #[test]
+    fn cmd_doctor_handles_help_and_unknown_options() {
+        assert_eq!(cmd_doctor(vec!["--help".to_string()]), Ok(()));
+        assert_eq!(cmd_doctor(vec!["-h".to_string()]), Ok(()));
+        assert_eq!(cmd_doctor(vec!["--unknown-flag".to_string()]), Err(2));
+        assert_eq!(cmd_doctor(vec!["unexpected-arg".to_string()]), Err(2));
+    }
+}

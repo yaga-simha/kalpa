@@ -9,9 +9,16 @@ description = "Bootstrap and developer workflow CLI for Kalpa + Kratu Bevy 0.20.
 [dependencies]
 kratu.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
 [[bin]]
 name = "kalpa"
 path = "src/main.rs"
+
+[[bench]]
+name = "cli_ops"
+harness = false
 
 [lints]
 workspace = true
