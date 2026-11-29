@@ -12,10 +12,11 @@
 //! - `1`: Compilation, transpilation, `--deny-warnings`, or I/O error.
 //! - `2`: CLI usage / argument error.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use kratu::{HostSchema, Severity};
@@ -77,7 +78,10 @@ enum ParseOutcome {
 /// Resolved input source after expanding directory arguments.
 enum InputSource {
     Stdin,
-    File(PathBuf),
+    File {
+        path: PathBuf,
+        rel_path: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -129,10 +133,15 @@ fn run() -> Result<(), u8> {
         HostSchema::standard()
     };
 
+    let out_paths = match compute_out_paths(&resolved, args.out_dir.as_deref()) {
+        Ok(paths) => paths,
+        Err(()) => return Err(1),
+    };
+
     let mut had_error = false;
 
-    for source_kind in &resolved {
-        if let Err(()) = process_input(source_kind, &args, &schema) {
+    for (source_kind, out_dir_path) in resolved.iter().zip(out_paths.iter()) {
+        if let Err(()) = process_input(source_kind, out_dir_path.as_deref(), &args, &schema) {
             had_error = true;
         }
     }
@@ -290,14 +299,86 @@ fn resolve_inputs(args: &CliArgs) -> Result<Vec<InputSource>, u8> {
                 return Err(1);
             }
             for file in found {
-                resolved.push(InputSource::File(file));
+                let rel_path = file.strip_prefix(&path).ok().map(Path::to_path_buf);
+                resolved.push(InputSource::File {
+                    path: file,
+                    rel_path,
+                });
             }
         } else {
-            resolved.push(InputSource::File(path));
+            resolved.push(InputSource::File {
+                path,
+                rel_path: None,
+            });
         }
     }
 
     Ok(resolved)
+}
+
+/// Computes per-input `--out-dir` targets: unique file stems stay flat (`<dir>/<stem>.rs`),
+/// while colliding stems preserve their relative directory subpaths so files never overwrite.
+fn compute_out_paths(
+    resolved: &[InputSource],
+    out_dir: Option<&Path>,
+) -> Result<Vec<Option<PathBuf>>, ()> {
+    let Some(out_dir) = out_dir else {
+        return Ok(vec![None; resolved.len()]);
+    };
+    let mut stem_counts: HashMap<String, usize> = HashMap::new();
+    for src in resolved {
+        if let InputSource::File { path, .. } = src {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                eprintln!(
+                    "error: cannot derive UTF-8 file stem for `{}`",
+                    path.display()
+                );
+                return Err(());
+            };
+            if stem.is_empty() {
+                eprintln!(
+                    "error: cannot derive UTF-8 file stem for `{}`",
+                    path.display()
+                );
+                return Err(());
+            }
+            *stem_counts.entry(stem.to_owned()).or_insert(0) += 1;
+        }
+    }
+
+    let mut used = HashSet::new();
+    let mut out = Vec::with_capacity(resolved.len());
+    for (idx, src) in resolved.iter().enumerate() {
+        let InputSource::File { path, rel_path } = src else {
+            eprintln!("error: cannot write stdin to `--out-dir`");
+            return Err(());
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module");
+        let mut cand = if stem_counts.get(stem).copied().unwrap_or(0) <= 1 {
+            out_dir.join(format!("{stem}.rs"))
+        } else if let Some(rel) = rel_path {
+            out_dir.join(rel.with_extension("rs"))
+        } else {
+            let clean_rel: PathBuf = path
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            out_dir.join(clean_rel.with_extension("rs"))
+        };
+        if !used.insert(cand.clone()) {
+            let parent = cand.parent().unwrap_or(out_dir);
+            cand = parent.join(format!("{stem}_{}.rs", idx + 1));
+            used.insert(cand.clone());
+        }
+        out.push(Some(cand));
+    }
+    Ok(out)
 }
 
 /// Recursively collects all `*.kratu` files under `dir`.
@@ -339,7 +420,12 @@ fn collect_kratu_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), u8> {
 }
 
 /// Reads, parses, analyzes, transpiles, and emits output for a single input source.
-fn process_input(input: &InputSource, args: &CliArgs, schema: &HostSchema) -> Result<(), ()> {
+fn process_input(
+    input: &InputSource,
+    out_dir_path: Option<&Path>,
+    args: &CliArgs,
+    schema: &HostSchema,
+) -> Result<(), ()> {
     let (label, source) = match input {
         InputSource::Stdin => {
             let mut buf = String::new();
@@ -349,7 +435,7 @@ fn process_input(input: &InputSource, args: &CliArgs, schema: &HostSchema) -> Re
             }
             ("<stdin>".to_string(), buf)
         }
-        InputSource::File(path) => match fs::read_to_string(path) {
+        InputSource::File { path, .. } => match fs::read_to_string(path) {
             Ok(content) => (path.display().to_string(), content),
             Err(err) => {
                 eprintln!("error: failed to read `{}`: {err}", path.display());
@@ -412,24 +498,8 @@ fn process_input(input: &InputSource, args: &CliArgs, schema: &HostSchema) -> Re
 
     if let Some(out_path) = &args.output {
         write_output_file(out_path, &generated)?;
-    } else if let Some(out_dir) = &args.out_dir {
-        let out_path = match input {
-            InputSource::File(in_path) => match in_path.file_stem().and_then(|s| s.to_str()) {
-                Some(stem) if !stem.is_empty() => out_dir.join(format!("{stem}.rs")),
-                _ => {
-                    eprintln!(
-                        "error: cannot derive UTF-8 file stem for `{}`",
-                        in_path.display()
-                    );
-                    return Err(());
-                }
-            },
-            InputSource::Stdin => {
-                eprintln!("error: cannot write stdin to `--out-dir`");
-                return Err(());
-            }
-        };
-        write_output_file(&out_path, &generated)?;
+    } else if let Some(out_path) = out_dir_path {
+        write_output_file(out_path, &generated)?;
     } else {
         let mut stdout = io::stdout().lock();
         if let Err(err) = stdout.write_all(generated.as_bytes()) {
@@ -460,4 +530,42 @@ fn write_output_file(path: &Path, contents: &str) -> Result<(), ()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_out_paths_keeps_unique_flat_and_disambiguates_collisions() {
+        let resolved = vec![
+            InputSource::File {
+                path: PathBuf::from("dir/alpha.kratu"),
+                rel_path: Some(PathBuf::from("alpha.kratu")),
+            },
+            InputSource::File {
+                path: PathBuf::from("dir/nested/beta.kratu"),
+                rel_path: Some(PathBuf::from("nested/beta.kratu")),
+            },
+            InputSource::File {
+                path: PathBuf::from("dir/a/foo.kratu"),
+                rel_path: Some(PathBuf::from("a/foo.kratu")),
+            },
+            InputSource::File {
+                path: PathBuf::from("dir/b/foo.kratu"),
+                rel_path: Some(PathBuf::from("b/foo.kratu")),
+            },
+        ];
+        let out_dir = Path::new("out");
+        let paths = compute_out_paths(&resolved, Some(out_dir)).expect("out paths");
+        assert_eq!(
+            paths,
+            vec![
+                Some(PathBuf::from("out/alpha.rs")),
+                Some(PathBuf::from("out/beta.rs")),
+                Some(PathBuf::from("out/a/foo.rs")),
+                Some(PathBuf::from("out/b/foo.rs")),
+            ]
+        );
+    }
 }
