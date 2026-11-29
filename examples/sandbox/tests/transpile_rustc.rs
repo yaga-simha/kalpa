@@ -61,7 +61,7 @@ fn deps_paths() -> &'static DepsPaths {
         let probe_out = probe_dir.join("libprobe.rlib");
         fs::write(
             &probe_rs,
-            "use bevy::prelude::*;\nuse kalpa_sync::SurfaceAssets;\nuse kalpa_abi::InlineStr;\npub fn p() -> (Vec3, SurfaceAssets) { (Vec3::ZERO, SurfaceAssets { frag_shader: InlineStr::<128>::new(), ..Default::default() }) }\n",
+            "use bevy::prelude::*;\nuse kalpa_sync::{KalpaSyncPlugin, ShaderUniforms, SurfaceAssets};\nuse kalpa_abi::InlineStr;\npub fn p(mut q: Query<&mut ShaderUniforms>) -> (Vec3, SurfaceAssets) { let _ = &mut q; (Vec3::ZERO, SurfaceAssets { frag_shader: InlineStr::<128>::new(), ..Default::default() }) }\npub fn build_probe(app: &mut App) { app.add_plugins(KalpaSyncPlugin); }\n",
         )
         .expect("write probe");
 
