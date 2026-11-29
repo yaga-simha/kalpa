@@ -48,7 +48,7 @@ use std::ops::Range;
 
 use kalpa_abi::FIELD_TYPE_ARRAY;
 
-use super::SemaCtx;
+use super::{SemaCtx, SemaTy};
 use super::builtins::{PrimitiveLookup, lookup_primitive_type};
 use super::const_eval::ConstVal;
 use super::cst::{
@@ -359,6 +359,28 @@ impl SemaCtx<'_> {
         })
     }
 
+    /// Validates `Option<inner>` enum 255-sentinel (`E0105`) and POD size budget (`E0104`).
+    pub(super) fn check_option_inner(&mut self, inner: &MirType, span: Range<usize>) -> bool {
+        if let MirType::Enum {
+            ref name,
+            ref variants,
+        } = *inner
+            && (variants.len() > 255 || variants.iter().any(|(_, d)| *d == 255))
+        {
+            let msg = format!("`Option<{name}>` reserves discriminant 255 for `None`");
+            let help = "keep variants <= 255 and avoid explicit discriminant `255`";
+            self.err_help(
+                "E0105",
+                span,
+                msg,
+                "enum has >255 variants or discriminant 255",
+                help,
+            );
+            return false;
+        }
+        self.check_option_budget(inner, span)
+    }
+
     /// Validates that `Option<inner>` fits within [`MAX_POD_BYTES`], emitting `E0104` on violation.
     pub(super) fn check_option_budget(&mut self, inner: &MirType, span: Range<usize>) -> bool {
         if option_fits_pod_budget(inner) {
@@ -374,29 +396,34 @@ impl SemaCtx<'_> {
 
     /// Resolves a `Type` CST node into its [`MirType`], enforcing POD rules when `stored` is `true`.
     pub(crate) fn resolve_type_node(&mut self, node: &SyntaxNode, stored: bool) -> MirType {
+        self.resolve_type_node_sema(node, stored).into_mir()
+    }
+
+    /// Resolves a `Type` CST node into [`SemaTy`], keeping `()` distinct from `SemaTy::Error`.
+    pub(super) fn resolve_type_node_sema(&mut self, node: &SyntaxNode, stored: bool) -> SemaTy {
         if let Some(arr) = first_child(node, SyntaxKind::ArrayType) {
-            return self.resolve_array_type(&arr, stored);
+            return SemaTy::Known(self.resolve_array_type(&arr, stored));
         }
         if let Some(opt) = first_child(node, SyntaxKind::OptionType) {
-            return self.resolve_option_type(&opt, stored);
+            return SemaTy::Known(self.resolve_option_type(&opt, stored));
         }
         if let Some(istr) = first_child(node, SyntaxKind::InlineStrType) {
-            return self.resolve_inline_str_type(&istr);
+            return SemaTy::Known(self.resolve_inline_str_type(&istr));
         }
         if has_token(node, SyntaxKind::LParen) {
-            return MirType::Unit;
+            return SemaTy::Known(MirType::Unit);
         }
         let Some(p) = first_child(node, SyntaxKind::Path) else {
-            return MirType::Unit;
+            return SemaTy::Error;
         };
         let name = path_text(&p);
         match lookup_primitive_type(&name, stored) {
-            PrimitiveLookup::Known(ty) => ty,
+            PrimitiveLookup::Known(ty) => SemaTy::Known(ty),
             PrimitiveLookup::ForbiddenNonPod => {
                 let msg = format!("non-POD type `{name}` is forbidden in Kratu POD schemas");
                 let help = "use `InlineStr<N>`, `[T; N]`, `u32`/`u64`, or `u8` instead";
                 self.err_help("E0103", span_of(&p), msg, "non-POD wire type", help);
-                MirType::U32
+                SemaTy::Known(MirType::U32)
             }
             PrimitiveLookup::Unknown => {
                 if let Some(ty) = self
@@ -406,10 +433,10 @@ impl SemaCtx<'_> {
                     .cloned()
                 {
                     self.used_items.insert(name);
-                    ty
+                    SemaTy::Known(ty)
                 } else {
                     self.err_unknown(span_of(&p), "type", &name);
-                    MirType::Unit
+                    SemaTy::Error
                 }
             }
         }
@@ -508,23 +535,7 @@ impl SemaCtx<'_> {
     fn resolve_option_type(&mut self, opt: &SyntaxNode, stored: bool) -> MirType {
         let inner = first_child(opt, SyntaxKind::Type)
             .map_or(MirType::Unit, |t| self.resolve_type_node(&t, stored));
-        if let MirType::Enum {
-            ref name,
-            ref variants,
-        } = inner
-            && (variants.len() > 255 || variants.iter().any(|(_, d)| *d == 255))
-        {
-            let msg = format!("`Option<{name}>` reserves discriminant 255 for `None`");
-            let help = "keep variants <= 255 and avoid explicit discriminant `255`";
-            self.err_help(
-                "E0105",
-                span_of(opt),
-                msg,
-                "enum has >255 variants or discriminant 255",
-                help,
-            );
-        }
-        if !self.check_option_budget(&inner, span_of(opt)) {
+        if !self.check_option_inner(&inner, span_of(opt)) {
             return MirType::Option(Box::new(MirType::Unit));
         }
         MirType::Option(Box::new(inner))
@@ -536,10 +547,14 @@ impl SemaCtx<'_> {
             .into_iter()
             .find(|t| t.kind() == SyntaxKind::IntLit);
         let parsed = int_tok.as_ref().and_then(|t| parse_int_u64(t.text()));
+        let bad_suffix = parsed
+            .as_ref()
+            .is_some_and(|(_, suf)| matches!(*suf, Some("_f32" | "_f64")));
         let raw_cap = parsed.map_or(0, |(v, _)| v);
         let overflow = int_tok.is_some() && parsed.is_none();
         // `InlineStr<N>` layout is `{ len: u32, data: [u8; N] }` (align 4).
         let cap = if overflow
+            || bad_suffix
             || raw_cap == 0
             || !raw_cap.is_multiple_of(4)
             || raw_cap > u64::from(MAX_POD_BYTES - 4)

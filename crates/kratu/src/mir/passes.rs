@@ -139,7 +139,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::types::{
     BinOp, BuildProfile, MirConst, MirExpr, MirLValue, MirModule, MirQueryAccess, MirQueryChain,
-    MirResParam, MirSink, MirSpawn, MirStmt,
+    MirResParam, MirSink, MirSpawn, MirStmt, MirType,
 };
 use crate::diagnostic::{Diagnostic, Severity};
 
@@ -169,7 +169,7 @@ pub fn run_passes_with_profile(
         .collect();
 
     for sys in &mut module.systems {
-        let explicit_par = sys.is_par;
+        let _explicit_par = sys.is_par;
         run_body_passes(
             &mut sys.body,
             &mut sys.queries,
@@ -178,7 +178,7 @@ pub fn run_passes_with_profile(
             profile,
             &mut diags,
         );
-        sys.is_par = (explicit_par || sys.queries.iter().any(|q| q.parallel))
+        sys.is_par = sys.queries.iter().any(|q| q.parallel)
             && sys
                 .queries
                 .iter()
@@ -1002,27 +1002,81 @@ impl MirVisit for WrittenColsCollector {
 // Pass 3: Static FilteredAccessSet / ParamSet & Nested Disjointness
 // ============================================================================
 
-/// Tags overlapping top-level queries for Bevy `ParamSet` lowering and enforces `E0201`
-/// borrow disjointness on nested `.entity(...)` queries.
+/// Collects ancestor-descendant `(outer_query_idx, inner_query_idx)` pairs from `stmts`
+/// so Pass 3 can test every non-nested pair (including top-level `.entity(...)` queries) for
+/// `ParamSet` conflicts while flagging nested queries that also require `ParamSet` (`E0201`).
+#[derive(Default)]
+struct QueryNestingCollector {
+    active_ancestors: Vec<u32>,
+    ancestor_pairs: HashSet<(u32, u32)>,
+}
+
+impl MirVisit for QueryNestingCollector {
+    fn visit_query(&mut self, q: &MirQueryChain) {
+        if let Some(nt) = &q.named_target {
+            self.visit_expr(nt);
+        }
+        if let Some(et) = &q.entity_target {
+            self.visit_expr(et);
+        }
+        if let MirSink::Reduce { init, .. } = &q.sink {
+            self.visit_expr(init);
+        }
+        for &anc in &self.active_ancestors {
+            self.ancestor_pairs.insert((anc, q.query_idx));
+        }
+        self.active_ancestors.push(q.query_idx);
+        if let Some(f) = &q.filter {
+            self.visit_expr(f);
+        }
+        match &q.sink {
+            MirSink::Reduce { expr, .. } => self.visit_expr(expr),
+            other => walk_sink(self, other),
+        }
+        self.active_ancestors.pop();
+    }
+}
+
+/// Tags overlapping sibling/top-level queries (including `.entity(...)`) for Bevy `ParamSet`
+/// lowering and enforces `E0201` borrow disjointness on nested `.entity(...)` queries.
 fn infer_param_sets_and_disjointness(
     stmts: &mut Vec<MirStmt>,
     queries: &mut [MirQueryChain],
     diags: &mut Vec<Diagnostic>,
 ) {
-    let top_indices: Vec<usize> = queries
+    let mut nesting = QueryNestingCollector::default();
+    nesting.visit_stmts(stmts);
+
+    let active_indices: Vec<usize> = queries
         .iter()
         .enumerate()
-        .filter(|(_, q)| !q.is_message && q.entity_target.is_none())
+        .filter(|(_, q)| !q.is_message)
         .map(|(i, _)| i)
         .collect();
 
     let mut param_set_ids = HashSet::new();
-    for (pos, &a) in top_indices.iter().enumerate() {
-        for &b in &top_indices[(pos + 1)..] {
-            if queries_overlap(&queries[a], &queries[b]) {
-                param_set_ids.insert(queries[a].query_idx);
-                param_set_ids.insert(queries[b].query_idx);
+    for (pos, &a) in active_indices.iter().enumerate() {
+        for &b in &active_indices[(pos + 1)..] {
+            let qa = queries[a].query_idx;
+            let qb = queries[b].query_idx;
+            if nesting.ancestor_pairs.contains(&(qa, qb))
+                || nesting.ancestor_pairs.contains(&(qb, qa))
+            {
+                continue;
             }
+            if queries_overlap(&queries[a], &queries[b]) {
+                param_set_ids.insert(qa);
+                param_set_ids.insert(qb);
+            }
+        }
+    }
+    for &(anc, desc) in &nesting.ancestor_pairs {
+        if param_set_ids.contains(&anc) && param_set_ids.contains(&desc) {
+            diags.push(pass_error(
+                "E0201",
+                "nested `.entity(...)` query cannot share `ParamSet` with conflicting outer query",
+                "conflicting nested `ParamSet` access",
+            ));
         }
     }
     if !param_set_ids.is_empty() {
@@ -1045,13 +1099,17 @@ fn term_names(q: &MirQueryChain, pred: impl Fn(MirQueryAccess) -> bool) -> HashS
         .collect()
 }
 
-/// Returns `true` if two top-level queries can match the same archetype and at least one writes
+/// Returns `true` if two non-nested queries can match the same archetype and at least one writes
 /// a shared component.
 fn queries_overlap(a: &MirQueryChain, b: &MirQueryChain) -> bool {
     let is_req = |acc| {
         matches!(
             acc,
-            MirQueryAccess::With | MirQueryAccess::Read | MirQueryAccess::Write
+            MirQueryAccess::With
+                | MirQueryAccess::Read
+                | MirQueryAccess::Write
+                | MirQueryAccess::Changed
+                | MirQueryAccess::Added
         )
     };
     let is_excl = |acc| acc == MirQueryAccess::Without;
@@ -1186,6 +1244,8 @@ impl MirVisitMut for SpawnBatchAndTempSlotPass {
                 if body.len() == 1
                     && let MirStmt::Spawn(item) = &body[0]
                     && item.children.is_empty()
+                    && is_nonneg_batch_bound(start)
+                    && is_nonneg_batch_bound(end)
                 {
                     *stmt = MirStmt::SpawnBatch {
                         var: var.clone(),
@@ -1205,6 +1265,28 @@ impl MirVisitMut for SpawnBatchAndTempSlotPass {
         if let MirSink::SpawnBatch { item, .. } = &mut q.sink {
             assign_temp_slots(item, &mut self.next_slot);
         }
+    }
+}
+
+/// Returns `true` when `expr` is provably non-negative so unsigned `SpawnBatch` lowering is exact (`P0 #8`).
+fn is_nonneg_batch_bound(expr: &MirExpr) -> bool {
+    match expr {
+        MirExpr::Literal(c) => match c {
+            MirConst::U8(_)
+            | MirConst::U16(_)
+            | MirConst::U32(_)
+            | MirConst::U64(_)
+            | MirConst::Usize(_) => true,
+            MirConst::I8(v) => *v >= 0,
+            MirConst::I16(v) => *v >= 0,
+            MirConst::I32(v) => *v >= 0,
+            MirConst::I64(v) => *v >= 0,
+            _ => false,
+        },
+        _ => matches!(
+            expr.ty(),
+            MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 | MirType::Usize
+        ),
     }
 }
 
@@ -1384,5 +1466,45 @@ mod tests {
 
         let errs = run_passes(&mut module).unwrap_err();
         assert!(errs.iter().any(|d| d.code == "E0203"));
+    }
+
+    #[test]
+    fn pass3_param_set_includes_top_entity_and_pass4_guards_neg_bounds_and_nonvacuous_par() {
+        let src = r#"
+            module test::passes_fixes;
+            component Pos { x: i32 = 0 }
+            resource Res { v: i32 = 0 }
+            resource Target { e: Entity }
+
+            sys top_entity_conflict(t: &Target) {
+                query(p: &mut Pos).update(|c| { c.p.x += 1; });
+                query(p: &Pos).entity(t.e).update(|c| {});
+            }
+
+            sys neg_for_no_batch {
+                for i in -5..5 {
+                    spawn { Pos { x: i } };
+                }
+            }
+
+            @par
+            sys vacuous_par(r: &mut Res, t: &Target) {
+                query(p: &Pos).entity(t.e).update(|c| {});
+            }
+
+            schedule Update { top_entity_conflict, neg_for_no_batch, vacuous_par }
+        "#;
+        let mir = crate::sema::analyze(&crate::parse(src), &crate::HostSchema::default())
+            .expect("analyzes cleanly");
+
+        let s_pset = mir.systems.iter().find(|s| s.name == "top_entity_conflict").unwrap();
+        assert!(s_pset.queries[0].needs_param_set && s_pset.queries[1].needs_param_set);
+
+        let s_neg = mir.systems.iter().find(|s| s.name == "neg_for_no_batch").unwrap();
+        assert!(s_neg.body.iter().any(|st| matches!(st, MirStmt::ForRange { .. })));
+        assert!(!s_neg.body.iter().any(|st| matches!(st, MirStmt::SpawnBatch { .. })));
+
+        let s_par = mir.systems.iter().find(|s| s.name == "vacuous_par").unwrap();
+        assert!(!s_par.is_par);
     }
 }

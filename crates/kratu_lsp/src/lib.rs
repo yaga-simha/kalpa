@@ -60,7 +60,7 @@ use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     ops::Range,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 /// Runs the synchronous LSP message loop over `conn` until a `shutdown` request arrives.
@@ -352,7 +352,7 @@ impl LspState {
         }
         let tok = hover_token(&doc.text, byte)?;
         if method == "hover" {
-            let v = hover_md(self.schema, doc, &tok)?;
+            let v = hover_md(self.schema, doc, &tok, byte)?;
             return Some(json!({"contents": {"kind": "markdown", "value": v}}));
         }
         if method == "definition" {
@@ -392,9 +392,21 @@ impl LspState {
                 "math" => {
                     push_csv_completions(&mut out, "quat_from_euler", K::FUNCTION, "extern fn")
                 }
-                "vec2" | "vec3" | "vec4" => {
-                    push_csv_completions(&mut out, "ZERO,ONE", K::CONSTANT, "math constant")
+                "vec2" => {
+                    push_csv_completions(&mut out, "ZERO,ONE,X,Y", K::CONSTANT, "math constant")
                 }
+                "vec3" => push_csv_completions(
+                    &mut out,
+                    "ZERO,ONE,X,Y,Z,UP",
+                    K::CONSTANT,
+                    "math constant",
+                ),
+                "vec4" => push_csv_completions(
+                    &mut out,
+                    "ZERO,ONE,X,Y,Z,W",
+                    K::CONSTANT,
+                    "math constant",
+                ),
                 "quat" | "mat4" => {
                     push_csv_completions(&mut out, "IDENTITY", K::CONSTANT, "math constant")
                 }
@@ -576,22 +588,58 @@ fn cached_debug_gizmo_completions() -> &'static Vec<Value> {
     })
 }
 
-fn cached_general_static_completions(s: &HostSchema) -> &'static Vec<Value> {
-    static CACHE: OnceLock<Vec<Value>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut out = Vec::with_capacity(64);
-        let host_types = s.components.iter().chain(&s.resources).chain(&s.messages);
-        out.extend(host_types.map(|t| completion_item(&t.name, K::STRUCT, "host type")));
-        out.extend(
-            s.extern_fns
-                .iter()
-                .map(|f| completion_item(&f.path, K::FUNCTION, "extern fn")),
-        );
-        push_csv_completions(&mut out, MATH_INTRINSICS, K::FUNCTION, "math intrinsic");
-        push_csv_completions(&mut out, BUILTIN_SNIPPETS, K::CONSTANT, "built-in");
-        push_csv_completions(&mut out, KEYWORD_ITEMS, K::KEYWORD, "keyword");
-        out
-    })
+fn schema_cache_key(s: &HostSchema) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for t in s
+        .components
+        .iter()
+        .chain(&s.resources)
+        .chain(&s.messages)
+        .chain(&s.events)
+    {
+        feed(t.name.as_bytes());
+        feed(&t.schema_hash.to_le_bytes());
+    }
+    for f in &s.extern_fns {
+        feed(f.path.as_bytes());
+        feed(&(f.params.len() as u64).to_le_bytes());
+    }
+    h
+}
+
+fn cached_general_static_completions(s: &HostSchema) -> Arc<Vec<Value>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Vec<Value>>>>> = OnceLock::new();
+    let key = schema_cache_key(s);
+    let map_lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map_lock.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return Arc::clone(cached);
+    }
+    let mut out = Vec::with_capacity(64);
+    let host_types = s.components.iter().chain(&s.resources).chain(&s.messages);
+    out.extend(host_types.map(|t| completion_item(&t.name, K::STRUCT, "host type")));
+    out.extend(
+        s.extern_fns
+            .iter()
+            .map(|f| completion_item(&f.path, K::FUNCTION, "extern fn")),
+    );
+    push_csv_completions(&mut out, MATH_INTRINSICS, K::FUNCTION, "math intrinsic");
+    push_csv_completions(&mut out, BUILTIN_SNIPPETS, K::CONSTANT, "built-in");
+    push_csv_completions(&mut out, KEYWORD_ITEMS, K::KEYWORD, "keyword");
+    let arc = Arc::new(out);
+    if let Ok(mut guard) = map_lock.lock() {
+        guard.insert(key, Arc::clone(&arc));
+    }
+    arc
 }
 
 /// Resolves a variable/binding identifier `receiver` to its type name inside `MirModule`.
@@ -970,12 +1018,67 @@ fn attach_user_doc(base: String, user_doc: Option<&str>) -> String {
 /// 5. User-defined and host ECS types ([`type_hover_md`]), system resource parameters, query
 ///    bindings, helper functions, and systems.
 /// 6. Fallback live-buffer declarations ([`fallback_decl_hover`]) and built-in symbols.
+fn find_scoped_res_param<'a>(
+    m: &'a MirModule,
+    enclosing_name: Option<&str>,
+    name: &str,
+) -> Option<&'a MirResParam> {
+    if let Some(en) = enclosing_name {
+        if let Some(s) = m.systems.iter().find(|s| s.name == en) {
+            return s.params.iter().find(|p| p.name == name);
+        }
+        if let Some(o) = m.observers.iter().find(|o| o.name == en) {
+            return o.params.iter().find(|p| p.name == name);
+        }
+    }
+    m.systems
+        .iter()
+        .flat_map(|s| &s.params)
+        .chain(m.observers.iter().flat_map(|o| &o.params))
+        .find(|p| p.name == name)
+}
+
+fn find_scoped_query_term<'a>(
+    m: &'a MirModule,
+    enclosing_name: Option<&str>,
+    binding: &str,
+) -> Option<&'a MirQueryTerm> {
+    if let Some(en) = enclosing_name {
+        if let Some(s) = m.systems.iter().find(|s| s.name == en) {
+            return s
+                .queries
+                .iter()
+                .flat_map(|qu| &qu.terms)
+                .find(|t| t.binding.as_deref() == Some(binding));
+        }
+        if let Some(o) = m.observers.iter().find(|o| o.name == en) {
+            return o
+                .queries
+                .iter()
+                .flat_map(|qu| &qu.terms)
+                .find(|t| t.binding.as_deref() == Some(binding));
+        }
+    }
+    m.systems
+        .iter()
+        .flat_map(|s| &s.queries)
+        .chain(m.observers.iter().flat_map(|o| &o.queries))
+        .flat_map(|qu| &qu.terms)
+        .find(|t| t.binding.as_deref() == Some(binding))
+}
+
 #[cfg_attr(feature = "profiling", hotpath::measure)]
-fn hover_md(schema: &HostSchema, doc: &DocumentState, tok: &HoverToken<'_>) -> Option<String> {
+fn hover_md(
+    schema: &HostSchema,
+    doc: &DocumentState,
+    tok: &HoverToken<'_>,
+    byte: usize,
+) -> Option<String> {
     let w = tok.word;
     let qual = tok.qual;
     let prev = tok.prev_word;
     let next = tok.next_word;
+    let enclosing_name = enclosing_callable(doc, byte).map(|d| d.name.as_str());
 
     if tok.is_attr {
         return attr_doc(w);
@@ -1002,26 +1105,17 @@ fn hover_md(schema: &HostSchema, doc: &DocumentState, tok: &HoverToken<'_>) -> O
     if tok.is_dot {
         if let Some(m) = &doc.mir
             && qual.is_some()
+            && let Some(t) = find_scoped_query_term(m, enclosing_name, w)
         {
-            for t in m
-                .systems
-                .iter()
-                .flat_map(|s| &s.queries)
-                .chain(m.observers.iter().flat_map(|o| &o.queries))
-                .flat_map(|qu| &qu.terms)
-            {
-                if t.binding.as_deref() == Some(w) {
-                    let p = type_hover_md(doc, schema, &t.comp_name)?;
-                    let h = md!(
-                        "c.{w}: {:?} {} (col {:?}, term {:?})",
-                        t.access,
-                        t.comp_name,
-                        t.col_idx,
-                        t.term_idx
-                    );
-                    return Some(format!("{h}\n\n{p}"));
-                }
-            }
+            let p = type_hover_md(doc, schema, &t.comp_name)?;
+            let h = md!(
+                "c.{w}: {:?} {} (col {:?}, term {:?})",
+                t.access,
+                t.comp_name,
+                t.col_idx,
+                t.term_idx
+            );
+            return Some(format!("{h}\n\n{p}"));
         }
         if tok.next_delim.is_some_and(|d| d == b'(' || d == b'<')
             && let Some(md) = method_doc(w)
@@ -1029,7 +1123,7 @@ fn hover_md(schema: &HostSchema, doc: &DocumentState, tok: &HoverToken<'_>) -> O
             return Some(md);
         }
         if let Some((q, true)) = qual
-            && let Some(fmd) = field_hover_md(doc, schema, q, w)
+            && let Some(fmd) = field_hover_md(doc, schema, q, w, enclosing_name)
         {
             return Some(fmd);
         }
@@ -1079,39 +1173,24 @@ fn hover_md(schema: &HostSchema, doc: &DocumentState, tok: &HoverToken<'_>) -> O
 
     // System resource parameters, query row bindings, helper fns, systems, constants, and fallback decls.
     if let Some(m) = &doc.mir {
-        for p in m
-            .systems
-            .iter()
-            .flat_map(|s| &s.params)
-            .chain(m.observers.iter().flat_map(|o| &o.params))
-        {
-            if p.name == w {
-                let rf = ["&", "&mut "][usize::from(p.mutable)];
-                let base = type_hover_md(doc, schema, &p.res_name).unwrap_or_default();
-                return Some(format!(
-                    "{}\n\n{base}",
-                    md!("{}: {rf}{}", p.name, p.res_name)
-                ));
-            }
+        if let Some(p) = find_scoped_res_param(m, enclosing_name, w) {
+            let rf = ["&", "&mut "][usize::from(p.mutable)];
+            let base = type_hover_md(doc, schema, &p.res_name).unwrap_or_default();
+            return Some(format!(
+                "{}\n\n{base}",
+                md!("{}: {rf}{}", p.name, p.res_name)
+            ));
         }
-        for t in m
-            .systems
-            .iter()
-            .flat_map(|s| &s.queries)
-            .chain(m.observers.iter().flat_map(|o| &o.queries))
-            .flat_map(|qu| &qu.terms)
-        {
-            if t.binding.as_deref() == Some(w) {
-                let p = type_hover_md(doc, schema, &t.comp_name)?;
-                let h = md!(
-                    "{w}: {:?} {} (col {:?}, term {:?})",
-                    t.access,
-                    t.comp_name,
-                    t.col_idx,
-                    t.term_idx
-                );
-                return Some(format!("{h}\n\n{p}"));
-            }
+        if let Some(t) = find_scoped_query_term(m, enclosing_name, w) {
+            let p = type_hover_md(doc, schema, &t.comp_name)?;
+            let h = md!(
+                "{w}: {:?} {} (col {:?}, term {:?})",
+                t.access,
+                t.comp_name,
+                t.col_idx,
+                t.term_idx
+            );
+            return Some(format!("{h}\n\n{p}"));
         }
         if let Some(f) = m.helper_fns.iter().find(|f| f.name == w) {
             let ps: Vec<_> = f
@@ -1230,33 +1309,14 @@ fn field_hover_md(
     schema: &HostSchema,
     receiver: &str,
     field: &str,
+    enclosing_name: Option<&str>,
 ) -> Option<String> {
     let mut owner_ty: Option<String> = None;
     if let Some(m) = &doc.mir {
-        for p in m
-            .systems
-            .iter()
-            .flat_map(|s| &s.params)
-            .chain(m.observers.iter().flat_map(|o| &o.params))
-        {
-            if p.name == receiver {
-                owner_ty = Some(p.res_name.clone());
-                break;
-            }
-        }
-        if owner_ty.is_none() {
-            for t in m
-                .systems
-                .iter()
-                .flat_map(|s| &s.queries)
-                .chain(m.observers.iter().flat_map(|o| &o.queries))
-                .flat_map(|qu| &qu.terms)
-            {
-                if t.binding.as_deref() == Some(receiver) {
-                    owner_ty = Some(t.comp_name.clone());
-                    break;
-                }
-            }
+        if let Some(p) = find_scoped_res_param(m, enclosing_name, receiver) {
+            owner_ty = Some(p.res_name.clone());
+        } else if let Some(t) = find_scoped_query_term(m, enclosing_name, receiver) {
+            owner_ty = Some(t.comp_name.clone());
         }
         if let Some(ref tn) = owner_ty
             && m.relations.iter().any(|r| r == tn)
@@ -1970,6 +2030,23 @@ impl<'a> TokenCursor<'a> {
 /// string literals, and `extern` declarations) so symbol outlines and navigation keep working
 /// even when the buffer fails to parse or type-check, and never slices across multi-byte UTF-8
 /// boundaries.
+/// Consumes an attribute name and optional `(...)` argument list after `@`, returning
+/// `true` if the attribute was `@default`.
+fn skip_attr_after_at(cur: &mut TokenCursor<'_>) -> bool {
+    let is_default = cur.peek_word() == Some("default");
+    let _ = cur.next_tok();
+    if cur.peek_word() == Some("(") {
+        let mut pr = 0i32;
+        while let Some((x, _)) = cur.next_tok() {
+            pr += i32::from(x == "(") - i32::from(x == ")");
+            if pr <= 0 {
+                break;
+            }
+        }
+    }
+    is_default
+}
+
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn scan_decls(t: &str) -> Vec<Decl> {
     let mut cur = TokenCursor::new(t);
@@ -1977,16 +2054,7 @@ fn scan_decls(t: &str) -> Vec<Decl> {
     while let Some((w, sp)) = cur.next_tok() {
         if w == "@" {
             attr_start.get_or_insert(sp.start);
-            let _ = cur.next_tok();
-            if cur.peek_word() == Some("(") {
-                let mut pr = 0i32;
-                while let Some((x, _)) = cur.next_tok() {
-                    pr += i32::from(x == "(") - i32::from(x == ")");
-                    if pr <= 0 {
-                        break;
-                    }
-                }
-            }
+            let _ = skip_attr_after_at(&mut cur);
         } else if w == "extern" {
             while let Some((x, _)) = cur.next_tok() {
                 if x == ";" {
@@ -2033,10 +2101,7 @@ fn scan_decls(t: &str) -> Vec<Decl> {
                 } else if br == 1 && en && x == "transition" {
                     en = false;
                 } else if br == 1 && en && x == "@" {
-                    def = cur.peek_word() == Some("default");
-                    if def {
-                        let _ = cur.next_tok();
-                    }
+                    def = skip_attr_after_at(&mut cur);
                 } else if br == 1
                     && en
                     && x.as_bytes()
@@ -2085,4 +2150,4 @@ const BUILTIN_SNIPPETS: &str = "Key::Space,Key::Enter,Key::Escape,MouseButton::L
 /// Comma-separated Kratu ECS keywords and built-in macros offered in general completion.
 const KEYWORD_ITEMS: &str = "query,messages,spawn,spawn_batch,insert,remove,despawn,set_state,in_state,add_relation,remove_relation,trigger,send,info!,warn!,error!,debug!,trace!,assert!";
 /// Comma-separated `Key::*` variants offered after `Key::`.
-const KEY_VARIANTS: &str = "A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,Digit0,Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Up,Down,Left,Right,Space,Enter,Escape,Backspace,Tab,ShiftLeft,ShiftRight,ControlLeft,ControlRight,AltLeft,AltRight,F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12";
+const KEY_VARIANTS: &str = "A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,Digit0,Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Up,Down,Left,Right,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,Space,Enter,Escape,Backspace,Tab,ShiftLeft,ShiftRight,ControlLeft,ControlRight,AltLeft,AltRight,SuperLeft,SuperRight,F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12,Minus,Equal,BracketLeft,BracketRight,Backslash,Semicolon,Quote,Backquote,Comma,Period,Slash,Delete,Home,End,PageUp,PageDown,CapsLock";

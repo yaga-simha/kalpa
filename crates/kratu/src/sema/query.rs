@@ -49,6 +49,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::SemaCtx;
+use super::SemaTy;
 use super::check::{BodyChecker, check_sys_params};
 use super::cst::{expr_children, first_ident, token_span};
 use crate::mir::types::{MirField, MirType};
@@ -152,7 +153,7 @@ pub(super) fn check_fsm(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
         ty: fsm_info.enum_ty.clone(),
     }];
     if let Some(qs) = first_child(node, SyntaxKind::QuerySrc) {
-        let (_, mut extra) = bc.build_query_terms(&qs);
+        let (_, mut extra) = bc.build_query_terms(&qs, Some((&fsm_name, span_of(node))));
         q_terms.append(&mut extra);
     }
 
@@ -191,12 +192,20 @@ pub(super) fn check_fsm(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             });
         }
         if let Some(cl) = first_child(&tr, SyntaxKind::Closure) {
-            let cl_cursor =
-                first_ident(&cl).map_or_else(|| "c".to_owned(), |t| t.text().to_owned());
+            let cl_cursor = closure_cursor_name(&cl);
             bc.with_query_scope(make_scope(cl_cursor, &q_terms), |bc| {
-                bc.check_closure_body(&cl, &MirType::Unit);
+                bc.check_closure_body(&cl, None);
             });
         }
+    }
+}
+
+/// Returns the cursor parameter name of a `Closure` (empty string `""` for `||` 0-arg closures).
+fn closure_cursor_name(cl: &SyntaxNode) -> String {
+    if has_token(cl, SyntaxKind::OrOr) {
+        String::new()
+    } else {
+        first_ident(cl).map_or_else(|| "c".into(), |t| t.text().to_owned())
     }
 }
 
@@ -216,13 +225,17 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Evaluates a `Closure` or `MatchArm` body (either a `{ ... }` block or single expression).
-    pub(super) fn check_closure_body(&mut self, cl: &SyntaxNode, expected: &MirType) -> MirType {
+    pub(super) fn check_closure_body(
+        &mut self,
+        cl: &SyntaxNode,
+        expected: Option<&MirType>,
+    ) -> SemaTy {
         if let Some(blk) = first_child(cl, SyntaxKind::Block) {
             self.check_block(&blk, expected)
         } else if let Some(ex) = expr_children(cl).first() {
             self.check_expr_ref(ex, expected)
         } else {
-            MirType::Unit
+            SemaTy::unit()
         }
     }
 
@@ -238,12 +251,16 @@ impl BodyChecker<'_, '_> {
     pub(super) fn build_query_terms(
         &mut self,
         qs: &SyntaxNode,
+        implicit_comp: Option<(&str, Range<usize>)>,
     ) -> (Vec<String>, Vec<QueryTermInfo>) {
         let (mut terms, mut bindings) = (Vec::new(), Vec::new());
         let (mut seen_comp, mut seen_bindings) = (
             HashMap::<String, (bool, Range<usize>)>::new(),
             HashSet::new(),
         );
+        if let Some((comp, sp)) = implicit_comp {
+            seen_comp.insert(comp.to_owned(), (true, sp));
+        }
 
         for qt in children_of(qs, SyntaxKind::QueryTerm) {
             let toks = tokens_non_trivia(&qt);
@@ -333,13 +350,17 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Type-checks a complete `query(...)` or `messages<M>()` fluent chain expression.
-    pub(super) fn check_chain_expr(&mut self, node: &SyntaxNode, expected: &MirType) -> MirType {
+    pub(super) fn check_chain_expr(
+        &mut self,
+        node: &SyntaxNode,
+        expected: Option<&MirType>,
+    ) -> SemaTy {
         self.forbid_in_pure_fn("query/messages chain", span_of(node));
         let (mut is_message, mut msg_name, mut msg_fields, mut terms) =
             (false, String::new(), Vec::new(), Vec::new());
 
         if let Some(qs) = first_child(node, SyntaxKind::QuerySrc) {
-            (_, terms) = self.build_query_terms(&qs);
+            (_, terms) = self.build_query_terms(&qs, None);
         } else if let Some(ms) = first_child(node, SyntaxKind::MsgSrc) {
             is_message = true;
             if let Some(p) = first_child(&ms, SyntaxKind::Path) {
@@ -370,11 +391,24 @@ impl BodyChecker<'_, '_> {
                 "fluent chain has no terminal sink",
                 "missing terminal sink (e.g. `.update(...)`, `.for_each(...)`, `.count()`)",
             );
-            return MirType::Unit;
+            return SemaTy::Error;
         }
 
         let (mut step, mut has_entity_target, mut has_named, mut sink_ret) =
-            (ChainStep::Filter, false, false, MirType::Unit);
+            (ChainStep::Filter, false, false, SemaTy::unit());
+        let mut extra_access_comps: Vec<String> = Vec::new();
+        let chain_will_par = self.has_par_attr
+            && !is_message
+            && !ops.iter().any(|op| {
+                tokens_non_trivia(op)
+                    .first()
+                    .is_some_and(|t| t.text() == "entity")
+            })
+            && ops.iter().any(|op| {
+                tokens_non_trivia(op)
+                    .first()
+                    .is_some_and(|t| matches!(t.text(), "update" | "count" | "any"))
+            });
         let enclosing_muts: HashSet<String> = self
             .query_scopes
             .iter()
@@ -407,11 +441,15 @@ impl BodyChecker<'_, '_> {
                             .err("E0207", span_of(op), msg, "out-of-order fluent chain stage");
                     }
                     if let Some(p) = first_child(op, SyntaxKind::Path) {
-                        self.ctx.require_component(
-                            &path_text(&p),
+                        let cname = path_text(&p);
+                        if self.ctx.require_component(
+                            &cname,
                             span_of(&p),
                             &format!("in `.{op_name}<...>()`"),
-                        );
+                        ) && matches!(op_name.as_str(), "changed" | "added")
+                        {
+                            extra_access_comps.push(cname);
+                        }
                     }
                 }
                 "entity" => {
@@ -424,6 +462,7 @@ impl BodyChecker<'_, '_> {
                     has_named = true;
                     if self.ctx.components.contains_key("EntityName") {
                         self.ctx.used_items.insert("EntityName".into());
+                        extra_access_comps.push("EntityName".into());
                     } else {
                         self.ctx.err(
                             "E0101",
@@ -433,7 +472,20 @@ impl BodyChecker<'_, '_> {
                         );
                     }
                     if let Some(ex) = expr_children(op).first() {
-                        self.check_expr_ref(ex, &MirType::InlineStr(64));
+                        let nty = self.check_expr_ref(ex, Some(&MirType::InlineStr(64)));
+                        if let Some(k) = nty.as_known()
+                            && !matches!(k, MirType::InlineStr(_))
+                        {
+                            self.ctx.err(
+                                "E0102",
+                                ex.span(),
+                                format!(
+                                    "`.named(...)` expects string argument, found `{}`",
+                                    k.canonical_name()
+                                ),
+                                "expected string",
+                            );
+                        }
                     }
                 }
                 "filter" | "probe" => {
@@ -449,7 +501,12 @@ impl BodyChecker<'_, '_> {
                     if op_name == "filter"
                         && let Some(cl) = first_child(op, SyntaxKind::Closure)
                     {
-                        self.check_chain_closure(&cl, &chain_src, &MirType::Bool, true);
+                        let prev_par = self.in_par_chain;
+                        if chain_will_par {
+                            self.in_par_chain = true;
+                        }
+                        self.check_chain_closure(&cl, &chain_src, Some(&MirType::Bool), true);
+                        self.in_par_chain = prev_par;
                     }
                 }
                 _ => {
@@ -498,6 +555,16 @@ impl BodyChecker<'_, '_> {
                         .err_help("E0201", span_of(node), msg, "nested borrow conflict", help);
                 }
             }
+            for cname in &extra_access_comps {
+                if enclosing_muts.contains(cname) {
+                    let msg = format!(
+                        "nested `.entity(id)` query conflicts with enclosing `&mut {cname}`"
+                    );
+                    let help = "keep nested `.entity(id)` read-only and disjoint from outer `&mut` columns";
+                    self.ctx
+                        .err_help("E0201", span_of(node), msg, "nested borrow conflict", help);
+                }
+            }
         }
 
         // Enforce 63-column `ChunkView` ABI cap (bits `0..=62` dirty mask; bit `63` = `CHUNK_STOP`).
@@ -533,8 +600,8 @@ impl BodyChecker<'_, '_> {
         op: &SyntaxNode,
         op_name: &str,
         src: &ChainSource<'_>,
-        expected: &MirType,
-    ) -> MirType {
+        expected: Option<&MirType>,
+    ) -> SemaTy {
         let prev_par = self.in_par_chain;
         if self.has_par_attr && matches!(op_name, "update" | "count" | "any") {
             self.in_par_chain = true;
@@ -548,14 +615,38 @@ impl BodyChecker<'_, '_> {
         }
 
         let ret = match op_name {
-            "update" | "for_each" | "trigger" => {
-                if op_name == "trigger" {
-                    self.has_entity_cmds = true;
-                }
+            "update" | "for_each" => {
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    self.check_chain_closure(&cl, src, &MirType::Unit, false);
+                    self.check_chain_closure(&cl, src, Some(&MirType::Unit), false);
                 }
-                MirType::Usize
+                SemaTy::Known(MirType::Usize)
+            }
+            "trigger" => {
+                self.has_entity_cmds = true;
+                if let Some(cl) = first_child(op, SyntaxKind::Closure) {
+                    let ev_ty = self.check_chain_closure(&cl, src, None, false);
+                    if let Some(MirType::Struct { name, .. }) = ev_ty.as_known() {
+                        if !self.ctx.events.contains_key(name) {
+                            self.ctx.err(
+                                "E0102",
+                                span_of(&cl),
+                                format!("`.trigger(...)` requires a declared `event`, found `{name}`"),
+                                "expected `event` value",
+                            );
+                        }
+                    } else if let Some(k) = ev_ty.as_known() {
+                        self.ctx.err(
+                            "E0102",
+                            span_of(&cl),
+                            format!(
+                                "`.trigger(...)` requires a declared `event`, found `{}`",
+                                k.canonical_name()
+                            ),
+                            "expected `event` value",
+                        );
+                    }
+                }
+                SemaTy::Known(MirType::Usize)
             }
             "spawn" => {
                 self.has_entity_cmds = true;
@@ -568,11 +659,11 @@ impl BodyChecker<'_, '_> {
                         bc.check_spawn_body(&sb);
                     }
                 });
-                MirType::Usize
+                SemaTy::Known(MirType::Usize)
             }
             "despawn" => {
                 self.has_entity_cmds = true;
-                MirType::Usize
+                SemaTy::Known(MirType::Usize)
             }
             "send" => {
                 self.forbid_par(
@@ -580,13 +671,25 @@ impl BodyChecker<'_, '_> {
                     "`@par` system cannot emit `.send(...)`",
                     "buffered message emission conflicts with `@par`",
                 );
-                if let Some(cl) = first_child(op, SyntaxKind::Closure)
-                    && let MirType::Struct { name, .. } =
-                        self.check_chain_closure(&cl, src, &MirType::Unit, false)
-                {
-                    self.sent_msgs.insert(name);
+                if let Some(cl) = first_child(op, SyntaxKind::Closure) {
+                    let msg_ty = self.check_chain_closure(&cl, src, None, false);
+                    if let Some(MirType::Struct { name, .. }) = msg_ty.as_known()
+                        && self.ctx.messages.contains_key(name)
+                    {
+                        self.sent_msgs.insert(name.clone());
+                    } else if let Some(k) = msg_ty.as_known() {
+                        self.ctx.err(
+                            "E0102",
+                            span_of(&cl),
+                            format!(
+                                "`.send(...)` requires a declared `message`, found `{}`",
+                                k.canonical_name()
+                            ),
+                            "expected `message` value",
+                        );
+                    }
                 }
-                MirType::Usize
+                SemaTy::Known(MirType::Usize)
             }
             "reduce" => {
                 self.forbid_par(
@@ -594,42 +697,53 @@ impl BodyChecker<'_, '_> {
                     "`@par` cannot be used on sequential `.reduce(...)`",
                     "reduce is sequential",
                 );
-                let init_ty = expr_children(op)
+                let init_sema = expr_children(op)
                     .first()
-                    .map_or(MirType::Unit, |e| self.check_expr_ref(e, expected));
+                    .map_or(SemaTy::Error, |e| self.check_expr_ref(e, expected));
+                let init_mir = init_sema.as_known().cloned();
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    let params: Vec<String> = tokens_non_trivia(&cl)
-                        .into_iter()
-                        .skip(1)
-                        .take_while(|t| t.kind() != SyntaxKind::Pipe)
-                        .filter(|t| t.kind() == SyntaxKind::Ident)
-                        .map(|t| t.text().to_owned())
-                        .collect();
+                    let params: Vec<String> = if has_token(&cl, SyntaxKind::OrOr) {
+                        Vec::new()
+                    } else {
+                        tokens_non_trivia(&cl)
+                            .into_iter()
+                            .skip(1)
+                            .take_while(|t| t.kind() != SyntaxKind::Pipe)
+                            .filter(|t| t.kind() == SyntaxKind::Ident)
+                            .map(|t| t.text().to_owned())
+                            .collect()
+                    };
                     let acc = params.first().cloned().unwrap_or_else(|| "acc".into());
                     let item = params.get(1).cloned().unwrap_or_else(|| "c".into());
                     self.with_query_scope(src.to_scope(item), |bc| {
-                        bc.insert_var(acc, init_ty.clone(), false, span_of(&cl), true, None);
-                        let step_ty = bc.check_closure_body(&cl, &init_ty);
-                        if step_ty != init_ty && step_ty != MirType::Unit {
-                            bc.ctx.err(
-                                "E0102",
-                                span_of(&cl),
-                                "`.reduce` step type does not match accumulator",
-                                "type mismatch",
-                            );
-                        }
+                        bc.insert_var(
+                            acc,
+                            init_mir.clone().unwrap_or(MirType::Unit),
+                            false,
+                            span_of(&cl),
+                            true,
+                            None,
+                        );
+                        let step_ty = bc.check_closure_body(&cl, init_mir.as_ref());
+                        bc.expect_ty(
+                            &step_ty,
+                            &init_sema,
+                            span_of(&cl),
+                            "`.reduce` step type does not match accumulator",
+                            "type mismatch",
+                        );
                     });
                 }
-                init_ty
+                init_sema
             }
-            "count" => MirType::Usize,
+            "count" => SemaTy::Known(MirType::Usize),
             "any" => {
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    self.check_chain_closure(&cl, src, &MirType::Bool, true);
+                    self.check_chain_closure(&cl, src, Some(&MirType::Bool), true);
                 }
-                MirType::Bool
+                SemaTy::Known(MirType::Bool)
             }
-            _ => MirType::Unit,
+            _ => SemaTy::Error,
         };
 
         self.in_par_chain = prev_par;
@@ -641,16 +755,19 @@ impl BodyChecker<'_, '_> {
         &mut self,
         cl: &SyntaxNode,
         src: &ChainSource<'_>,
-        expected: &MirType,
+        expected: Option<&MirType>,
         require_bool: bool,
-    ) -> MirType {
-        let cursor = first_ident(cl).map_or_else(|| "c".into(), |t| t.text().to_owned());
+    ) -> SemaTy {
+        let cursor = closure_cursor_name(cl);
         self.with_query_scope(src.to_scope(cursor), |bc| {
             let ret = bc.check_closure_body(cl, expected);
-            if require_bool && ret != MirType::Bool {
+            if require_bool
+                && let Some(k) = ret.as_known()
+                && *k != MirType::Bool
+            {
                 let msg = format!(
                     "predicate closure must return `bool`, found `{}`",
-                    ret.canonical_name()
+                    k.canonical_name()
                 );
                 bc.ctx.err("E0102", span_of(cl), msg, "expected `bool`");
             }

@@ -174,7 +174,7 @@ pub(crate) use const_eval::{ConstVal, RepeatCountEval};
 pub(crate) use cst::{
     ExprRef, SpanKey, binary_op_kind, expr_children, expr_children_after_lparen,
     expr_children_iter, has_attr, is_expr_kind, key_of, non_trivia_tokens, nth_expr_child,
-    parse_float_f64, parse_int_u64, paths_before_lparen, pattern_binding_token, token_key,
+    parse_float_f64, parse_int_u64, paths_before_lparen, token_key,
     two_expr_children, unescape_str,
 };
 
@@ -198,6 +198,55 @@ use crate::syntax::{
     ParseOutput, SyntaxKind, SyntaxNode, children_of, first_child, path_text, span_of,
     tokens_non_trivia,
 };
+
+/// Internal semantic type representation keeping `MirType::Unit` strict while allowing
+/// non-cascading error recovery (`Error`) and diverging control flow (`Never`) inside `sema`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SemaTy {
+    Known(MirType),
+    Never,
+    Error,
+}
+
+impl SemaTy {
+    pub(super) fn unit() -> Self {
+        Self::Known(MirType::Unit)
+    }
+
+    pub(super) fn is_error(&self) -> bool {
+        matches!(self, Self::Error)
+    }
+
+    pub(super) fn is_never(&self) -> bool {
+        matches!(self, Self::Never)
+    }
+
+    pub(super) fn into_mir(self) -> MirType {
+        match self {
+            Self::Known(ty) => ty,
+            Self::Never | Self::Error => MirType::Unit,
+        }
+    }
+
+    pub(super) fn as_known(&self) -> Option<&MirType> {
+        match self {
+            Self::Known(ty) => Some(ty),
+            Self::Never | Self::Error => None,
+        }
+    }
+
+    pub(super) fn is_int(&self) -> bool {
+        matches!(self, Self::Known(ty) if ty.is_int())
+    }
+
+    pub(super) fn canonical_name(&self) -> String {
+        match self {
+            Self::Known(ty) => ty.canonical_name(),
+            Self::Never => "!".into(),
+            Self::Error => "<error>".into(),
+        }
+    }
+}
 
 /// Analyzes a [`ParseOutput`] against [`HostSchema`] and produces an optimized [`MirModule`].
 ///
@@ -817,6 +866,7 @@ impl<'a> SemaCtx<'a> {
     /// `fsm` headers, and local `sys` names (order-independent so later passes can resolve forward refs).
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn collect_pass_1(&mut self, root: &SyntaxNode) {
+        let mut substates = Vec::new();
         for child in root.children() {
             match child.kind() {
                 SyntaxKind::UseDecl => self.collect_use(&child),
@@ -825,7 +875,7 @@ impl<'a> SemaCtx<'a> {
                 SyntaxKind::RelDecl => self.collect_relation(&child),
                 SyntaxKind::EnumDecl => self.collect_enum(&child),
                 SyntaxKind::StateDecl => self.collect_state(&child, false),
-                SyntaxKind::SubStateDecl => self.collect_state(&child, true),
+                SyntaxKind::SubStateDecl => substates.push(child),
                 SyntaxKind::FsmDecl => self.collect_fsm_header(&child),
                 SyntaxKind::SysDecl => {
                     if let Some((name, sp)) = first_ident_name_span(&child)
@@ -836,6 +886,25 @@ impl<'a> SemaCtx<'a> {
                 }
                 _ => {}
             }
+        }
+        // Resolve `substate` declarations topologically after all `state` declarations so
+        // forward-declared parent states/substates work in any declaration order.
+        while !substates.is_empty() {
+            let (ready, rest): (Vec<_>, Vec<_>) = substates.into_iter().partition(|sub| {
+                first_child(sub, SyntaxKind::Path)
+                    .and_then(|p| path_text(&p).split("::").next().map(str::to_owned))
+                    .is_some_and(|ps| self.states.contains_key(&ps))
+            });
+            if ready.is_empty() {
+                for sub in rest {
+                    self.collect_state(&sub, true);
+                }
+                break;
+            }
+            for sub in ready {
+                self.collect_state(&sub, true);
+            }
+            substates = rest;
         }
     }
 
@@ -1140,7 +1209,9 @@ impl<'a> SemaCtx<'a> {
             let disc = if let Some(int_tok) = vtoks.iter().find(|t| t.kind() == SyntaxKind::IntLit)
             {
                 match parse_int_u64(int_tok.text()) {
-                    Some((val, _)) if val <= 255 => {
+                    Some((val, suf))
+                        if val <= 255 && !matches!(suf, Some("_f32" | "_f64")) =>
+                    {
                         next_disc = (val as u16) + 1;
                         val as u8
                     }
@@ -1245,16 +1316,25 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
-    /// Collects variant names and validates at most one `@default` attribute (`E0109`).
+    /// Collects variant names and validates uniqueness (`E0303`) and at most one `@default` (`E0109`).
     fn collect_state_variants(&mut self, node: &SyntaxNode, owner: &str) -> (Vec<String>, u32) {
-        let (mut variants, mut default_idx) = (Vec::new(), None);
-        for (idx, v) in children_of(node, SyntaxKind::StateVariant)
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(tok) = first_ident(&v) {
-                variants.push(tok.text().to_owned());
+        let (mut variants, mut seen, mut default_idx) = (Vec::new(), HashSet::new(), None);
+        for v in children_of(node, SyntaxKind::StateVariant) {
+            let Some(tok) = first_ident(&v) else {
+                continue;
+            };
+            let vname = tok.text().to_owned();
+            if !seen.insert(vname.clone()) {
+                self.err(
+                    "E0303",
+                    span_of(&v),
+                    format!("duplicate variant `{owner}::{vname}`"),
+                    "duplicate variant",
+                );
+                continue;
             }
+            let idx = variants.len();
+            variants.push(vname);
             for attr in children_of(&v, SyntaxKind::Attr) {
                 if cst::attr_name(&attr) == "default" {
                     if default_idx.is_some() {
@@ -1282,11 +1362,22 @@ impl<'a> SemaCtx<'a> {
             return;
         }
         let (var_names, default_variant) = self.collect_state_variants(node, &name);
+        if var_names.len() > 256 {
+            self.err_help(
+                "E0105",
+                sp.clone(),
+                format!("`fsm {name}` has {} variants (maximum 256 `#[repr(u8)]`)", var_names.len()),
+                "exceeds 256 variants",
+                "split into sub-states or reduce variants to <= 256",
+            );
+        }
         let variants: Vec<(String, u8)> = var_names
             .into_iter()
+            .take(256)
             .enumerate()
             .map(|(i, n)| (n, i as u8))
             .collect();
+        let default_variant = default_variant.min(255);
         let enum_ty = MirType::Enum {
             name: name.clone(),
             variants: variants.clone(),
@@ -1346,8 +1437,9 @@ impl<'a> SemaCtx<'a> {
         for c in early_consts {
             self.collect_const(c);
         }
-        for s in &struct_nodes {
-            self.collect_struct(s);
+        let struct_order = self.topo_sort_structs(&struct_nodes);
+        for idx in struct_order {
+            self.collect_struct(&struct_nodes[idx]);
         }
         for c in deferred_consts {
             self.collect_const(c);
@@ -1362,18 +1454,100 @@ impl<'a> SemaCtx<'a> {
                 self.collect_pod_decl(&decl, pod_kind);
             }
         }
+        let mut req_adj: HashMap<String, Vec<(String, Range<usize>)>> = HashMap::new();
         for kind in [SyntaxKind::CompDecl, SyntaxKind::FsmDecl] {
             for node in children_of(root, kind) {
+                let cname = first_ident(&node).map(|t| t.text().to_owned());
                 if let Some(rc) = first_child(&node, SyntaxKind::RequireClause) {
                     for p in children_of(&rc, SyntaxKind::Path) {
-                        self.require_component(&path_text(&p), span_of(&p), "in `require(...)`");
+                        let target = path_text(&p);
+                        let sp = span_of(&p);
+                        if self.require_component(&target, sp.clone(), "in `require(...)`")
+                            && let Some(ref owner) = cname
+                        {
+                            req_adj
+                                .entry(owner.clone())
+                                .or_default()
+                                .push((target, sp));
+                        }
                     }
                 }
             }
         }
+        let mut req_visit = HashMap::new();
+        let req_keys: Vec<String> = req_adj.keys().cloned().collect();
+        for owner in req_keys {
+            self.dfs_graph_cycle(
+                &owner,
+                &req_adj,
+                &mut req_visit,
+                "E0201",
+                "cyclic `require(...)` dependency involving component",
+                "cyclic `require` edge",
+                "break the component requirement cycle",
+            );
+        }
         for f in children_of(root, SyntaxKind::FnDecl) {
             self.collect_fn_sig(&f);
         }
+    }
+
+    /// Topologically orders `struct` declarations so forward references resolve in any order
+    /// and cyclic `struct` definitions are rejected (`E0104`).
+    fn topo_sort_structs(&mut self, nodes: &[SyntaxNode]) -> Vec<usize> {
+        let mut first_idx = HashMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(tok) = first_ident(n) {
+                first_idx.entry(tok.text().to_owned()).or_insert(i);
+            }
+        }
+        let mut deps: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(); nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(fb) = first_child(n, SyntaxKind::FieldBlock) {
+                for fd in children_of(&fb, SyntaxKind::FieldDecl) {
+                    if let Some(ty) = first_child(&fd, SyntaxKind::Type) {
+                        for p in ty.descendants().filter(|d| d.kind() == SyntaxKind::Path) {
+                            let name = path_text(&p);
+                            if let Some(&dep_i) = first_idx.get(&name) {
+                                deps[i].push((dep_i, span_of(&p)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fn visit(
+            ctx: &mut SemaCtx<'_>,
+            idx: usize,
+            deps: &[Vec<(usize, Range<usize>)>],
+            state: &mut [u8],
+            order: &mut Vec<usize>,
+        ) {
+            if state[idx] == 2 {
+                return;
+            }
+            state[idx] = 1;
+            for (dep, sp) in &deps[idx] {
+                if state[*dep] == 1 {
+                    ctx.err(
+                        "E0104",
+                        sp.clone(),
+                        "cyclic `struct` field layout is infinite size",
+                        "cyclic struct reference",
+                    );
+                } else if state[*dep] == 0 {
+                    visit(ctx, *dep, deps, state, order);
+                }
+            }
+            state[idx] = 2;
+            order.push(idx);
+        }
+        let mut state = vec![0u8; nodes.len()];
+        let mut order = Vec::with_capacity(nodes.len());
+        for i in 0..nodes.len() {
+            visit(self, i, &deps, &mut state, &mut order);
+        }
+        order
     }
 
     /// Solves a POD `struct` layout and caches its `default_bytes` for field defaults and literals.
@@ -1496,11 +1670,20 @@ impl<'a> SemaCtx<'a> {
         if !self.register_top_name(&name, sp.clone()) {
             return;
         }
+        let mut seen_params = HashSet::new();
         let params: Vec<(String, MirType)> = first_child(node, SyntaxKind::ParamList)
             .into_iter()
             .flat_map(|pl| children_of(&pl, SyntaxKind::Param))
             .map(|p| {
                 let p_name = first_ident(&p).map_or_else(String::new, |t| t.text().to_owned());
+                if !p_name.is_empty() && !seen_params.insert(p_name.clone()) {
+                    self.err(
+                        "E0303",
+                        span_of(&p),
+                        format!("duplicate parameter `{p_name}` in `fn {name}`"),
+                        "duplicate parameter",
+                    );
+                }
                 let p_ty = first_child(&p, SyntaxKind::Type)
                     .map_or(MirType::Unit, |t| self.resolve_type_node(&t, false));
                 (p_name, p_ty)
@@ -1545,16 +1728,29 @@ impl<'a> SemaCtx<'a> {
         let mut visit = HashMap::new();
         let names: Vec<String> = self.helper_fns.keys().cloned().collect();
         for name in names {
-            self.dfs_cycle(&name, &adj, &mut visit);
+            self.dfs_graph_cycle(
+                &name,
+                &adj,
+                &mut visit,
+                "E0206",
+                "recursive call cycle detected involving `fn`",
+                "recursion is forbidden in Kratu",
+                "use a bounded `for i in 0..N` loop or an `extern fn`",
+            );
         }
     }
 
-    /// Recursive 3-color DFS helper rejecting direct and mutual `fn` recursion (`E0206`).
-    fn dfs_cycle(
+    /// Recursive 3-color DFS helper rejecting direct and mutual cycles in call or `require` graphs.
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_graph_cycle(
         &mut self,
         node: &str,
         adj: &HashMap<String, Vec<(String, Range<usize>)>>,
         visit: &mut HashMap<String, VisitState>,
+        code: &'static str,
+        msg_prefix: &str,
+        label: &str,
+        help: &str,
     ) {
         if visit.get(node) == Some(&VisitState::Visited) {
             return;
@@ -1564,17 +1760,10 @@ impl<'a> SemaCtx<'a> {
             for (next, sp) in edges {
                 match visit.get(next) {
                     Some(VisitState::Visiting) => {
-                        let msg = format!("recursive call cycle detected involving `fn {next}`");
-                        let help = "use a bounded `for i in 0..N` loop or an `extern fn`";
-                        self.err_help(
-                            "E0206",
-                            sp.clone(),
-                            msg,
-                            "recursion is forbidden in Kratu",
-                            help,
-                        );
+                        let msg = format!("{msg_prefix} `{next}`");
+                        self.err_help(code, sp.clone(), msg, label, help);
                     }
-                    None => self.dfs_cycle(next, adj, visit),
+                    None => self.dfs_graph_cycle(next, adj, visit, code, msg_prefix, label, help),
                     Some(VisitState::Visited) => {}
                 }
             }
@@ -1789,7 +1978,7 @@ mod tests {
     fn fsm_header_desugars_to_dense_enum_and_validates_transitions() {
         let ok = r#"
             module test::brain;
-            fsm Brain for entity query() {
+            fsm Brain for entity {
                 Idle,
                 @default Alert,
                 transition Idle -> Alert when true do |c| {};
@@ -1868,5 +2057,103 @@ mod tests {
                 "expected {code}, got: {errs:#?}"
             );
         }
+    }
+
+    #[test]
+    fn p0_optional_write_fsm_dup_require_cycle_and_par_filter_rejected() {
+        let opt_write = "module t;\ncomponent A { x: f32 }\nsys s { query(a: ?&mut A).update(|c| { c.a.x = 1.0; }); }\nschedule Update { s }\n";
+        assert!(analyze(&parse(opt_write), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+
+        let fsm_dup = "module t;\nfsm State for entity query(s: &mut State) { A, B, transition A -> B when true; }\n";
+        assert!(analyze(&parse(fsm_dup), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+
+        let req_cycle = "module t;\ncomponent A require(B) { x: f32 }\ncomponent B require(A) { y: f32 }\n";
+        assert!(analyze(&parse(req_cycle), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+
+        let par_filter = "module t;\ncomponent P { x: f32 }\nresource R { d: f32 }\n@par sys s(r: &mut R) { query(p: &mut P).filter(|c| { r.d = 0.0; true }).update(|c| {}); }\nschedule Update { s }\n";
+        assert!(analyze(&parse(par_filter), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0202"));
+
+        let nested_changed = "module t;\ncomponent P { x: f32 }\nsys s { query(e: Entity, p: &mut P).for_each(|c| { query(q: Entity).changed<P>().entity(c.e).count(); }); }\nschedule Update { s }\n";
+        assert!(analyze(&parse(nested_changed), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+    }
+
+    #[test]
+    fn p0_strict_unit_and_operator_payload_and_pattern_validation() {
+        for bad in [
+            "module t;\nfn f() -> i32 {}\n",
+            "module t;\nfn f() -> i32 { return; }\n",
+            "module t;\nsys s { return 42; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x: i32 = (); }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = () + 42; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = true + false; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = -true; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = \"hi\" as Entity; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = sin(\"hi\", 1); }\nschedule Update { s }\n",
+            "module t;\nsys s { let mut b = true; b /= false; }\nschedule Update { s }\n",
+            "module t;\nsys s { trigger(42); }\nschedule Update { s }\n",
+            "module t;\nsys s { send(42); }\nschedule Update { s }\n",
+            "module t;\ncomponent P { x: f32 }\nextern component GlobalTransform;\nsys s { query(e: Entity, p: &P).for_each(|c| { remove<GlobalTransform>(c.e); }); }\nschedule Update { s }\n",
+            "module t;\nsys s { for i in true..\"x\" {} }\nschedule Update { s }\n",
+            "module t;\nsys s { spawn_batch(\"a\"..true, |i| {}); }\nschedule Update { s }\n",
+            "module t;\nenum A { X, Y }\nenum B { X, Y }\nsys s { let _ = match A::X { B::X => 1, B::Y => 2 }; }\nschedule Update { s }\n",
+            "module t;\nsys s { let o: Option<Option<i32>> = None; let _ = match o { Some(Some(x)) => x, None => 0 }; }\nschedule Update { s }\n",
+        ] {
+            let errs = analyze(&parse(bad), &HostSchema::standard()).unwrap_err();
+            assert!(
+                errs.iter().any(|d| d.code != "E0002"),
+                "expected semantic error (got only parse error) for:\n{bad}\n{errs:#?}"
+            );
+        }
+
+        let enum_255 = "module t;\nenum E { V255 = 255 }\nsys s { let _o = Some(E::V255); }\nschedule Update { s }\n";
+        assert!(analyze(&parse(enum_255), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0105"));
+
+        let ok_ret = "module t;\nfn f() -> i32 { return 42; }\nsys s { let _ = f(); }\nschedule Update { s }\n";
+        assert!(analyze(&parse(ok_ret), &HostSchema::default()).is_ok());
+    }
+
+    #[test]
+    fn p1_overflow_empty_arrays_order_independence_and_schedule_checks() {
+        for bad in [
+            "module t;\nsys s { let _a: u8 = 256_u8; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _a: i8 = -129_i8; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _b = 99999999999999999999999; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _c = [0_u32; (-1_i32) as u32]; }\nschedule Update { s }\n",
+            "module t;\ncomponent A { s: InlineStr<32_f32> }\n",
+            "module t;\nsys s { let _e = []; }\nschedule Update { s }\n",
+            "module t;\nsys s { let z: [u32; 0] = []; let _x = z[0]; }\nschedule Update { s }\n",
+            "module t;\nstate S { A, A }\n",
+            "module t;\nresource R { a: f32 }\nresource R2 { b: f32 }\nsys s(r: &R, r: &R2) {}\nschedule Update { s }\n",
+            "module t;\nsys s {}\nschedule Update before(MissingSet) { s }\n",
+            "module t;\nsys s {}\nschedule Update when true { s }\n",
+        ] {
+            assert!(
+                analyze(&parse(bad), &HostSchema::default()).is_err(),
+                "expected error for:\n{bad}"
+            );
+        }
+
+        let mut huge_fsm = String::from("module t;\nfsm Big for entity {\n");
+        for i in 0..257 {
+            huge_fsm.push_str(&format!("    V{i},\n"));
+        }
+        huge_fsm.push_str("}\n");
+        assert!(analyze(&parse(&huge_fsm), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0105"));
+
+        let forward_ok = r#"
+            module t::fwd;
+            substate Sub of Root::B { SubA, SubB }
+            state Root { A, B }
+            struct Outer { inner: Inner }
+            struct Inner { v: i8 = -128_i8 }
+            component Boxed { o: Outer }
+            sys s {
+                let mut b: i8 = -128_i8;
+                b += 1_i8;
+                let _ = query(x: &Boxed).filter(|| true).count();
+            }
+            schedule Update { s }
+        "#;
+        assert!(analyze(&parse(forward_ok), &HostSchema::default()).is_ok());
     }
 }

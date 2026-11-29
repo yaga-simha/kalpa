@@ -38,8 +38,8 @@ sys test_all {
     }
 
     let label = match sum {
-        0..3 => 10,
-        3..=10 => 20,
+        -1 => 10,
+        0 => 20,
         _ => 30,
     };
 
@@ -154,15 +154,11 @@ schedule PostUpdate before(host::PhysicsSet) {
             (identifier))
           (match_arm
             (pattern
-              (range_pattern
-                (int_literal)
-                (int_literal)))
+              (int_literal))
             (int_literal))
           (match_arm
             (pattern
-              (range_pattern
-                (int_literal)
-                (int_literal)))
+              (int_literal))
             (int_literal))
           (match_arm
             (pattern)
@@ -370,3 +366,58 @@ sys check_chains {
           (block
             (log_statement
               (string_literal))))))))
+
+================================================================================
+Unit Type, Nested Option Generics, Empty Closures, and Hard-Keyword Fields
+================================================================================
+
+module demo::p1_syntax;
+
+fn do_nothing() -> () {}
+
+sys check {
+    let nested: Option<Option<u32>> = None;
+    let total = query(e: Entity).filter(|| true).count();
+    let s = c.state;
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (path
+    (identifier)
+    (identifier))
+  (fn_declaration
+    (identifier)
+    (parameter_list)
+    (type
+      (unit_type))
+    (block))
+  (sys_declaration
+    (identifier)
+    (block
+      (let_statement
+        (identifier)
+        (type
+          (option_type
+            (type
+              (option_type
+                (type
+                  (path
+                    (identifier)))))))
+        (none_expression))
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (closure
+              (boolean_literal)))
+          (chain_op)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (path
+            (identifier)))))))

@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::mir::{HostSchema, MirModule};
 use crate::syntax::{
-    SyntaxKind, SyntaxNode, first_child, has_token, path_text, span_of, tokens_non_trivia,
+    SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,
+    tokens_non_trivia,
 };
 
 /// Effective enforcement level for a Kratu lint rule.
@@ -62,7 +63,7 @@ pub const ALL_LINTS: &[LintRule] = &[
         code: "W0103",
         name: "large_inline_array",
         default_level: LintLevel::Warn,
-        description: "inline array or POD layout advisory",
+        description: "`spawn { ... }` inside a bounded `for` loop; prefer `spawn_batch(0..N, |i| ...)`",
     },
     LintRule {
         code: "W0104",
@@ -545,31 +546,19 @@ fn lint_unused_externs(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             continue;
         }
 
-        let (name, span) = if let Some(ident) = tokens_non_trivia(&child)
-            .into_iter()
-            .find(|t| t.kind() == SyntaxKind::Ident)
-        {
-            let range = ident.text_range();
-            (
-                ident.text().to_owned(),
-                usize::from(range.start())..usize::from(range.end()),
-            )
-        } else if let Some(path_node) = first_child(&child, SyntaxKind::Path) {
-            (path_text(&path_node), span_of(&path_node))
-        } else {
-            continue;
-        };
-
-        if !used_idents.contains(&name) && !used_paths.contains(&name) {
-            out.push(Diagnostic {
-                code: "W0205",
-                severity: Severity::Warning,
-                span,
-                message: format!("unused `extern` declaration `{name}`"),
-                label: "never referenced in this module".into(),
-                secondary: None,
-                help: Some(format!("remove unused `extern` declaration `{name}`")),
-            });
+        for path_node in children_of(&child, SyntaxKind::Path) {
+            let name = path_text(&path_node);
+            if !used_idents.contains(&name) && !used_paths.contains(&name) {
+                out.push(Diagnostic {
+                    code: "W0205",
+                    severity: Severity::Warning,
+                    span: span_of(&path_node),
+                    message: format!("unused `extern` declaration `{name}`"),
+                    label: "never referenced in this module".into(),
+                    secondary: None,
+                    help: Some(format!("remove unused `extern` declaration `{name}`")),
+                });
+            }
         }
     }
 }
@@ -799,5 +788,40 @@ schedule Update { tick }
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
         assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn lints_w0103_desc_and_unused_extern_entity_event_and_comma_list() {
+        let w0103 = find_lint_rule("W0103").unwrap();
+        assert!(w0103.description.contains("spawn"), "{}", w0103.description);
+
+        let mut schema = HostSchema::standard();
+        schema.events.push(crate::mir::HostTypeSchema {
+            name: "HitEv".into(),
+            size: 0,
+            align: 1,
+            schema_hash: 0,
+            readonly: true,
+            fields: Vec::new(),
+            default_bytes: Vec::new(),
+        });
+        let src = "\
+module demo::ext_lint;
+extern entity event HitEv;
+extern component Transform, GlobalTransform;
+sys s { let _ = query(t: &Transform).count(); }
+schedule Update { s }
+";
+        let report = lint_kratu(src, &schema, &LintConfig::default());
+        let w0205_msgs: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "W0205")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(w0205_msgs.iter().any(|m| m.contains("HitEv")), "{w0205_msgs:?}");
+        assert!(w0205_msgs.iter().any(|m| m.contains("GlobalTransform")), "{w0205_msgs:?}");
+        assert!(!w0205_msgs.iter().any(|m| m.contains("`entity`")), "{w0205_msgs:?}");
+        assert!(!w0205_msgs.iter().any(|m| m.contains("`Transform`")), "{w0205_msgs:?}");
     }
 }

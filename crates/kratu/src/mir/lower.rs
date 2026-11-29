@@ -60,7 +60,7 @@ use crate::sema::{
     CallTarget, ConstVal, ExprRef, MethodTarget, SemaCtx, TypeDefInfo, binary_op_kind,
     expr_children, expr_children_after_lparen, expr_children_iter, has_attr, is_expr_kind, key_of,
     non_trivia_tokens, nth_expr_child, parse_float_f64, parse_int_u64, paths_before_lparen,
-    pattern_binding_token, token_key, two_expr_children, unescape_str,
+    token_key, two_expr_children, unescape_str,
 };
 use crate::syntax::{
     SyntaxKind, SyntaxNode, SyntaxToken, children_of, first_child, has_token, path_text,
@@ -735,30 +735,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         self.lower_expr_ref(e, out)
                     });
                 let scrutinee_ty = scrutinee.ty();
-                let bname = first_child(ife, SyntaxKind::Pattern)
-                    .and_then(|p| pattern_binding_token(&p))
-                    .map_or_else(|| "_".into(), |t| t.text().to_owned());
-                let (then_body, then_val) = lower_then(
-                    self,
-                    Some((
-                        bname.clone(),
-                        LocalBinding::Local(option_inner_ty(&scrutinee_ty)),
-                    )),
-                );
+                let (pat, then_body, then_val) = self.with_local_scope(|this| {
+                    let pat = first_child(ife, SyntaxKind::Pattern)
+                        .map_or(MirPattern::Wildcard, |p| {
+                            this.lower_pattern(&p, &scrutinee_ty)
+                        });
+                    let (tb, tv) = blks
+                        .first()
+                        .map_or_else(|| (Vec::new(), None), |b| this.lower_block(b));
+                    (pat, tb, tv)
+                });
                 let (else_body, else_val) = lower_else(self);
                 return MirExpr::MatchExpr {
                     scrutinee: Box::new(scrutinee),
                     scrutinee_ty,
                     arms: vec![
-                        (
-                            MirPattern::Some {
-                                binding: Some(bname),
-                                inner: Box::new(MirPattern::Wildcard),
-                            },
-                            then_body,
-                            then_val.map(Box::new),
-                        ),
-                        (MirPattern::None, else_body, else_val.map(Box::new)),
+                        (pat, then_body, then_val.map(Box::new)),
+                        (MirPattern::Wildcard, else_body, else_val.map(Box::new)),
                     ],
                     ty: ty.clone(),
                 };
@@ -845,15 +838,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Some((SyntaxKind::KwFalse, _)) => return MirPattern::Bool(false),
             Some((_, "Some")) => {
                 if let Some(inner_p) = first_child(pat, SyntaxKind::Pattern) {
-                    let bname = pattern_binding_token(&inner_p)
-                        .map(|t| t.text().to_owned())
-                        .filter(|b| b != "_");
-                    if let Some(ref bn) = bname {
-                        self.bind_local(bn.clone(), LocalBinding::Local(option_inner_ty(scrut_ty)));
+                    let inner_ty = option_inner_ty(scrut_ty);
+                    if let Some(bname) = direct_pat_binding(&inner_p) {
+                        self.bind_local(bname.clone(), LocalBinding::Local(inner_ty));
+                        return MirPattern::Some {
+                            binding: Some(bname),
+                            inner: Box::new(MirPattern::Wildcard),
+                        };
                     }
+                    let inner = self.lower_pattern(&inner_p, &inner_ty);
                     return MirPattern::Some {
-                        binding: bname,
-                        inner: Box::new(MirPattern::Wildcard),
+                        binding: None,
+                        inner: Box::new(inner),
                     };
                 }
             }
@@ -866,10 +862,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             "None" => MirPattern::None,
             _ => txt
                 .split_once("::")
-                .and_then(|(_, vname)| match scrut_ty {
-                    MirType::Enum { variants, .. } => variants
+                .and_then(|(ename, vname)| match scrut_ty {
+                    MirType::Enum { name, variants } if name == ename => variants
                         .iter()
                         .find(|(vn, _)| vn == vname)
+                        .map(|(_, d)| MirPattern::EnumVariant(*d)),
+                    MirType::Struct { name, .. } if name == ename => self
+                        .ctx
+                        .fsms
+                        .get(name)
+                        .and_then(|f| f.variants.iter().find(|(vn, _)| vn == vname))
                         .map(|(_, d)| MirPattern::EnumVariant(*d)),
                     _ => None,
                 })
@@ -1008,7 +1010,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let Some(base) = nth_expr_child(node, 0) else {
                     return dummy_lvalue(ty);
                 };
-                let fname = last_ident(node).unwrap_or_default();
+                let fname = last_member_ident(node).unwrap_or_default();
 
                 if let Some(qs) = self.find_cursor_scope(&base)
                     && let Some(term) = qs
@@ -1336,7 +1338,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let Some(base) = nth_expr_child(node, 0) else {
             return MirExpr::Literal(MirConst::Unit);
         };
-        let fname = last_ident(node).unwrap_or_default();
+        let fname = last_member_ident(node).unwrap_or_default();
 
         if let Some(qs) = self.find_cursor_scope(&base).cloned() {
             if qs.is_message {
@@ -1442,7 +1444,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     fn resolve_opt_col_meta(&self, field_node: &SyntaxNode) -> Option<ColRef> {
         let base = expr_children(field_node).into_iter().next()?;
-        let col_name = last_ident(field_node)?;
+        let col_name = last_member_ident(field_node)?;
         let qs = self.find_cursor_scope(&base)?;
         let term = qs
             .terms
@@ -1693,7 +1695,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     fn lower_closure_body(&mut self, cl: &SyntaxNode, base: &LowerQueryScope) -> Vec<MirStmt> {
         let scope = LowerQueryScope {
-            cursor_name: first_ident(cl).unwrap_or_else(|| "c".into()),
+            cursor_name: closure_cursor_name(cl),
             ..base.clone()
         };
         self.with_query_scope(scope, |this| {
@@ -1717,7 +1719,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         empty_block_fallback: MirConst,
     ) -> MirExpr {
         let scope = LowerQueryScope {
-            cursor_name: first_ident(cl).unwrap_or_else(|| "c".into()),
+            cursor_name: closure_cursor_name(cl),
             ..base.clone()
         };
         self.with_query_scope(scope, |this| {
@@ -2185,23 +2187,62 @@ fn lower_sched_node(
                 ..eff.clone()
             };
             let mut entries = Vec::new();
-            for ch in children_of(node, SyntaxKind::SchedNode) {
+            let mut step_groups: Vec<(String, usize, usize, bool)> = Vec::new();
+            for (step_idx, ch) in children_of(node, SyntaxKind::SchedNode)
+                .into_iter()
+                .enumerate()
+            {
+                let start = entries.len();
                 lower_sched_node(&ch, ctx, &child_ctx, &mut entries, scheduled_fsms);
-            }
-            for i in 0..entries.len() {
-                entries[i].set_name = Some(format!("{cname}#{i}"));
-                if i > 0 && entries[i].after_set.is_none() {
-                    entries[i].after_set = Some(if entries[i - 1].is_extern_sys {
-                        entries[i - 1].system.clone()
-                    } else {
-                        format!("{cname}#{}", i - 1)
-                    });
+                let end = entries.len();
+                if start == end {
+                    continue;
                 }
-                if i + 1 < entries.len()
-                    && entries[i + 1].is_extern_sys
-                    && entries[i].before_set.is_none()
-                {
-                    entries[i].before_set = Some(entries[i + 1].system.clone());
+                let ch_toks = tokens_non_trivia(&ch);
+                let is_set = ch_toks.first().is_some_and(|t| t.text() == "set");
+                let set_label = if is_set {
+                    ch_toks
+                        .get(1)
+                        .map(|t| t.text().to_owned())
+                        .unwrap_or_else(|| format!("{cname}#{step_idx}"))
+                } else {
+                    format!("{cname}#{step_idx}")
+                };
+                if !is_set {
+                    for e in &mut entries[start..end] {
+                        if e.set_name.is_none() {
+                            e.set_name = Some(set_label.clone());
+                        }
+                    }
+                }
+                let is_single_extern = end - start == 1 && entries[start].is_extern_sys;
+                let step_ref = if is_single_extern {
+                    entries[start].system.clone()
+                } else if is_set {
+                    set_label
+                } else {
+                    entries[start].set_name.clone().unwrap_or(set_label)
+                };
+                step_groups.push((step_ref, start, end, is_single_extern));
+            }
+            for gi in 0..step_groups.len() {
+                if gi > 0 {
+                    let prev_ref = step_groups[gi - 1].0.clone();
+                    let (_, start, end, _) = step_groups[gi];
+                    for e in &mut entries[start..end] {
+                        if e.after_set.is_none() {
+                            e.after_set = Some(prev_ref.clone());
+                        }
+                    }
+                }
+                if gi + 1 < step_groups.len() && step_groups[gi + 1].3 {
+                    let next_ext = entries[step_groups[gi + 1].1].system.clone();
+                    let (_, start, end, _) = step_groups[gi];
+                    for e in &mut entries[start..end] {
+                        if e.before_set.is_none() {
+                            e.before_set = Some(next_ext.clone());
+                        }
+                    }
                 }
             }
             if let Some(first_local) = entries.iter_mut().find(|e| !e.is_extern_sys)
@@ -2555,6 +2596,37 @@ fn last_ident(node: &SyntaxNode) -> Option<String> {
         .map(|t| t.text().to_owned())
 }
 
+fn closure_cursor_name(cl: &SyntaxNode) -> String {
+    if has_token(cl, SyntaxKind::OrOr) {
+        String::new()
+    } else {
+        first_ident(cl).unwrap_or_else(|| "c".into())
+    }
+}
+
+fn direct_pat_binding(inner_p: &SyntaxNode) -> Option<String> {
+    let p = first_child(inner_p, SyntaxKind::Path)?;
+    if inner_p.children().count() != 1
+        || tokens_non_trivia(inner_p)
+            .iter()
+            .any(|t| t.kind() == SyntaxKind::Minus)
+    {
+        return None;
+    }
+    let txt = path_text(&p);
+    if matches!(txt.as_str(), "_" | "None" | "true" | "false") || txt.contains("::") {
+        return None;
+    }
+    Some(txt)
+}
+
+fn last_member_ident(node: &SyntaxNode) -> Option<String> {
+    tokens_non_trivia(node)
+        .into_iter()
+        .rfind(|t| t.kind() == SyntaxKind::Ident || t.kind().is_hard_keyword())
+        .map(|t| t.text().to_owned())
+}
+
 fn first_token_text(node: &SyntaxNode) -> String {
     tokens_non_trivia(node)
         .first()
@@ -2733,5 +2805,40 @@ mod tests {
                 else_body: Vec::new(),
             }]
         );
+    }
+
+    #[test]
+    fn lowers_if_let_none_nested_some_and_set_inside_chain() {
+        let src = r#"
+            module test::lower_fixes;
+            fn check_opts(a: Option<i32>, b: Option<Option<i32>>) -> i32 {
+                if let None = a {
+                    return 1;
+                } else {
+                    match b {
+                        Some(Some(x)) => x,
+                        Some(_) => 2,
+                        None => 3,
+                    }
+                }
+            }
+            sys s1 { let _ = check_opts(None, None); }
+            sys s2 {}
+            sys s3 {}
+            schedule Update {
+                chain C {
+                    set S { s1, s2 },
+                    s3,
+                }
+            }
+        "#;
+        let mir = crate::sema::analyze(&crate::parse(src), &crate::HostSchema::default())
+            .expect("analyzes cleanly");
+        let s1 = mir.schedules.iter().find(|s| s.system == "s1").unwrap();
+        let s2 = mir.schedules.iter().find(|s| s.system == "s2").unwrap();
+        let s3 = mir.schedules.iter().find(|s| s.system == "s3").unwrap();
+        assert_eq!(s1.set_name.as_deref(), Some("S"));
+        assert_eq!(s2.set_name.as_deref(), Some("S"));
+        assert_eq!(s3.after_set.as_deref(), Some("S"));
     }
 }

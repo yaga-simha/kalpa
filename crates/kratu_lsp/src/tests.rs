@@ -548,3 +548,49 @@ fn docs_module_exhaustive_coverage() {
     }
     assert!(builtin_symbol_doc("totally_unknown_symbol", None).is_none());
 }
+
+#[test]
+fn p2_lsp_scan_decls_completions_scoped_hover_and_docs() {
+    let src = "\
+module test::lsp_p2;
+resource R1 { a: f32 = 1.0 }
+resource R2 { b: f32 = 2.0 }
+state S { @meta(k: 1) Idle, @default Run }
+sys first(t: &R1) { let _ = t.a; }
+sys second(t: &R2) { let _ = t.b; }
+schedule Update { first, second }
+";
+    let decls = scan_decls(src);
+    let s_decl = decls.iter().find(|d| d.name == "S").unwrap();
+    assert_eq!(s_decl.variants, vec![("Idle".into(), false), ("Run".into(), true)]);
+
+    assert!(crate::KEY_VARIANTS.split(',').any(|k| k == "SuperLeft"));
+    assert!(crate::KEY_VARIANTS.split(',').any(|k| k == "CapsLock"));
+    assert!(crate::docs::host_type_extra("LightParams").unwrap().0.contains("1 = Directional"));
+    assert!(!crate::docs::host_type_extra("LightParams").unwrap().0.contains("Spot"));
+    assert!(crate::docs::builtin_symbol_doc("gizmo_aabb", Some("debug")).unwrap().contains("min: vec3, max: vec3"));
+
+    // Custom HostSchema should not reuse stale global cache entries.
+    let mut custom_schema = HostSchema::default();
+    custom_schema.components.push(HostTypeSchema {
+        name: "CustomCompXYZ".into(),
+        size: 4,
+        align: 4,
+        schema_hash: 0x1234,
+        readonly: false,
+        fields: Vec::new(),
+        default_bytes: vec![0; 4],
+    });
+    let cached = crate::cached_general_static_completions(&custom_schema);
+    assert!(cached.iter().any(|v| v["label"] == "CustomCompXYZ"));
+
+    // System-scoped hover resolves `t` to R2 in `second`, not R1 from `first`.
+    let mut lsp = crate::LspState::new();
+    lsp.upsert("file:///scoped.kratu".into(), src.to_owned());
+    let doc = lsp.docs.get("file:///scoped.kratu").unwrap();
+    let byte = src.find("t.b").unwrap();
+    let tok = hover_token(src, byte).unwrap();
+    let md = crate::hover_md(lsp.schema, doc, &tok, byte).unwrap();
+    assert!(md.contains("R2"), "expected R2 hover, got:\n{md}");
+    assert!(!md.contains("R1"), "leaked R1 into second():\n{md}");
+}

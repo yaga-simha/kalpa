@@ -45,7 +45,7 @@ use super::cst::{
     token_span, two_expr_children, unescape_str,
 };
 use super::query::{QueryScope, check_fsm};
-use super::{RepeatCountEval, SemaCtx};
+use super::{RepeatCountEval, SemaCtx, SemaTy};
 use crate::mir::types::{MirField, MirType};
 use crate::syntax::{
     SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,
@@ -77,6 +77,10 @@ pub(super) struct OptColInfo {
     pub(super) mutable: bool,
     /// Unwrapped component type `T`.
     pub(super) inner_ty: MirType,
+    /// Enclosing query cursor identifier (e.g. `c`).
+    pub(super) cursor_name: String,
+    /// Query column binding identifier (e.g. `opt`).
+    pub(super) binding_name: String,
 }
 
 /// Per-body semantic checker state shared across `check.rs`, `expr.rs`, and `query.rs`.
@@ -108,6 +112,8 @@ pub(super) struct BodyChecker<'a, 'b> {
     pub(super) in_par_chain: bool,
     /// Tracks whether this body emits deferred ECS commands (`spawn`/`insert`/`remove`/`despawn`/etc.).
     pub(super) has_entity_cmds: bool,
+    /// Active `(cursor_name, binding_name)` pairs narrowed by `if let Some(...) = c.col`.
+    pub(super) narrowed_opt_cols: Vec<(String, String)>,
 }
 
 /// Pass 4 entry point: type-checks all helper functions, systems, observers, FSMs, and schedules.
@@ -126,7 +132,23 @@ pub(crate) fn check_bodies(ctx: &mut SemaCtx<'_>, root: &SyntaxNode) {
         check_fsm(ctx, &f);
     }
     for sc in children_of(root, SyntaxKind::SchedDecl) {
+        collect_schedule_set_names(ctx, &sc);
+    }
+    for sc in children_of(root, SyntaxKind::SchedDecl) {
         check_schedule(ctx, &sc);
+    }
+}
+
+/// Pre-collects declared `set` and `chain` names across all `schedule` blocks for forward `before`/`after` validation.
+fn collect_schedule_set_names(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
+    for ch in children_of(node, SyntaxKind::SchedNode) {
+        let toks = tokens_non_trivia(&ch);
+        if toks.first().is_some_and(|t| matches!(t.text(), "set" | "chain"))
+            && let Some(name_tok) = toks.get(1)
+        {
+            ctx.schedule_sets.insert(name_tok.text().to_owned());
+        }
+        collect_schedule_set_names(ctx, &ch);
     }
 }
 
@@ -145,10 +167,10 @@ fn check_fn(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
         bc.insert_var(pname, pty, false, span_of(node), true, None);
     }
     if let Some(blk) = first_child(node, SyntaxKind::Block) {
-        let actual = bc.check_block(&blk, &sig.ret);
+        let actual = bc.check_block(&blk, Some(&sig.ret));
         bc.expect_ty(
             &actual,
-            &sig.ret,
+            &SemaTy::Known(sig.ret),
             span_of(&blk),
             &format!("mismatched return type in `fn {name}`"),
             "type mismatch",
@@ -169,7 +191,7 @@ fn check_sys(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     let mut bc = BodyChecker::new(ctx, false, has_par, res_params, MirType::Unit);
     bc.push_scope();
     if let Some(blk) = first_child(node, SyntaxKind::Block) {
-        bc.check_block(&blk, &MirType::Unit);
+        bc.check_block(&blk, Some(&MirType::Unit));
     }
     bc.pop_scope();
     // Sending and reading the same `message M` in one system creates an ambiguous same-frame
@@ -270,12 +292,34 @@ fn check_obs(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             .as_ref()
             .or(Some(node)),
     );
+    if let (Some((ev_n, _)), Some(tgt_n)) = (&ev_bind, &tgt_bind)
+        && ev_n == tgt_n
+    {
+        ctx.err(
+            "E0303",
+            span_of(node),
+            format!("duplicate observer binding `{ev_n}`"),
+            "duplicate parameter name",
+        );
+    }
+    for (bname, _, _, bsp) in &res_params {
+        if ev_bind.as_ref().is_some_and(|(n, _)| n == bname)
+            || tgt_bind.as_deref() == Some(bname.as_str())
+        {
+            ctx.err(
+                "E0303",
+                bsp.clone(),
+                format!("duplicate observer parameter `{bname}`"),
+                "shadows observer binding",
+            );
+        }
+    }
     let mut bc = BodyChecker::new(ctx, false, false, res_params, MirType::Unit);
     bc.event_payload = ev_bind;
     bc.event_target = tgt_bind;
     bc.push_scope();
     if let Some(blk) = first_child(node, SyntaxKind::Block) {
-        bc.check_block(&blk, &MirType::Unit);
+        bc.check_block(&blk, Some(&MirType::Unit));
     }
     bc.pop_scope();
 }
@@ -291,6 +335,7 @@ pub(super) fn check_sys_params(
     let mut out = Vec::new();
     let Some(list) = list else { return out };
     let mut seen: HashMap<String, (bool, Range<usize>)> = HashMap::new();
+    let mut seen_bindings: HashMap<String, Range<usize>> = HashMap::new();
     for (idx, sp_node) in children_of(list, SyntaxKind::SysParam)
         .into_iter()
         .enumerate()
@@ -303,6 +348,18 @@ pub(super) fn check_sys_params(
             continue;
         };
         let (res_name, sp) = (path_text(&p), span_of(&sp_node));
+        if !binding.is_empty()
+            && let Some(prev_sp) = seen_bindings.insert(binding.clone(), sp.clone())
+        {
+            ctx.err_with_secondary(
+                "E0303",
+                sp.clone(),
+                format!("duplicate parameter binding `{binding}`"),
+                "duplicate parameter name",
+                (prev_sp, "earlier parameter declared here"),
+                Some("give each resource parameter a distinct binding name"),
+            );
+        }
         if let Some(rinfo) = ctx.resources.get(&res_name).cloned() {
             ctx.used_items.insert(res_name.clone());
             if mutable && rinfo.readonly {
@@ -373,10 +430,48 @@ fn check_schedule(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
 
 /// Validates a `before(...)`, `after(...)`, or `when in_state(...)` schedule modifier.
 fn check_sched_mod(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
-    if let Some(in_st) = first_child(node, SyntaxKind::InStateExpr)
-        && let Some(p) = first_child(&in_st, SyntaxKind::Path)
-    {
-        validate_state_variant_path(ctx, &path_text(&p), span_of(&p));
+    let toks = tokens_non_trivia(node);
+    let mod_kw = toks.first().map_or("", |t| t.text());
+    match mod_kw {
+        "when" => {
+            if let Some(in_st) = first_child(node, SyntaxKind::InStateExpr) {
+                if let Some(p) = first_child(&in_st, SyntaxKind::Path) {
+                    validate_state_variant_path(ctx, &path_text(&p), span_of(&p));
+                }
+            } else {
+                ctx.err(
+                    "E0102",
+                    span_of(node),
+                    "`when` schedule modifier requires `in_state(State::Variant)`",
+                    "expected `in_state(State::Variant)`",
+                );
+            }
+        }
+        "before" | "after" => {
+            if let Some(p) = first_child(node, SyntaxKind::Path) {
+                let target = path_text(&p);
+                let imported = target
+                    .rsplit_once("::")
+                    .is_some_and(|(m, _)| ctx.imports.iter().any(|i| i == m));
+                if ctx.extern_sets.contains(&target)
+                    || ctx.extern_systems.contains(&target)
+                    || ctx.fsms.contains_key(&target)
+                {
+                    ctx.used_items.insert(target);
+                } else if !ctx.schedule_sets.contains(&target)
+                    && !ctx.local_systems.contains_key(&target)
+                    && !imported
+                {
+                    ctx.err(
+                        "E0101",
+                        span_of(&p),
+                        format!("unknown set or system `{target}` in `{mod_kw}(...)`"),
+                        "undeclared set or system",
+                    );
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -497,6 +592,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             read_msgs: HashSet::new(),
             in_par_chain: false,
             has_entity_cmds: false,
+            narrowed_opt_cols: Vec::new(),
         }
     }
 
@@ -587,32 +683,39 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
-    /// Emits `E0102` when `actual` disagrees with non-unit `expected` (ignoring recovery `Unit`).
+    /// Emits `E0102` when `actual` disagrees with `expected` (ignoring recovery `Error` and diverging `Never`).
     pub(super) fn expect_ty(
         &mut self,
-        actual: &MirType,
-        expected: &MirType,
+        actual: &SemaTy,
+        expected: &SemaTy,
         sp: Range<usize>,
         what: &str,
         label: &str,
     ) {
-        if *expected != MirType::Unit && *actual != MirType::Unit && actual != expected {
-            self.ctx.err_mismatch(sp, what, expected, actual, label);
+        if let (Some(a), Some(e)) = (actual.as_known(), expected.as_known())
+            && a != e
+        {
+            self.ctx.err_mismatch(sp, what, e, a, label);
         }
     }
 
     /// Checks `ex` expecting `Entity`, emitting `E0102` on mismatch.
     pub(super) fn require_entity(&mut self, ex: &ExprRef, msg: &str) {
-        if self.check_expr_ref(ex, &MirType::Entity) != MirType::Entity {
+        let ty = self.check_expr_ref(ex, Some(&MirType::Entity));
+        if let Some(k) = ty.as_known()
+            && *k != MirType::Entity
+        {
             self.ctx.err("E0102", ex.span(), msg, "expected `Entity`");
         }
     }
 
     /// Checks `ex` expecting `bool`, emitting `E0102` on mismatch.
     pub(super) fn require_bool(&mut self, ex: &ExprRef, what: &str) {
-        let ty = self.check_expr_ref(ex, &MirType::Bool);
-        if ty != MirType::Bool {
-            let msg = format!("{what} must be `bool`, found `{}`", ty.canonical_name());
+        let ty = self.check_expr_ref(ex, Some(&MirType::Bool));
+        if let Some(k) = ty.as_known()
+            && *k != MirType::Bool
+        {
+            let msg = format!("{what} must be `bool`, found `{}`", k.canonical_name());
             self.ctx.err("E0102", ex.span(), msg, "expected `bool`");
         }
     }
@@ -634,29 +737,40 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
     // --- Blocks, Statements & Component Initializers ---
 
     /// Type-checks a `{ stmt*; tail_expr? }` block in a fresh lexical scope.
-    pub(super) fn check_block(&mut self, blk: &SyntaxNode, expected: &MirType) -> MirType {
+    pub(super) fn check_block(&mut self, blk: &SyntaxNode, expected: Option<&MirType>) -> SemaTy {
         self.push_scope();
-        let mut tail_ty = MirType::Unit;
+        let mut diverged = false;
+        let mut tail_ty = SemaTy::unit();
         let children: Vec<SyntaxNode> = blk.children().collect();
         for (i, ch) in children.iter().enumerate() {
             if i + 1 == children.len() && is_expr_kind(ch.kind()) {
                 tail_ty = self.check_expr_node(ch, expected);
-            } else {
-                self.check_stmt(ch);
+                diverged = tail_ty.is_never();
+            } else if self.check_stmt(ch).is_never() {
+                diverged = true;
             }
         }
-        if tail_ty == MirType::Unit
+        if children.last().is_none_or(|c| !is_expr_kind(c.kind()))
             && let Some(ExprRef::Tok(t)) = expr_children(blk).last()
         {
             tail_ty = self.check_expr_token(t, expected);
+            diverged = tail_ty.is_never();
+        }
+        if diverged
+            && children.last().is_none_or(|c| !is_expr_kind(c.kind()))
+            && expr_children(blk).is_empty()
+        {
+            tail_ty = SemaTy::Never;
         }
         self.pop_scope();
-        self.ctx.expr_types.insert(key_of(blk), tail_ty.clone());
+        self.ctx
+            .expr_types
+            .insert(key_of(blk), tail_ty.clone().into_mir());
         tail_ty
     }
 
     /// Type-checks one statement inside a block (commands, control flow, `let`, assignments, logs).
-    fn check_stmt(&mut self, stmt: &SyntaxNode) {
+    fn check_stmt(&mut self, stmt: &SyntaxNode) -> SemaTy {
         match stmt.kind() {
             SyntaxKind::LetStmt => self.check_let_stmt(stmt),
             SyntaxKind::AssignOrExprStmt => self.check_assign_or_expr_stmt(stmt),
@@ -680,7 +794,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 self.forbid_in_pure_fn("spawn_batch", span_of(stmt));
                 self.has_entity_cmds = true;
                 for ex in expr_children(stmt).iter().take(2) {
-                    self.check_expr_ref(ex, &MirType::U32);
+                    let bty = self.check_expr_ref(ex, Some(&MirType::U32));
+                    self.expect_ty(
+                        &bty,
+                        &SemaTy::Known(MirType::U32),
+                        ex.span(),
+                        "`spawn_batch` range bound",
+                        "expected `u32`",
+                    );
                 }
                 self.push_scope();
                 if let Some(vt) = last_ident(stmt) {
@@ -712,11 +833,28 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 self.forbid_in_pure_fn("remove", span_of(stmt));
                 self.has_entity_cmds = true;
                 for p in paths_before_lparen(stmt) {
-                    self.ctx
-                        .require_component(&path_text(&p), span_of(&p), "in `remove`");
+                    let cname = path_text(&p);
+                    if self.ctx.require_component(&cname, span_of(&p), "in `remove`")
+                        && let Some(cinfo) = self.ctx.components.get(&cname)
+                        && (cinfo.readonly || cinfo.is_relation)
+                    {
+                        self.ctx.err(
+                            "E0302",
+                            span_of(&p),
+                            format!("cannot `remove` read-only component or relation `{cname}`"),
+                            "read-only component or relation",
+                        );
+                    }
                 }
                 if let Some(ex) = expr_children_after_lparen(stmt).first() {
-                    self.check_expr_ref(ex, &MirType::Entity);
+                    self.require_entity(ex, "`remove` target must be `Entity`");
+                } else {
+                    self.ctx.err(
+                        "E0102",
+                        span_of(stmt),
+                        "`remove<...>(entity)` expects an `Entity` argument",
+                        "missing `Entity` target",
+                    );
                 }
             }
             SyntaxKind::DespawnStmt => {
@@ -769,26 +907,50 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         "remove `@par` so messages flush deterministically",
                     );
                 }
-                if let Some(ex) = expr_children(stmt).first()
-                    && let MirType::Struct { name, .. } = self.check_expr_ref(ex, &MirType::Unit)
-                {
-                    self.sent_msgs.insert(name);
+                if let Some(ex) = expr_children(stmt).first() {
+                    let mty = self.check_expr_ref(ex, None);
+                    if let Some(MirType::Struct { name, .. }) = mty.as_known()
+                        && self.ctx.messages.contains_key(name)
+                    {
+                        self.sent_msgs.insert(name.clone());
+                    } else if let Some(k) = mty.as_known() {
+                        self.ctx.err(
+                            "E0102",
+                            ex.span(),
+                            format!(
+                                "`send` requires a declared `message` payload, found `{}`",
+                                k.canonical_name()
+                            ),
+                            "expected `message` value",
+                        );
+                    }
                 }
             }
             SyntaxKind::IfStmt => {
-                if let Some(ife) = first_child(stmt, SyntaxKind::IfExpr) {
-                    self.check_if_expr(&ife, &MirType::Unit);
+                if let Some(ife) = first_child(stmt, SyntaxKind::IfExpr)
+                    && self.check_if_stmt_expr(&ife).is_never()
+                {
+                    return SemaTy::Never;
                 }
             }
             SyntaxKind::MatchStmt => {
-                if let Some(me) = first_child(stmt, SyntaxKind::MatchExpr) {
-                    self.check_match_expr(&me, &MirType::Unit);
+                if let Some(me) = first_child(stmt, SyntaxKind::MatchExpr)
+                    && self.check_match_stmt_expr(&me).is_never()
+                {
+                    return SemaTy::Never;
                 }
             }
             SyntaxKind::ForStmt => {
                 let var_tok = tokens_non_trivia(stmt).into_iter().nth(1);
                 for ex in expr_children(stmt).iter().take(2) {
-                    self.check_expr_ref(ex, &MirType::I32);
+                    let bty = self.check_expr_ref(ex, Some(&MirType::I32));
+                    self.expect_ty(
+                        &bty,
+                        &SemaTy::Known(MirType::I32),
+                        ex.span(),
+                        "`for` range bound",
+                        "expected `i32`",
+                    );
                 }
                 self.loop_depth += 1;
                 self.push_scope();
@@ -803,7 +965,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     );
                 }
                 if let Some(blk) = first_child(stmt, SyntaxKind::Block) {
-                    self.check_block(&blk, &MirType::Unit);
+                    self.check_block(&blk, Some(&MirType::Unit));
                 }
                 self.pop_scope();
                 self.loop_depth -= 1;
@@ -817,19 +979,29 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         "not inside a `for` loop",
                     );
                 }
+                return SemaTy::Never;
             }
             SyntaxKind::ReturnStmt => {
                 let exp = self.expected_ret.clone();
                 if let Some(ex) = expr_children(stmt).first() {
-                    let got = self.check_expr_ref(ex, &exp);
+                    let got = self.check_expr_ref(ex, Some(&exp));
                     self.expect_ty(
                         &got,
-                        &exp,
+                        &SemaTy::Known(exp),
                         ex.span(),
                         "return type mismatch",
                         "mismatched return type",
                     );
+                } else {
+                    self.expect_ty(
+                        &SemaTy::unit(),
+                        &SemaTy::Known(exp),
+                        span_of(stmt),
+                        "return type mismatch",
+                        "missing return value",
+                    );
                 }
+                return SemaTy::Never;
             }
             SyntaxKind::LogStmt => self.check_log_stmt(stmt),
             SyntaxKind::AssertStmt => {
@@ -837,11 +1009,24 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     self.require_bool(cond, "`assert!` condition");
                 }
             }
-            _ if is_expr_kind(stmt.kind()) => {
-                self.check_expr_node(stmt, &MirType::Unit);
-            }
+            _ if is_expr_kind(stmt.kind()) => match stmt.kind() {
+                SyntaxKind::IfExpr => {
+                    if self.check_if_stmt_expr(stmt).is_never() {
+                        return SemaTy::Never;
+                    }
+                }
+                SyntaxKind::MatchExpr => {
+                    if self.check_match_stmt_expr(stmt).is_never() {
+                        return SemaTy::Never;
+                    }
+                }
+                _ => {
+                    self.check_expr_node(stmt, None);
+                }
+            },
             _ => {}
         }
+        SemaTy::unit()
     }
 
     /// Type-checks `let [mut] name [: Type] = expr;` and propagates optional annotation hints.
@@ -850,11 +1035,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         let _ = toks.next(); // `let`
         let mutable = has_token(stmt, SyntaxKind::KwMut);
         let name_tok = toks.find(|t| t.kind() == SyntaxKind::Ident);
-        let ann_ty =
-            first_child(stmt, SyntaxKind::Type).map(|t| self.ctx.resolve_type_node(&t, false));
-        let init_ty = nth_expr_child(stmt, 0).map_or(MirType::Unit, |ex| {
-            self.check_expr_ref(&ex, ann_ty.as_ref().unwrap_or(&MirType::Unit))
-        });
+        let ann_ty = first_child(stmt, SyntaxKind::Type)
+            .map(|t| self.ctx.resolve_type_node_sema(&t, false));
+        let hint = ann_ty.as_ref().and_then(SemaTy::as_known);
+        let init_ty = nth_expr_child(stmt, 0)
+            .map_or(SemaTy::Error, |ex| self.check_expr_ref(&ex, hint));
         if let Some(ref ann) = ann_ty {
             self.expect_ty(
                 &init_ty,
@@ -864,7 +1049,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 "type mismatch",
             );
         }
-        let final_ty = ann_ty.unwrap_or(init_ty);
+        let final_ty = ann_ty.unwrap_or(init_ty).into_mir();
         self.ctx.expr_types.insert(key_of(stmt), final_ty.clone());
         if let Some(nt) = name_tok {
             self.insert_var(
@@ -883,11 +1068,18 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         match two_expr_children(stmt) {
             (Some(lhs), Some(rhs)) => {
                 let lhs_ty = self.check_lvalue(&lhs);
-                let rhs_ty = self.check_expr_ref(&rhs, &lhs_ty);
-                let valid_vec_scale = (has_token(stmt, SyntaxKind::StarEq)
-                    || has_token(stmt, SyntaxKind::SlashEq))
-                    && matches!(lhs_ty, MirType::Vec2 | MirType::Vec3 | MirType::Vec4)
-                    && rhs_ty == MirType::F32;
+                let rhs_ty = self.check_expr_ref(&rhs, lhs_ty.as_known());
+                let assign_op = tokens_non_trivia(stmt)
+                    .into_iter()
+                    .find(|t| t.kind().is_assign_op())
+                    .map(|t| t.kind());
+                let valid_vec_scale = matches!(
+                    assign_op,
+                    Some(SyntaxKind::StarEq | SyntaxKind::SlashEq)
+                ) && matches!(
+                    lhs_ty.as_known(),
+                    Some(MirType::Vec2 | MirType::Vec3 | MirType::Vec4)
+                ) && rhs_ty.as_known() == Some(&MirType::F32);
                 if !valid_vec_scale {
                     self.expect_ty(
                         &rhs_ty,
@@ -897,9 +1089,76 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         "incompatible types",
                     );
                 }
+                if let (Some(op), Some(lt), Some(rt)) =
+                    (assign_op, lhs_ty.as_known(), rhs_ty.as_known())
+                    && op != SyntaxKind::Eq
+                {
+                    let ok = match op {
+                        SyntaxKind::PlusEq | SyntaxKind::MinusEq => {
+                            lt == rt
+                                && (lt.is_int()
+                                    || lt.is_float()
+                                    || matches!(lt, MirType::Vec2 | MirType::Vec3 | MirType::Vec4))
+                        }
+                        SyntaxKind::StarEq => {
+                            valid_vec_scale
+                                || (lt == rt
+                                    && (lt.is_int()
+                                        || lt.is_float()
+                                        || matches!(
+                                            lt,
+                                            MirType::Vec2
+                                                | MirType::Vec3
+                                                | MirType::Vec4
+                                                | MirType::Quat
+                                                | MirType::Mat4
+                                        )))
+                        }
+                        SyntaxKind::SlashEq => {
+                            valid_vec_scale
+                                || (lt == rt
+                                    && (lt.is_int()
+                                        || lt.is_float()
+                                        || matches!(
+                                            lt,
+                                            MirType::Vec2 | MirType::Vec3 | MirType::Vec4
+                                        )))
+                        }
+                        SyntaxKind::PercentEq => lt == rt && (lt.is_int() || lt.is_float()),
+                        SyntaxKind::AmpEq
+                        | SyntaxKind::PipeEq
+                        | SyntaxKind::CaretEq
+                        | SyntaxKind::ShlEq
+                        | SyntaxKind::ShrEq => lt == rt && lt.is_int(),
+                        _ => true,
+                    };
+                    if !ok {
+                        self.ctx.err(
+                            "E0102",
+                            span_of(stmt),
+                            format!(
+                                "invalid compound assignment on `{}` and `{}`",
+                                lt.canonical_name(),
+                                rt.canonical_name()
+                            ),
+                            "unsupported operand types for compound assignment",
+                        );
+                    }
+                }
             }
+            (Some(ExprRef::Node(ex)), None) => match ex.kind() {
+                SyntaxKind::IfExpr => {
+                    self.check_if_stmt_expr(&ex);
+                }
+                SyntaxKind::MatchExpr => {
+                    self.check_match_stmt_expr(&ex);
+                }
+                _ => {
+                    self.check_expr_node(&ex, None);
+                }
+            },
             (Some(ex), None) => {
-                self.check_expr_ref(&ex, &MirType::Unit);
+                self.check_expr_ref(&ex, None);
             }
             _ => {}
         }
@@ -910,39 +1169,70 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         self.forbid_in_pure_fn("trigger", span_of(stmt));
         self.has_entity_cmds = true;
         let exprs = expr_children(stmt);
-        if exprs.len() == 2 {
-            self.require_entity(
-                &exprs[0],
-                "first argument to 2-arg `trigger` must be `Entity`",
-            );
-            if let MirType::Struct { ref name, .. } = self.check_expr_ref(&exprs[1], &MirType::Unit)
-                && self
-                    .ctx
-                    .events
-                    .get(name)
-                    .is_some_and(|ev| !ev.def.is_entity_event)
-            {
+        match exprs.as_slice() {
+            [ev_ex] => {
+                let ety = self.check_expr_ref(ev_ex, None);
+                if let Some(MirType::Struct { name, .. }) = ety.as_known()
+                    && let Some(ev) = self.ctx.events.get(name)
+                {
+                    if ev.def.is_entity_event {
+                        self.ctx.err(
+                            "E0403",
+                            ev_ex.span(),
+                            format!(
+                                "`entity event {name}` requires 2-arg `trigger(target, {name} {{ ... }})`"
+                            ),
+                            "missing target `Entity`",
+                        );
+                    }
+                } else if let Some(k) = ety.as_known() {
+                    self.ctx.err(
+                        "E0102",
+                        ev_ex.span(),
+                        format!(
+                            "`trigger` requires a declared `event` payload, found `{}`",
+                            k.canonical_name()
+                        ),
+                        "expected `event` value",
+                    );
+                }
+            }
+            [tgt_ex, ev_ex] => {
+                self.require_entity(tgt_ex, "first argument to 2-arg `trigger` must be `Entity`");
+                let ety = self.check_expr_ref(ev_ex, None);
+                if let Some(MirType::Struct { name, .. }) = ety.as_known()
+                    && let Some(ev) = self.ctx.events.get(name)
+                {
+                    if !ev.def.is_entity_event {
+                        self.ctx.err(
+                            "E0403",
+                            ev_ex.span(),
+                            format!(
+                                "global `event {name}` requires 1-arg `trigger({name} {{ ... }})`"
+                            ),
+                            "2-arg `trigger` used on global event",
+                        );
+                    }
+                } else if let Some(k) = ety.as_known() {
+                    self.ctx.err(
+                        "E0102",
+                        ev_ex.span(),
+                        format!(
+                            "`trigger` requires a declared `event` payload, found `{}`",
+                            k.canonical_name()
+                        ),
+                        "expected `event` value",
+                    );
+                }
+            }
+            _ => {
                 self.ctx.err(
                     "E0403",
-                    exprs[1].span(),
-                    format!("global `event {name}` requires 1-arg `trigger({name} {{ ... }})`"),
-                    "2-arg `trigger` used on global event",
+                    span_of(stmt),
+                    "`trigger` expects 1 argument (global event) or 2 arguments (`target, entity_event`)",
+                    "wrong `trigger` argument count",
                 );
             }
-        } else if let Some(ex) = exprs.first()
-            && let MirType::Struct { ref name, .. } = self.check_expr_ref(ex, &MirType::Unit)
-            && self
-                .ctx
-                .events
-                .get(name)
-                .is_some_and(|ev| ev.def.is_entity_event)
-        {
-            self.ctx.err(
-                "E0403",
-                ex.span(),
-                format!("`entity event {name}` requires 2-arg `trigger(target, {name} {{ ... }})`"),
-                "missing target `Entity`",
-            );
         }
     }
 
@@ -964,12 +1254,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             );
         }
         for a in args.iter().skip(1) {
-            let ty = self.check_expr_ref(a, &MirType::Unit);
-            if !is_loggable_type(&ty) {
+            let ty = self.check_expr_ref(a, None);
+            if let Some(k) = ty.as_known()
+                && !is_loggable_type(k)
+            {
                 self.ctx.err(
                     "E0402",
                     a.span(),
-                    format!("unsupported log argument type `{}`", ty.canonical_name()),
+                    format!("unsupported log argument type `{}`", k.canonical_name()),
                     "type cannot be formatted in Kratu logs",
                 );
             }
@@ -1014,7 +1306,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             .get("EntityName")
                             .and_then(|c| c.fields.first())
                             .map_or(MirType::InlineStr(64), |f| f.ty.clone());
-                        self.check_expr_ref(&args[0], &cap_ty);
+                        self.check_expr_ref(&args[0], Some(&cap_ty));
                     }
                 }
                 "DespawnOnExit" => {
@@ -1096,20 +1388,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             };
             let fty = f.ty.clone();
             if let Some(ex) = expr_children(&fi).first() {
-                let vty = self.check_expr_ref(ex, &fty);
+                let vty = self.check_expr_ref(ex, Some(&fty));
                 self.expect_ty(
                     &vty,
-                    &fty,
+                    &SemaTy::Known(fty.clone()),
                     ex.span(),
                     &format!("field `{fname}`"),
                     "field type mismatch",
                 );
             } else if let Some(v) = self.lookup_var_mut(fname) {
                 v.used = true;
-                let vty = v.ty.clone();
+                let vty = SemaTy::Known(v.ty.clone());
                 self.expect_ty(
                     &vty,
-                    &fty,
+                    &SemaTy::Known(fty.clone()),
                     span_of(&fi),
                     &format!("shorthand field `{fname}`"),
                     "type mismatch",

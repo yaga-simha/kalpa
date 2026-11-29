@@ -57,6 +57,14 @@ const CONTEXTUAL_KEYWORDS = [
 
 const SCHED_RESERVED_CTX = new Set(['set', 'chain', 'before', 'after', 'when']);
 
+const HARD_KEYWORDS = [
+  'module', 'use', 'extern', 'const', 'struct', 'enum', 'component', 'tag',
+  'resource', 'state', 'substate', 'fsm', 'relation', 'event', 'message',
+  'schedule', 'sys', 'on', 'fn', 'let', 'mut', 'if', 'else', 'for', 'in',
+  'match', 'return', 'break', 'continue', 'as', 'true', 'false', 'spawn',
+  'spawn_batch', 'set_state', 'once', 'while', 'loop',
+];
+
 function commaSep1(rule) {
   return seq(rule, repeat(seq(',', rule)), optional(','));
 }
@@ -99,7 +107,7 @@ function makeNoStructExprRules($) {
       $.unary_expression,
     ),
     alias(
-      prec(PREC.postfix, seq(field('value', expr), '.', field('field', $._ident_or_ctx))),
+      prec(PREC.postfix, seq(field('value', expr), '.', field('field', $._member_ident))),
       $.field_expression,
     ),
     alias(
@@ -181,6 +189,11 @@ module.exports = grammar({
       'InlineStr',
     ),
 
+    _member_ident: $ => choice(
+      $._ident_or_ctx,
+      ...HARD_KEYWORDS,
+    ),
+
     _ident_no_transition: $ => choice(
       $.identifier,
       ...CONTEXTUAL_KEYWORDS.filter(kw => kw !== 'transition'),
@@ -251,8 +264,11 @@ module.exports = grammar({
       $.array_type,
       $.option_type,
       $.inline_str_type,
+      $.unit_type,
       $.path,
     ),
+
+    unit_type: _ => seq('(', ')'),
 
     array_type: $ => seq(
       '[',
@@ -923,7 +939,7 @@ module.exports = grammar({
     binary_expression: $ => makeBinaryRules($, $._expr),
     cast_expression: $ => prec.left(PREC.cast, seq(field('value', $._expr), 'as', field('type', $.type))),
     unary_expression: $ => prec(PREC.unary, seq(field('operator', choice('-', '!', '~')), field('operand', $._expr))),
-    field_expression: $ => prec(PREC.postfix, seq(field('value', $._expr), '.', field('field', $._ident_or_ctx))),
+    field_expression: $ => prec(PREC.postfix, seq(field('value', $._expr), '.', field('field', $._member_ident))),
     call_expression: $ => prec(
       PREC.postfix,
       seq(
@@ -1006,7 +1022,6 @@ module.exports = grammar({
 
     pattern: $ => choice(
       '_',
-      $.range_pattern,
       seq(optional('-'), $.int_literal),
       $.boolean_literal,
       $.none_pattern,
@@ -1015,17 +1030,6 @@ module.exports = grammar({
     ),
 
     none_pattern: _ => prec(2, 'None'),
-
-    range_pattern: $ => seq(
-      field('start', $._range_pattern_bound),
-      field('operator', choice('..', '..=')),
-      field('end', $._range_pattern_bound),
-    ),
-
-    _range_pattern_bound: $ => choice(
-      seq(optional('-'), $.int_literal),
-      $.path,
-    ),
 
     some_pattern: $ => prec(2, seq(
       'Some',
@@ -1038,7 +1042,10 @@ module.exports = grammar({
     boolean_literal: _ => choice('true', 'false'),
 
     int_literal: _ => token(
-      /(?:0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0b[01](?:_?[01])*|0o[0-7](?:_?[0-7])*|[0-9](?:_?[0-9])*)(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64|f32|f64))?/,
+      choice(
+        /(?:0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0b[01](?:_?[01])*|0o[0-7](?:_?[0-7])*)(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64))?/,
+        /[0-9](?:_?[0-9])*(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64|f32|f64))?/,
+      ),
     ),
 
     float_literal: _ => token(

@@ -168,9 +168,9 @@ fn format_tree(root: &SyntaxNode, config: &FormatConfig) -> String {
         out.push_str(text);
         at_file_start = false;
 
-        // Track closure parameter pipes (`|a, b|`).
+        // Track closure parameter pipes (`|a, b|`) in closures, `spawn_batch`, `.spawn`, and `fsm`.
         let mut was_closing_closure_pipe = false;
-        if kind == SyntaxKind::Pipe && parent_kind == Some(SyntaxKind::Closure) {
+        if kind == SyntaxKind::Pipe && is_closure_pipe_ctx(parent_kind) {
             if in_closure_params {
                 in_closure_params = false;
                 was_closing_closure_pipe = true;
@@ -290,6 +290,18 @@ fn is_operator(kind: SyntaxKind) -> bool {
         )
 }
 
+fn is_closure_pipe_ctx(parent: Option<SyntaxKind>) -> bool {
+    matches!(
+        parent,
+        Some(
+            SyntaxKind::Closure
+                | SyntaxKind::SpawnBatchStmt
+                | SyntaxKind::ChainOp
+                | SyntaxKind::FsmTransition
+        )
+    )
+}
+
 /// Determines whether a single ASCII space should be emitted between `prev` and `curr`
 /// when both tokens appear on the same line.
 fn needs_space(
@@ -346,9 +358,12 @@ fn needs_space(
         return false;
     }
 
-    // Unary prefix operators (`-x`, `!flag`) have no space after the operator.
+    // Unary prefix operators (`-x`, `!flag`, `-1` in patterns & `@meta`) have no space after.
     if matches!(prev.kind, SyntaxKind::Minus | SyntaxKind::Bang)
-        && prev.parent_kind == Some(SyntaxKind::UnaryExpr)
+        && matches!(
+            prev.parent_kind,
+            Some(SyntaxKind::UnaryExpr | SyntaxKind::Pattern | SyntaxKind::MetaVal)
+        )
     {
         return false;
     }
@@ -392,11 +407,11 @@ fn needs_space(
     }
 
     // Closure parameter delimiters `|a, b| body`.
-    if prev.kind == SyntaxKind::Pipe && prev.parent_kind == Some(SyntaxKind::Closure) {
+    if prev.kind == SyntaxKind::Pipe && is_closure_pipe_ctx(prev.parent_kind) {
         // Opening `|` has no space after; closing `|` has a space after.
         return prev.was_closing_closure_pipe;
     }
-    if curr == SyntaxKind::Pipe && curr_parent == Some(SyntaxKind::Closure) {
+    if curr == SyntaxKind::Pipe && is_closure_pipe_ctx(curr_parent) {
         // Closing `|` has no space before; opening `|` has a space before unless after `(`/etc.
         return !in_closure_params;
     }
@@ -503,5 +518,15 @@ mod tests {
                 reparsed.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn formats_spawn_batch_pattern_neg_meta_neg_and_empty_closure() {
+        let src = "@meta(v:-1)\nmodule demo::fmt_p2;\nfn m(x:i32)->i32{\nmatch x{-1=>0,_=>1}\n}\nsys s{\nspawn_batch(0..4,| i |{\n});\nlet _n=query(e:Entity).filter(||true).count();\n}\nschedule Update{s}\n";
+        let formatted = format_kratu(src).expect("formats cleanly");
+        assert!(formatted.contains("@meta(v: -1)"), "{formatted}");
+        assert!(formatted.contains("-1 => 0"), "{formatted}");
+        assert!(formatted.contains("spawn_batch(0..4, |i| {"), "{formatted}");
+        assert!(formatted.contains(".filter(|| true)"), "{formatted}");
     }
 }

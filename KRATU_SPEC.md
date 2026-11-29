@@ -818,7 +818,7 @@ MetaVal         ::= '-'? IntLit | '-'? FloatLit | StringLit | 'true' | 'false'
                   | '[' (MetaVal (',' MetaVal)* ','?)? ']'
 Path            ::= IdentOrCtx ('::' IdentOrCtx)*
 
-Type            ::= ArrayType | OptionType | InlineStrType | Path
+Type            ::= ArrayType | OptionType | InlineStrType | '(' ')' | Path
 ArrayType       ::= '[' Type ';' (IntLit | Path) ']'
 OptionType      ::= 'Option' '<' Type '>'
 InlineStrType   ::= 'InlineStr' '<' IntLit '>'
@@ -941,7 +941,7 @@ MatchArm        ::= Pattern '=>' (Block | Expr)
 Pattern         ::= '_' | '-'? IntLit | 'true' | 'false' | 'None'
                   | 'Some' '(' Pattern ')' | Path
 
-PostfixOp       ::= '.' IdentOrCtx ('(' ArgList ')')?
+PostfixOp       ::= '.' (IdentOrCtx | HardKw) ('(' ArgList ')')?
                   | '(' ArgList ')'
                   | '[' Expr ']'
                   | '{' FieldInitList '}'                (* ONLY when allow_struct_lit == true *)

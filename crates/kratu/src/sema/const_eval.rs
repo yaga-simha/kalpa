@@ -206,7 +206,15 @@ impl SemaCtx<'_> {
                 MirConst::Str(s)
             }
             SyntaxKind::IntLit => {
-                let (v, suf) = parse_int_u64(tok.text())?;
+                let Some((v, suf)) = parse_int_u64(tok.text()) else {
+                    self.err(
+                        "E0102",
+                        token_span(tok),
+                        "integer literal overflows `u64`",
+                        "integer literal out of range",
+                    );
+                    return None;
+                };
                 let target_ty = match suf.and_then(int_suffix_type) {
                     Some(ty) => ty,
                     None if *expected == MirType::Unit => {
@@ -220,6 +228,18 @@ impl SemaCtx<'_> {
                     None => return None,
                 };
                 if *expected != MirType::Unit && target_ty != *expected {
+                    return None;
+                }
+                if !int_fits_nonneg(v, &target_ty) {
+                    self.err(
+                        "E0102",
+                        token_span(tok),
+                        format!(
+                            "integer literal `{v}` out of range for `{}`",
+                            target_ty.canonical_name()
+                        ),
+                        "integer literal out of range",
+                    );
                     return None;
                 }
                 match target_ty {
@@ -367,10 +387,13 @@ impl SemaCtx<'_> {
                         .next()
                         .ok_or(RepeatCountErr::Invalid)?;
                     let v = self.eval_repeat_count_i128(&inner, is_local)?;
-                    if v < 0 || int_fits_type(v, &target) {
-                        Ok(v)
-                    } else {
-                        Err(RepeatCountErr::Overflow)
+                    match target {
+                        MirType::U8 if v < 0 => Ok(i128::from((v as i64) as u8)),
+                        MirType::U16 if v < 0 => Ok(i128::from((v as i64) as u16)),
+                        MirType::U32 | MirType::Usize if v < 0 => Ok(i128::from((v as i64) as u32)),
+                        MirType::U64 if v < 0 => Ok(i128::from((v as i64) as u64)),
+                        _ if v < 0 || int_fits_type(v, &target) => Ok(v),
+                        _ => Err(RepeatCountErr::Overflow),
                     }
                 }
                 _ => Err(RepeatCountErr::Invalid),
@@ -400,7 +423,7 @@ impl SemaCtx<'_> {
                 } else {
                     inner_exp
                 };
-                if !self.check_option_budget(&inner_ty, span_of(node)) {
+                if !self.check_option_inner(&inner_ty, span_of(node)) {
                     return None;
                 }
                 self.expr_types
@@ -413,9 +436,14 @@ impl SemaCtx<'_> {
             SyntaxKind::Path => self.eval_const_path(node, expected),
             SyntaxKind::UnaryExpr => {
                 let op = tokens_non_trivia(node).first()?.kind();
-                let ConstVal::Scalar(c) =
-                    self.eval_const_ref(&expr_children(node).into_iter().next()?, expected)?
-                else {
+                let child = expr_children(node).into_iter().next()?;
+                if op == SyntaxKind::Minus
+                    && let ExprRef::Tok(ref tok) = child
+                    && tok.kind() == SyntaxKind::IntLit
+                {
+                    return self.eval_neg_int_token(tok, expected).map(ConstVal::Scalar);
+                }
+                let ConstVal::Scalar(c) = self.eval_const_ref(&child, expected)? else {
                     return None;
                 };
                 eval_scalar_unary(op, c).map(ConstVal::Scalar)
@@ -522,6 +550,9 @@ impl SemaCtx<'_> {
             return None;
         }
         if !self.check_const_array_len(node, exp_len, elems_raw.len()) {
+            return None;
+        }
+        if elems_raw.is_empty() && exp_elem == MirType::Unit {
             return None;
         }
         let mut elem_ty = exp_elem;
@@ -686,6 +717,61 @@ impl SemaCtx<'_> {
         };
         let out = eval_scalar_binary(op, lc, rc)?;
         (*expected == MirType::Unit || out.ty() == *expected).then_some(ConstVal::Scalar(out))
+    }
+
+    /// Evaluates a negated integer literal `-tok` directly in `i128` range (so `-128_i8` succeeds).
+    fn eval_neg_int_token(
+        &mut self,
+        tok: &SyntaxToken,
+        expected: &MirType,
+    ) -> Option<MirConst> {
+        let Some((v, suf)) = parse_int_u64(tok.text()) else {
+            self.err(
+                "E0102",
+                token_span(tok),
+                "integer literal overflows `u64`",
+                "integer literal out of range",
+            );
+            return None;
+        };
+        let target_ty = match suf.and_then(int_suffix_type) {
+            Some(ty) => ty,
+            None if *expected == MirType::Unit => {
+                if v > (i32::MAX as u64) + 1 {
+                    MirType::I64
+                } else {
+                    MirType::I32
+                }
+            }
+            None if expected.is_int() => expected.clone(),
+            None => return None,
+        };
+        if *expected != MirType::Unit && target_ty != *expected {
+            return None;
+        }
+        if !int_fits_negated(v, &target_ty) {
+            self.err(
+                "E0102",
+                token_span(tok),
+                format!(
+                    "negated integer literal `-{v}` out of range for `{}`",
+                    target_ty.canonical_name()
+                ),
+                "integer literal out of range",
+            );
+            return None;
+        }
+        let mc = match target_ty {
+            MirType::I8 => MirConst::I8(0i8.wrapping_sub(v as i8)),
+            MirType::I16 => MirConst::I16(0i16.wrapping_sub(v as i16)),
+            MirType::I32 => MirConst::I32(0i32.wrapping_sub(v as i32)),
+            MirType::I64 => MirConst::I64(0i64.wrapping_sub(v as i64)),
+            MirType::F32 => MirConst::F32(-(v as f32)),
+            MirType::F64 => MirConst::F64(-(v as f64)),
+            _ => return None,
+        };
+        self.token_types.insert(token_key(tok), mc.ty());
+        Some(mc)
     }
 
     /// Resolves built-in vector/quaternion/matrix constants (`vec3::UP`, `quat::IDENTITY`, ...).
@@ -894,6 +980,34 @@ fn write_f32_lanes(buf: &mut [u8], off: usize, lanes: &[f32]) {
         if p + 4 <= buf.len() {
             buf[p..p + 4].copy_from_slice(&f.to_le_bytes());
         }
+    }
+}
+
+/// Checks whether non-negated magnitude `v` fits in `ty` (`P1 #15`).
+pub(super) fn int_fits_nonneg(v: u64, ty: &MirType) -> bool {
+    match ty {
+        MirType::U8 => v <= u64::from(u8::MAX),
+        MirType::I8 => v <= i8::MAX as u64,
+        MirType::U16 => v <= u64::from(u16::MAX),
+        MirType::I16 => v <= i16::MAX as u64,
+        MirType::U32 | MirType::Usize => v <= u64::from(u32::MAX),
+        MirType::I32 => v <= i32::MAX as u64,
+        MirType::U64 => true,
+        MirType::I64 => v <= i64::MAX as u64,
+        MirType::F32 | MirType::F64 => true,
+        _ => false,
+    }
+}
+
+/// Checks whether negated magnitude `-mag` fits in signed/float `ty` (rejecting unary `-` on unsigned).
+pub(super) fn int_fits_negated(mag: u64, ty: &MirType) -> bool {
+    match ty {
+        MirType::I8 => mag <= (i8::MAX as u64) + 1,
+        MirType::I16 => mag <= (i16::MAX as u64) + 1,
+        MirType::I32 => mag <= (i32::MAX as u64) + 1,
+        MirType::I64 => mag <= (i64::MAX as u64) + 1,
+        MirType::F32 | MirType::F64 => true,
+        _ => false,
     }
 }
 

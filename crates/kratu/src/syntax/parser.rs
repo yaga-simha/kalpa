@@ -82,6 +82,7 @@ pub(crate) fn parse_tokens(source: &str, tokens: &[Token]) -> (GreenNode, Vec<Di
         source,
         tokens,
         pos: 0,
+        pending_gt: None,
         builder: GreenNodeBuilder::new(),
         diags: Vec::new(),
     };
@@ -97,6 +98,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     /// Index of the next unconsumed token in `tokens`.
     pos: usize,
+    /// Pending second `>` byte span when splitting a `>>` (`Shr`) token closing nested generics.
+    pending_gt: Option<Range<usize>>,
     /// Lossless `rowan` tree builder accumulating nodes and tokens.
     builder: GreenNodeBuilder<'static>,
     /// Syntax diagnostics (`E0002`, `E0205`, `E0303`) accumulated during parsing.
@@ -110,6 +113,9 @@ impl<'a> Parser<'a> {
 
     /// Flushes all contiguous leading trivia tokens into the currently open CST node.
     fn eat_trivia(&mut self) {
+        if self.pending_gt.is_some() {
+            return;
+        }
         while let Some(tok) = self.tokens.get(self.pos) {
             if !tok.kind.is_trivia() {
                 break;
@@ -137,6 +143,9 @@ impl<'a> Parser<'a> {
 
     /// Returns the [`SyntaxKind`] of the next non-trivia token, or `None` at EOF.
     fn current(&self) -> Option<SyntaxKind> {
+        if self.pending_gt.is_some() {
+            return Some(Gt);
+        }
         self.peek_tok(0).map(|t| t.kind)
     }
 
@@ -147,11 +156,26 @@ impl<'a> Parser<'a> {
 
     /// Returns `true` if the `n`-th non-trivia lookahead token has kind `kind`.
     fn nth_is(&self, n: usize, kind: SyntaxKind) -> bool {
+        if self.pending_gt.is_some() {
+            if n == 0 {
+                return kind == Gt;
+            }
+            return self.peek_tok(n - 1).is_some_and(|t| t.kind == kind);
+        }
         self.peek_tok(n).is_some_and(|t| t.kind == kind)
     }
 
     /// Returns the source slice of the `n`-th non-trivia lookahead token.
     fn text_at(&self, n: usize) -> &'a str {
+        if let Some(sp) = &self.pending_gt {
+            if n == 0 {
+                return self.source.get(sp.clone()).unwrap_or(">");
+            }
+            return self
+                .peek_tok(n - 1)
+                .and_then(|t| self.source.get(t.span.clone()))
+                .unwrap_or("");
+        }
         self.peek_tok(n)
             .and_then(|t| self.source.get(t.span.clone()))
             .unwrap_or("")
@@ -169,12 +193,20 @@ impl<'a> Parser<'a> {
 
     /// Returns the byte span of the next non-trivia token (or `len..len` at EOF).
     fn current_span(&self) -> Range<usize> {
+        if let Some(sp) = &self.pending_gt {
+            return sp.clone();
+        }
         self.peek_tok(0)
             .map_or(self.source.len()..self.source.len(), |t| t.span.clone())
     }
 
     /// Flushes leading trivia and consumes one non-trivia token into the active CST node.
     fn bump(&mut self) {
+        if let Some(sp) = self.pending_gt.take() {
+            self.builder
+                .token(Gt.into(), self.source.get(sp).unwrap_or(">"));
+            return;
+        }
         self.eat_trivia();
         if let Some(tok) = self.tokens.get(self.pos) {
             self.builder.token(
@@ -228,6 +260,42 @@ impl<'a> Parser<'a> {
     /// Expects an identifier token, emitting `E0002` with `what` on mismatch.
     fn expect_ident(&mut self, what: &str) -> bool {
         self.expect(Ident, what)
+    }
+
+    /// Expects a member name after `.` (identifier, contextual keyword, or hard keyword).
+    fn expect_member_ident(&mut self, what: &str) -> bool {
+        if self
+            .current()
+            .is_some_and(|k| k == Ident || k.is_hard_keyword())
+        {
+            self.bump();
+            true
+        } else {
+            self.err_e0002(format!("expected {what}"), format!("expected {what}"));
+            false
+        }
+    }
+
+    /// Expects a closing `>` in a generic type, splitting `>>` (`Shr`) losslessly when nested.
+    fn expect_closing_gt(&mut self, what: &str) -> bool {
+        if self.eat(Gt) {
+            return true;
+        }
+        if self.pending_gt.is_none() && self.at(Shr) {
+            self.eat_trivia();
+            if let Some(tok) = self.tokens.get(self.pos) {
+                let mid = tok.span.start + 1;
+                self.builder.token(
+                    Gt.into(),
+                    self.source.get(tok.span.start..mid).unwrap_or(">"),
+                );
+                self.pending_gt = Some(mid..tok.span.end);
+                self.pos += 1;
+                return true;
+            }
+        }
+        self.err_e0002(format!("expected {what}"), format!("expected {what}"));
+        false
     }
 
     /// Expects contextual keyword `kw`, emitting `E0002` on mismatch without advancing.
@@ -474,13 +542,13 @@ impl<'a> Parser<'a> {
                 p.in_node(OptionType, |p| {
                     p.bump_n(2);
                     p.parse_type();
-                    p.expect(Gt, "`>` closing `Option<...>`");
+                    p.expect_closing_gt("`>` closing `Option<...>`");
                 });
             } else if p.at_ident("InlineStr") && p.nth_is(1, Lt) {
                 p.in_node(InlineStrType, |p| {
                     p.bump_n(2);
                     p.expect(IntLit, "integer capacity in `InlineStr<N>`");
-                    p.expect(Gt, "`>` closing `InlineStr<N>`");
+                    p.expect_closing_gt("`>` closing `InlineStr<N>`");
                 });
             } else if p.eat(LParen) {
                 p.expect(RParen, "`)` for unit type `()`");
@@ -1143,27 +1211,36 @@ impl<'a> Parser<'a> {
     fn parse_query_src(&mut self) {
         self.in_node(QuerySrc, |p| {
             p.bump(); // query
-            p.delimited(LParen, RParen, |p| {
-                p.in_node(QueryTerm, |p| {
-                    p.expect_ident("query column binding");
-                    p.expect_tok(Colon);
-                    if p.at_ident("Entity") && !p.nth_is(1, ColonColon) {
-                        p.bump();
-                    } else {
-                        if p.eat(Question) && !p.at(Amp) {
-                            p.err_e0002_help(
-                                "bare `?T` is invalid in `query(...)`",
-                                "expected `&` after `?`",
-                                "write `?&T` or `?&mut T` for optional query columns",
-                            );
+            p.expect_tok(LParen);
+            if p.at(RParen) {
+                p.err_e0002(
+                    "`query(...)` requires at least one column binding",
+                    "expected query term",
+                );
+            } else {
+                p.comma_sep1(RParen, |p| {
+                    p.in_node(QueryTerm, |p| {
+                        p.expect_ident("query column binding");
+                        p.expect_tok(Colon);
+                        if p.at_ident("Entity") && !p.nth_is(1, ColonColon) {
+                            p.bump();
                         } else {
-                            p.expect(Amp, "`&` in query term");
+                            if p.eat(Question) && !p.at(Amp) {
+                                p.err_e0002_help(
+                                    "bare `?T` is invalid in `query(...)`",
+                                    "expected `&` after `?`",
+                                    "write `?&T` or `?&mut T` for optional query columns",
+                                );
+                            } else {
+                                p.expect(Amp, "`&` in query term");
+                            }
+                            let _ = p.eat(KwMut);
+                            p.parse_path();
                         }
-                        let _ = p.eat(KwMut);
-                        p.parse_path();
-                    }
+                    });
                 });
-            });
+            }
+            p.expect_tok(RParen);
         });
     }
 
@@ -1216,9 +1293,11 @@ impl<'a> Parser<'a> {
     /// Parses `|param1, ...| (Block | Expr)`.
     fn parse_closure(&mut self) {
         self.in_node(Closure, |p| {
-            p.delimited(Pipe, Pipe, |p| {
-                p.expect_ident("closure parameter");
-            });
+            if !p.eat(OrOr) {
+                p.delimited(Pipe, Pipe, |p| {
+                    p.expect_ident("closure parameter");
+                });
+            }
             if p.at(LBrace) {
                 p.parse_block();
             } else {
@@ -1275,7 +1354,7 @@ impl<'a> Parser<'a> {
         match self.current() {
             Some(Dot) => self.in_node_at(cp, FieldExpr, |p| {
                 p.bump();
-                p.expect_ident("field or method name");
+                p.expect_member_ident("field or method name");
                 if p.at(LParen) {
                     p.parens(Self::parse_arg_list);
                 }

@@ -187,14 +187,6 @@ pub(crate) fn paths_before_lparen(node: &SyntaxNode) -> Vec<SyntaxNode> {
         .collect()
 }
 
-/// Extracts the bound identifier token inside a `Pattern` node (e.g. `x` in `Some(x)`).
-pub(crate) fn pattern_binding_token(pat: &SyntaxNode) -> Option<SyntaxToken> {
-    pat.descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == SyntaxKind::Ident && t.text() != "Some")
-        .last()
-}
-
 /// Returns the first direct `Ident` token of `node`, if any.
 pub(super) fn first_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
     node.children_with_tokens()
@@ -212,6 +204,14 @@ pub(super) fn last_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
     node.children_with_tokens()
         .filter_map(|e| e.into_token())
         .filter(|t| t.kind() == SyntaxKind::Ident)
+        .last()
+}
+
+/// Returns the last direct member identifier or hard-keyword token of a `FieldExpr` node.
+pub(super) fn last_member_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::Ident || t.kind().is_hard_keyword())
         .last()
 }
 

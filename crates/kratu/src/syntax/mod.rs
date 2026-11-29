@@ -259,6 +259,11 @@ syntax_kinds!(
 );
 
 impl SyntaxKind {
+    /// True for one of the 38 hard keywords (`module`..=`loop`).
+    pub(crate) fn is_hard_keyword(self) -> bool {
+        (self as u16) >= (Self::KwModule as u16) && (self as u16) <= (Self::KwLoop as u16)
+    }
+
     /// True for whitespace and comments that are preserved in the CST but skipped during parsing.
     pub(crate) fn is_trivia(self) -> bool {
         matches!(
@@ -466,5 +471,16 @@ sys check() {
         // `-x as f32` parses as CastExpr(UnaryExpr(x), Type(f32))
         let cast = first_child(&lets[1], SyntaxKind::CastExpr).unwrap();
         assert!(first_child(&cast, SyntaxKind::UnaryExpr).is_some());
+    }
+
+    #[test]
+    fn parses_empty_closure_nested_option_unit_type_and_hard_kw_member() {
+        let src = "module s;\nfn unit_fn() -> () {}\nsys s() { let _x: Option<Option<u32>> = None; let _n = query(e: Entity).filter(|| true).count(); let _f = c.state; }\n";
+        let out = parse(src);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert_eq!(out.root().unwrap().text().to_string(), src);
+
+        let empty_q = parse("module q;\nsys s { let _n = query().count(); }\n");
+        assert!(empty_q.diagnostics.iter().any(|d| d.code == "E0002"));
     }
 }

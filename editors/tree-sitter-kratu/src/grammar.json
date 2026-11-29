@@ -183,6 +183,167 @@
         }
       ]
     },
+    "_member_ident": {
+      "type": "CHOICE",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "_ident_or_ctx"
+        },
+        {
+          "type": "STRING",
+          "value": "module"
+        },
+        {
+          "type": "STRING",
+          "value": "use"
+        },
+        {
+          "type": "STRING",
+          "value": "extern"
+        },
+        {
+          "type": "STRING",
+          "value": "const"
+        },
+        {
+          "type": "STRING",
+          "value": "struct"
+        },
+        {
+          "type": "STRING",
+          "value": "enum"
+        },
+        {
+          "type": "STRING",
+          "value": "component"
+        },
+        {
+          "type": "STRING",
+          "value": "tag"
+        },
+        {
+          "type": "STRING",
+          "value": "resource"
+        },
+        {
+          "type": "STRING",
+          "value": "state"
+        },
+        {
+          "type": "STRING",
+          "value": "substate"
+        },
+        {
+          "type": "STRING",
+          "value": "fsm"
+        },
+        {
+          "type": "STRING",
+          "value": "relation"
+        },
+        {
+          "type": "STRING",
+          "value": "event"
+        },
+        {
+          "type": "STRING",
+          "value": "message"
+        },
+        {
+          "type": "STRING",
+          "value": "schedule"
+        },
+        {
+          "type": "STRING",
+          "value": "sys"
+        },
+        {
+          "type": "STRING",
+          "value": "on"
+        },
+        {
+          "type": "STRING",
+          "value": "fn"
+        },
+        {
+          "type": "STRING",
+          "value": "let"
+        },
+        {
+          "type": "STRING",
+          "value": "mut"
+        },
+        {
+          "type": "STRING",
+          "value": "if"
+        },
+        {
+          "type": "STRING",
+          "value": "else"
+        },
+        {
+          "type": "STRING",
+          "value": "for"
+        },
+        {
+          "type": "STRING",
+          "value": "in"
+        },
+        {
+          "type": "STRING",
+          "value": "match"
+        },
+        {
+          "type": "STRING",
+          "value": "return"
+        },
+        {
+          "type": "STRING",
+          "value": "break"
+        },
+        {
+          "type": "STRING",
+          "value": "continue"
+        },
+        {
+          "type": "STRING",
+          "value": "as"
+        },
+        {
+          "type": "STRING",
+          "value": "true"
+        },
+        {
+          "type": "STRING",
+          "value": "false"
+        },
+        {
+          "type": "STRING",
+          "value": "spawn"
+        },
+        {
+          "type": "STRING",
+          "value": "spawn_batch"
+        },
+        {
+          "type": "STRING",
+          "value": "set_state"
+        },
+        {
+          "type": "STRING",
+          "value": "once"
+        },
+        {
+          "type": "STRING",
+          "value": "while"
+        },
+        {
+          "type": "STRING",
+          "value": "loop"
+        }
+      ]
+    },
     "_ident_no_transition": {
       "type": "CHOICE",
       "members": [
@@ -843,7 +1004,24 @@
         },
         {
           "type": "SYMBOL",
+          "name": "unit_type"
+        },
+        {
+          "type": "SYMBOL",
           "name": "path"
+        }
+      ]
+    },
+    "unit_type": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "("
+        },
+        {
+          "type": "STRING",
+          "value": ")"
         }
       ]
     },
@@ -5469,7 +5647,7 @@
                   "name": "field",
                   "content": {
                     "type": "SYMBOL",
-                    "name": "_ident_or_ctx"
+                    "name": "_member_ident"
                   }
                 }
               ]
@@ -6142,7 +6320,7 @@
             "name": "field",
             "content": {
               "type": "SYMBOL",
-              "name": "_ident_or_ctx"
+              "name": "_member_ident"
             }
           }
         ]
@@ -6734,10 +6912,6 @@
           "value": "_"
         },
         {
-          "type": "SYMBOL",
-          "name": "range_pattern"
-        },
-        {
           "type": "SEQ",
           "members": [
             {
@@ -6784,74 +6958,6 @@
         "value": "None"
       }
     },
-    "range_pattern": {
-      "type": "SEQ",
-      "members": [
-        {
-          "type": "FIELD",
-          "name": "start",
-          "content": {
-            "type": "SYMBOL",
-            "name": "_range_pattern_bound"
-          }
-        },
-        {
-          "type": "FIELD",
-          "name": "operator",
-          "content": {
-            "type": "CHOICE",
-            "members": [
-              {
-                "type": "STRING",
-                "value": ".."
-              },
-              {
-                "type": "STRING",
-                "value": "..="
-              }
-            ]
-          }
-        },
-        {
-          "type": "FIELD",
-          "name": "end",
-          "content": {
-            "type": "SYMBOL",
-            "name": "_range_pattern_bound"
-          }
-        }
-      ]
-    },
-    "_range_pattern_bound": {
-      "type": "CHOICE",
-      "members": [
-        {
-          "type": "SEQ",
-          "members": [
-            {
-              "type": "CHOICE",
-              "members": [
-                {
-                  "type": "STRING",
-                  "value": "-"
-                },
-                {
-                  "type": "BLANK"
-                }
-              ]
-            },
-            {
-              "type": "SYMBOL",
-              "name": "int_literal"
-            }
-          ]
-        },
-        {
-          "type": "SYMBOL",
-          "name": "path"
-        }
-      ]
-    },
     "some_pattern": {
       "type": "PREC",
       "value": 2,
@@ -6897,8 +7003,17 @@
     "int_literal": {
       "type": "TOKEN",
       "content": {
-        "type": "PATTERN",
-        "value": "(?:0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0b[01](?:_?[01])*|0o[0-7](?:_?[0-7])*|[0-9](?:_?[0-9])*)(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64|f32|f64))?"
+        "type": "CHOICE",
+        "members": [
+          {
+            "type": "PATTERN",
+            "value": "(?:0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0b[01](?:_?[01])*|0o[0-7](?:_?[0-7])*)(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64))?"
+          },
+          {
+            "type": "PATTERN",
+            "value": "[0-9](?:_?[0-9])*(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64|f32|f64))?"
+          }
+        ]
       }
     },
     "float_literal": {

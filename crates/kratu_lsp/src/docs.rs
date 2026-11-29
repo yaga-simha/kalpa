@@ -283,7 +283,7 @@ pub(crate) fn hard_keyword_doc(kw: &str, prev: Option<&str>, next: Option<&str>)
         "match" => (
             "match value { Pattern => expr, _ => fallback }",
             "Exhaustive Pattern Match",
-            "Matches an `enum`, `Option<T>`, integer/range (`0..=10`), or `bool` against pattern arms.",
+            "Matches an `enum`, `Option<T>`, integer, or `bool` against pattern arms.",
             "let speed = match ai_mode {\n    AiMode::Idle => 0.0,\n    AiMode::Patrol => 2.5,\n    AiMode::Chase => 6.0,\n};",
         ),
         "return" => (
@@ -686,7 +686,7 @@ pub(crate) fn host_type_extra(name: &str) -> Option<(&'static str, &'static str)
             "extern component MeshSource;\n\nspawn {\n    // kind: 0 = Cuboid (dims.xyz = size), 1 = Sphere (dims.x = radius)\n    MeshSource { kind: 0, dims: vec4(1.0, 1.0, 1.0, 0.0) },\n};",
         ),
         "LightParams" => (
-            "**Render Sync Light Component (`kalpa_sync::LightParams`, 28 B)** — Dynamic 3D light (`kind`: `0 = Point`, `1 = Directional`, `2 = Spot`; `color`, `intensity` in lumens/lux, `range`, `shadows_enabled`).",
+            "**Render Sync Light Component (`kalpa_sync::LightParams`, 28 B)** — Dynamic 3D light (`kind`: `0 = Point`, `1 = Directional`; `color`, `intensity` in lumens/lux, `range`, `shadows_enabled`).",
             "extern component Transform, LightParams;\n\nspawn {\n    Transform { translation: vec3(2.0, 4.0, 2.0) },\n    LightParams { color: vec4(1.0, 0.95, 0.8, 1.0), intensity: 2500.0, range: 16.0 },\n};",
         ),
         "CameraParams" => (
@@ -760,7 +760,7 @@ pub(crate) fn builtin_symbol_doc(w: &str, q: Option<&str>) -> Option<String> {
     }
     if q == Some("debug") || matches!(w, "debug" | "gizmo_line" | "gizmo_sphere" | "gizmo_aabb") {
         return Some(fmt_card(
-            "```kratu\ndebug::gizmo_line(a: vec3, b: vec3, color: vec4);\ndebug::gizmo_sphere(center: vec3, radius: f32, color: vec4);\ndebug::gizmo_aabb(center: vec3, half_extents: vec3, color: vec4);\n```\n**Built-in Debug Namespace** `debug`",
+            "```kratu\ndebug::gizmo_line(a: vec3, b: vec3, color: vec4);\ndebug::gizmo_sphere(center: vec3, radius: f32, color: vec4);\ndebug::gizmo_aabb(min: vec3, max: vec3, color: vec4);\n```\n**Built-in Debug Namespace** `debug`",
             "Draws immediate 3D wireframe gizmos during live Kalpa authoring. Automatically stripped to zero instructions when graduated via `kratu::transpile_rust`.",
             "debug::gizmo_sphere(vec3(0.0, 1.5, 0.0), 0.25, vec4(0.2, 0.8, 1.0, 1.0));\ndebug::gizmo_line(vec3::ZERO, target_pos, vec4(1.0, 0.3, 0.3, 1.0));",
         ));
