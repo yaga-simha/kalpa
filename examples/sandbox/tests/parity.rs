@@ -665,7 +665,7 @@ fn semantics_matrix_edge_divergences_jit_vs_rust_parity() {
             pb[row]
         );
     }
-    // d0+r0+mr=0, md==MIN -> 1.0, fr=0.0, oob_lo=11.0; none_pick=7.0, rv_sum=5.0
+    // d0+r0+mr=0, md==MIN -> 1.0, fr=0.0, oob_lo=11.0; none_pick=7.0, rv_sum=8.0 (1.0 skipped + (2.0+5.0))
     assert_eq!(pa[2], [0.0, 1.0, 0.0, 11.0]);
-    assert_eq!(pa[3], [7.0, 5.0, 0.0, 0.0]);
+    assert_eq!(pa[3], [7.0, 8.0, 0.0, 0.0]);
 }
