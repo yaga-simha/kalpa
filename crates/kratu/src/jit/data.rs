@@ -75,7 +75,7 @@
 //!   __kalpa_md_p2    -> 88 B ModuleDesc (systems=1)
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::{offset_of, size_of};
 
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
@@ -174,17 +174,15 @@ pub(crate) struct UnitPlan {
 pub(crate) struct ModuleData {
     pub(crate) rt_data: DataId,
     pub(crate) strs_data: DataId,
-    pub(crate) req_comps_data: Option<DataId>,
-    pub(crate) qterms_data: Option<DataId>,
-    pub(crate) res_data: Option<DataId>,
-    pub(crate) sys_data: Option<DataId>,
-    pub(crate) obs_data: Option<DataId>,
+    pub(crate) hkeys_data: Option<DataId>,
+    pub(crate) patches_data: Option<DataId>,
     pub(crate) types_desc_data: Option<DataId>,
     pub(crate) runnables_desc_data: DataId,
-    pub(crate) handles: Vec<(HandleKey, (u32, u32))>,
+    pub(crate) pre_handle_count: u32,
+    pub(crate) total_handle_count: u32,
+    pub(crate) pre_patch_count: u32,
+    pub(crate) total_patch_count: u32,
     pub(crate) handle_map: HashMap<(u32, String), u32>,
-    pub(crate) pre_type_reg_patches: Vec<HandlePatch>,
-    pub(crate) post_type_reg_patches: Vec<HandlePatch>,
     pub(crate) has_locals: bool,
     pub(crate) has_runnables: bool,
     pub(crate) sys_plans: Vec<UnitPlan>,
@@ -757,6 +755,7 @@ impl ModulePlanner {
                 MirExpr::QueryExpr(q) => self.collect_query_sink_assets(q),
                 _ => {}
             },
+            WalkItem::LValue(_) => {}
         });
     }
 }
@@ -783,6 +782,7 @@ impl ModuleData {
         for lc in &local_comps {
             p.emit_component(lc, &local_comp_idx);
         }
+        let pre_handle_count = p.handles.len() as u32;
         for st in &mir.states {
             p.emit_state(st);
         }
@@ -877,6 +877,38 @@ impl ModuleData {
             }
         }
 
+        let mut hkeys_buf = DataBuf::default();
+        for (hkey, (soff, slen)) in &p.handles {
+            hkeys_buf.u32(hkey.kind);
+            hkeys_buf.u32(*slen);
+            hkeys_buf.ptr(RelocSym::Strs, *soff);
+            hkeys_buf.u64(hkey.expected_hash);
+        }
+        let hkeys_data = (!hkeys_buf.bytes.is_empty())
+            .then(|| hkeys_buf.define(module, "__kalpa_hkeys", false, 8, &syms))
+            .transpose()?;
+
+        let mut patches_buf = DataBuf::default();
+        for hp in p
+            .pre_type_reg_patches
+            .iter()
+            .chain(p.post_type_reg_patches.iter())
+        {
+            let target_sym = match hp.target {
+                PatchTarget::ReqComps => RelocSym::ReqComps,
+                PatchTarget::QueryTerms => RelocSym::QTerms,
+                PatchTarget::ResAccess => RelocSym::Res,
+                PatchTarget::Systems => RelocSym::Systems,
+                PatchTarget::Observers => RelocSym::Observers,
+            };
+            patches_buf.ptr(target_sym, hp.byte_offset);
+            patches_buf.u32(hp.handle_idx);
+            patches_buf.u32(0);
+        }
+        let patches_data = (!patches_buf.bytes.is_empty())
+            .then(|| patches_buf.define(module, "__kalpa_patches", false, 8, &syms))
+            .transpose()?;
+
         let types_desc_data = if has_locals {
             Some(define_module_desc(
                 module,
@@ -896,20 +928,23 @@ impl ModuleData {
             &syms,
         )?;
 
+        let pre_patch_count = p.pre_type_reg_patches.len() as u32;
+        let total_patch_count =
+            (p.pre_type_reg_patches.len() + p.post_type_reg_patches.len()) as u32;
+        let total_handle_count = p.handles.len() as u32;
+
         Ok(Self {
             rt_data,
             strs_data,
-            req_comps_data: syms[RelocSym::ReqComps as usize],
-            qterms_data: syms[RelocSym::QTerms as usize],
-            res_data: syms[RelocSym::Res as usize],
-            sys_data: syms[RelocSym::Systems as usize],
-            obs_data: syms[RelocSym::Observers as usize],
+            hkeys_data,
+            patches_data,
             types_desc_data,
             runnables_desc_data,
-            handles: p.handles,
+            pre_handle_count,
+            total_handle_count,
+            pre_patch_count,
+            total_patch_count,
             handle_map: p.handle_map,
-            pre_type_reg_patches: p.pre_type_reg_patches,
-            post_type_reg_patches: p.post_type_reg_patches,
             has_locals,
             has_runnables,
             sys_plans,
@@ -928,17 +963,6 @@ impl ModuleData {
             .ok_or_else(|| {
                 KratuError::Codegen(format!("unregistered handle `{name}` (kind={kind})"))
             })
-    }
-
-    /// Resolves a [`PatchTarget`] to its writable Cranelift `DataId`.
-    pub(crate) fn patch_target_data(&self, target: PatchTarget) -> Option<DataId> {
-        match target {
-            PatchTarget::ReqComps => self.req_comps_data,
-            PatchTarget::QueryTerms => self.qterms_data,
-            PatchTarget::ResAccess => self.res_data,
-            PatchTarget::Systems => self.sys_data,
-            PatchTarget::Observers => self.obs_data,
-        }
     }
 
     /// Finalizes the shared read-only `__kalpa_strs` section after codegen finishes.
@@ -1113,10 +1137,31 @@ pub(crate) fn collect_in_states_stmts(stmts: &[MirStmt], out: &mut Vec<String>) 
     });
 }
 
+/// Collects outer local variable names, `EventTarget`, and `EventPayload` usages
+/// referenced anywhere inside a Slot 2 query chain (for minimal `user_data` captures).
+pub(crate) fn collect_query_captured_locals(
+    chain: &MirQueryChain,
+) -> (HashSet<String>, bool, bool) {
+    let mut names = HashSet::new();
+    let mut uses_evt_target = false;
+    let mut uses_evt_payload = false;
+    walk_query(chain, &mut |item| match item {
+        WalkItem::Expr(MirExpr::Local { name, .. })
+        | WalkItem::LValue(MirLValue::Local { name, .. }) => {
+            names.insert(name.clone());
+        }
+        WalkItem::Expr(MirExpr::EventTarget) => uses_evt_target = true,
+        WalkItem::Expr(MirExpr::EventPayload(_)) => uses_evt_payload = true,
+        _ => {}
+    });
+    (names, uses_evt_target, uses_evt_payload)
+}
+
 /// Node yielded by the generic MIR statement/expression tree walker.
 enum WalkItem<'a> {
     Stmt(&'a MirStmt),
     Expr(&'a MirExpr),
+    LValue(&'a MirLValue),
 }
 
 /// Visits every statement and nested expression inside `stmts` in pre-order.
@@ -1200,6 +1245,7 @@ fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
 
 /// Visits nested l-value index expressions.
 fn walk_lvalue(lv: &MirLValue, cb: &mut dyn FnMut(WalkItem<'_>)) {
+    cb(WalkItem::LValue(lv));
     match lv {
         MirLValue::Field { base, .. } => walk_lvalue(base, cb),
         MirLValue::Index { base, index, .. } => {

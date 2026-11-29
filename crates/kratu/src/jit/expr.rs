@@ -77,11 +77,13 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module};
-use kalpa_abi::{LOG_LEVEL_ERROR, RESOLVE_KIND_STATE};
+use kalpa_abi::RESOLVE_KIND_STATE;
 
-use super::emit::{FnEmitCtx, emit_counted_loop};
+use super::emit::{FnEmitCtx, LocalBinding, emit_counted_loop};
 use super::make_sig;
-use super::types::{KratuError, LeafAbiScalar, LeafCallConv, LeafRetKind};
+use super::types::{
+    HOST_QUAT_FROM_EULER_SYM, KratuError, LeafAbiScalar, LeafCallConv, LeafRetKind,
+};
 use crate::mir::{
     BinOp, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind, IntrinsicKind,
     MirConst, MirExpr, MirLValue, MirType, OptionLayout, OptionMethodKind, UnaryOp, align_up,
@@ -523,6 +525,20 @@ impl FnEmitCtx<'_, '_> {
                     v
                 })
             }
+            MirExpr::Local { name, .. } => {
+                if let Some(LocalBinding::SimdVec { var, .. }) = self.locals.get(name) {
+                    Ok(self.builder.use_var(*var))
+                } else {
+                    let ptr = self.eval_expr(expr)?;
+                    Ok(self.load_f32x4(ptr, &expr.ty()))
+                }
+            }
+            MirExpr::ExternFnCall { symbol, args, .. }
+                if symbol == HOST_QUAT_FROM_EULER_SYM && args.len() == 1 =>
+            {
+                let euler = self.eval_vec_simd(&args[0])?;
+                Ok(self.emit_quat_from_euler_simd(euler))
+            }
             _ => {
                 let ptr = self.eval_expr(expr)?;
                 Ok(self.load_f32x4(ptr, &expr.ty()))
@@ -733,7 +749,11 @@ impl FnEmitCtx<'_, '_> {
                     if matches!(
                         base.as_ref(),
                         MirExpr::Local { .. }
-                            | MirExpr::QueryColRead { .. }
+                            | MirExpr::QueryColRead {
+                                is_opt: false,
+                                sparse: false,
+                                ..
+                            }
                             | MirExpr::Field { .. }
                             | MirExpr::Index { .. }
                             | MirExpr::ResRead { .. }
@@ -1479,12 +1499,12 @@ impl FnEmitCtx<'_, '_> {
         } else {
             "integer division by zero"
         };
-        Ok(self.emit_branch(
+        self.emit_branch_res(
             is_zero,
             orig_ty,
             |ctx| {
-                ctx.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", msg);
-                ctx.builder.ins().iconst(orig_ty, 0)
+                ctx.emit_fault_log(msg)?;
+                Ok(ctx.builder.ins().iconst(orig_ty, 0))
             },
             |ctx| {
                 let hw_div = |ctx: &mut Self| {
@@ -1501,7 +1521,7 @@ impl FnEmitCtx<'_, '_> {
                     }
                 };
                 if !signed {
-                    return hw_div(ctx);
+                    return Ok(hw_div(ctx));
                 }
                 let min_val = match orig_ty.bits() {
                     8 => i64::from(i8::MIN),
@@ -1512,7 +1532,7 @@ impl FnEmitCtx<'_, '_> {
                 let is_min = ctx.builder.ins().icmp_imm_s(IntCC::Equal, l, min_val);
                 let is_neg1 = ctx.builder.ins().icmp_imm_s(IntCC::Equal, r, -1);
                 let is_ovf = ctx.builder.ins().band(is_min, is_neg1);
-                ctx.emit_branch(
+                Ok(ctx.emit_branch(
                     is_ovf,
                     orig_ty,
                     |ctx| {
@@ -1521,9 +1541,9 @@ impl FnEmitCtx<'_, '_> {
                             .iconst(orig_ty, if is_rem { 0 } else { min_val })
                     },
                     hw_div,
-                )
+                ))
             },
-        ))
+        )
     }
 
     fn emit_vec_eq_simd(&mut self, op: BinOp, lv: Value, rv: Value, lanes: i32) -> Value {
@@ -1958,6 +1978,118 @@ impl FnEmitCtx<'_, '_> {
             .bitcast(ir::types::F32, BITCAST_FLAGS, res_bits)
     }
 
+    /// Branchless, trap-free `F32X4` SIMD `(sin(v), cos(v))` pair with 3-step Cody-Waite
+    /// `pi/2` range reduction and degree-7 minimax polynomials across all 4 lanes at once.
+    fn emit_sin_cos_pair_f32x4(&mut self, x: Value) -> (Value, Value) {
+        let inv_pi_2 = self.f32x4_const([core::f32::consts::FRAC_2_PI; 4]);
+        let scaled = self.builder.ins().fmul(x, inv_pi_2);
+        let q_f = self.builder.ins().nearest(scaled);
+
+        let p1 = self.f32x4_const([f32::from_bits(0x3fc9_0000); 4]);
+        let p2 = self.f32x4_const([f32::from_bits(0x39fd_a000); 4]);
+        let p3 = self.f32x4_const([f32::from_bits(0x33a2_2169); 4]);
+
+        let q_p1 = self.builder.ins().fmul(q_f, p1);
+        let r1 = self.builder.ins().fsub(x, q_p1);
+        let q_p2 = self.builder.ins().fmul(q_f, p2);
+        let r2_rem = self.builder.ins().fsub(r1, q_p2);
+        let q_p3 = self.builder.ins().fmul(q_f, p3);
+        let r = self.builder.ins().fsub(r2_rem, q_p3);
+
+        let r2 = self.builder.ins().fmul(r, r);
+        let r3 = self.builder.ins().fmul(r, r2);
+        let r4 = self.builder.ins().fmul(r2, r2);
+
+        let s1 = self.f32x4_const([-1.666_665_5e-1; 4]);
+        let s2 = self.f32x4_const([8.332_161e-3; 4]);
+        let s3 = self.f32x4_const([-1.951_529_6e-4; 4]);
+        let s_t0 = self.builder.ins().fmul(r2, s3);
+        let s_t1 = self.builder.ins().fadd(s2, s_t0);
+        let s_t2 = self.builder.ins().fmul(r2, s_t1);
+        let s_t3 = self.builder.ins().fadd(s1, s_t2);
+        let s_t4 = self.builder.ins().fmul(r3, s_t3);
+        let sin_r = self.builder.ins().fadd(r, s_t4);
+
+        let one = self.f32x4_const([1.0; 4]);
+        let half = self.f32x4_const([0.5; 4]);
+        let c1 = self.f32x4_const([4.166_664_6e-2; 4]);
+        let c2 = self.f32x4_const([-1.388_731_6e-3; 4]);
+        let c3 = self.f32x4_const([2.443_315_7e-5; 4]);
+        let c_t0 = self.builder.ins().fmul(r2, c3);
+        let c_t1 = self.builder.ins().fadd(c2, c_t0);
+        let c_t2 = self.builder.ins().fmul(r2, c_t1);
+        let c_t3 = self.builder.ins().fadd(c1, c_t2);
+        let c_t4 = self.builder.ins().fmul(r4, c_t3);
+        let half_r2 = self.builder.ins().fmul(half, r2);
+        let cos_base = self.builder.ins().fsub(one, half_r2);
+        let cos_r = self.builder.ins().fadd(cos_base, c_t4);
+
+        let sin_bits_raw = self
+            .builder
+            .ins()
+            .bitcast(ir::types::I32X4, BITCAST_FLAGS, sin_r);
+        let cos_bits_raw = self
+            .builder
+            .ins()
+            .bitcast(ir::types::I32X4, BITCAST_FLAGS, cos_r);
+
+        let q_i = self.builder.ins().fcvt_to_sint_sat(ir::types::I32X4, q_f);
+        let zero_i = self.i32x4_const([0; 4]);
+        let one_i = self.i32x4_const([1; 4]);
+        let two_i = self.i32x4_const([2; 4]);
+
+        let q_bit0 = self.builder.ins().band(q_i, one_i);
+        let use_cos_mask = self.builder.ins().icmp(IntCC::NotEqual, q_bit0, zero_i);
+        let sin_mag_bits = self
+            .builder
+            .ins()
+            .bitselect(use_cos_mask, cos_bits_raw, sin_bits_raw);
+        let cos_mag_bits = self
+            .builder
+            .ins()
+            .bitselect(use_cos_mask, sin_bits_raw, cos_bits_raw);
+
+        let q_sin_bit1 = self.builder.ins().band(q_i, two_i);
+        let sign_sin = self.builder.ins().ishl_imm_u(q_sin_bit1, 30);
+        let sin_res_bits = self.builder.ins().bxor(sin_mag_bits, sign_sin);
+        let sin_res = self
+            .builder
+            .ins()
+            .bitcast(ir::types::F32X4, BITCAST_FLAGS, sin_res_bits);
+
+        let q_cos = self.builder.ins().iadd(q_i, one_i);
+        let q_cos_bit1 = self.builder.ins().band(q_cos, two_i);
+        let sign_cos = self.builder.ins().ishl_imm_u(q_cos_bit1, 30);
+        let cos_res_bits = self.builder.ins().bxor(cos_mag_bits, sign_cos);
+        let cos_res = self
+            .builder
+            .ins()
+            .bitcast(ir::types::F32X4, BITCAST_FLAGS, cos_res_bits);
+
+        (sin_res, cos_res)
+    }
+
+    /// Computes `glam::Quat::from_euler(EulerRot::XYZ, x, y, z)` (`qx * qy * qz`) completely in
+    /// `F32X4` registers with zero external calls and zero stack spills.
+    fn emit_quat_from_euler_simd(&mut self, euler: Value) -> Value {
+        let half = self.f32x4_const([0.5; 4]);
+        let half_euler = self.builder.ins().fmul(euler, half);
+        let (s, c) = self.emit_sin_cos_pair_f32x4(half_euler);
+        let a0 = self.shuffle_f32x4(s, c, [0, 4, 4, 4]);
+        let a1 = self.shuffle_f32x4(s, c, [5, 1, 5, 5]);
+        let a2 = self.shuffle_f32x4(s, c, [6, 6, 2, 6]);
+        let b0 = self.shuffle_f32x4(s, c, [4, 0, 0, 0]);
+        let b1 = self.shuffle_f32x4(s, c, [1, 5, 1, 1]);
+        let b2 = self.shuffle_f32x4(s, c, [2, 2, 6, 2]);
+        let signs = self.f32x4_const([1.0, -1.0, 1.0, -1.0]);
+        let a01 = self.builder.ins().fmul(a0, a1);
+        let term_a = self.builder.ins().fmul(a01, a2);
+        let b0s = self.builder.ins().fmul(b0, signs);
+        let b01 = self.builder.ins().fmul(b0s, b1);
+        let term_b = self.builder.ins().fmul(b01, b2);
+        self.builder.ins().fadd(term_a, term_b)
+    }
+
     fn emit_dot_simd(&mut self, a: Value, b: Value, lanes: i32) -> Value {
         let prod = self.builder.ins().fmul(a, b);
         let mut sum = self.builder.ins().extractlane(prod, 0);
@@ -1997,6 +2129,11 @@ impl FnEmitCtx<'_, '_> {
         ret: &MirType,
         args: &[MirExpr],
     ) -> Result<Value, KratuError> {
+        if symbol == HOST_QUAT_FROM_EULER_SYM && args.len() == 1 && *ret == MirType::Quat {
+            let euler = self.eval_vec_simd(&args[0])?;
+            let q = self.emit_quat_from_euler_simd(euler);
+            return Ok(self.alloc_and_store_f32x4(&MirType::Quat, q));
+        }
         let conv = LeafCallConv::plan(params, ret)?;
         let func_id = self.require_leaf_func(symbol, params, ret)?;
         let mut call_args = Vec::with_capacity(conv.abi_params.len());
@@ -2041,8 +2178,9 @@ impl FnEmitCtx<'_, '_> {
             .find(|h| h.name == name)
             .map(|h| h.params.iter().map(|(_, ty)| ty.clone()).collect())
             .unwrap_or_default();
-        let mut call_args = Vec::with_capacity(args.len() + 2);
+        let mut call_args = Vec::with_capacity(args.len() + 3);
         call_args.push(self.sys_ctx.unwrap_or_else(|| self.ptr_const(0)));
+        call_args.push(self.fuel_ptr.unwrap_or_else(|| self.ptr_const(0)));
         for (i, a) in args.iter().enumerate() {
             let val = match param_tys.get(i) {
                 Some(pty) => self.eval_expr_for_type(a, pty)?,
@@ -2056,7 +2194,10 @@ impl FnEmitCtx<'_, '_> {
             call_args.push(p);
             p
         });
-        Ok(self.emit_direct_call(func_id, &call_args, out_ptr))
+        self.flush_fuel_to_ptr();
+        let res = self.emit_direct_call(func_id, &call_args, out_ptr);
+        self.reload_fuel_from_ptr();
+        Ok(res)
     }
 
     /// Reads a key or mouse button bit from the read-only `InputSnapshot` POD resource:
@@ -2110,7 +2251,7 @@ impl FnEmitCtx<'_, '_> {
         len: u32,
     ) -> Result<Value, KratuError> {
         if len == 0 {
-            self.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", "array index out of bounds");
+            self.emit_fault_log("array index out of bounds")?;
             return Ok(self.ptr_const(0));
         }
         let signed = idx_ty.is_signed_int();
@@ -2119,13 +2260,13 @@ impl FnEmitCtx<'_, '_> {
             self.builder
                 .ins()
                 .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, idx64, i64::from(len));
-        Ok(self.emit_branch(
+        self.emit_branch_res(
             oob,
             ir::types::I64,
             |ctx| {
-                ctx.emit_log_static(LOG_LEVEL_ERROR, "kratu_jit", "array index out of bounds");
+                ctx.emit_fault_log("array index out of bounds")?;
                 let max_i = ctx.i64(i64::from(len - 1));
-                if signed {
+                Ok(if signed {
                     let is_neg = ctx
                         .builder
                         .ins()
@@ -2134,10 +2275,10 @@ impl FnEmitCtx<'_, '_> {
                     ctx.builder.ins().select(is_neg, zero, max_i)
                 } else {
                     max_i
-                }
+                })
             },
-            |_| idx64,
-        ))
+            |_| Ok(idx64),
+        )
     }
 
     /// Resolves the writable memory address of a [`MirLValue`] plus an optional `QueryColRef`
@@ -2294,13 +2435,33 @@ impl FnEmitCtx<'_, '_> {
         } else {
             (self.i8(1), None)
         };
-        for i in start..size {
-            let (av, bv) = (
-                self.load(ir::types::I8, a, i as i32),
-                self.load(ir::types::I8, b, i as i32),
-            );
-            let eq = self.builder.ins().icmp(IntCC::Equal, av, bv);
-            acc = self.builder.ins().band(acc, eq);
+        if size.saturating_sub(start) <= 64 {
+            for i in start..size {
+                let (av, bv) = (
+                    self.load(ir::types::I8, a, i as i32),
+                    self.load(ir::types::I8, b, i as i32),
+                );
+                let eq = self.builder.ins().icmp(IntCC::Equal, av, bv);
+                acc = self.builder.ins().band(acc, eq);
+            }
+        } else {
+            let acc_var = self.builder.declare_var(ir::types::I8);
+            self.builder.def_var(acc_var, acc);
+            let start_v = self.ptr_const(i64::from(start));
+            let limit_v = self.ptr_const(i64::from(size));
+            let ptr_ty = self.ptr_ty;
+            let flags = MemFlagsData::new();
+            emit_counted_loop(&mut self.builder, ptr_ty, start_v, limit_v, |bld, cur| {
+                let ap = bld.ins().iadd(a, cur);
+                let bp = bld.ins().iadd(b, cur);
+                let av = bld.ins().load(ir::types::I8, flags, ap, 0);
+                let bv = bld.ins().load(ir::types::I8, flags, bp, 0);
+                let eq = bld.ins().icmp(IntCC::Equal, av, bv);
+                let prev = bld.use_var(acc_var);
+                let next = bld.ins().band(prev, eq);
+                bld.def_var(acc_var, next);
+            });
+            acc = self.builder.use_var(acc_var);
         }
         if let Some((fa, fb)) = opt_tags {
             let a_z = self.builder.ins().icmp_imm_u(IntCC::Equal, fa, 0);
