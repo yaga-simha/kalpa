@@ -323,7 +323,10 @@ mod transpiled_benches {
         pub fn orbit_step(
             time: Res<Time>,
             fixed_time: Res<Time<Fixed>>,
-            mut query: Query<(&mut OrbitMotion, &mut Transform, &mut SurfaceParams), With<OrbitTag>>,
+            mut query: Query<
+                (&mut OrbitMotion, &mut Transform, &mut SurfaceParams),
+                With<OrbitTag>,
+            >,
         ) {
             let t: f32 = time.elapsed_secs_f64() as f32;
             let dt: f32 = fixed_time.timestep().as_secs_f32();
@@ -490,9 +493,14 @@ mod transpiled_benches {
         }
 
         pub fn spawn_entities<const N: u32>(mut commands: Commands) {
-            commands.spawn_batch(
-                (0_u32..N).map(move |i| (CountTag, MotionFlag { active: i % 4_u32 == 0_u32 })),
-            );
+            commands.spawn_batch((0_u32..N).map(move |i| {
+                (
+                    CountTag,
+                    MotionFlag {
+                        active: i % 4_u32 == 0_u32,
+                    },
+                )
+            }));
         }
 
         pub fn compute_count(
@@ -1004,7 +1012,10 @@ mod transpiled_benches {
             }));
         }
 
-        pub fn step_vec3_add(fixed_time: Res<Time<Fixed>>, mut query: Query<(&mut Transform, &LinVel)>) {
+        pub fn step_vec3_add(
+            fixed_time: Res<Time<Fixed>>,
+            mut query: Query<(&mut Transform, &LinVel)>,
+        ) {
             let dt: f32 = fixed_time.timestep().as_secs_f32();
             query.par_iter_mut().for_each(|(mut tf, vel)| {
                 tf.translation += vel.v * dt;
@@ -1070,9 +1081,15 @@ mod transpiled_benches {
 // 2. Group 1: Query Updates (@par, serial, trig_orbit, 10% sparse filter)
 // ---------------------------------------------------------------------------
 
-fn split_startup_spawns(count: usize, body_fn: impl Fn(&str, usize, usize) -> String) -> (String, String) {
+fn split_startup_spawns(
+    count: usize,
+    body_fn: impl Fn(&str, usize, usize) -> String,
+) -> (String, String) {
     if count <= 50_000 {
-        (body_fn("spawn_entities_0", 0, count), "spawn_entities_0".to_owned())
+        (
+            body_fn("spawn_entities_0", 0, count),
+            "spawn_entities_0".to_owned(),
+        )
     } else {
         let mid = count / 2;
         let s0 = body_fn("spawn_entities_0", 0, mid);
@@ -1326,18 +1343,20 @@ fn bench_native_vs_jit_query_update(c: &mut Criterion) {
         );
 
         let mut tr_par = if count == 10_000 {
-            setup_transpiled_app(transpiled_benches::vec_integrate::BenchVecIntegratePlugin::<10_000, true>)
+            setup_transpiled_app(
+                transpiled_benches::vec_integrate::BenchVecIntegratePlugin::<10_000, true>,
+            )
         } else {
-            setup_transpiled_app(transpiled_benches::vec_integrate::BenchVecIntegratePlugin::<100_000, true>)
+            setup_transpiled_app(
+                transpiled_benches::vec_integrate::BenchVecIntegratePlugin::<100_000, true>,
+            )
         };
         group.bench_with_input(
             BenchmarkId::new("transpiled_par_vec_integrate", count),
             &count,
             |b, _| {
                 b.iter(|| {
-                    black_box(&mut tr_par)
-                        .world_mut()
-                        .run_schedule(FixedUpdate);
+                    black_box(&mut tr_par).world_mut().run_schedule(FixedUpdate);
                 });
             },
         );
@@ -1434,9 +1453,7 @@ fn bench_native_vs_jit_query_update(c: &mut Criterion) {
             &count,
             |b, _| {
                 b.iter(|| {
-                    black_box(&mut tr_ser)
-                        .world_mut()
-                        .run_schedule(FixedUpdate);
+                    black_box(&mut tr_ser).world_mut().run_schedule(FixedUpdate);
                 });
             },
         );
@@ -1681,15 +1698,16 @@ fn bench_native_vs_jit_reduce_and_count(c: &mut Criterion) {
             .resource::<transpiled_benches::reduce_sum::Accum>()
             .sum;
         let tol = (nat_sum.abs() * 1e-4).max(1.0);
-        assert!((tr_sum - nat_sum).abs() <= tol, "tr_sum={tr_sum} nat_sum={nat_sum}");
+        assert!(
+            (tr_sum - nat_sum).abs() <= tol,
+            "tr_sum={tr_sum} nat_sum={nat_sum}"
+        );
         group.bench_with_input(
             BenchmarkId::new("transpiled_reduce_sum", count),
             &count,
             |b, _| {
                 b.iter(|| {
-                    black_box(&mut tr_red)
-                        .world_mut()
-                        .run_schedule(FixedUpdate);
+                    black_box(&mut tr_red).world_mut().run_schedule(FixedUpdate);
                 });
             },
         );
@@ -1767,9 +1785,7 @@ fn bench_native_vs_jit_reduce_and_count(c: &mut Criterion) {
             &count,
             |b, _| {
                 b.iter(|| {
-                    black_box(&mut tr_cnt)
-                        .world_mut()
-                        .run_schedule(FixedUpdate);
+                    black_box(&mut tr_cnt).world_mut().run_schedule(FixedUpdate);
                 });
             },
         );
@@ -1824,10 +1840,7 @@ fn native_par_quat_euler_sys(
     });
 }
 
-fn native_par_vec3_12b_add_sys(
-    time: Res<FrameTime>,
-    mut q: Query<(&mut Transform, &NativeVel)>,
-) {
+fn native_par_vec3_12b_add_sys(time: Res<FrameTime>, mut q: Query<(&mut Transform, &NativeVel)>) {
     let dt = time.fixed_dt;
     q.par_iter_mut().for_each(|(mut tf, vel)| {
         tf.translation += vel.v * dt;
@@ -2205,7 +2218,8 @@ fn bench_native_vs_jit_commands(c: &mut Criterion) {
             });
         });
 
-        let mut tr_spawn = setup_transpiled_app(transpiled_benches::cmd_spawn::BenchCmdSpawn1000Plugin);
+        let mut tr_spawn =
+            setup_transpiled_app(transpiled_benches::cmd_spawn::BenchCmdSpawn1000Plugin);
         assert_eq!(count_with_transform(tr_spawn.world_mut()), 1_000);
         despawn_all_with_transform(tr_spawn.world_mut());
 
@@ -2642,8 +2656,7 @@ schedule Update when in_state(Phase::Active) { exit_active }
             });
         });
 
-        let mut tr_fsm =
-            setup_transpiled_app(transpiled_benches::fsm_1000::BenchFsm1000Plugin);
+        let mut tr_fsm = setup_transpiled_app(transpiled_benches::fsm_1000::BenchFsm1000Plugin);
         tr_fsm.world_mut().run_schedule(FixedUpdate);
         assert_eq!(
             tr_fsm
@@ -2657,9 +2670,7 @@ schedule Update when in_state(Phase::Active) { exit_active }
 
         group.bench_function("transpiled_fsm_transition_1000", |b| {
             b.iter(|| {
-                black_box(&mut tr_fsm)
-                    .world_mut()
-                    .run_schedule(FixedUpdate);
+                black_box(&mut tr_fsm).world_mut().run_schedule(FixedUpdate);
             });
         });
 
@@ -2820,9 +2831,7 @@ fn bench_native_vs_jit_messages_and_observers(c: &mut Criterion) {
                 let mut total = Duration::ZERO;
                 for i in 0..iters {
                     let t0 = Instant::now();
-                    black_box(&mut tr_msg)
-                        .world_mut()
-                        .run_schedule(FixedUpdate);
+                    black_box(&mut tr_msg).world_mut().run_schedule(FixedUpdate);
                     total += t0.elapsed();
                     if (i + 1) % 32 == 0 {
                         tr_msg
@@ -2956,9 +2965,7 @@ schedule Update { publish_probe }
 
         group.bench_function("transpiled_entity_event_trigger_256", |b| {
             b.iter(|| {
-                black_box(&mut tr_obs)
-                    .world_mut()
-                    .run_schedule(FixedUpdate);
+                black_box(&mut tr_obs).world_mut().run_schedule(FixedUpdate);
             });
         });
 

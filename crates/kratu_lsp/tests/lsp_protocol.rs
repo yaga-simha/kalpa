@@ -794,7 +794,8 @@ fn unknown_methods_and_malformed_params_do_not_panic() {
     assert!(recv_diags(&cli).diagnostics.is_empty());
 
     // Verify UTF-16 Diagnostic range & code over JSON-RPC after a 4-byte emoji on the same line
-    let utf16_err_src = "module demo::utf16_diag;\nsys s { let _x = \"🦀\"; let _y = while_not_allowed; }\n";
+    let utf16_err_src =
+        "module demo::utf16_diag;\nsys s { let _x = \"🦀\"; let _y = while_not_allowed; }\n";
     send_note(
         &cli,
         "textDocument/didOpen",
@@ -853,7 +854,9 @@ fn did_change_multi_change_and_fsm_on_spawn_batch_chain_queries() {
     );
     let d1 = recv_diags(&cli);
     assert!(
-        d1.diagnostics.iter().all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
+        d1.diagnostics
+            .iter()
+            .all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
         "unexpected error diags: {:?}",
         d1.diagnostics
     );
@@ -874,7 +877,9 @@ fn did_change_multi_change_and_fsm_on_spawn_batch_chain_queries() {
     );
     let d2 = recv_diags(&cli);
     assert!(
-        d2.diagnostics.iter().all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
+        d2.diagnostics
+            .iter()
+            .all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
         "multi-change didChange error diags: {:?}",
         d2.diagnostics
     );
@@ -885,7 +890,10 @@ fn did_change_multi_change_and_fsm_on_spawn_batch_chain_queries() {
         "textDocument/hover",
         json!({"textDocument": {"uri": uri}, "position": cursor_pos(&v2_full, "h: &Hp")}),
     );
-    assert!(hover_fsm.is_object(), "expected hover inside fsm: {hover_fsm}");
+    assert!(
+        hover_fsm.is_object(),
+        "expected hover inside fsm: {hover_fsm}"
+    );
 
     let def_on = send_raw_request(
         &cli,
@@ -950,8 +958,21 @@ fn lsp_splitmix64_500_step_edit_and_query_fuzz() {
     state.upsert(uri.into(), base.into());
 
     let snippets = [
-        "🦀", "let ", "query(", "c.p.", "while ", "{", "}", "\n", "vec3(", "Some(", "/* ", " */",
-        "\"", "substate ", "fsm ",
+        "🦀",
+        "let ",
+        "query(",
+        "c.p.",
+        "while ",
+        "{",
+        "}",
+        "\n",
+        "vec3(",
+        "Some(",
+        "/* ",
+        " */",
+        "\"",
+        "substate ",
+        "fsm ",
     ];
     let mut doc = base.to_owned();
     let mut rng = LspSplitMix64(0x1234_5678_9abc_def0);
@@ -1053,8 +1074,14 @@ fn lsp_spec_p2_regressions() {
         )
         .unwrap();
     let s_json = s_comps.to_string();
-    assert!(s_json.contains("Idle") && s_json.contains("Active"), "{s_json}");
-    assert!(!s_json.contains("\"k\""), "@meta key leaked into state variants: {s_json}");
+    assert!(
+        s_json.contains("Idle") && s_json.contains("Active"),
+        "{s_json}"
+    );
+    assert!(
+        !s_json.contains("\"k\""),
+        "@meta key leaked into state variants: {s_json}"
+    );
 
     // 2. `Key::SuperLeft` & `vec3::X` completions
     let key_comps = state
@@ -1064,7 +1091,10 @@ fn lsp_spec_p2_regressions() {
         )
         .unwrap()
         .to_string();
-    assert!(key_comps.contains("SuperLeft"), "missing Key::SuperLeft: {key_comps}");
+    assert!(
+        key_comps.contains("SuperLeft"),
+        "missing Key::SuperLeft: {key_comps}"
+    );
 
     let vec_comps = state
         .handle_request(
@@ -1083,5 +1113,8 @@ fn lsp_spec_p2_regressions() {
         )
         .unwrap()
         .to_string();
-    assert!(hover_beta.contains("bool"), "cross-system hover leaked alpha's i32: {hover_beta}");
+    assert!(
+        hover_beta.contains("bool"),
+        "cross-system hover leaked alpha's i32: {hover_beta}"
+    );
 }

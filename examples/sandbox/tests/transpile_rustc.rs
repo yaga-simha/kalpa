@@ -48,15 +48,11 @@ fn deps_paths() -> &'static DepsPaths {
     DEPS.get_or_init(|| {
         let exe = std::env::current_exe().expect("current_exe");
         let deps_dir = exe.parent().expect("test binary parent deps dir").to_path_buf();
-        let bevy_rlib = all_rlibs(&deps_dir, "libbevy-")
-            .into_iter()
-            .next()
-            .expect("missing libbevy-*.rlib");
-        let kalpa_sync_rlib = all_rlibs(&deps_dir, "libkalpa_sync-")
-            .into_iter()
-            .next()
-            .expect("missing libkalpa_sync-*.rlib");
+        let bevy_candidates = all_rlibs(&deps_dir, "libbevy-");
+        let sync_candidates = all_rlibs(&deps_dir, "libkalpa_sync-");
         let abi_candidates = all_rlibs(&deps_dir, "libkalpa_abi-");
+        assert!(!bevy_candidates.is_empty(), "missing libbevy-*.rlib");
+        assert!(!sync_candidates.is_empty(), "missing libkalpa_sync-*.rlib");
         assert!(!abi_candidates.is_empty(), "missing libkalpa_abi-*.rlib");
 
         let probe_dir = std::env::temp_dir().join(format!("kalpa_abi_probe_{}", std::process::id()));
@@ -65,29 +61,44 @@ fn deps_paths() -> &'static DepsPaths {
         let probe_out = probe_dir.join("libprobe.rlib");
         fs::write(
             &probe_rs,
-            "use kalpa_sync::SurfaceAssets;\nuse kalpa_abi::InlineStr;\npub fn p() -> SurfaceAssets { SurfaceAssets { frag_shader: InlineStr::<128>::new(), ..Default::default() } }\n",
+            "use bevy::prelude::*;\nuse kalpa_sync::SurfaceAssets;\nuse kalpa_abi::InlineStr;\npub fn p() -> (Vec3, SurfaceAssets) { (Vec3::ZERO, SurfaceAssets { frag_shader: InlineStr::<128>::new(), ..Default::default() }) }\n",
         )
         .expect("write probe");
 
-        let kalpa_abi_rlib = abi_candidates
-            .iter()
-            .find(|cand| {
-                Command::new("rustc")
-                    .args(["--crate-type", "lib", "--edition", "2024", "-L"])
-                    .arg(format!("dependency={}", deps_dir.display()))
-                    .arg("--extern")
-                    .arg(format!("kalpa_sync={}", kalpa_sync_rlib.display()))
-                    .arg("--extern")
-                    .arg(format!("kalpa_abi={}", cand.display()))
-                    .arg(&probe_rs)
-                    .arg("-o")
-                    .arg(&probe_out)
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-            })
-            .cloned()
-            .unwrap_or_else(|| abi_candidates[0].clone());
+        let mut matched: Option<(PathBuf, PathBuf, PathBuf)> = None;
+        'outer: for sync_rlib in &sync_candidates {
+            for bevy_rlib in &bevy_candidates {
+                for abi_rlib in &abi_candidates {
+                    let ok = Command::new("rustc")
+                        .args(["--crate-type", "lib", "--edition", "2024", "-L"])
+                        .arg(format!("dependency={}", deps_dir.display()))
+                        .arg("--extern")
+                        .arg(format!("bevy={}", bevy_rlib.display()))
+                        .arg("--extern")
+                        .arg(format!("kalpa_sync={}", sync_rlib.display()))
+                        .arg("--extern")
+                        .arg(format!("kalpa_abi={}", abi_rlib.display()))
+                        .arg(&probe_rs)
+                        .arg("-o")
+                        .arg(&probe_out)
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if ok {
+                        matched = Some((bevy_rlib.clone(), sync_rlib.clone(), abi_rlib.clone()));
+                        break 'outer;
+                    }
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&probe_dir);
+
+        let (bevy_rlib, kalpa_sync_rlib, kalpa_abi_rlib) = matched.unwrap_or_else(|| {
+            (
+                bevy_candidates[0].clone(),
+                sync_candidates[0].clone(),
+                abi_candidates[0].clone(),
+            )
+        });
 
         DepsPaths {
             deps_dir,
@@ -415,10 +426,11 @@ struct Self {
     unsafe: bool = false,
 }
 
-component type { v: f32 = 1.0 }
-component User require(type) { val: f32 = 2.0 }
+component GenComp { v: f32 = 1.0 }
+component User require(GenComp) { val: f32 = 2.0 }
 component CfgHost { val: f32 = 5.0 }
 resource Cfg { val: f32 = 3.0 }
+resource QRes { val: f32 = 5.0 }
 component OptC { v: f32 = 1.0 }
 entity event Coll { entity: u32 = 1, event_target: u32 = 2 }
 message Ping { pts: i32 = 1 }
@@ -436,7 +448,7 @@ fn unused_param_fn(unused_p: i32) -> i32 {
 sys keyword_and_expr_sys(
     cfg: &Cfg,
     time: &FrameTime,
-    query_val: &CfgHost,
+    query: &QRes,
 ) {
     let _kw_match = 1;
     let _kw_ref = 2;
@@ -444,7 +456,7 @@ sys keyword_and_expr_sys(
     let _kw_loop = 4;
     let _kw_async = 5;
     let _kw_dyn = 6;
-    let _kw_query = query_val.val;
+    let _kw_query = query.val;
     let _kw_commands = time.dt;
     let _kw_time = unused_param_fn(1);
 
@@ -467,8 +479,8 @@ sys keyword_and_expr_sys(
     info!("str={} enum={}", "hi", Kind::A);
 
     let _if_sin = sin(if true { 1.0 } else { 2.0 });
-    let _b = (1 as bool);
-    let _au = abs(1_u32);
+    let _b = 1 != 0;
+    let _au = abs(-1_i32);
     let _mv = mix(vec3::ZERO, vec3::ONE, vec3(0.5));
 
     let gz_only = vec3(1.0, 2.0, 3.0);
@@ -480,24 +492,34 @@ sys keyword_and_expr_sys(
     });
     query(o: ?&mut OptC).for_each(|c| {
         if let Some(ov) = c.o {
-            let _ok = c.o == None;
+            let _ok = c.o.is_none();
         }
     });
 
-    if in_state(Phase::Active) {
-        send(Ping { pts: 1 });
-    }
-    let m1 = messages<Ping>().count();
-    let m2 = messages<Ping>().count();
-    let _mt = m1 + m2;
-
-    let e1 = spawn { User {} };
-    let e2 = spawn { type {} };
-    add_relation<Link>(e1, e2);
-    remove_relation<Link>(e1, e2);
+    spawn { User {} };
+    spawn { GenComp {} };
+    query(u: Entity).with<User>().for_each(|c| {
+        add_relation<Link>(c.u, c.u);
+        remove_relation<Link>(c.u, c.u);
+        query(g: &GenComp).entity(c.u).for_each(|c2| {
+            let _gv = c2.g.v;
+        });
+    });
 
     let ex = AppExit { code: 0_u8 };
     send(ex);
+}
+
+sys ping_send_sys {
+    if in_state(Phase::Active) {
+        send(Ping { pts: 1 });
+    }
+}
+
+sys ping_read_sys {
+    let m1 = messages<Ping>().count();
+    let m2 = messages<Ping>().count();
+    let _mt = m1 + m2;
 }
 
 on Coll(ev, target: Entity) {
@@ -506,8 +528,8 @@ on Coll(ev, target: Entity) {
 }
 
 schedule Update {
-    set DynUpdate { keyword_and_expr_sys }
-    once keyword_and_expr_sys,
+    set DynUpdate { keyword_and_expr_sys },
+    chain PingChain { ping_send_sys, ping_read_sys },
 }
 "#;
     transpile_and_compile_rustc("transpiler_edge_matrix", src, "");

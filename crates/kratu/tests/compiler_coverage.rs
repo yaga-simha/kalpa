@@ -956,11 +956,47 @@ fn lossless_cst_and_splitmix64_fuzz_crash_resistance() {
     // 1,050 deterministic mutations across the 11 canonical fixtures: zero panics allowed anywhere.
     let mut rng = SplitMix64(0x5eed_cafe_beef_1337);
     let tokens = [
-        "{", "}", "(", ")", "[", "]", "<", ">", ";", ",", ":", "::", ".", "..", "->", "=>", "&mut ",
-        "?&", "||", "&&", "/* ", " */", "\"", "\0", "\r\n", "🦀", "while ", "loop ", "substate ",
-        "spawn ", "query(", "match ", "0x", "255", "-1",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "<",
+        ">",
+        ";",
+        ",",
+        ":",
+        "::",
+        ".",
+        "..",
+        "->",
+        "=>",
+        "&mut ",
+        "?&",
+        "||",
+        "&&",
+        "/* ",
+        " */",
+        "\"",
+        "\0",
+        "\r\n",
+        "🦀",
+        "while ",
+        "loop ",
+        "substate ",
+        "spawn ",
+        "query(",
+        "match ",
+        "0x",
+        "255",
+        "-1",
     ];
-    let deep_parens = format!("module deep;\nsys s {{ let x = {}1{}; }}\n", "(".repeat(96), ")".repeat(96));
+    let deep_parens = format!(
+        "module deep;\nsys s {{ let x = {}1{}; }}\n",
+        "(".repeat(96),
+        ")".repeat(96)
+    );
     let mut corpus: Vec<String> = vec![deep_parens];
     for iter in 0..1050usize {
         let base = fixtures[iter % fixtures.len()];
@@ -1010,7 +1046,11 @@ fn lossless_cst_and_splitmix64_fuzz_crash_resistance() {
                 }
                 _ => {
                     // Duplicate a line slice to stress parser recovery & symbol tables.
-                    if let Some((a, b)) = s.match_indices('\n').nth(rng.gen_range(8)).map(|(i, _)| (0, i + 1)) {
+                    if let Some((a, b)) = s
+                        .match_indices('\n')
+                        .nth(rng.gen_range(8))
+                        .map(|(i, _)| (0, i + 1))
+                    {
                         let snippet = s[a..b].to_owned();
                         s.push_str(&snippet);
                     }
@@ -1053,9 +1093,18 @@ fn fmt_and_lint_regressions_from_spec_audit() {
         "schedule Update { tick }\n",
     );
     let formatted = format_kratu(fmt_src).expect("format succeeds");
-    assert!(formatted.contains("|i|"), "expected `|i|`, got:\n{formatted}");
-    assert!(formatted.contains("-1 =>"), "expected `-1 =>`, got:\n{formatted}");
-    assert!(formatted.contains("@meta(v: -1)"), "expected `@meta(v: -1)`, got:\n{formatted}");
+    assert!(
+        formatted.contains("|i|"),
+        "expected `|i|`, got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("-1 =>"),
+        "expected `-1 =>`, got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("@meta(v: -1)"),
+        "expected `@meta(v: -1)`, got:\n{formatted}"
+    );
 
     // Regression #19 (spec-challenger): W0103 description & `lint_unused_externs` on `extern entity event` / multi-ident
     let w0103 = find_lint_rule("W0103").expect("W0103");

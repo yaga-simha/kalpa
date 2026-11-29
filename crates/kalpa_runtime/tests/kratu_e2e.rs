@@ -1701,7 +1701,10 @@ schedule FixedUpdate {
 
     let (id1, _) = app.compile_and_load_timed(v1, "e2e_gaps", |_| {}, &[]);
     app.update();
-    assert!(app.find_entity("sub_scoped").is_some(), "SubState OnEnter must spawn sub_scoped");
+    assert!(
+        app.find_entity("sub_scoped").is_some(),
+        "SubState OnEnter must spawn sub_scoped"
+    );
 
     let probe = app.expect_entity("probe");
     // Tick 1: once(pre) -> step_mid -> once(post), so OrderTrack goes 0 -> 1 -> 12 -> 123
@@ -1711,7 +1714,11 @@ schedule FixedUpdate {
         .get::<ShaderUniforms>(probe)
         .expect("probe ShaderUniforms")
         .params;
-    assert_approx_f32(params1[1][0], 7.5, "global event observer must receive trigger(GlobalPing)");
+    assert_approx_f32(
+        params1[1][0],
+        7.5,
+        "global event observer must receive trigger(GlobalPing)",
+    );
 
     // Tick 2: `step_mid`'s `last_run_tick` is now >= Startup's spawn tick, so only the 4 `GrpB`
     // rows mutated on tick 2 satisfy `changed<TwoCols>()`; also `once(pre)`/`once(post)` do not re-run.
@@ -1721,8 +1728,16 @@ schedule FixedUpdate {
         .get::<ShaderUniforms>(probe)
         .expect("probe ShaderUniforms")
         .params;
-    assert_approx_f32(params2[0][0], 1232.0, "once(pre)/once(post) must not re-run on tick 2");
-    assert_approx_f32(params2[0][1], 4.0, "selective dirty cols on tick 2 must mark only 4 modified rows");
+    assert_approx_f32(
+        params2[0][0],
+        1232.0,
+        "once(pre)/once(post) must not re-run on tick 2",
+    );
+    assert_approx_f32(
+        params2[0][1],
+        4.0,
+        "selective dirty cols on tick 2 must mark only 4 modified rows",
+    );
 
     // Exit parent state Mode::On -> Mode::Off -> SubState Phase::Active exits (OnExit + DespawnOnExit)
     let mode_h = app
@@ -1757,7 +1772,10 @@ schedule FixedUpdate {
         "let cfg_sum = (cfg.first as f32) + cfg.keep_f + (cfg.added_i as f32);",
     );
     let id2 = app.load_source(&v2, "e2e_gaps.kratu");
-    assert_ne!(id1, id2, "resource schema expansion allocates a new ModId while migrating fields");
+    assert_ne!(
+        id1, id2,
+        "resource schema expansion allocates a new ModId while migrating fields"
+    );
     app.update();
     app.run_fixed();
     let migrated_sum = app
@@ -1766,7 +1784,11 @@ schedule FixedUpdate {
         .expect("probe ShaderUniforms")
         .params[0][2];
     // first=42 + keep_f=9.5 + added_i=100 = 151.5
-    assert_approx_f32(migrated_sum, 151.5, "HotCfg resource migration must preserve first=42, keep_f=9.5, and default added_i=100");
+    assert_approx_f32(
+        migrated_sum,
+        151.5,
+        "HotCfg resource migration must preserve first=42, keep_f=9.5, and default added_i=100",
+    );
 }
 
 #[test]
@@ -1875,11 +1897,19 @@ schedule FixedUpdate { run_regs }
     assert_approx_f32(params[0][0], 63.0, "return in .update must only skip row 0");
     assert_approx_f32(params[0][1], 4.0, "absent ?&mut OptTag safe else branch");
     assert_approx_f32(params[0][2], 1.0, "if let None must enter then-branch");
-    assert_approx_f32(params[0][3], 16.0, "nested sequential for_each UserDataScalar acc");
+    assert_approx_f32(
+        params[0][3],
+        16.0,
+        "nested sequential for_each UserDataScalar acc",
+    );
     assert!(
         params[1][0] <= 65_540.0,
         "shared loop_fuel must cap 10 * 20_000 helper loop iterations around 65_536, got {}",
         params[1][0]
     );
-    assert_approx_f32(params[1][1], 4.0, "Changed<TrCheck> after IfExpr must mark all 4 entities");
+    assert_approx_f32(
+        params[1][1],
+        4.0,
+        "Changed<TrCheck> after IfExpr must mark all 4 entities",
+    );
 }

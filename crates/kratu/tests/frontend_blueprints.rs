@@ -1465,7 +1465,10 @@ component A { x: f32 = 0.0 }
 sys s { query(a: ?&mut A).update(|c| { c.a.x = 1.0; }); }
 schedule Update { s }
 "#;
-        assert!(!analyze_err(opt_mut).is_empty(), "expected error on unguarded ?&mut write");
+        assert!(
+            !analyze_err(opt_mut).is_empty(),
+            "expected error on unguarded ?&mut write"
+        );
 
         // P0 #3: FSM explicit query borrowing its own implicit `&mut State`
         let fsm_alias_full = "module test::fsm_alias;\nfsm State for entity query(s: &mut State) {\n    @default A,\n    B,\n    transition A -> B when |_c| true;\n}\n";
@@ -1476,7 +1479,10 @@ schedule Update { s }
             "module test::cyc_self;\ncomponent A require(A) { x: f32 = 0.0 }\n",
             "module test::cyc_ab;\ncomponent A require(B) { x: f32 = 0.0 }\ncomponent B require(A) { y: f32 = 0.0 }\n",
         ] {
-            assert!(!analyze_err(cyc).is_empty(), "expected cycle error for:\n{cyc}");
+            assert!(
+                !analyze_err(cyc).is_empty(),
+                "expected cycle error for:\n{cyc}"
+            );
         }
     }
 
@@ -1534,7 +1540,10 @@ schedule Update { s }
             "module t;\nsys s { let x: i32 = (); }\nschedule Update { s }\n",
             "module t;\nsys s { let _x = () + 42; }\nschedule Update { s }\n",
         ] {
-            assert!(!analyze_err(bad).is_empty(), "expected Unit error for:\n{bad}");
+            assert!(
+                !analyze_err(bad).is_empty(),
+                "expected Unit error for:\n{bad}"
+            );
         }
 
         // P0 #6: Operand/intrinsic/cast/trigger/send/remove/for/spawn_batch validation
@@ -1550,7 +1559,10 @@ schedule Update { s }
             "module t;\nsys s { for i in true..\"x\" {} }\nschedule Update { s }\n",
             "module t;\ncomponent C { v: i32 = 0 }\nsys s { spawn_batch(\"a\"..true, |_i| { C {} }); }\nschedule Update { s }\n",
         ] {
-            assert!(!analyze_err(bad).is_empty(), "expected type/effect error for:\n{bad}");
+            assert!(
+                !analyze_err(bad).is_empty(),
+                "expected type/effect error for:\n{bad}"
+            );
         }
 
         // P0 #7: enum 255 in Some, nested Some(Some(_)), mismatched enum in match
@@ -1558,16 +1570,30 @@ schedule Update { s }
         assert_has_diag_code!(analyze_err(e255), "E0105");
 
         let nested_pat = "module t;\nsys s { let opt: Option<u32> = Some(1_u32); if let Some(Some(x)) = opt { let _y = x; } }\nschedule Update { s }\n";
-        assert!(!analyze_err(nested_pat).is_empty(), "expected nested Some error");
+        assert!(
+            !analyze_err(nested_pat).is_empty(),
+            "expected nested Some error"
+        );
 
         let enum_mismatch = "module t;\nenum A { X, Y }\nenum B { X, Y }\nsys s { let _v = match A::X { B::X => 1, B::Y => 2 }; }\nschedule Update { s }\n";
-        assert!(!analyze_err(enum_mismatch).is_empty(), "expected enum prefix mismatch");
+        assert!(
+            !analyze_err(enum_mismatch).is_empty(),
+            "expected enum prefix mismatch"
+        );
 
         // P0 #8: Negative `for` range with `spawn` must not coalesce into invalid negative u32 SpawnBatch
+        // (`spawn` inside a `for` loop emits intentional lint warning `W0103`; ensure 0 errors and !SpawnBatch).
         let neg_for = "module t;\ncomponent C { v: i32 = 0 }\nsys s { for i in -5..5 { spawn { C { v: i } }; } }\nschedule Update { s }\n";
-        let mir_neg = assert_compiles_clean!(neg_for);
+        let (mir_neg, warnings_neg) = common::analyze_ok_with_warnings(neg_for);
         assert!(
-            !matches!(mir_neg.systems[0].body.first(), Some(MirStmt::SpawnBatch { .. })),
+            warnings_neg.iter().all(|d| d.code == "W0103"),
+            "expected only W0103 warning for spawn-in-loop, got: {warnings_neg:#?}"
+        );
+        assert!(
+            !matches!(
+                mir_neg.systems[0].body.first(),
+                Some(MirStmt::SpawnBatch { .. })
+            ),
             "negative ForRange must not coalesce into unsigned SpawnBatch"
         );
     }
@@ -1575,13 +1601,24 @@ schedule Update { s }
     #[test]
     fn p1_syntax_const_overflow_layout_and_order_independent_decls() {
         // P1 #10: zero-arg `|| {}` closure in spawn_batch
-        let p_empty_closure = parse("module t;\ncomponent C { v: i32 = 0 }\nsys s { spawn_batch(0..2, || { C {} }); }\nschedule Update { s }\n");
-        assert!(p_empty_closure.diagnostics.is_empty(), "{:?}", p_empty_closure.diagnostics);
+        let p_empty_closure = parse(
+            "module t;\ncomponent C { v: i32 = 0 }\nsys s { spawn_batch(0..2, || { C {} }); }\nschedule Update { s }\n",
+        );
+        assert!(
+            p_empty_closure.diagnostics.is_empty(),
+            "{:?}",
+            p_empty_closure.diagnostics
+        );
 
         // P1 #12: `Option<Option<u32>>` splits `>>` and fails with E0104 (not E0002 syntax error)
-        let nested_opt = "module t;\nsys s { let _x: Option<Option<u32>> = None; }\nschedule Update { s }\n";
+        let nested_opt =
+            "module t;\nsys s { let _x: Option<Option<u32>> = None; }\nschedule Update { s }\n";
         let p_nested = parse(nested_opt);
-        assert!(p_nested.diagnostics.is_empty(), "{:?}", p_nested.diagnostics);
+        assert!(
+            p_nested.diagnostics.is_empty(),
+            "{:?}",
+            p_nested.diagnostics
+        );
         assert_has_diag_code!(analyze_err(nested_opt), "E0104");
 
         // P1 #15: integer range overflow & repeat count
@@ -1590,7 +1627,10 @@ schedule Update { s }
             "module t;\nsys s { let _b = 99999999999999999999999; }\nschedule Update { s }\n",
             "module t;\nsys s { let _c = [0_u32; (-1_i32) as u32]; }\nschedule Update { s }\n",
         ] {
-            assert!(!analyze_err(bad).is_empty(), "expected overflow error for:\n{bad}");
+            assert!(
+                !analyze_err(bad).is_empty(),
+                "expected overflow error for:\n{bad}"
+            );
         }
 
         // P1 #16: zero-length arrays / InlineStr float suffix

@@ -512,8 +512,16 @@ fn cli_edge_cases_empty_stdin_non_utf8_no_fmt_out_dir_and_stem_collision() {
         2,
         "expected 2 distinct .rs outputs for a/foo.kratu and b/foo.kratu"
     );
-    assert!(emitted_contents.iter().any(|s| s.contains("DemoFooAPlugin")));
-    assert!(emitted_contents.iter().any(|s| s.contains("DemoFooBPlugin")));
+    assert!(
+        emitted_contents
+            .iter()
+            .any(|s| s.contains("DemoFooAPlugin"))
+    );
+    assert!(
+        emitted_contents
+            .iter()
+            .any(|s| s.contains("DemoFooBPlugin"))
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

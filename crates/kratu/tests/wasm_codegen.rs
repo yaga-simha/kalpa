@@ -517,7 +517,8 @@ sys init {
 sys tick(cnt: &mut Counter) {
     let safe_div = 10 / 0;
     let arr = [10, 20, 30];
-    let oob_lo = arr[-1];
+    let neg_idx: i32 = -1;
+    let oob_lo = arr[neg_idx];
     query(s: &mut Spin).update(|c| {
         c.s.speed += 0.5;
     });
@@ -543,7 +544,10 @@ schedule Update { tick }
 
     let stdout = run_wasm_module_in_node("exec_main", &compiled.wasm_bytes)
         .unwrap_or_else(|e| panic!("node wasm execution failed:\n{e}"));
-    assert!(stdout.contains("\"systems\":[\"init\",\"tick\"]"), "{stdout}");
+    assert!(
+        stdout.contains("\"systems\":[\"init\",\"tick\"]"),
+        "{stdout}"
+    );
     assert!(stdout.contains("\"spin0\":2.5"), "{stdout}");
     assert!(stdout.contains("\"spin1\":4.5"), "{stdout}");
     assert!(stdout.contains("\"dirtyMask\":\"1\""), "{stdout}");
