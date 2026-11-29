@@ -559,10 +559,9 @@ mod showcase_fixtures {
             !clif.contains(HOST_SINF_SYM),
             "inline minimax sin must not emit host_sinf leaf call"
         );
-        // Compatible pre-merge (`host_quat_from_euler`) and post-merge (inline `f32x4` SIMD trig).
         assert!(
-            clif.contains(HOST_QUAT_FROM_EULER_SYM) || clif.contains("f32x4"),
-            "expected either host_quat_from_euler leaf call or inline f32x4 SIMD quaternion lowering:\n{clif}"
+            !clif.contains(HOST_QUAT_FROM_EULER_SYM) && clif.contains("f32x4"),
+            "expected inline f32x4 SIMD quaternion lowering without host_quat_from_euler leaf call:\n{clif}"
         );
     }
 
