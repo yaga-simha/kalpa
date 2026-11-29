@@ -796,7 +796,11 @@ impl<'a> FuncEmit<'a> {
     }
 
     /// Evaluates `expr`, widening/clamping `InlineStr` literals and cross-capacity strings to `expected_ty`.
-    fn emit_eval_for_type(&mut self, expr: &MirExpr, expected_ty: &MirType) -> Result<(), KratuError> {
+    fn emit_eval_for_type(
+        &mut self,
+        expr: &MirExpr,
+        expected_ty: &MirType,
+    ) -> Result<(), KratuError> {
         if let MirType::InlineStr(dst_cap) = expected_ty {
             if let MirExpr::Literal(MirConst::Str(s)) = expr {
                 let off = self.alloc_stack(4 + *dst_cap, 4);
@@ -3643,7 +3647,9 @@ impl<'a> FuncEmit<'a> {
                 _ => {}
             }
             match to {
-                MirType::I8 => self.emit_clamp_i32_range(i32::from(i8::MIN), i32::from(i8::MAX), true),
+                MirType::I8 => {
+                    self.emit_clamp_i32_range(i32::from(i8::MIN), i32::from(i8::MAX), true)
+                }
                 MirType::I16 => {
                     self.emit_clamp_i32_range(i32::from(i16::MIN), i32::from(i16::MAX), true);
                 }
@@ -4627,21 +4633,16 @@ impl<'a> FuncEmit<'a> {
 
         let sum_comp_sizes: u64 = item.comps.iter().map(|c| u64::from(c.size)).sum();
         let fixed_overhead: u64 = 32 + (item.comps.len() as u64) * 32 + 16;
-        if let Some(max_safe_count) =
-            (u64::from(u32::MAX / 2))
-                .saturating_sub(fixed_overhead)
-                .checked_div(sum_comp_sizes)
+        if let Some(max_safe_count) = (u64::from(u32::MAX / 2))
+            .saturating_sub(fixed_overhead)
+            .checked_div(sum_comp_sizes)
         {
             self.fb.local_get(req64);
             self.fb.i64_const(max_safe_count as i64);
             self.fb.op(0x56); // i64.gt_u
             self.push_if_void();
             let mod_name = self.mir.name.clone();
-            self.emit_log_static(
-                LOG_LEVEL_FAULT,
-                &mod_name,
-                "spawn_batch byte size overflow",
-            );
+            self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "spawn_batch byte size overflow");
             self.fb.i64_const(max_safe_count as i64);
             self.fb.local_set(req64);
             self.pop_end();

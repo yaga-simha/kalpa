@@ -290,12 +290,6 @@ mod tests {
     use crate::{Severity, analyze, parse, standard_host_schema};
 
     fn run_wasm_in_node(label: &str, src: &str, js_setup_and_run: &str) -> String {
-        let Ok(ver) = std::process::Command::new("node").arg("--version").output() else {
-            return String::new();
-        };
-        if !ver.status.success() {
-            return String::new();
-        }
         let parsed = parse(src);
         assert!(
             !parsed
@@ -307,7 +301,17 @@ mod tests {
         );
         let schema = standard_host_schema();
         let mir = analyze(&parsed, &schema).unwrap_or_else(|e| panic!("{label} analyze: {e:?}"));
-        let compiled = compile_wasm(&mir).unwrap_or_else(|e| panic!("{label} compile_wasm: {e}"));
+        run_mir_wasm_in_node(label, &mir, js_setup_and_run)
+    }
+
+    fn run_mir_wasm_in_node(label: &str, mir: &MirModule, js_setup_and_run: &str) -> String {
+        let Ok(ver) = std::process::Command::new("node").arg("--version").output() else {
+            return String::new();
+        };
+        if !ver.status.success() {
+            return String::new();
+        }
+        let compiled = compile_wasm(mir).unwrap_or_else(|e| panic!("{label} compile_wasm: {e}"));
 
         let pid = std::process::id();
         let safe = label.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -315,26 +319,25 @@ mod tests {
         let js_path = std::env::temp_dir().join(format!("kalpa_exec_{pid}_{safe}.js"));
         std::fs::write(&wasm_path, &compiled.wasm_bytes).expect("write temp wasm");
 
-        let harness = format!(
-            r#"
+        let harness = r#"
 const fs = require('fs');
 const bytes = fs.readFileSync(process.argv[2]);
-const memory = new WebAssembly.Memory({{ initial: 64 }});
-const table = new WebAssembly.Table({{ initial: 256, element: 'anyfunc' }});
+const memory = new WebAssembly.Memory({ initial: 64 });
+const table = new WebAssembly.Table({ initial: 256, element: 'anyfunc' });
 const memBase = 1024 * 1024;
 const tableBase = 32;
-const sp = new WebAssembly.Global({{ value: 'i32', mutable: true }}, 512 * 1024);
+const sp = new WebAssembly.Global({ value: 'i32', mutable: true }, 512 * 1024);
 const dv = new DataView(memory.buffer);
 const u8 = new Uint8Array(memory.buffer);
-const utf8Fatal = new TextDecoder('utf-8', {{ fatal: true }});
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
 
 let heapPtr = memBase + 256 * 1024;
-function alloc(sz, align = 16) {{
+function alloc(sz, align = 16) {
   heapPtr = (heapPtr + align - 1) & ~(align - 1);
   const p = heapPtr;
   heapPtr += sz;
   return p;
-}}
+}
 
 const logs = [];
 const systems = [];
@@ -342,18 +345,17 @@ const cmds = [];
 let nextHandle = 1;
 let chunkRunner = null;
 
-function readStrView(svPtr) {{
+function readStrView(svPtr) {
   const p = dv.getUint32(svPtr, true);
   const l = dv.getUint32(svPtr + 4, true);
   return utf8Fatal.decode(u8.slice(p, p + l));
-}}
+}
 
 // Build a tiny helper Wasm module exporting host ABI functions to put in table slots 1..13.
 const hostWasm = new WebAssembly.Module(bytes);
 // Wrap JS callbacks using WebAssembly.Function if available or indirect JS dispatch?
 // Node doesn't expose WebAssembly.Function by default, so we import JS funcs into a tiny Wasm trampoline!
-"#
-        );
+"#;
 
         // Wait: in Node.js without --experimental-wasm-type-reflection, `table.set(idx, fn)`
         // requires a WebAssembly function! We can generate a 100-byte Wasm trampoline module
@@ -674,8 +676,8 @@ console.log('P0_OK');
                 let c4 = (-99999.0_f64) as i16;
                 let c5 = (-1_i8) as u16;
                 let c6 = 300_i32 as u8;
-                let c7 = 42_i32 as bool;
-                let c8 = 0_i32 as bool;
+                let c7 = 42_i32 != 0;
+                let c8 = 0_i32 != 0;
                 let a1 = 127_i8 + 1_i8;
                 let a2 = (-128_i8) / (-1_i8);
                 let a3 = (-128_i8) % (-1_i8);
@@ -687,11 +689,9 @@ console.log('P0_OK');
             }
 
             sys test_bounds_and_str_and_log {
-                let mut arr: [i32; 3] = [10, 20, 30];
+                let arr: [i32; 3] = [10, 20, 30];
                 let r_hi = arr[0x1_0000_0001_u64];
                 let r_neg = arr[-5_i64];
-                let mut empty: [i32; 0] = [];
-                empty[0] = 99;
                 let mut s: InlineStr<64> = "hi";
                 let eq1 = s == "hi";
                 let len1 = s.len();
@@ -710,10 +710,10 @@ console.log('P0_OK');
             }
 
             sys test_spawn_batch {
-                spawn_batch(0_u64..3_u64, |i| {
+                spawn_batch(0_u32..3_u32, |i| {
                     TagComp {},
                 });
-                spawn_batch(0_u64..65536_u64, |i| {
+                spawn_batch(0_u32..65536_u32, |i| {
                     BigComp { data: [1_u8; 65536] },
                 });
             }
@@ -754,7 +754,7 @@ if (!logs.some(l => l.msg === 'b=30 10 eq=true l=2')) {
   throw new Error('bad bounds/str: ' + JSON.stringify(logs));
 }
 const oobCount = logs.filter(l => l.msg === 'array index out of bounds').length;
-if (oobCount !== 3) throw new Error('expected 3 oob logs (hi, neg, len==0 LHS), got ' + oobCount);
+if (oobCount !== 2) throw new Error('expected 2 oob logs (hi, neg), got ' + oobCount);
 if (!logs.some(l => l.msg === 'fmt=(1.500, -2.250, 0.000) 1 inf -<large> 2.000')) {
   throw new Error('bad fmt: ' + JSON.stringify(logs));
 }
@@ -774,6 +774,104 @@ console.log('P1_OK');
         );
         if !stdout.is_empty() {
             assert!(stdout.contains("P1_OK"), "stdout: {stdout}");
+        }
+
+        // Also test MIR-level edge cases (`Cast(I32 -> Bool)` and `len == 0` array LHS OOB) directly.
+        use crate::mir::{MirConst, MirExpr, MirLValue, MirScheduleEntry, MirStmt, MirSystem};
+        let edge_mir = MirModule {
+            name: "p1_mir_edges".into(),
+            systems: vec![MirSystem {
+                name: "edges".into(),
+                is_par: false,
+                params: vec![],
+                queries: vec![],
+                body: vec![
+                    MirStmt::Let {
+                        name: "b1".into(),
+                        ty: MirType::Bool,
+                        mutable: false,
+                        expr: MirExpr::Cast {
+                            expr: Box::new(MirExpr::Literal(MirConst::I32(42))),
+                            from: MirType::I32,
+                            to: MirType::Bool,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "b0".into(),
+                        ty: MirType::Bool,
+                        mutable: false,
+                        expr: MirExpr::Cast {
+                            expr: Box::new(MirExpr::Literal(MirConst::I32(0))),
+                            from: MirType::I32,
+                            to: MirType::Bool,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "empty".into(),
+                        ty: MirType::Array(Box::new(MirType::I32), 0),
+                        mutable: true,
+                        expr: MirExpr::ConstructArray {
+                            elem_ty: MirType::I32,
+                            elems: vec![],
+                            repeat: None,
+                        },
+                    },
+                    MirStmt::Assign {
+                        target: MirLValue::Index {
+                            base: Box::new(MirLValue::Local {
+                                name: "empty".into(),
+                                ty: MirType::Array(Box::new(MirType::I32), 0),
+                            }),
+                            index: Box::new(MirExpr::Literal(MirConst::I32(0))),
+                            elem_size: 4,
+                            len: 0,
+                            elem_ty: MirType::I32,
+                        },
+                        op: crate::mir::AssignOp::Assign,
+                        expr: MirExpr::Literal(MirConst::I32(99)),
+                    },
+                    MirStmt::Log {
+                        level: 2,
+                        fmt: "edge={} {}".into(),
+                        args: vec![
+                            MirExpr::Local {
+                                name: "b1".into(),
+                                ty: MirType::Bool,
+                            },
+                            MirExpr::Local {
+                                name: "b0".into(),
+                                ty: MirType::Bool,
+                            },
+                        ],
+                    },
+                ],
+            }],
+            schedules: vec![MirScheduleEntry {
+                system: "edges".into(),
+                schedule: "Update".into(),
+                set_name: None,
+                before_set: None,
+                after_set: None,
+                schedule_state: None,
+                when_state: None,
+                once_phase: None,
+                is_extern_sys: false,
+            }],
+            ..MirModule::default()
+        };
+        let edge_out = run_mir_wasm_in_node(
+            "p1_mir_edges",
+            &edge_mir,
+            r#"
+logs.length = 0;
+runSys('edges');
+if (!logs.some(l => l.msg === 'array index out of bounds')) throw new Error('expected len==0 oob log: ' + JSON.stringify(logs));
+if (!logs.some(l => l.msg === 'edge=true false')) throw new Error('expected edge=true false: ' + JSON.stringify(logs));
+console.log('P1_EDGE_OK');
+"#,
+        );
+        if !edge_out.is_empty() {
+            assert!(edge_out.contains("P1_EDGE_OK"), "stdout: {edge_out}");
         }
     }
 }

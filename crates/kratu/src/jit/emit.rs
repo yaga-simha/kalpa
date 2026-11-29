@@ -2285,8 +2285,8 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             };
             (alloc_ud(4 + cap, 4), cap)
         });
-        let evt_target_offset = (uses_evt_target && self.event_target.is_some())
-            .then(|| alloc_ud(8, 8));
+        let evt_target_offset =
+            (uses_evt_target && self.event_target.is_some()).then(|| alloc_ud(8, 8));
         let evt_payload_offset = if uses_evt_payload {
             self.event_payload
                 .as_ref()
@@ -2628,9 +2628,9 @@ pub(crate) fn emit_init_fn(
             let hash = b.ins().load(clif_types::I64, flags, entry, 16);
             let out_off = b.ins().imul_imm_s(cur, 4);
             let out_p = b.ins().iadd(rt_handles_base, out_off);
-            let call = b
-                .ins()
-                .call_indirect(s1_ref, slot1, &[host_ctx, kind, sptr, slen, hash, out_p]);
+            let call =
+                b.ins()
+                    .call_indirect(s1_ref, slot1, &[host_ctx, kind, sptr, slen, hash, out_p]);
             let res = b.inst_results(call)[0];
             check_ok(b, res);
             let next_i = b.ins().iadd_imm_s(cur, 1);
@@ -3028,9 +3028,9 @@ pub(crate) fn emit_chunk_cb(
                 (enn, ep_var, estep)
             });
 
-            let has_writable_col = col_metas.iter().any(|cm| {
-                matches!(cm.access, MirQueryAccess::Write | MirQueryAccess::OptWrite)
-            });
+            let has_writable_col = col_metas
+                .iter()
+                .any(|cm| matches!(cm.access, MirQueryAccess::Write | MirQueryAccess::OptWrite));
             let dummy_tick_ptr = has_writable_col.then(|| ectx.alloc_stack_buf(4, 4));
             let mut hoisted_cols = Vec::with_capacity(col_metas.len());
             for cm in &col_metas {
@@ -3182,9 +3182,7 @@ pub(crate) fn emit_chunk_cb(
                 .builder
                 .ins()
                 .icmp(IntCC::UnsignedLessThan, row, chunk_len);
-            ectx.builder
-                .ins()
-                .brif(rcond, row_body, &[], exit_ret, &[]);
+            ectx.builder.ins().brif(rcond, row_body, &[], exit_ret, &[]);
 
             ectx.builder.switch_to_block(row_body);
             ectx.builder.seal_block(row_body);

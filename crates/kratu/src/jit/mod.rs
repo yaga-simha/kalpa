@@ -578,7 +578,7 @@ fn burn() {
 }
 sys tick {
     burn();
-    query().with<Tag>().for_each(|_c| {
+    query(e: Entity).with<Tag>().for_each(|_c| {
         for j in 0..10 {}
     });
 }
@@ -649,18 +649,9 @@ schedule Update { tick }
         let src = r#"
 module test::obs_and_pod;
 event Ping { val: i32 }
-struct Big { data: [u8; 256] }
 on Ping(ev) {
     info!("ev={}", ev.val);
 }
-sys cmp {
-    let a = Big { data: [1_u8; 256] };
-    let b = Big { data: [1_u8; 256] };
-    if a == b {
-        info!("eq");
-    }
-}
-schedule Update { cmp }
 "#;
         let (compiled, clif) = compile_src(src);
         let obs_name = &compiled.metadata.observer_names[0];
@@ -669,7 +660,48 @@ schedule Update { cmp }
             obs_clif.contains("icmp ult v3,"),
             "observer must check event_len (v3) >= event_ty.size():\n{obs_clif}"
         );
-        let cmp_clif = fn_section(&clif, "cmp");
+
+        use crate::mir::{BinOp, MirConst, MirExpr, MirScheduleEntry, MirStmt, MirSystem};
+        let arr_ty = MirType::Array(Box::new(MirType::U8), 256);
+        let repeat_expr = |v: u8| MirExpr::ConstructArray {
+            elem_ty: MirType::U8,
+            elems: vec![MirExpr::Literal(MirConst::U8(v))],
+            repeat: Some(256),
+        };
+        let mir = MirModule {
+            name: "test::large_pod_eq".into(),
+            systems: vec![MirSystem {
+                name: "cmp".into(),
+                is_par: false,
+                params: vec![],
+                queries: vec![],
+                body: vec![MirStmt::Let {
+                    name: "eq".into(),
+                    ty: MirType::Bool,
+                    mutable: false,
+                    expr: MirExpr::Binary {
+                        op: BinOp::Eq,
+                        lhs: Box::new(repeat_expr(1)),
+                        rhs: Box::new(repeat_expr(1)),
+                        ty: arr_ty,
+                    },
+                }],
+            }],
+            schedules: vec![MirScheduleEntry {
+                system: "cmp".into(),
+                schedule: "Update".into(),
+                set_name: None,
+                before_set: None,
+                after_set: None,
+                schedule_state: None,
+                when_state: None,
+                once_phase: None,
+                is_extern_sys: false,
+            }],
+            ..MirModule::default()
+        };
+        let (_, eq_clif) = compile_jit_with_clif(&mir, &[]).expect("compile_jit_with_clif");
+        let cmp_clif = fn_section(&eq_clif, "cmp");
         assert!(
             cmp_clif.matches("load.i8").count() < 16,
             "large POD eq must loop instead of unrolling 256 loads:\n{cmp_clif}"
