@@ -216,6 +216,17 @@ impl NameScope {
     }
 }
 
+/// Target control-flow for `MirStmt::Return(None)` emitted inside a query callback body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallbackReturn {
+    /// Inside a Rust closure (`par_iter`/`par_iter_mut`): `return;` exits the per-item closure.
+    Closure,
+    /// Inside a sequential `for` loop with no intervening loop containing `return`: `continue;`.
+    Continue,
+    /// Inside a labeled block (`'cb: { ... }`) for `.entity(id)` or nested-loop returns: `break 'cb;`.
+    BreakLabel(String),
+}
+
 /// Per-system / per-observer usage ledger populated while emitting the function body so the
 /// signature only requests parameters (`Commands`, `On<E>`, `Time`, `Input`, `State`, `Message*`,
 /// `Entity`, mutable columns) that are actually referenced.
@@ -249,6 +260,8 @@ struct ProcUsage {
     input_field_vars: HashMap<(u32, u32), String>,
     /// Helper fn parameter names actually referenced in body.
     hf_reads: HashSet<String>,
+    /// Active early-return lowering when emitting a query callback (`Update` / `ForEach`) body.
+    cb_return: Option<CallbackReturn>,
     /// Per-procedure collision-free name scope.
     scope: NameScope,
     /// Resolved parameter names.
@@ -1100,7 +1113,32 @@ impl<'a> TranspileCtx<'a> {
                     let sb = c.sub(|c| {
                         on! {need_r, wi! {c, "{}", iff! {par, f! {"{cnt}.fetch_add(1, std::sync::atomic::Ordering::Relaxed);"}, f! {"{cnt} += 1;"}}}};
                         cases! { &q.sink;
-                            MirSink::Update { body, .. } | MirSink::ForEach { body } => c.stmts(body, false),
+                            MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                                let (has_ret, needs_lbl) = iff! {par, (false, false), scan_callback_returns(body, false)};
+                                let lbl = (!par && has_ret && (et.is_some() || needs_lbl))
+                                    .then(|| c.u.scope.alloc("cb"));
+                                let mode = if par {
+                                    Some(CallbackReturn::Closure)
+                                } else if let Some(ref l) = lbl {
+                                    Some(CallbackReturn::BreakLabel(f! {"'{l}"}))
+                                } else if et.is_none() {
+                                    Some(CallbackReturn::Continue)
+                                } else {
+                                    None
+                                };
+                                let prev_cb = mem::replace(&mut c.u.cb_return, mode);
+                                if let Some(ref l) = lbl {
+                                    wi! {c, "'{l}: {{"};
+                                    c.ind += 1;
+                                    c.stmts(body, false);
+                                    c.ind -= 1;
+                                    wi! {c, "}}"};
+                                    c.u.scope.release(std::slice::from_ref(l));
+                                } else {
+                                    c.stmts(body, false);
+                                }
+                                c.u.cb_return = prev_cb;
+                            },
                             MirSink::SpawnBatch { item, .. } => wi! {c, "{}spawn({});", c.cmd(), c.spawn(item, c.ind)},
                             MirSink::Despawn => { c.u.ent_q.insert(q.query_idx); wi! {c, "{}entity({}).try_despawn();", c.cmd(), c.ent_var(q.query_idx).to_owned()}; },
                             MirSink::Trigger { event, payload, target } => wi! {c, "{}trigger({});", c.cmd(), c.trig(event, payload, target.as_ref())},
@@ -1321,7 +1359,11 @@ impl<'a> TranspileCtx<'a> {
                 },
                 MirStmt::Assert { cond, msg } => wi! {self, "if !({}) {{ bevy::log::error!(\"assertion failed: {{}}\", {msg:?}); }}", unp(&self.ex(cond))},
                 MirStmt::Break => wi! {self, "break;"}, MirStmt::Continue => wi! {self, "continue;"},
-                MirStmt::Return(None) => wi! {self, "return;"},
+                MirStmt::Return(None) => match &self.u.cb_return {
+                    None | Some(CallbackReturn::Closure) => wi! {self, "return;"},
+                    Some(CallbackReturn::Continue) => wi! {self, "continue;"},
+                    Some(CallbackReturn::BreakLabel(lbl)) => wi! {self, "break {lbl};"},
+                },
                 MirStmt::Return(Some(e)) => wi! {self, "return {};", unp(&self.ex_typed_for(e, tail_ret.filter(|t| **t != MirType::Unit)))},
                 MirStmt::QueryChain(q) => {
                     let qs = self.query(q, q.bind_result.is_some());
@@ -3415,6 +3457,153 @@ fn scan_local_use(target: &str, ss: &[MirStmt], tail_expr: Option<&MirExpr>) -> 
     (read, mutated)
 }
 
+/// Scans a query callback body for `MirStmt::Return` (stopping at nested `QueryChain`/`QueryExpr`)
+/// and reports `(has_return, needs_block_label)` where `needs_block_label` is `true` if any
+/// `return` occurs inside a nested `ForRange` loop.
+fn scan_callback_returns(ss: &[MirStmt], in_loop: bool) -> (bool, bool) {
+    fn or((a, b): (bool, bool), (c, d): (bool, bool)) -> (bool, bool) {
+        (a || c, b || d)
+    }
+    fn scan_e(e: &MirExpr, in_loop: bool) -> (bool, bool) {
+        match e {
+            MirExpr::Unary { expr, .. }
+            | MirExpr::Cast { expr, .. }
+            | MirExpr::Field { base: expr, .. }
+            | MirExpr::Swizzle { base: expr, .. }
+            | MirExpr::OptionSome { expr, .. }
+            | MirExpr::InlineStrMethod { expr, .. }
+            | MirExpr::GlobalTransformMethod { expr, .. } => scan_e(expr, in_loop),
+            MirExpr::Binary { lhs, rhs, .. }
+            | MirExpr::Index {
+                base: lhs,
+                index: rhs,
+                ..
+            } => or(scan_e(lhs, in_loop), scan_e(rhs, in_loop)),
+            MirExpr::ConstructVec { elems, .. }
+            | MirExpr::ConstructMat { elems }
+            | MirExpr::ConstructArray { elems, .. }
+            | MirExpr::MathIntrinsic { args: elems, .. }
+            | MirExpr::ExternFnCall { args: elems, .. }
+            | MirExpr::HelperFnCall { args: elems, .. } => elems
+                .iter()
+                .fold((false, false), |acc, a| or(acc, scan_e(a, in_loop))),
+            MirExpr::ConstructStruct { field_writes, .. } => field_writes
+                .iter()
+                .fold((false, false), |acc, (_, v)| or(acc, scan_e(v, in_loop))),
+            MirExpr::OptionMethod { expr, default, .. } => or(
+                scan_e(expr, in_loop),
+                default
+                    .as_deref()
+                    .map_or((false, false), |d| scan_e(d, in_loop)),
+            ),
+            MirExpr::IfExpr {
+                cond,
+                then_body,
+                then_val,
+                else_body,
+                else_val,
+                ..
+            } => {
+                let mut r = scan_e(cond, in_loop);
+                r = or(r, scan_callback_returns(then_body, in_loop));
+                if let Some(v) = then_val {
+                    r = or(r, scan_e(v, in_loop));
+                }
+                r = or(r, scan_callback_returns(else_body, in_loop));
+                if let Some(v) = else_val {
+                    r = or(r, scan_e(v, in_loop));
+                }
+                r
+            }
+            MirExpr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                let mut r = scan_e(scrutinee, in_loop);
+                for (_, b, v) in arms {
+                    r = or(r, scan_callback_returns(b, in_loop));
+                    if let Some(x) = v {
+                        r = or(r, scan_e(x, in_loop));
+                    }
+                }
+                r
+            }
+            MirExpr::QueryExpr(_) => (false, false),
+            _ => (false, false),
+        }
+    }
+    let mut acc = (false, false);
+    for s in ss {
+        let cur = match s {
+            MirStmt::Return(_) => (true, in_loop),
+            MirStmt::Let { expr, .. }
+            | MirStmt::Assign { expr, .. }
+            | MirStmt::SendMsg { payload: expr, .. }
+            | MirStmt::Assert { cond: expr, .. } => scan_e(expr, in_loop),
+            MirStmt::SpawnBatch { start, end, .. } => {
+                or(scan_e(start, in_loop), scan_e(end, in_loop))
+            }
+            MirStmt::Insert { entity, comps } => {
+                let mut r = scan_e(entity, in_loop);
+                for c in comps {
+                    for (_, e) in &c.field_writes {
+                        r = or(r, scan_e(e, in_loop));
+                    }
+                }
+                r
+            }
+            MirStmt::Remove { entity, .. } | MirStmt::Despawn { entity } => scan_e(entity, in_loop),
+            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+                or(scan_e(src, in_loop), scan_e(dst, in_loop))
+            }
+            MirStmt::Trigger {
+                target, payload, ..
+            } => or(
+                target
+                    .as_ref()
+                    .map_or((false, false), |t| scan_e(t, in_loop)),
+                scan_e(payload, in_loop),
+            ),
+            MirStmt::Log { args, .. } => args
+                .iter()
+                .fold((false, false), |a, x| or(a, scan_e(x, in_loop))),
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => or(
+                scan_e(cond, in_loop),
+                or(
+                    scan_callback_returns(then_body, in_loop),
+                    scan_callback_returns(else_body, in_loop),
+                ),
+            ),
+            MirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let mut r = scan_e(scrutinee, in_loop);
+                for (_, b) in arms {
+                    r = or(r, scan_callback_returns(b, in_loop));
+                }
+                r
+            }
+            MirStmt::ForRange {
+                start, end, body, ..
+            } => or(
+                or(scan_e(start, in_loop), scan_e(end, in_loop)),
+                scan_callback_returns(body, true),
+            ),
+            MirStmt::QueryChain(_)
+            | MirStmt::Spawn(_)
+            | MirStmt::Break
+            | MirStmt::Continue
+            | MirStmt::SetState { .. }
+            | MirStmt::DebugGizmo { .. } => (false, false),
+        };
+        acc = or(acc, cur);
+    }
+    acc
+}
+
 /// Returns `true` if `var` is read inside a `MirSpawn` tree.
 fn spawn_uses_local(sp: &MirSpawn, var: &str) -> bool {
     let mut read = false;
@@ -3985,8 +4174,8 @@ sys check_all(cfg: &mut Cfg, inp: &InputSnapshot) {
     if in_state(Phase::Ready) {
         info!("s={} len={}", Mode::A, "hello".len());
     }
-    let _b: bool = (1 as bool);
-    let _u: u32 = abs(1_u32);
+    let _b: bool = (1 != 0);
+    let _u: i32 = abs(-1_i32);
     let _m = mix(vec3(0.0), vec3(1.0), vec3(0.5));
     let _sn = sin(if true { 1.0 } else { 2.0 });
     let _min = -2147483648;
@@ -4094,5 +4283,77 @@ schedule Update { check }
         );
         assert!(rust.contains(".read().cloned().collect()"));
         assert!(rust.contains("for _ in "));
+    }
+
+    #[test]
+    fn callback_early_return_and_mir_edge_casts() {
+        let src = r#"
+module test::cb_return;
+component Tag { v: f32 = 0.0, keep: i32 = 0 }
+component TagB { v: f32 = 0.0, keep: i32 = 0 }
+resource Out { sum: f32 = 0.0 }
+
+sys tick(out: &mut Out) {
+    query(t: &mut Tag).update(|c| {
+        if c.t.keep < 10 {
+            return;
+        }
+        c.t.v += 1.0;
+    });
+    query(e: Entity, t: &mut Tag).for_each(|c| {
+        for i in 0..3 {
+            if i == 1 {
+                return;
+            }
+        }
+        c.t.v += 2.0;
+        query(u: &TagB).entity(c.e).for_each(|d| {
+            if d.u.keep == 0 {
+                return;
+            }
+            c.t.v += d.u.v;
+        });
+    });
+    out.sum = query(t: &Tag).reduce(0.0, |acc, c| acc + c.t.v);
+}
+schedule Update { tick }
+"#;
+        let rust = transpile_ok(src);
+        assert!(rust.contains("continue;"), "{rust}");
+        assert!(rust.contains("break 'cb"), "{rust}");
+
+        let mut mir = MirModule::default();
+        mir.name = "test::mir_edges".into();
+        mir.systems.push(MirSystem {
+            name: "f".into(),
+            is_par: false,
+            params: vec![],
+            queries: vec![],
+            body: vec![
+                MirStmt::Let {
+                    name: "b".into(),
+                    ty: MirType::Bool,
+                    mutable: false,
+                    expr: MirExpr::Cast {
+                        expr: Box::new(MirExpr::Literal(MirConst::I32(1))),
+                        from: MirType::I32,
+                        to: MirType::Bool,
+                    },
+                },
+                MirStmt::Let {
+                    name: "u".into(),
+                    ty: MirType::U32,
+                    mutable: false,
+                    expr: MirExpr::MathIntrinsic {
+                        kind: IntrinsicKind::Abs,
+                        args: vec![MirExpr::Literal(MirConst::U32(1))],
+                        ty: MirType::U32,
+                    },
+                },
+            ],
+        });
+        let mir_rust = transpile_rust(&mir).expect("transpile mir");
+        assert!(mir_rust.contains("1_i32 != 0"), "{mir_rust}");
+        assert!(!mir_rust.contains(".abs()"), "{mir_rust}");
     }
 }
