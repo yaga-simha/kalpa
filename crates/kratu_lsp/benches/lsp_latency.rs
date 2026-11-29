@@ -10,7 +10,7 @@
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use kratu_lsp::LspState;
 use serde_json::{Value, json};
 
@@ -29,11 +29,33 @@ fn cursor_pos(src: &str, needle: &str) -> Value {
     json!({ "line": line, "character": character })
 }
 
+fn large_50kb_script() -> String {
+    let mut s = String::from(
+        "module bench::large_50kb;\nextern component Transform;\ncomponent Comp0 { v: f32 = 1.0 }\n",
+    );
+    for i in 0..320 {
+        s.push_str(&format!(
+            "component Comp_{i} {{ a: f32 = 1.0, b: f32 = 2.0 }}\n\
+             sys sys_{i} {{\n\
+                 query(c: &mut Comp_{i}, tf: &mut Transform).update(|q| {{\n\
+                     q.c.a += q.c.b * 0.016;\n\
+                     q.tf.translation.x += q.c.a;\n\
+                 }});\n\
+             }}\n",
+        ));
+    }
+    s.push_str("schedule Update { sys_0 }\n");
+    assert!(s.len() >= 50_000, "large script must be >= 50 KB");
+    s
+}
+
 fn bench_diagnostics(c: &mut Criterion) {
-    let scripts = [
+    let large_src = large_50kb_script();
+    let scripts: [(&str, &str, &str); 4] = [
         ("cube", "file:///cube.kratu", CUBE_SCRIPT),
         ("arena", "file:///arena.kratu", ARENA_SCRIPT),
         ("coliseum", "file:///coliseum.kratu", COLISEUM_SCRIPT),
+        ("large_50kb", "file:///large_50kb.kratu", &large_src),
     ];
 
     let mut group = c.benchmark_group("lsp_diagnostics");
@@ -47,39 +69,83 @@ fn bench_diagnostics(c: &mut Criterion) {
             }
         });
         group.bench_function(format!("didOpen_{name}"), |b| {
-            b.iter(|| {
-                let mut state = LspState::new();
-                let res =
-                    state.handle_notification("textDocument/didOpen", black_box(&open_params));
-                black_box(res);
-            });
+            b.iter_batched(
+                LspState::new,
+                |mut state| {
+                    let res =
+                        state.handle_notification("textDocument/didOpen", black_box(&open_params));
+                    black_box((res, state));
+                },
+                BatchSize::SmallInput,
+            );
         });
 
         let mut state = LspState::new();
         state.handle_notification("textDocument/didOpen", &open_params);
-        let change_params = json!({
+        let src_v2 = format!("{src}\n// edit tick\n");
+        let change_v1 = json!({
             "textDocument": { "uri": uri, "version": 2 },
             "contentChanges": [{ "text": src }],
         });
+        let change_v2 = json!({
+            "textDocument": { "uri": uri, "version": 3 },
+            "contentChanges": [{ "text": src_v2 }],
+        });
+        let mut toggle = false;
         group.bench_function(format!("didChange_{name}"), |b| {
             b.iter(|| {
-                let res =
-                    state.handle_notification("textDocument/didChange", black_box(&change_params));
+                toggle = !toggle;
+                let params = if toggle { &change_v2 } else { &change_v1 };
+                let res = state.handle_notification("textDocument/didChange", black_box(params));
                 black_box(res);
             });
         });
     }
+
+    // Broken-syntax mid-edit LKG fallback didChange benchmark
+    let broken_cube = format!("{CUBE_SCRIPT}\nsys __mid_edit {{ let x = c.tf.; }}\n");
+    let mut lkg_state = LspState::new();
+    lkg_state.upsert("file:///lkg.kratu".into(), CUBE_SCRIPT.into());
+    let lkg_change_a = json!({
+        "textDocument": { "uri": "file:///lkg.kratu", "version": 2 },
+        "contentChanges": [{ "text": broken_cube }],
+    });
+    let lkg_change_b = json!({
+        "textDocument": { "uri": "file:///lkg.kratu", "version": 3 },
+        "contentChanges": [{ "text": format!("{broken_cube}\n// broken v2\n") }],
+    });
+    let mut lkg_toggle = false;
+    group.bench_function("didChange_broken_syntax_lkg_cube", |b| {
+        b.iter(|| {
+            lkg_toggle = !lkg_toggle;
+            let params = if lkg_toggle {
+                &lkg_change_b
+            } else {
+                &lkg_change_a
+            };
+            let res = lkg_state.handle_notification("textDocument/didChange", black_box(params));
+            black_box(res);
+        });
+    });
+
     group.finish();
 }
 
 fn bench_queries(c: &mut Criterion) {
+    let large_src = large_50kb_script();
+    let broken_cube = format!("{CUBE_SCRIPT}\nsys __mid_edit {{\n    let x = c.\n}}\n");
     let mut state = LspState::new();
     for (uri, src) in [
         ("file:///cube.kratu", CUBE_SCRIPT),
+        ("file:///arena.kratu", ARENA_SCRIPT),
         ("file:///coliseum.kratu", COLISEUM_SCRIPT),
+        ("file:///large_50kb.kratu", large_src.as_str()),
     ] {
         state.upsert(uri.into(), src.into());
     }
+    // Prime LKG MIR before introducing a mid-edit syntax error on `lkg_cube`.
+    state.upsert("file:///lkg_cube.kratu".into(), CUBE_SCRIPT.into());
+    state.upsert("file:///lkg_cube.kratu".into(), broken_cube.clone());
 
     let targets = [
         (
@@ -91,12 +157,28 @@ fn bench_queries(c: &mut Criterion) {
             "pulse_01(t, 1.8)",
         ),
         (
+            "arena",
+            "file:///arena.kratu",
+            ARENA_SCRIPT,
+            "target.pos",
+            "with<Raider>()",
+            "spawn_wave }",
+        ),
+        (
             "coliseum",
             "file:///coliseum.kratu",
             COLISEUM_SCRIPT,
             "tf.translation",
             "with<ClmPlayer>()",
             "clm_aim_yaw(c.ctrl.aim_x",
+        ),
+        (
+            "large_50kb",
+            "file:///large_50kb.kratu",
+            large_src.as_str(),
+            "tf.translation.x",
+            "Comp_0",
+            "sys_0 }",
         ),
     ];
 
@@ -168,6 +250,23 @@ fn bench_queries(c: &mut Criterion) {
             });
         });
     }
+
+    // Broken-syntax LKG hover & completion
+    let lkg_hover = json!({
+        "textDocument": { "uri": "file:///lkg_cube.kratu" },
+        "position": cursor_pos(&broken_cube, "surf.base_color"),
+    });
+    let lkg_comp = json!({
+        "textDocument": { "uri": "file:///lkg_cube.kratu" },
+        "position": cursor_pos(&broken_cube, "let x = c."),
+    });
+    group.bench_function("hover_broken_lkg_cube", |b| {
+        b.iter(|| black_box(state.handle_request("textDocument/hover", black_box(&lkg_hover))));
+    });
+    group.bench_function("completion_broken_lkg_cube", |b| {
+        b.iter(|| black_box(state.handle_request("textDocument/completion", black_box(&lkg_comp))));
+    });
+
     group.finish();
 }
 

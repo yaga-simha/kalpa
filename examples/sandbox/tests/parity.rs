@@ -59,10 +59,22 @@ use kalpa_runtime::{
 const CUBE_SRC: &str = include_str!("../assets/scripts/cube.kratu");
 /// Embedded combat-arena script source (`arena.kratu`) compiled live by [`load_jit`].
 const ARENA_SRC: &str = include_str!("fixtures/arena.kratu");
+/// Embedded hologram-field script source (`hologram_field.kratu`) compiled live by [`load_jit_with`].
+const HOLOGRAM_SRC: &str = include_str!("fixtures/hologram_field.kratu");
+/// Embedded semantics-matrix script source (`semantics_matrix.kratu`) compiled live by [`load_jit`].
+const SEMANTICS_SRC: &str = include_str!("fixtures/semantics_matrix.kratu");
 /// Standalone Bevy Rust source generated from `cube.kratu` by `build.rs`.
 const CUBE_RUST: &str = include_str!(concat!(env!("OUT_DIR"), "/orbit_cube.rs"));
 /// Standalone Bevy Rust source generated from `arena.kratu` by `build.rs`.
 const ARENA_RUST: &str = include_str!(concat!(env!("OUT_DIR"), "/combat_arena.rs"));
+/// Standalone Bevy Rust source generated from `hologram_field.kratu` by `build.rs`.
+const HOLOGRAM_RUST: &str = include_str!(concat!(env!("OUT_DIR"), "/hologram_field.rs"));
+/// Standalone Bevy Rust source generated from `semantics_matrix.kratu` by `build.rs`.
+const SEMANTICS_RUST: &str = include_str!(concat!(env!("OUT_DIR"), "/semantics_matrix.rs"));
+
+extern "C" fn jit_fbm3(px: f32, _py: f32, pz: f32, octaves: u32) -> f32 {
+    (px + pz) * 0.25 + (octaves as f32) * 0.05
+}
 
 /// Creates a headless deterministic 60 Hz Bevy `App` hosting either `KalpaPlugin` or a graduated plugin.
 ///
@@ -94,12 +106,25 @@ fn step_both(a: &mut App, b: &mut App, ticks: usize) {
 /// Asserts zero parse diagnostics and zero semantic warnings before calling `compile_jit` and
 /// `load_compiled_kratu`.
 fn load_jit(app: &mut App, src: &str, name: &str) -> kratu::MirModule {
-    let schema = build_host_schema(app.world());
+    load_jit_with(app, src, name, |_| {}, &[])
+}
+
+fn load_jit_with(
+    app: &mut App,
+    src: &str,
+    name: &str,
+    extra_schema: impl FnOnce(&mut kratu::HostSchema),
+    extra_syms: &[(&'static str, *const u8)],
+) -> kratu::MirModule {
+    let mut schema = build_host_schema(app.world());
+    extra_schema(&mut schema);
+    let mut syms = host_api_syms();
+    syms.extend_from_slice(extra_syms);
     let parsed = kratu::parse(src);
     assert!(parsed.diagnostics.is_empty(), "{name}");
     let (mir, warns) = kratu::sema::analyze_with_warnings(&parsed, &schema).expect("sema");
-    assert!(warns.is_empty(), "{name} warnings");
-    let compiled = kratu::compile_jit(&mir, &host_api_syms()).expect("compile_jit");
+    assert!(warns.is_empty(), "{name} warnings: {warns:#?}");
+    let compiled = kratu::compile_jit(&mir, &syms).expect("compile_jit");
     app.world_mut()
         .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
         .expect("load_jit");
@@ -171,7 +196,12 @@ fn press_enter(app: &mut App) {
 /// against `kratu::transpile_rust` from live-analyzed `MirModule`s.
 #[test]
 fn transpiled_modules_are_standalone_and_match_live_mir() {
-    for (label, rust) in [("orbit_cube", CUBE_RUST), ("combat_arena", ARENA_RUST)] {
+    for (label, rust) in [
+        ("orbit_cube", CUBE_RUST),
+        ("combat_arena", ARENA_RUST),
+        ("hologram_field", HOLOGRAM_RUST),
+        ("semantics_matrix", SEMANTICS_RUST),
+    ] {
         assert!(rust.starts_with("#![forbid(unsafe_code)]"), "{label}");
         assert!(rust.contains("use bevy::prelude::*;"), "{label}");
         for bad in [
@@ -470,4 +500,152 @@ fn combat_arena_multi_cycle_state_reset_parity() {
     assert_eq!(sparse_component_count(&a, ba2), 0);
     assert!(b.world().get::<Shield>(bb2).is_none());
     assert!((get_component::<Health>(&b, bb2).current - 230.0).abs() < 1e-4);
+}
+
+#[test]
+fn hologram_field_10_tick_jit_vs_rust_parity() {
+    let mut a = new_headless_app(KalpaPlugin::default());
+    let mut b = new_headless_app(hologram_field_mod::DemoHologramFieldPlugin);
+    load_jit_with(
+        &mut a,
+        HOLOGRAM_SRC,
+        "hologram_field.kratu",
+        |schema| {
+            schema.extern_fns.push(kratu::HostFnSig {
+                path: "noise::fbm3".to_owned(),
+                symbol: "noise_fbm3".to_owned(),
+                params: vec![kratu::mir::MirType::Vec3, kratu::mir::MirType::U32],
+                ret: kratu::mir::MirType::F32,
+            });
+            schema.extern_systems.push("host::sync_bounds".to_owned());
+        },
+        &[("noise_fbm3", jit_fbm3 as *const u8)],
+    );
+
+    step_both(&mut a, &mut b, 11);
+
+    let tiles_a: Vec<(Vec3, [f32; 4])> = {
+        let w = a.world_mut();
+        let mut q = w.query::<(&Transform, &kalpa_runtime::ShaderUniforms, &MeshSource)>();
+        let mut v: Vec<_> = q
+            .iter(w)
+            .filter(|(_, _, m)| m.dims == [0.45, 0.15, 0.45, 0.0])
+            .map(|(tf, u, _)| (tf.translation, u.params[0]))
+            .collect();
+        v.sort_by(|x, y| x.1[2].partial_cmp(&y.1[2]).unwrap());
+        v
+    };
+    let tiles_b: Vec<(Vec3, [f32; 4])> = {
+        let w = b.world_mut();
+        let mut q = w.query::<(&Transform, &kalpa_runtime::ShaderUniforms, &MeshSource)>();
+        let mut v: Vec<_> = q
+            .iter(w)
+            .filter(|(_, _, m)| m.dims == [0.45, 0.15, 0.45, 0.0])
+            .map(|(tf, u, _)| (tf.translation, u.params[0]))
+            .collect();
+        v.sort_by(|x, y| x.1[2].partial_cmp(&y.1[2]).unwrap());
+        v
+    };
+    assert_eq!(tiles_a.len(), 64);
+    assert_eq!(tiles_b.len(), 64);
+    for (i, ((pos_a, u_a), (pos_b, u_b))) in tiles_a.iter().zip(tiles_b.iter()).enumerate() {
+        assert!(
+            pos_a.abs_diff_eq(*pos_b, 1e-4),
+            "tile {i} translation drift: jit={pos_a:?} rust={pos_b:?}"
+        );
+        assert!(
+            Vec4::from_array(*u_a).abs_diff_eq(Vec4::from_array(*u_b), 1e-4),
+            "tile {i} shader uniform drift: jit={u_a:?} rust={u_b:?}"
+        );
+    }
+
+    // Press Key::F to freeze both worlds and verify neither advances heights afterwards.
+    for app in [&mut a, &mut b] {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::KeyF);
+        keys.clear();
+    }
+    let snap_a = {
+        let w = a.world_mut();
+        w.query::<&Transform>().iter(w).next().unwrap().translation.y
+    };
+    let snap_b = {
+        let w = b.world_mut();
+        w.query::<&Transform>().iter(w).next().unwrap().translation.y
+    };
+    step_both(&mut a, &mut b, 5);
+    let after_a = {
+        let w = a.world_mut();
+        w.query::<&Transform>().iter(w).next().unwrap().translation.y
+    };
+    let after_b = {
+        let w = b.world_mut();
+        w.query::<&Transform>().iter(w).next().unwrap().translation.y
+    };
+    assert!((snap_a - after_a).abs() < 1e-6);
+    assert!((snap_b - after_b).abs() < 1e-6);
+}
+
+#[test]
+fn semantics_matrix_safe_jit_vs_rust_parity() {
+    let mut a = new_headless_app(KalpaPlugin::default());
+    let mut b = new_headless_app(semantics_matrix_mod::TestSemanticsMatrixPlugin);
+    load_jit(&mut a, SEMANTICS_SRC, "semantics_matrix.kratu");
+
+    step_both(&mut a, &mut b, 2);
+
+    let ra = find_named_entity(&mut a, "sem_root").expect("jit sem_root");
+    let rb = find_named_entity(&mut b, "sem_root").expect("rust sem_root");
+    let pa = get_component::<kalpa_runtime::ShaderUniforms>(&a, ra).params;
+    let pb = get_component::<kalpa_runtime::ShaderUniforms>(&b, rb).params;
+
+    for row in 0..2 {
+        assert!(
+            Vec4::from_array(pa[row]).abs_diff_eq(Vec4::from_array(pb[row]), 1e-4),
+            "safe parity row {row} mismatch: jit={:?} rust={:?}",
+            pa[row],
+            pb[row]
+        );
+    }
+    assert_eq!(pa[0], [0.0, 1.0, 255.0, 127.0]);
+    // short_circuit=1, oob_hi=30, opt_acc=(1+3+6+8)*2 + 10 = 46.0, opt_count=2
+    assert_eq!(pa[1], [1.0, 30.0, 46.0, 2.0]);
+}
+
+#[test]
+fn semantics_matrix_edge_divergences_jit_vs_rust_parity() {
+    let mut a = new_headless_app(KalpaPlugin::default());
+    let mut b = new_headless_app(semantics_matrix_mod::TestSemanticsMatrixPlugin);
+    load_jit(&mut a, SEMANTICS_SRC, "semantics_matrix.kratu");
+
+    step_both(&mut a, &mut b, 1);
+    for app in [&mut a, &mut b] {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyE);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::KeyE);
+        keys.clear();
+    }
+
+    let ra = find_named_entity(&mut a, "sem_root").expect("jit sem_root");
+    let rb = find_named_entity(&mut b, "sem_root").expect("rust sem_root");
+    let pa = get_component::<kalpa_runtime::ShaderUniforms>(&a, ra).params;
+    let pb = get_component::<kalpa_runtime::ShaderUniforms>(&b, rb).params;
+    for row in 2..4 {
+        assert!(
+            Vec4::from_array(pa[row]).abs_diff_eq(Vec4::from_array(pb[row]), 1e-4),
+            "edge parity row {row} mismatch: jit={:?} rust={:?}",
+            pa[row],
+            pb[row]
+        );
+    }
+    // d0+r0+mr=0, md==MIN -> 1.0, fr=0.0, oob_lo=11.0; none_pick=7.0, rv_sum=5.0
+    assert_eq!(pa[2], [0.0, 1.0, 0.0, 11.0]);
+    assert_eq!(pa[3], [7.0, 5.0, 0.0, 0.0]);
 }

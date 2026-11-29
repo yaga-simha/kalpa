@@ -586,6 +586,14 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
     {
         let mut cube_native = new_headless_app(native_orbit_cube::NativeCubePlugin);
         cube_native.update();
+        assert_eq!(
+            cube_native
+                .world_mut()
+                .query_filtered::<Entity, With<native_orbit_cube::Pillar>>()
+                .iter(cube_native.world())
+                .count(),
+            12
+        );
         group.bench_function("orbit_cube_native_bevy", |b| {
             b.iter(|| {
                 for _ in 0..10 {
@@ -596,6 +604,14 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
 
         let mut cube_rust = new_headless_app(orbit_cube_mod::SandboxCubePlugin);
         cube_rust.update();
+        assert_eq!(
+            cube_rust
+                .world_mut()
+                .query_filtered::<Entity, With<orbit_cube_mod::Pillar>>()
+                .iter(cube_rust.world())
+                .count(),
+            12
+        );
         group.bench_function("orbit_cube_transpiled_rust", |b| {
             b.iter(|| {
                 for _ in 0..10 {
@@ -607,6 +623,14 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
         let mut cube_jit = new_headless_app(KalpaPlugin::default());
         compile_and_mount(&mut cube_jit, CUBE_SRC);
         cube_jit.update();
+        assert_eq!(
+            cube_jit
+                .world_mut()
+                .query_filtered::<Entity, With<kalpa_runtime::SurfaceParams>>()
+                .iter(cube_jit.world())
+                .count(),
+            13
+        );
         group.bench_function("orbit_cube_kalpa_jit", |b| {
             b.iter(|| {
                 for _ in 0..10 {
@@ -620,29 +644,98 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
         let mut arena_native = new_headless_app(native_combat_arena::NativeArenaPlugin);
         arena_native.update();
         press_enter_once(&mut arena_native);
-        assert_eq!(
-            *arena_native
-                .world()
-                .resource::<State<native_combat_arena::MatchState>>()
-                .get(),
-            native_combat_arena::MatchState::Active
-        );
+        let check_arena_native = |app: &mut App| {
+            assert_eq!(
+                *app.world()
+                    .resource::<State<native_combat_arena::MatchState>>()
+                    .get(),
+                native_combat_arena::MatchState::Active
+            );
+            assert_eq!(
+                *app.world()
+                    .resource::<State<native_combat_arena::WavePhase>>()
+                    .get(),
+                native_combat_arena::WavePhase::Fighting
+            );
+            assert_eq!(
+                app.world_mut()
+                    .query_filtered::<Entity, With<native_combat_arena::Raider>>()
+                    .iter(app.world())
+                    .count(),
+                4
+            );
+        };
+        check_arena_native(&mut arena_native);
+        let reset_arena_native = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<NextState<native_combat_arena::MatchState>>()
+                .set(native_combat_arena::MatchState::Ready);
+            app.update();
+            press_enter_once(app);
+        };
         group.bench_function("combat_arena_native_bevy", |b| {
-            b.iter(|| {
-                for _ in 0..10 {
-                    black_box(&mut arena_native).update();
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for i in 0..iters {
+                    if i > 0 && i % 10 == 0 {
+                        reset_arena_native(&mut arena_native);
+                    }
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..10 {
+                        black_box(&mut arena_native).update();
+                    }
+                    total += t0.elapsed();
                 }
+                total
             });
         });
 
         let mut arena_rust = new_headless_app(combat_arena_mod::DemoArenaPlugin);
         arena_rust.update();
         press_enter_once(&mut arena_rust);
+        let check_arena_rust = |app: &mut App| {
+            assert_eq!(
+                *app.world()
+                    .resource::<State<combat_arena_mod::MatchState>>()
+                    .get(),
+                combat_arena_mod::MatchState::Active
+            );
+            assert_eq!(
+                *app.world()
+                    .resource::<State<combat_arena_mod::WavePhase>>()
+                    .get(),
+                combat_arena_mod::WavePhase::Fighting
+            );
+            assert_eq!(
+                app.world_mut()
+                    .query_filtered::<Entity, With<combat_arena_mod::Raider>>()
+                    .iter(app.world())
+                    .count(),
+                4
+            );
+        };
+        check_arena_rust(&mut arena_rust);
+        let reset_arena_rust = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<NextState<combat_arena_mod::MatchState>>()
+                .set(combat_arena_mod::MatchState::Ready);
+            app.update();
+            press_enter_once(app);
+        };
         group.bench_function("combat_arena_transpiled_rust", |b| {
-            b.iter(|| {
-                for _ in 0..10 {
-                    black_box(&mut arena_rust).update();
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for i in 0..iters {
+                    if i > 0 && i % 10 == 0 {
+                        reset_arena_rust(&mut arena_rust);
+                    }
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..10 {
+                        black_box(&mut arena_rust).update();
+                    }
+                    total += t0.elapsed();
                 }
+                total
             });
         });
 
@@ -650,11 +743,57 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
         compile_and_mount(&mut arena_jit, ARENA_SRC);
         arena_jit.update();
         press_enter_once(&mut arena_jit);
+        let (match_h, wave_h) = {
+            let states = arena_jit
+                .world()
+                .resource::<kalpa_runtime::DynamicStates>()
+                .list_states();
+            (
+                states
+                    .iter()
+                    .find(|s| s.name == "MatchState")
+                    .expect("MatchState")
+                    .handle,
+                states
+                    .iter()
+                    .find(|s| s.name == "WavePhase")
+                    .expect("WavePhase")
+                    .handle,
+            )
+        };
+        let check_arena_jit = |app: &mut App| {
+            let ds = app.world().resource::<kalpa_runtime::DynamicStates>();
+            assert_eq!(ds.current_variant(match_h), Some(1));
+            assert_eq!(ds.current_variant(wave_h), Some(0));
+            let scoped = app
+                .world_mut()
+                .query_filtered::<Entity, With<kalpa_runtime::KalpaDespawnOnExit>>()
+                .iter(app.world())
+                .count();
+            assert_eq!(scoped, 5); // 1 boss + 4 raiders
+        };
+        check_arena_jit(&mut arena_jit);
+        let reset_arena_jit = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<kalpa_runtime::DynamicStates>()
+                .set_next_state(match_h, 0, false);
+            app.update();
+            press_enter_once(app);
+        };
         group.bench_function("combat_arena_kalpa_jit", |b| {
-            b.iter(|| {
-                for _ in 0..10 {
-                    black_box(&mut arena_jit).update();
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for i in 0..iters {
+                    if i > 0 && i % 10 == 0 {
+                        reset_arena_jit(&mut arena_jit);
+                    }
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..10 {
+                        black_box(&mut arena_jit).update();
+                    }
+                    total += t0.elapsed();
                 }
+                total
             });
         });
     }

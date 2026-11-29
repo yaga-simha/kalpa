@@ -109,25 +109,25 @@ mod module_init {
     }
 
     /// **What:** `compile_jit` returns `Err(KratuError::MissingHostSymbol)` when
-    /// a required direct-linked leaf (`host_quat_from_euler`) is omitted or bound to `null`.
+    /// a required direct-linked leaf (`noise_fbm3`) is omitted or bound to `null`.
     ///
     /// **Why:** Direct-linked host leaf calls bypass dynamic symbol lookup and
     /// `libc`; failing at compile time prevents jumping to address `0` at runtime.
     ///
-    /// **How:** Builds a 1-statement system calling `HOST_QUAT_FROM_EULER_SYM`, then
-    /// compiles with `&[]` and `[(HOST_QUAT_FROM_EULER_SYM, ptr::null())]`, asserting both
-    /// fail with `MissingHostSymbol(HOST_QUAT_FROM_EULER_SYM)`.
+    /// **How:** Builds a 1-statement system calling `noise::fbm3` (`noise_fbm3`), then
+    /// compiles with `&[]` and `[("noise_fbm3", ptr::null())]`, asserting both
+    /// fail with `MissingHostSymbol("noise_fbm3")`.
     #[test]
     fn missing_or_null_host_symbol_returns_error() {
         let mir = MirModuleBuilder::new("test::missing_sym")
             .system(SystemBuilder::new("s").stmt(let_val(
-                "q",
+                "h",
                 MirExpr::ExternFnCall {
-                    path: "math::quat_from_euler".into(),
-                    symbol: HOST_QUAT_FROM_EULER_SYM.into(),
-                    params: vec![MirType::Vec3],
-                    ret: MirType::Quat,
-                    args: vec![lit(MirConst::Vec3([0.0, 1.0, 0.0]))],
+                    path: "noise::fbm3".into(),
+                    symbol: "noise_fbm3".into(),
+                    params: vec![MirType::Vec3, MirType::U32],
+                    ret: MirType::F32,
+                    args: vec![lit(MirConst::Vec3([0.0, 1.0, 0.0])), lit(MirConst::U32(4))],
                 },
             )))
             .build();
@@ -135,12 +135,12 @@ mod module_init {
         let err = compile_jit(&mir, &[])
             .err()
             .expect("expected MissingHostSymbol");
-        assert!(matches!(err, KratuError::MissingHostSymbol(s) if s == HOST_QUAT_FROM_EULER_SYM));
+        assert!(matches!(err, KratuError::MissingHostSymbol(s) if s == "noise_fbm3"));
 
-        let err2 = compile_jit(&mir, &[(HOST_QUAT_FROM_EULER_SYM, ptr::null())])
+        let err2 = compile_jit(&mir, &[("noise_fbm3", ptr::null())])
             .err()
             .expect("expected MissingHostSymbol for null pointer");
-        assert!(matches!(err2, KratuError::MissingHostSymbol(s) if s == HOST_QUAT_FROM_EULER_SYM));
+        assert!(matches!(err2, KratuError::MissingHostSymbol(s) if s == "noise_fbm3"));
     }
 }
 
@@ -559,10 +559,10 @@ mod showcase_fixtures {
             !clif.contains(HOST_SINF_SYM),
             "inline minimax sin must not emit host_sinf leaf call"
         );
-        assert_clif_has!(
-            &clif,
-            HOST_QUAT_FROM_EULER_SYM,
-            "expected host_quat_from_euler leaf call"
+        // Compatible pre-merge (`host_quat_from_euler`) and post-merge (inline `f32x4` SIMD trig).
+        assert!(
+            clif.contains(HOST_QUAT_FROM_EULER_SYM) || clif.contains("f32x4"),
+            "expected either host_quat_from_euler leaf call or inline f32x4 SIMD quaternion lowering:\n{clif}"
         );
     }
 

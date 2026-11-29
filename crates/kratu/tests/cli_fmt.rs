@@ -295,3 +295,30 @@ fn error_exit_codes() {
     let bad_out = bad_syntax.wait_with_output().expect("wait bad syntax");
     assert_eq!(bad_out.status.code(), Some(1));
 }
+
+#[test]
+fn empty_stdin_and_non_utf8_file_fail_gracefully() {
+    // Empty stdin -> exit 1 (missing module header)
+    let mut empty = Command::new(BIN)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn empty stdin");
+    drop(empty.stdin.take());
+    let empty_out = empty.wait_with_output().expect("wait empty stdin");
+    assert_eq!(empty_out.status.code(), Some(1));
+
+    // Non-UTF-8 file bytes -> exit 1 without panic
+    let tmp = make_temp_dir("non_utf8");
+    let bad_file = tmp.join("bad_utf8.kratu");
+    fs::write(&bad_file, [0xff_u8, 0xfe, 0xfd, 0x80]).expect("write non-utf8 bytes");
+    let bad_res = Command::new(BIN)
+        .arg(&bad_file)
+        .output()
+        .expect("run on non-utf8");
+    assert_eq!(bad_res.status.code(), Some(1));
+    assert!(!bad_res.stderr.is_empty());
+    let _ = fs::remove_dir_all(&tmp);
+}
