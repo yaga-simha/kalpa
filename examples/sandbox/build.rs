@@ -314,13 +314,21 @@ fn host_schema() -> HostSchema {
             vec![field("code", MirType::U8, 0, false)],
             vec![0u8],
         )],
-        extern_fns: vec![HostFnSig {
-            path: "math::quat_from_euler".to_owned(),
-            symbol: "host_quat_from_euler".to_owned(),
-            params: vec![MirType::Vec3],
-            ret: MirType::Quat,
-        }],
-        extern_systems: Vec::new(),
+        extern_fns: vec![
+            HostFnSig {
+                path: "math::quat_from_euler".to_owned(),
+                symbol: "host_quat_from_euler".to_owned(),
+                params: vec![MirType::Vec3],
+                ret: MirType::Quat,
+            },
+            HostFnSig {
+                path: "noise::fbm3".to_owned(),
+                symbol: "noise_fbm3".to_owned(),
+                params: vec![MirType::Vec3, MirType::U32],
+                ret: MirType::F32,
+            },
+        ],
+        extern_systems: vec!["host::sync_bounds".to_owned()],
         extern_sets: Vec::new(),
     }
 }
@@ -351,10 +359,13 @@ fn transpile_to(
     Ok(())
 }
 
-/// Build script entry point: emits Cargo watch directives and transpiles `cube.kratu` & `arena.kratu`.
+/// Build script entry point: emits Cargo watch directives and transpiles `cube.kratu`,
+/// `arena.kratu`, `hologram_field.kratu`, and `semantics_matrix.kratu`.
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets/scripts/cube.kratu");
     println!("cargo:rerun-if-changed=tests/fixtures/arena.kratu");
+    println!("cargo:rerun-if-changed=tests/fixtures/hologram_field.kratu");
+    println!("cargo:rerun-if-changed=tests/fixtures/semantics_matrix.kratu");
 
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR")?);
@@ -363,6 +374,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let cube_out = out_dir.join("orbit_cube.rs");
     let arena_out = out_dir.join("combat_arena.rs");
+    let hologram_out = out_dir.join("hologram_field.rs");
+    let hologram_wrapped_out = out_dir.join("hologram_field_wrapped.rs");
+    let semantics_out = out_dir.join("semantics_matrix.rs");
     transpile_to(
         &manifest_dir.join("assets/scripts/cube.kratu"),
         &cube_out,
@@ -373,6 +387,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         &arena_out,
         &schema,
     )?;
+    transpile_to(
+        &manifest_dir.join("tests/fixtures/hologram_field.kratu"),
+        &hologram_out,
+        &schema,
+    )?;
+    let hologram_raw = fs::read_to_string(&hologram_out)?;
+    let mut inner_attrs = String::new();
+    let mut rest_idx = 0usize;
+    for line in hologram_raw.split_inclusive('\n') {
+        if line.trim_start().starts_with("#![") || line.trim().is_empty() {
+            inner_attrs.push_str(line);
+            rest_idx += line.len();
+        } else {
+            break;
+        }
+    }
+    let hologram_body = &hologram_raw[rest_idx..];
+    let hologram_wrapped = format!(
+        "{inner_attrs}\
+         pub mod noise {{\n\
+             pub fn fbm3(p: bevy::math::Vec3, octaves: u32) -> f32 {{\n\
+                 (p.x + p.z) * 0.25 + (octaves as f32) * 0.05\n\
+             }}\n\
+         }}\n\
+         {hologram_body}"
+    );
+    fs::write(&hologram_wrapped_out, hologram_wrapped)?;
+
+    transpile_to(
+        &manifest_dir.join("tests/fixtures/semantics_matrix.kratu"),
+        &semantics_out,
+        &schema,
+    )?;
 
     let mods = format!(
         "#[allow(unreachable_pub)]\n\
@@ -380,8 +427,14 @@ fn main() -> Result<(), Box<dyn Error>> {
          mod orbit_cube_mod;\n\
          #[allow(unreachable_pub)]\n\
          #[path = {:?}]\n\
-         mod combat_arena_mod;\n",
-        cube_out, arena_out
+         mod combat_arena_mod;\n\
+         #[allow(unreachable_pub)]\n\
+         #[path = {:?}]\n\
+         mod hologram_field_mod;\n\
+         #[allow(unreachable_pub, clippy::zero_divided_by_zero, clippy::eq_op, clippy::collapsible_match, clippy::single_match)]\n\
+         #[path = {:?}]\n\
+         mod semantics_matrix_mod;\n",
+        cube_out, arena_out, hologram_wrapped_out, semantics_out
     );
     fs::write(out_dir.join("parity_mods.rs"), mods)
         .map_err(|e| format!("write parity_mods.rs: {e}"))?;

@@ -1,0 +1,180 @@
+module test::semantics_matrix;
+
+extern resource InputSnapshot;
+extern component Transform, EntityName, ShaderUniforms;
+
+enum Mode { Idle = 0, Boost = 3 }
+
+component OptTarget {
+    flag: Option<bool> = Some(true),
+    mode: Option<Mode> = Some(Mode::Boost),
+    owner: Option<Entity> = None,
+    offset: Option<vec3> = Some(vec3(1.0, 2.0, 3.0)),
+    label: InlineStr<8> = "abcdefgh",
+}
+
+component RowVal {
+    x: f32 = 0.0,
+    keep: i32 = 0,
+}
+
+resource ShortCircuitLog {
+    calls: i32 = 0,
+    safe_ran: bool = false,
+}
+
+fn dyn_zero_i() -> i32 {
+    let a = 5;
+    a - 5
+}
+
+fn dyn_neg_one_i() -> i32 {
+    let a = 0;
+    a - 1
+}
+
+fn dyn_zero_f() -> f32 {
+    let a = 2.0;
+    a - 2.0
+}
+
+sys setup_matrix {
+    spawn {
+        EntityName("sem_root"),
+        ShaderUniforms {},
+        OptTarget {},
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+    };
+    spawn {
+        EntityName("sem_other"),
+        RowVal { x: 2.0, keep: 20 },
+        Transform { translation: vec3(2.0, 0.0, 0.0) },
+    };
+}
+
+sys setup_child {
+    query(e: Entity).named("sem_root").for_each(|c| {
+        spawn {
+            EntityName("sem_child"),
+            OptTarget { owner: Some(c.e) },
+            RowVal { x: 1.0, keep: 10 },
+            Transform { translation: vec3(1.0, 0.0, 0.0) },
+        };
+    });
+}
+
+sys eval_safe_matrix(sc: &mut ShortCircuitLog) {
+    if sc.safe_ran {
+        return;
+    }
+    sc.safe_ran = true;
+
+    // 1. Saturating float -> int casts (NaN / Inf / OOB)
+    let nan_f = 0.0 / 0.0;
+    let nan_i = nan_f as i32;
+    let sat_i_max = 1.0e20 as i32;
+    let sat_u8 = (999.0 as u8) as i32;
+    let sat_u8_neg = (-5.0 as u8) as i32;
+    let sat_i8 = (300.0 as i8) as i32;
+
+    // 2. Short-circuit `&&` / `||` (must not evaluate RHS division when LHS short-circuits)
+    let zi_sc = dyn_zero_i();
+    let a = (zi_sc != 0) && ((10 / zi_sc) == 1);
+    let b = (zi_sc == 0) || ((10 / zi_sc) == 1);
+    if !a && b {
+        sc.calls = 1;
+    }
+
+    // 3. OOB high array clamp & ParamSet conflicting queries
+    let arr = [10, 20, 30];
+    let hi_idx = 99;
+    let oob_hi = arr[hi_idx];
+
+    let mut opt_acc = 0.0;
+    query(o: &mut OptTarget).update(|c| {
+        if let Some(f) = c.o.flag {
+            if f { opt_acc += 1.0; }
+        }
+        if let Some(m) = c.o.mode {
+            if m == Mode::Boost { opt_acc += 3.0; }
+        }
+        if let Some(v) = c.o.offset {
+            opt_acc += v.x + v.y + v.z;
+        }
+        if c.o.owner.is_some() {
+            opt_acc += 10.0;
+        }
+        opt_acc += c.o.label.len() as f32;
+    });
+    let opt_count = query(o: &OptTarget).count();
+
+    query(uni: &mut ShaderUniforms).named("sem_root").update(|c| {
+        c.uni.params[0] = vec4(
+            nan_i as f32,
+            if sat_i_max == 2147483647 { 1.0 } else { 0.0 },
+            (sat_u8 + sat_u8_neg) as f32,
+            sat_i8 as f32,
+        );
+        c.uni.params[1] = vec4(
+            sc.calls as f32,
+            oob_hi as f32,
+            opt_acc,
+            opt_count as f32,
+        );
+    });
+}
+
+sys eval_edge_divergences(input: &InputSnapshot) {
+    if !input.just_pressed(Key::E) {
+        return;
+    }
+    // Tests dynamic div/rem by zero, MIN/-1, f32 % 0.0, negative array index clamp,
+    // `if let None`, and `return;` in `.update(|c| ...)`
+    let zi = dyn_zero_i();
+    let ni = dyn_neg_one_i();
+    let zf = dyn_zero_f();
+    let min_i = -2147483647 - 1;
+
+    let d0 = 10 / zi;
+    let r0 = 10 % zi;
+    let md = min_i / ni;
+    let mr = min_i % ni;
+    let fr = 5.0 % zf;
+
+    let arr = [11, 22, 33];
+    let lo_idx = -3;
+    let oob_lo = arr[lo_idx];
+
+    let opt_none: Option<i32> = None;
+    let mut none_pick = 7;
+    if let Some(_v) = opt_none {
+        none_pick = 9;
+    }
+
+    query(rv: &mut RowVal).update(|c| {
+        if c.rv.keep < 15 {
+            return;
+        }
+        c.rv.x += 5.0;
+    });
+    let rv_sum = query(rv: &RowVal).reduce(0.0, |acc, c| acc + c.rv.x);
+
+    query(uni: &mut ShaderUniforms).named("sem_root").update(|c| {
+        c.uni.params[2] = vec4(
+            (d0 + r0 + mr) as f32,
+            if md == (-2147483647 - 1) { 1.0 } else { 0.0 },
+            fr,
+            oob_lo as f32,
+        );
+        c.uni.params[3] = vec4(
+            none_pick as f32,
+            rv_sum,
+            0.0,
+            0.0,
+        );
+    });
+}
+
+schedule Startup { setup_matrix }
+schedule FixedUpdate { once(pre) setup_child, eval_safe_matrix }
+schedule Update { eval_edge_divergences }

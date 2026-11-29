@@ -1488,3 +1488,398 @@ schedule Startup { spawn_c_box }
         "recovered b.kratu FixedUpdate system must advance b_box.x (1.0 -> 3.0)",
     );
 }
+
+#[test]
+fn runtime_semantics_reduce_any_div_clamp_and_512b_utf8_log() {
+    let mut app = KratuHarness::new();
+    let src = r#"
+module test::runtime_semantics;
+extern component Transform, EntityName, ShaderUniforms;
+
+tag ChunkA, ChunkB, ChunkC;
+component Item { val: i32 = 0, flag: bool = false }
+
+sys setup {
+    // Three distinct archetypes/chunks so `reduce` and `any` (`CHUNK_STOP`) span multiple chunks.
+    spawn_batch(0..4, |i| {
+        ChunkA,
+        Item { val: (i as i32) + 1, flag: i == 2 },
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+    });
+    spawn_batch(0..4, |i| {
+        ChunkB,
+        Item { val: (i as i32) + 10, flag: true },
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+    });
+    spawn_batch(0..4, |i| {
+        ChunkC,
+        Item { val: (i as i32) + 100, flag: false },
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+    });
+    spawn {
+        EntityName("sem_probe"),
+        ShaderUniforms {},
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+    };
+}
+
+sys eval_semantics {
+    // 1. Multi-chunk reduce: (1+2+3+4) + (10+11+12+13) + (100+101+102+103) = 10 + 46 + 406 = 462
+    let total = query(it: &Item).reduce(0, |acc, c| acc + c.it.val);
+
+    // 2. Multi-chunk `any` (`CHUNK_STOP`): marks tf.translation.x = 1.0 until first flag==true, then stops
+    let found = query(it: &Item, tf: &mut Transform).any(|c| {
+        c.tf.translation.x = 1.0;
+        c.it.flag
+    });
+
+    // 3. Guarded div/rem/MIN/-1, f32 % 0.0, saturating casts, OOB array clamp
+    let zero_i = 0;
+    let neg_one = -1;
+    let min_i = -2147483648;
+    let div0 = 10 / zero_i;
+    let rem0 = 10 % zero_i;
+    let min_div = min_i / neg_one;
+    let min_rem = min_i % neg_one;
+    let f_rem0 = 5.0 % 0.0;
+
+    let nan_f = 0.0 / 0.0;
+    let nan_i = nan_f as i32;
+    let sat_hi = (1.0e20 as i32);
+    let sat_u8 = (999.0 as u8) as i32;
+
+    let arr = [11, 22, 33];
+    let idx_lo = -5;
+    let idx_hi = 99;
+    let oob_lo = arr[idx_lo];
+    let oob_hi = arr[idx_hi];
+
+    // 4. >512 B UTF-8 log with 4-byte emoji near byte 512 must not panic
+    let big = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    info!("{}{}{}{}{}🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀", big, big, big, big, big);
+
+    query(uni: &mut ShaderUniforms, tf: &mut Transform).named("sem_probe").update(|c| {
+        c.uni.params[0] = vec4(
+            total as f32,
+            if found { 1.0 } else { 0.0 },
+            (div0 + rem0 + min_rem + nan_i) as f32,
+            f_rem0,
+        );
+        c.uni.params[1] = vec4(
+            if min_div == -2147483648 { 1.0 } else { 0.0 },
+            if sat_hi == 2147483647 { 1.0 } else { 0.0 },
+            sat_u8 as f32,
+            (oob_lo * 100 + oob_hi) as f32,
+        );
+    });
+}
+
+schedule Startup { setup }
+schedule FixedUpdate { eval_semantics }
+"#;
+
+    app.load_source(src, "runtime_semantics.kratu");
+    app.update();
+    app.run_fixed();
+
+    let probe = app.expect_entity("sem_probe");
+    let params = app
+        .world()
+        .get::<ShaderUniforms>(probe)
+        .expect("sem_probe ShaderUniforms")
+        .params;
+    assert_approx_f32(params[0][0], 462.0, "multi-chunk reduce");
+    assert_approx_f32(params[0][1], 1.0, "multi-chunk any");
+    assert_approx_f32(params[0][2], 0.0, "div0/rem0/min_rem/nan_i");
+    assert_approx_f32(params[0][3], 0.0, "f32 % 0.0");
+    assert_approx_f32(params[1][0], 1.0, "i32::MIN / -1");
+    assert_approx_f32(params[1][1], 1.0, "1e20 as i32");
+    assert_approx_f32(params[1][2], 255.0, "999.0 as u8");
+    assert_approx_f32(params[1][3], 1133.0, "oob_lo=11 oob_hi=33");
+}
+
+#[test]
+fn runtime_e2e_global_event_substate_cascade_selective_dirty_once_order_and_res_migration() {
+    let mut app = KratuHarness::new();
+    let v1 = r#"
+module test::e2e_gaps;
+extern component Transform, EntityName, DespawnOnExit, ShaderUniforms;
+
+state Mode { @default Off, On }
+substate Phase of Mode::On { @default Active, Paused }
+
+tag GrpA, GrpB;
+component TwoCols { a: f32 = 0.0, b: f32 = 0.0 }
+component OrderTrack { code: i32 = 0 }
+resource HotCfg {
+    first: i32 = 10,
+    keep_f: f32 = 2.5,
+}
+event GlobalPing { amount: f32 = 0.0 }
+
+sys setup {
+    spawn {
+        EntityName("probe"),
+        ShaderUniforms {},
+        OrderTrack { code: 0 },
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+    };
+    // Two archetypes with TwoCols so selective_dirty_cols spans multi-chunk batches
+    spawn_batch(0..4, |i| {
+        GrpA,
+        TwoCols { a: i as f32, b: 1.0 },
+    });
+    spawn_batch(0..4, |i| {
+        GrpB,
+        TwoCols { a: (i + 10) as f32, b: 2.0 },
+    });
+    set_state(Mode::On);
+}
+
+sys spawn_subscoped {
+    spawn {
+        EntityName("sub_scoped"),
+        DespawnOnExit(Phase::Active),
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+    };
+}
+
+sys on_exit_phase {
+    query(uni: &mut ShaderUniforms).named("probe").update(|c| {
+        c.uni.params[1].z += 1.0;
+    });
+}
+
+on GlobalPing(ev) {
+    query(uni: &mut ShaderUniforms).named("probe").update(|c| {
+        c.uni.params[1].x += ev.amount;
+    });
+}
+
+sys step_pre {
+    query(o: &mut OrderTrack).update(|c| { c.o.code = c.o.code * 10 + 1; });
+}
+
+sys step_mid(cfg: &HotCfg) {
+    query(o: &mut OrderTrack).update(|c| { c.o.code = c.o.code * 10 + 2; });
+
+    // Only write `a` conditionally on entities with a >= 10.0; never write `b`!
+    query(tc: &mut TwoCols).update(|c| {
+        if c.tc.a >= 10.0 {
+            c.tc.a += 1.0;
+        }
+    });
+    let chg_cnt = query(tc: &TwoCols).changed<TwoCols>().count();
+    let cfg_sum = (cfg.first as f32) + cfg.keep_f;
+    query(uni: &mut ShaderUniforms, o: &OrderTrack).named("probe").update(|c| {
+        c.uni.params[0] = vec4(c.o.code as f32, chg_cnt as f32, cfg_sum, 0.0);
+    });
+}
+
+sys step_post {
+    query(o: &mut OrderTrack).update(|c| { c.o.code = c.o.code * 10 + 3; });
+    trigger(GlobalPing { amount: 7.5 });
+}
+
+sys mutate_cfg(cfg: &mut HotCfg) {
+    if cfg.first == 10 {
+        cfg.first = 42;
+        cfg.keep_f = 9.5;
+    }
+}
+
+schedule Startup { setup }
+schedule OnEnter(Phase::Active) { spawn_subscoped }
+schedule OnExit(Phase::Active) { on_exit_phase }
+schedule Update { mutate_cfg }
+schedule FixedUpdate {
+    once(pre) step_pre,
+    step_mid,
+    once(post) step_post,
+}
+"#;
+
+    let (id1, _) = app.compile_and_load_timed(v1, "e2e_gaps", |_| {}, &[]);
+    app.update();
+    assert!(app.find_entity("sub_scoped").is_some(), "SubState OnEnter must spawn sub_scoped");
+
+    let probe = app.expect_entity("probe");
+    // Tick 1: once(pre) -> step_mid -> once(post), so OrderTrack goes 0 -> 1 -> 12 -> 123
+    app.run_fixed();
+    let params1 = app
+        .world()
+        .get::<ShaderUniforms>(probe)
+        .expect("probe ShaderUniforms")
+        .params;
+    assert_approx_f32(params1[1][0], 7.5, "global event observer must receive trigger(GlobalPing)");
+
+    // Tick 2: `step_mid`'s `last_run_tick` is now >= Startup's spawn tick, so only the 4 `GrpB`
+    // rows mutated on tick 2 satisfy `changed<TwoCols>()`; also `once(pre)`/`once(post)` do not re-run.
+    app.run_fixed();
+    let params2 = app
+        .world()
+        .get::<ShaderUniforms>(probe)
+        .expect("probe ShaderUniforms")
+        .params;
+    assert_approx_f32(params2[0][0], 1232.0, "once(pre)/once(post) must not re-run on tick 2");
+    assert_approx_f32(params2[0][1], 4.0, "selective dirty cols on tick 2 must mark only 4 modified rows");
+
+    // Exit parent state Mode::On -> Mode::Off -> SubState Phase::Active exits (OnExit + DespawnOnExit)
+    let mode_h = app
+        .world()
+        .resource::<DynamicStates>()
+        .list_states()
+        .into_iter()
+        .find(|s| s.name == "Mode")
+        .expect("Mode state handle")
+        .handle;
+    app.world_mut()
+        .resource_mut::<DynamicStates>()
+        .set_next_state(mode_h, 0, false);
+    app.update();
+    assert!(
+        app.find_entity("sub_scoped").is_none(),
+        "exiting parent Mode::On must cascade DespawnOnExit for SubState Phase::Active"
+    );
+    let exit_count = app
+        .world()
+        .get::<ShaderUniforms>(probe)
+        .expect("probe ShaderUniforms")
+        .params[1][2];
+    assert_approx_f32(exit_count, 1.0, "SubState OnExit must fire on parent exit");
+
+    // Resource hot-reload migration: reorder `first` & `keep_f` and add `added_i: i32 = 100`
+    let v2 = v1.replace(
+        "resource HotCfg {\n    first: i32 = 10,\n    keep_f: f32 = 2.5,\n}",
+        "resource HotCfg {\n    keep_f: f32 = 0.0,\n    added_i: i32 = 100,\n    first: i32 = 0,\n}",
+    ).replace(
+        "let cfg_sum = (cfg.first as f32) + cfg.keep_f;",
+        "let cfg_sum = (cfg.first as f32) + cfg.keep_f + (cfg.added_i as f32);",
+    );
+    let id2 = app.load_source(&v2, "e2e_gaps.kratu");
+    assert_ne!(id1, id2, "resource schema expansion allocates a new ModId while migrating fields");
+    app.update();
+    app.run_fixed();
+    let migrated_sum = app
+        .world()
+        .get::<ShaderUniforms>(probe)
+        .expect("probe ShaderUniforms")
+        .params[0][2];
+    // first=42 + keep_f=9.5 + added_i=100 = 151.5
+    assert_approx_f32(migrated_sum, 151.5, "HotCfg resource migration must preserve first=42, keep_f=9.5, and default added_i=100");
+}
+
+#[test]
+fn jit_and_spec_phase2_runtime_regressions() {
+    let mut app = KratuHarness::new();
+    let src = r#"
+module test::phase2_jit_spec_regs;
+extern component Transform, EntityName, ShaderUniforms;
+
+component Hp { val: f32 = 10.0 }
+component OptTag { bonus: f32 = 5.0 }
+component TrCheck { x: f32 = 0.0, y: f32 = 0.0 }
+component InnerTag { v: i32 = 1 }
+
+fn burn_fuel(iters: i32) -> i32 {
+    let mut c = 0;
+    for _i in 0..iters {
+        c += 1;
+    }
+    c
+}
+
+sys setup {
+    spawn {
+        EntityName("reg_probe"),
+        ShaderUniforms {},
+    };
+    spawn_batch(0..4, |i| {
+        Hp { val: (i as f32) * 10.0 },
+        TrCheck { x: 0.0, y: 0.0 },
+        InnerTag { v: 1 },
+    });
+}
+
+sys run_regs {
+    // 1. P0 #2 (jit): `return;` inside `.update` must only skip current row (row 0), updating rows 1..3
+    query(hp: &mut Hp).update(|c| {
+        if c.hp.val < 5.0 {
+            return;
+        }
+        c.hp.val += 1.0;
+    });
+
+    // 2. P0 #3 (jit): `?&mut OptTag` absent column scalar & swizzle read must not SIGSEGV
+    let mut opt_sum = 0.0;
+    query(hp: &Hp, opt: ?&mut OptTag).for_each(|c| {
+        if let Some(o) = c.opt {
+            opt_sum += o.bonus;
+        } else {
+            opt_sum += 1.0;
+        }
+    });
+
+    // 3. P0 #4 (jit): selective `Changed<T>` after `IfExpr` must still mark mutated TrCheck!
+    query(hp: &Hp, tc: &mut TrCheck).update(|c| {
+        let _v = if c.hp.val > 100.0 { c.tc.x = 1.0; 1.0 } else { 0.0 };
+        c.tc.y = 2.0;
+    });
+    let tr_changed = query(tc: &TrCheck).changed<TrCheck>().count();
+
+    // 4. P0 #7(b) (spec): `if let None = opt` runs `then` branch when `opt` is None
+    let none_opt: Option<i32> = None;
+    let mut none_branch = 0;
+    if let None = none_opt {
+        none_branch = 1;
+    } else {
+        none_branch = 2;
+    }
+
+    // 5. P0 #6 (jit): nested sequential `for_each` writing outer `let mut acc` (`UserDataScalar`)
+    let mut nested_acc = 0;
+    query(e: Entity, hp: &Hp).for_each(|outer| {
+        query(it: &InnerTag).entity(outer.e).for_each(|inner| {
+            nested_acc += inner.it.v * 4;
+        });
+    });
+
+    // 6. P0 #1 (jit): shared `loop_fuel = 65_536` across helper `fn` calls must cap total iterations
+    let mut total_burned = 0;
+    for _j in 0..10 {
+        total_burned += burn_fuel(20000);
+    }
+
+    let hp_sum = query(hp: &Hp).reduce(0.0, |acc, c| acc + c.hp.val);
+    query(uni: &mut ShaderUniforms).named("reg_probe").update(|c| {
+        c.uni.params[0] = vec4(hp_sum, opt_sum, none_branch as f32, nested_acc as f32);
+        c.uni.params[1] = vec4(total_burned as f32, tr_changed as f32, 0.0, 0.0);
+    });
+}
+
+schedule Startup { setup }
+schedule FixedUpdate { run_regs }
+"#;
+
+    app.load_source(src, "phase2_jit_spec_regs.kratu");
+    app.update();
+    app.run_fixed();
+
+    let probe = app.expect_entity("reg_probe");
+    let params = app
+        .world()
+        .get::<ShaderUniforms>(probe)
+        .expect("reg_probe ShaderUniforms")
+        .params;
+    // hp initial: 0, 10, 20, 30 -> row 0 skipped, rows 1..3 +1 -> 0 + 11 + 21 + 31 = 63
+    assert_approx_f32(params[0][0], 63.0, "return in .update must only skip row 0");
+    assert_approx_f32(params[0][1], 4.0, "absent ?&mut OptTag safe else branch");
+    assert_approx_f32(params[0][2], 1.0, "if let None must enter then-branch");
+    assert_approx_f32(params[0][3], 16.0, "nested sequential for_each UserDataScalar acc");
+    assert!(
+        params[1][0] <= 65_540.0,
+        "shared loop_fuel must cap 10 * 20_000 helper loop iterations around 65_536, got {}",
+        params[1][0]
+    );
+    assert_approx_f32(params[1][1], 4.0, "Changed<TrCheck> after IfExpr must mark all 4 entities");
+}

@@ -10,8 +10,8 @@ use kratu::fmt::{FormatConfig, check_formatted, format_kratu_with_config};
 use kratu::lint::{ALL_LINTS, LintConfig, LintLevel, find_lint_rule};
 use kratu::mir::{BuildProfile, MirExpr, MirSink, MirStmt, passes};
 use kratu::{
-    Diagnostic, HostSchema, Severity, analyze, format_kratu, lint_kratu, parse,
-    standard_host_schema,
+    Diagnostic, HostFnSig, HostSchema, MirModule, Severity, analyze, compile_jit, compile_wasm,
+    format_kratu, lint_kratu, parse, standard_host_schema, transpile_rust,
 };
 
 const CUBE_FILE: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
@@ -727,4 +727,377 @@ fn diagnostic_renders_multispan_elision_and_unicode_safely() {
     assert!(rendered_same.contains("^^^^^^^^"));
     assert!(rendered_same.contains("---- conflicting immutable borrow"));
     assert!(rendered_same.contains("mutable borrow here"));
+}
+
+// ============================================================================
+// 6. All-Construct Formatter Equivalence, Lossless Source & SplitMix64 Fuzzing
+// ============================================================================
+
+fn assert_mir_equivalent(label: &str, a: &MirModule, b: &MirModule) {
+    assert_eq!(a.name, b.name, "{label}: module name drift");
+    assert_eq!(
+        a.components.len(),
+        b.components.len(),
+        "{label}: component count drift"
+    );
+    for (ca, cb) in a.components.iter().zip(b.components.iter()) {
+        assert_eq!(
+            (ca.name.as_str(), ca.schema_hash, ca.size, ca.align),
+            (cb.name.as_str(), cb.schema_hash, cb.size, cb.align),
+            "{label}: component layout/schema_hash drift for `{}`",
+            ca.name
+        );
+    }
+    assert_eq!(
+        a.resources.len(),
+        b.resources.len(),
+        "{label}: resource count drift"
+    );
+    for (ra, rb) in a.resources.iter().zip(b.resources.iter()) {
+        assert_eq!(
+            (ra.name.as_str(), ra.schema_hash, ra.size, ra.align),
+            (rb.name.as_str(), rb.schema_hash, rb.size, rb.align),
+            "{label}: resource layout/schema_hash drift for `{}`",
+            ra.name
+        );
+    }
+    assert_eq!(a.states.len(), b.states.len(), "{label}: states count");
+    assert_eq!(
+        a.relations.len(),
+        b.relations.len(),
+        "{label}: relations count"
+    );
+    assert_eq!(a.events.len(), b.events.len(), "{label}: events count");
+    assert_eq!(
+        a.messages.len(),
+        b.messages.len(),
+        "{label}: messages count"
+    );
+    assert_eq!(
+        a.helper_fns.len(),
+        b.helper_fns.len(),
+        "{label}: helper_fns count"
+    );
+    assert_eq!(a.systems.len(), b.systems.len(), "{label}: systems count");
+    assert_eq!(
+        a.observers.len(),
+        b.observers.len(),
+        "{label}: observers count"
+    );
+    assert_eq!(
+        a.schedules.len(),
+        b.schedules.len(),
+        "{label}: schedules count"
+    );
+}
+
+#[test]
+fn all_constructs_fmt_idempotency_and_mir_equivalence() {
+    let mut schema = standard_host_schema();
+    schema.components.push(
+        common::HostTypeBuilder::new("CameraParams", 99, 32, 4)
+            .field("clear_color", kratu::mir::MirType::Vec4, 0)
+            .field("fov_deg", kratu::mir::MirType::F32, 16)
+            .field("near", kratu::mir::MirType::F32, 20)
+            .field("far", kratu::mir::MirType::F32, 24)
+            .field("active", kratu::mir::MirType::U8, 28)
+            .build(),
+    );
+    schema.extern_fns.push(HostFnSig {
+        path: "noise::fbm3".into(),
+        symbol: "noise_fbm3".into(),
+        params: vec![kratu::mir::MirType::Vec3, kratu::mir::MirType::U32],
+        ret: kratu::mir::MirType::F32,
+    });
+    schema.extern_systems.push("host::sync_bounds".into());
+
+    let all_constructs_lf = concat!(
+        "@meta(title: \"All Constructs\")\n",
+        "module   demo::all_constructs;\n",
+        "extern component Transform, EntityName, DespawnOnExit;\n",
+        "extern sys host::sync_bounds;\n",
+        "extern fn noise::fbm3(p: vec3, octaves: u32) -> f32;\n",
+        "state Mode { @default Off, On }\n",
+        "substate Phase of Mode::On { @default Prep, Fight }\n",
+        "tag Marker;\n",
+        "relation ParentLink;\n",
+        "component Data { q: quat = quat(0.0, 0.0, 0.0, 1.0), m: mat4 = mat4::IDENTITY, n: i32 = 1 }\n",
+        "event GlobalPulse { amp: f32 = 1.0 }\n",
+        "entity event HitEv { dmg: f32 = 5.0 }\n",
+        "message ScorePing { delta: i32 = 1 }\n",
+        "fn helper_q(x: f32) -> quat { quat(0.0, sin(x), 0.0, 1.0) }\n",
+        "sys setup {\n",
+        "    spawn {\n",
+        "        EntityName(\"root\"),\n",
+        "        DespawnOnExit(Mode::On),\n",
+        "        Data { q: helper_q(0.5), m: mat4::IDENTITY, n: 2 },\n",
+        "        children [\n",
+        "            spawn { Marker, Transform { translation: vec3(1.0, 2.0, 3.0) } },\n",
+        "        ],\n",
+        "    };\n",
+        "    spawn_batch(0..4, |i| { Marker, Data { n: i as i32 }, });\n",
+        "    trigger(GlobalPulse { amp: 2.0 });\n",
+        "}\n",
+        "sys pre_tick {\n",
+        "    query(d: &mut Data).update(|c| {\n",
+        "        let s = match c.d.n { 0 => 1, 1 => 2, _ => 3 };\n",
+        "        c.d.n = s + (noise::fbm3(vec3::ZERO, 2_u32) as i32);\n",
+        "    });\n",
+        "}\n",
+        "sys post_tick { send(ScorePing { delta: 10 }); }\n",
+        "sys on_exit_sys { info!(\"exiting\"); }\n",
+        "on GlobalPulse(ev) { let _a = ev.amp; }\n",
+        "on HitEv(ev, target: Entity) { let _d = ev.dmg; let _t = target; }\n",
+        "schedule OnEnter(Mode::On) { setup }\n",
+        "schedule OnExit(Mode::On) { on_exit_sys }\n",
+        "schedule Update when in_state(Phase::Fight) {\n",
+        "    once(pre) pre_tick,\n",
+        "    once(post) post_tick,\n",
+        "    chain MainChain { host::sync_bounds }\n",
+        "}\n",
+    );
+    let all_constructs_crlf = all_constructs_lf.replace('\n', "\r\n");
+
+    let fmt_lf = format_kratu(all_constructs_lf).expect("format LF");
+    let fmt_crlf = format_kratu(&all_constructs_crlf).expect("format CRLF");
+    assert_eq!(fmt_lf, fmt_crlf, "CRLF normalization mismatch");
+    assert_eq!(
+        format_kratu(&fmt_lf).expect("reformat"),
+        fmt_lf,
+        "all-construct fmt not idempotent"
+    );
+    assert_eq!(check_formatted(&fmt_lf), Ok(true));
+
+    let mir_orig = analyze(&parse(all_constructs_lf), &schema).expect("analyze orig");
+    let mir_fmt = analyze(&parse(&fmt_lf), &schema).expect("analyze fmt");
+    assert_mir_equivalent("all_constructs", &mir_orig, &mir_fmt);
+
+    // Verify MIR equivalence before/after `format_kratu` across all standalone canonical fixtures.
+    let fixtures = [
+        ("cube.kratu", CUBE_FILE),
+        ("arena.kratu", ARENA_FILE),
+        ("coliseum_fx.kratu", COLISEUM_FX_FILE),
+        ("orbital_td.kratu", ORBITAL_TD_FILE),
+        ("dungeon_tactics.kratu", DUNGEON_TACTICS_FILE),
+        ("astro_vector.kratu", ASTRO_VECTOR_FILE),
+        ("cyber_snake.kratu", CYBER_SNAKE_FILE),
+        ("marble_labyrinth.kratu", MARBLE_LABYRINTH_FILE),
+        ("neon_breaker.kratu", NEON_BREAKER_FILE),
+        ("sky_hopper.kratu", SKY_HOPPER_FILE),
+    ];
+    for (name, src) in fixtures {
+        let p_orig = parse(src);
+        assert_eq!(p_orig.source, src, "{name} lossless ParseOutput::source");
+        let fmt = format_kratu(src).unwrap_or_else(|e| panic!("{name} format failed: {e:?}"));
+        let p_fmt = parse(&fmt);
+        let m_orig = analyze(&p_orig, &schema).unwrap_or_else(|e| panic!("{name} orig: {e:?}"));
+        let m_fmt = analyze(&p_fmt, &schema).unwrap_or_else(|e| panic!("{name} fmt: {e:?}"));
+        assert_mir_equivalent(name, &m_orig, &m_fmt);
+    }
+}
+
+/// Deterministic 64-bit SplitMix64 PRNG (zero external dependencies).
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+}
+
+#[test]
+fn lossless_cst_and_splitmix64_fuzz_crash_resistance() {
+    let fixtures = [
+        CUBE_FILE,
+        ARENA_FILE,
+        COLISEUM_FILE,
+        COLISEUM_FX_FILE,
+        ORBITAL_TD_FILE,
+        DUNGEON_TACTICS_FILE,
+        ASTRO_VECTOR_FILE,
+        CYBER_SNAKE_FILE,
+        MARBLE_LABYRINTH_FILE,
+        NEON_BREAKER_FILE,
+        SKY_HOPPER_FILE,
+    ];
+    let schema = standard_host_schema();
+    let syms = common::HostSymTable::standard();
+    let lint_cfg = LintConfig::default();
+
+    // Verify lossless roundtrip on all 11 canonical fixtures + tricky broken/UTF-8 inputs.
+    for src in fixtures {
+        let p = parse(src);
+        assert!(p.diagnostics.is_empty());
+        assert_eq!(p.source, src);
+    }
+    for edge in [
+        "",
+        "\u{feff}module bom;\n",
+        "module nul;\0sys s { let a = 1; }\n",
+        "module crlf;\r\nsys s {\r\n    let x = \"🦀\";\r\n}\r\n",
+        "/* /* /* unclosed",
+    ] {
+        let p = parse(edge);
+        assert_eq!(p.source, edge);
+    }
+
+    // 1,050 deterministic mutations across the 11 canonical fixtures: zero panics allowed anywhere.
+    let mut rng = SplitMix64(0x5eed_cafe_beef_1337);
+    let tokens = [
+        "{", "}", "(", ")", "[", "]", "<", ">", ";", ",", ":", "::", ".", "..", "->", "=>", "&mut ",
+        "?&", "||", "&&", "/* ", " */", "\"", "\0", "\r\n", "🦀", "while ", "loop ", "substate ",
+        "spawn ", "query(", "match ", "0x", "255", "-1",
+    ];
+    let deep_parens = format!("module deep;\nsys s {{ let x = {}1{}; }}\n", "(".repeat(96), ")".repeat(96));
+    let mut corpus: Vec<String> = vec![deep_parens];
+    for iter in 0..1050usize {
+        let base = fixtures[iter % fixtures.len()];
+        let mut s = base.to_owned();
+        let ops = 1 + rng.gen_range(4);
+        for _ in 0..ops {
+            let choice = rng.gen_range(5);
+            match choice {
+                0 if !s.is_empty() => {
+                    // Truncate at a valid UTF-8 char boundary.
+                    let mut end = rng.gen_range(s.len());
+                    while end > 0 && !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    s.truncate(end);
+                }
+                1 if s.len() > 2 => {
+                    // Delete a valid UTF-8 slice.
+                    let mut a = rng.gen_range(s.len());
+                    while a > 0 && !s.is_char_boundary(a) {
+                        a -= 1;
+                    }
+                    let mut b = (a + 1 + rng.gen_range(32)).min(s.len());
+                    while b < s.len() && !s.is_char_boundary(b) {
+                        b += 1;
+                    }
+                    if a < b {
+                        s.replace_range(a..b, "");
+                    }
+                }
+                2 => {
+                    // Insert a token or tricky byte sequence at a char boundary.
+                    let mut pos = rng.gen_range(s.len() + 1);
+                    while pos > 0 && !s.is_char_boundary(pos) {
+                        pos -= 1;
+                    }
+                    let tok = tokens[rng.gen_range(tokens.len())];
+                    s.insert_str(pos, tok);
+                }
+                3 if !s.is_empty() => {
+                    // Flip ASCII line endings or inject BOM/NUL.
+                    let mut pos = rng.gen_range(s.len());
+                    while pos > 0 && !s.is_char_boundary(pos) {
+                        pos -= 1;
+                    }
+                    s.insert(pos, if rng.gen_range(2) == 0 { '\0' } else { '\r' });
+                }
+                _ => {
+                    // Duplicate a line slice to stress parser recovery & symbol tables.
+                    if let Some((a, b)) = s.match_indices('\n').nth(rng.gen_range(8)).map(|(i, _)| (0, i + 1)) {
+                        let snippet = s[a..b].to_owned();
+                        s.push_str(&snippet);
+                    }
+                }
+            }
+        }
+        corpus.push(s);
+    }
+
+    for mutated in &corpus {
+        let parsed = parse(mutated);
+        assert_eq!(parsed.source, *mutated);
+        let _ = format_kratu(mutated);
+        let _ = lint_kratu(mutated, &schema, &lint_cfg);
+        if let Ok(mir) = analyze(&parsed, &schema) {
+            let _ = compile_jit(&mir, syms.as_slice());
+            let _ = compile_wasm(&mir);
+            let _ = transpile_rust(&mir);
+        }
+    }
+}
+
+#[test]
+fn fmt_and_lint_regressions_from_spec_audit() {
+    // Regression #18 (spec-challenger): `fmt` pipe spacing in `spawn_batch` & unary `-` in match/meta
+    let fmt_src = concat!(
+        "@meta(v: -1)\n",
+        "module demo::fmt_reg;\n",
+        "component Tag { v: i32 = 0 }\n",
+        "sys tick {\n",
+        "    spawn_batch(0..4, |i| {\n",
+        "        Tag { v: i as i32 },\n",
+        "    });\n",
+        "    let x = 1;\n",
+        "    let _y = match x {\n",
+        "        -1 => 0,\n",
+        "        _ => 1,\n",
+        "    };\n",
+        "}\n",
+        "schedule Update { tick }\n",
+    );
+    let formatted = format_kratu(fmt_src).expect("format succeeds");
+    assert!(formatted.contains("|i|"), "expected `|i|`, got:\n{formatted}");
+    assert!(formatted.contains("-1 =>"), "expected `-1 =>`, got:\n{formatted}");
+    assert!(formatted.contains("@meta(v: -1)"), "expected `@meta(v: -1)`, got:\n{formatted}");
+
+    // Regression #19 (spec-challenger): W0103 description & `lint_unused_externs` on `extern entity event` / multi-ident
+    let w0103 = find_lint_rule("W0103").expect("W0103");
+    assert!(
+        w0103.description.to_ascii_lowercase().contains("spawn")
+            || w0103.description.to_ascii_lowercase().contains("loop"),
+        "W0103 description must describe spawn inside bounded loop, got: {}",
+        w0103.description
+    );
+    let unused_src = concat!(
+        "module demo::unused_ext;\n",
+        "extern entity event UsedEv;\n",
+        "extern component Transform, UnusedComp;\n",
+        "sys s {\n",
+        "    query(tf: &Transform).count();\n",
+        "    trigger(Entity::from_raw(0_u32), UsedEv {});\n",
+        "}\n",
+        "schedule Update { s }\n",
+    );
+    let mut schema = standard_host_schema();
+    schema.events.push(kratu::HostTypeSchema {
+        name: "UsedEv".into(),
+        schema_hash: 999,
+        size: 0,
+        align: 1,
+        readonly: false,
+        fields: Vec::new(),
+        default_bytes: Vec::new(),
+    });
+    let rep = lint_kratu(unused_src, &schema, &LintConfig::default());
+    let w0205_msgs: Vec<String> = rep
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "W0205")
+        .map(|d| format!("{}: {}", d.message, d.label))
+        .collect();
+    assert!(
+        w0205_msgs.iter().any(|m| m.contains("UnusedComp")),
+        "expected W0205 for UnusedComp in {w0205_msgs:?}"
+    );
+    assert!(
+        !w0205_msgs.iter().any(|m| m.contains("UsedEv")),
+        "unexpected W0205 for UsedEv in {w0205_msgs:?}"
+    );
 }

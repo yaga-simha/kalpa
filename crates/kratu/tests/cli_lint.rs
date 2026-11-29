@@ -348,3 +348,27 @@ schedule Update { tick }
     assert!(err.contains("error[W0209]"), "stderr: {err}");
     assert!(err.contains("error[W0210]"), "stderr: {err}");
 }
+
+#[test]
+fn empty_stdin_and_non_utf8_file_edge_cases() {
+    // Empty stdin -> W0208 missing_module_header (warn by default, exit 1 under --deny-warnings)
+    let empty_out = run_stdin(&["--no-std-schema", "--deny-warnings"], "");
+    assert_eq!(empty_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty_out.stderr).contains("W0208"),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+
+    // Non-UTF-8 file bytes -> exit 1 cleanly
+    let dir = make_temp_dir("non_utf8");
+    let bad_file = dir.join("bad_utf8.kratu");
+    fs::write(&bad_file, [0xff_u8, 0xfe, 0xfd, 0x80]).expect("write non-utf8");
+    let out = Command::new(BIN)
+        .arg(&bad_file)
+        .output()
+        .expect("run on non-utf8");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!out.stderr.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

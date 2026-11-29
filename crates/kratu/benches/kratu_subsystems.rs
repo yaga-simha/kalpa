@@ -89,8 +89,17 @@ extern "C" fn bench_cosf(x: f32) -> f32 {
     x.cos()
 }
 
-extern "C" fn bench_quat_from_euler(x: f32, y: f32, z: f32, _out: *mut [f32; 4]) {
-    let _ = (x, y, z);
+extern "C" fn bench_quat_from_euler(x: f32, y: f32, z: f32, out: *mut [f32; 4]) {
+    let (sx, cx) = (x * 0.5).sin_cos();
+    let (sy, cy) = (y * 0.5).sin_cos();
+    let (sz, cz) = (z * 0.5).sin_cos();
+    let q = [
+        sx * cy * cz + cx * sy * sz,
+        cx * sy * cz - sx * cy * sz,
+        cx * cy * sz + sx * sy * cz,
+        cx * cy * cz - sx * sy * sz,
+    ];
+    black_box((q, out));
 }
 
 extern "C" fn bench_fbm3(px: f32, py: f32, pz: f32, _octaves: u32) -> f32 {
@@ -129,12 +138,58 @@ const FIXTURES: [(&str, &str); 6] = [
     ("dungeon_tactics", DUNGEON_TACTICS_SCRIPT),
 ];
 
+fn stress_50_sys_script() -> String {
+    use std::fmt::Write as _;
+    let mut s = String::from(
+        "module bench::stress_50_sys;\n\
+         extern resource FrameTime;\n\
+         extern component Transform;\n\
+         resource StressCfg { scale: f32 = 1.0 }\n\
+         fn step_helper(v: f32, dt: f32) -> f32 {\n\
+             let k = sin(v) * 0.25 + cos(v) * 0.25;\n\
+             clamp(v + k * dt, -100.0, 100.0)\n\
+         }\n",
+    );
+    for i in 0..50usize {
+        let _ = writeln!(
+            s,
+            "component StressC{i} {{ a: f32 = {i}.0, b: f32 = 1.0, flag: bool = true }}\n\
+             sys stress_sys_{i}(time: &FrameTime, cfg: &StressCfg) {{\n\
+                 let dt = time.fixed_dt * cfg.scale;\n\
+                 let mut acc = 0.0;\n\
+                 for k in 0..4 {{\n\
+                     acc += (k as f32) * 0.1;\n\
+                 }}\n\
+                 query(c: &mut StressC{i}, tf: &mut Transform)\n\
+                     .filter(|r| r.c.flag)\n\
+                     .update(|r| {{\n\
+                         let nxt = step_helper(r.c.a + acc, dt);\n\
+                         r.c.a = nxt;\n\
+                         r.c.b = max(0.0, r.c.b + dt);\n\
+                         r.tf.translation.x += r.c.a * 0.01;\n\
+                         r.tf.translation.y += r.c.b * 0.01;\n\
+                     }});\n\
+             }}",
+        );
+    }
+    s.push_str("schedule FixedUpdate {\n");
+    for i in 0..50usize {
+        let _ = writeln!(s, "    stress_sys_{i},");
+    }
+    s.push_str("}\n");
+    s
+}
+
 fn bench_kratu_subsystems(c: &mut Criterion) {
     let schema = bench_schema();
     let syms = leaf_syms();
     let lint_cfg = LintConfig::default();
+    let stress_src = stress_50_sys_script();
 
-    let analyzed: Vec<(&str, &str, kratu::ParseOutput, kratu::MirModule)> = FIXTURES
+    let mut fixtures: Vec<(&str, &str)> = FIXTURES.to_vec();
+    fixtures.push(("stress_50_sys", stress_src.as_str()));
+
+    let analyzed: Vec<(&str, &str, kratu::ParseOutput, kratu::MirModule)> = fixtures
         .iter()
         .map(|&(name, src)| {
             let parsed = parse(src);
@@ -172,6 +227,25 @@ fn bench_kratu_subsystems(c: &mut Criterion) {
                 });
             });
         }
+        grp.finish();
+    }
+    {
+        // Incremental 1-fn edit JIT recompile benchmark (tracks per-fn MIR-hash cache wins)
+        let mut grp = c.benchmark_group("kratu_subsystems_incremental_1fn_edit_jit");
+        let edited_stress = stress_src.replacen("0.25 + cos(v) * 0.25", "0.35 + cos(v) * 0.15", 1);
+        let parsed_a = parse(&stress_src);
+        let (mir_a, _) = analyze_with_warnings(&parsed_a, schema).expect("analyze stress a");
+        let parsed_b = parse(&edited_stress);
+        let (mir_b, _) = analyze_with_warnings(&parsed_b, schema).expect("analyze stress b");
+        let mut flip = false;
+        grp.bench_function("stress_50_sys_1fn_edit", |b| {
+            b.iter(|| {
+                flip = !flip;
+                let m = if flip { &mir_b } else { &mir_a };
+                let compiled = compile_jit(black_box(m), &syms).expect("compile_jit");
+                black_box(compiled);
+            });
+        });
         grp.finish();
     }
     {

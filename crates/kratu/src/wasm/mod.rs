@@ -19,7 +19,7 @@ use crate::mir::{MirModule, MirType};
 
 use self::data::WasmModuleData;
 use self::emit::{
-    CommonTypes, FuncEmit, LocalBinding, NUM_IMPORT_FUNCS, build_module_init_func,
+    CommonTypes, FuelMode, FuncEmit, LocalBinding, NUM_IMPORT_FUNCS, build_module_init_func,
     build_reloc_func, wasm_scalar_type, wasm_val_type,
 };
 use self::encode::{ValType, WasmImport, WasmModuleBuilder};
@@ -99,6 +99,8 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
         if uses_out_ptr {
             params.push(ValType::I32);
         }
+        // Trailing `fuel_ptr: *mut u32` shared from caller `sys`/`obs` stack frame.
+        params.push(ValType::I32);
         let results: Vec<ValType> = if uses_out_ptr {
             Vec::new()
         } else {
@@ -137,17 +139,21 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
 
     for (hi, h) in mir.helper_fns.iter().enumerate() {
         let uses_out_ptr = h.ret != MirType::Unit && wasm_scalar_type(&h.ret).is_none();
+        let fuel_param_idx = h.params.len() as u32 + u32::from(uses_out_ptr);
         let mut fe = FuncEmit::new(
             &mut builder,
             &mut data,
             mir,
             &types,
             &helper_func_indices,
-            h.params.len() as u32 + u32::from(uses_out_ptr),
+            fuel_param_idx + 1,
             -1,
             None,
             HashMap::new(),
             Some(h.ret.clone()),
+            FuelMode::PtrParam {
+                param_idx: fuel_param_idx,
+            },
         );
         if uses_out_ptr {
             fe.helper_ret_out = Some((h.params.len() as u32, h.ret.clone()));
@@ -203,7 +209,7 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
 
     for (si, sys) in mir.systems.iter().enumerate() {
         let plan = data.sys_plans[si].clone();
-        let mut fe = FuncEmit::new(
+        let mut fe = FuncEmit::new_owned_fuel(
             &mut builder,
             &mut data,
             mir,
@@ -214,6 +220,7 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
             Some(0),
             plan.in_state_res_idx,
             None,
+            None,
         );
         let _ = fe.emit_stmts(&sys.body)?;
         let code_idx = (sys_func_indices[si] - NUM_IMPORT_FUNCS) as usize;
@@ -222,7 +229,7 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
 
     for (oi, obs) in mir.observers.iter().enumerate() {
         let plan = data.obs_plans[oi].clone();
-        let mut fe = FuncEmit::new(
+        let mut fe = FuncEmit::new_owned_fuel(
             &mut builder,
             &mut data,
             mir,
@@ -232,6 +239,7 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
             oi as i32,
             Some(0),
             plan.in_state_res_idx,
+            None,
             None,
         );
         fe.emit_observer_body(obs.kind, &obs.event_ty, &obs.body)?;
@@ -274,4 +282,498 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
             observer_names: mir.observers.iter().map(|o| o.name.clone()).collect(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Severity, analyze, parse, standard_host_schema};
+
+    fn run_wasm_in_node(label: &str, src: &str, js_setup_and_run: &str) -> String {
+        let Ok(ver) = std::process::Command::new("node").arg("--version").output() else {
+            return String::new();
+        };
+        if !ver.status.success() {
+            return String::new();
+        }
+        let parsed = parse(src);
+        assert!(
+            !parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error),
+            "{label} parse errors: {:?}",
+            parsed.diagnostics
+        );
+        let schema = standard_host_schema();
+        let mir = analyze(&parsed, &schema).unwrap_or_else(|e| panic!("{label} analyze: {e:?}"));
+        let compiled = compile_wasm(&mir).unwrap_or_else(|e| panic!("{label} compile_wasm: {e}"));
+
+        let pid = std::process::id();
+        let safe = label.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let wasm_path = std::env::temp_dir().join(format!("kalpa_exec_{pid}_{safe}.wasm"));
+        let js_path = std::env::temp_dir().join(format!("kalpa_exec_{pid}_{safe}.js"));
+        std::fs::write(&wasm_path, &compiled.wasm_bytes).expect("write temp wasm");
+
+        let harness = format!(
+            r#"
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[2]);
+const memory = new WebAssembly.Memory({{ initial: 64 }});
+const table = new WebAssembly.Table({{ initial: 256, element: 'anyfunc' }});
+const memBase = 1024 * 1024;
+const tableBase = 32;
+const sp = new WebAssembly.Global({{ value: 'i32', mutable: true }}, 512 * 1024);
+const dv = new DataView(memory.buffer);
+const u8 = new Uint8Array(memory.buffer);
+const utf8Fatal = new TextDecoder('utf-8', {{ fatal: true }});
+
+let heapPtr = memBase + 256 * 1024;
+function alloc(sz, align = 16) {{
+  heapPtr = (heapPtr + align - 1) & ~(align - 1);
+  const p = heapPtr;
+  heapPtr += sz;
+  return p;
+}}
+
+const logs = [];
+const systems = [];
+const cmds = [];
+let nextHandle = 1;
+let chunkRunner = null;
+
+function readStrView(svPtr) {{
+  const p = dv.getUint32(svPtr, true);
+  const l = dv.getUint32(svPtr + 4, true);
+  return utf8Fatal.decode(u8.slice(p, p + l));
+}}
+
+// Build a tiny helper Wasm module exporting host ABI functions to put in table slots 1..13.
+const hostWasm = new WebAssembly.Module(bytes);
+// Wrap JS callbacks using WebAssembly.Function if available or indirect JS dispatch?
+// Node doesn't expose WebAssembly.Function by default, so we import JS funcs into a tiny Wasm trampoline!
+"#
+        );
+
+        // Wait: in Node.js without --experimental-wasm-type-reflection, `table.set(idx, fn)`
+        // requires a WebAssembly function! We can generate a 100-byte Wasm trampoline module
+        // that imports our JS host functions and exports them for `table.set(...)`!
+        let mut tramp = WasmModuleBuilder::default();
+        let mut host_fn_types = Vec::new();
+        {
+            let ct = CommonTypes::new(&mut tramp);
+            host_fn_types.push(("slot0", ct.ty_slot0));
+            host_fn_types.push(("slot1", ct.ty_slot1));
+            host_fn_types.push(("slot2", ct.ty_slot2));
+            host_fn_types.push(("slot4", ct.ty_slot4));
+            host_fn_types.push(("slot5", ct.ty_slot5));
+            host_fn_types.push(("slot6", ct.ty_slot6));
+            host_fn_types.push(("slot12", ct.ty_slot12));
+        }
+        for (i, (name, tidx)) in host_fn_types.iter().enumerate() {
+            tramp.imports.push(WasmImport::Func {
+                module: "h".into(),
+                name: (*name).into(),
+                type_idx: *tidx,
+            });
+            tramp.exports.push(((*name).into(), 0x00, i as u32));
+        }
+        let tramp_bytes = tramp.finish();
+        let tramp_path = std::env::temp_dir().join(format!("kalpa_tramp_{pid}_{safe}.wasm"));
+        std::fs::write(&tramp_path, &tramp_bytes).expect("write tramp wasm");
+
+        let full_js = format!(
+            r#"{harness}
+const trampMod = new WebAssembly.Module(fs.readFileSync(process.argv[3]));
+const trampInst = new WebAssembly.Instance(trampMod, {{
+  h: {{
+    slot0: (loadCtx, mdPtr) => {{
+      const sysPtr = dv.getUint32(mdPtr + 32, true);
+      const sysCnt = dv.getUint32(mdPtr + 36, true);
+      for (let i = 0; i < sysCnt; i++) {{
+        const entryOff = sysPtr + i * 76;
+        const name = readStrView(entryOff);
+        const fnIdx = dv.getUint32(entryOff + 40, true);
+        systems.push({{ name, fnIdx }});
+      }}
+      return 0;
+    }},
+    slot1: (hostCtx, kind, svPtr, hash, outPtr) => {{
+      dv.setUint32(outPtr, nextHandle++, true);
+      return 0;
+    }},
+    slot2: (sysCtx, qIdx, flags, cbIdx, udPtr) => {{
+      if (chunkRunner) {{
+        chunkRunner(qIdx, flags, cbIdx, udPtr);
+      }}
+      return 0;
+    }},
+    slot4: (sysCtx, resIdx, isMut) => 0,
+    slot5: (sysCtx, qIdx, ent, termIdx, isMut) => 0,
+    slot6: (sysCtx, cbPtr, needed) => {{
+      const curPtr = dv.getUint32(cbPtr, true);
+      const cursor = dv.getUint32(cbPtr + 4, true);
+      const cap = dv.getUint32(cbPtr + 8, true);
+      if (needed === 0) {{
+        if (curPtr !== 0 && cursor > 0) {{
+          cmds.push({{ ptr: curPtr, len: cursor }});
+        }}
+        dv.setUint32(cbPtr + 4, 0, true);
+        return 0;
+      }}
+      if (curPtr === 0 || cap - cursor < needed) {{
+        if (needed > 1024 * 1024) {{
+          dv.setUint32(cbPtr, 0, true);
+          return 0;
+        }}
+        const newCap = Math.max(needed * 2, 4096);
+        const newPtr = alloc(newCap, 16);
+        if (curPtr !== 0 && cursor > 0) {{
+          u8.copyWithin(newPtr, curPtr, curPtr + cursor);
+        }}
+        dv.setUint32(cbPtr, newPtr, true);
+        dv.setUint32(cbPtr + 8, newCap, true);
+      }}
+      return 0;
+    }},
+    slot12: (hostCtx, level, tgtSv, msgSv) => {{
+      logs.push({{ level, msg: readStrView(msgSv) }});
+    }},
+  }}
+}});
+
+table.set(1, trampInst.exports.slot0);
+table.set(2, trampInst.exports.slot1);
+table.set(3, trampInst.exports.slot2);
+table.set(5, trampInst.exports.slot4);
+table.set(6, trampInst.exports.slot5);
+table.set(7, trampInst.exports.slot6);
+table.set(13, trampInst.exports.slot12);
+
+const apiPtr = alloc(64, 8);
+dv.setUint32(apiPtr, 60, true);
+dv.setUint32(apiPtr + 4, 1, true);
+dv.setUint32(apiPtr + 8 + 0 * 4, 1, true);
+dv.setUint32(apiPtr + 8 + 1 * 4, 2, true);
+dv.setUint32(apiPtr + 8 + 2 * 4, 3, true);
+dv.setUint32(apiPtr + 8 + 4 * 4, 5, true);
+dv.setUint32(apiPtr + 8 + 5 * 4, 6, true);
+dv.setUint32(apiPtr + 8 + 6 * 4, 7, true);
+dv.setUint32(apiPtr + 8 + 12 * 4, 13, true);
+
+const inst = new WebAssembly.Instance(hostWasm, {{
+  env: {{
+    __memory_base: memBase,
+    __table_base: tableBase,
+    __stack_pointer: sp,
+    memory,
+    __indirect_function_table: table,
+    host_sinf: Math.sin,
+    host_cosf: Math.cos,
+    host_quat_from_euler: (x, y, z, out) => {{
+      dv.setFloat32(out, 0, true);
+      dv.setFloat32(out + 4, 0, true);
+      dv.setFloat32(out + 8, 0, true);
+      dv.setFloat32(out + 12, 1, true);
+    }},
+  }}
+}});
+inst.exports.__wasm_apply_data_relocs();
+const initRes = inst.exports.kalpa_module_init(apiPtr, 1, 1, 1);
+if (initRes !== 0) throw new Error('kalpa_module_init failed: ' + initRes);
+
+function runSys(name) {{
+  const s = systems.find(x => x.name === name);
+  if (!s) throw new Error('missing system ' + name);
+  table.get(s.fnIdx)(1);
+}}
+
+{js_setup_and_run}
+"#
+        );
+        std::fs::write(&js_path, &full_js).expect("write js");
+        let out = std::process::Command::new("node")
+            .arg(&js_path)
+            .arg(&wasm_path)
+            .arg(&tramp_path)
+            .output()
+            .expect("run node");
+        let _ = std::fs::remove_file(&wasm_path);
+        let _ = std::fs::remove_file(&js_path);
+        let _ = std::fs::remove_file(&tramp_path);
+        assert!(
+            out.status.success(),
+            "Node Wasm execution failed for `{label}`:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn wasm_exec_p0_fuel_sharing_and_chunk_return_and_for_continue_break() {
+        let src = r#"
+            module p0_test;
+            component Health { val: f32 = 0.0, }
+
+            fn burn() -> u32 {
+                let mut acc: u32 = 0;
+                for i in 0..65536 {
+                    acc += 1;
+                }
+                return acc;
+            }
+
+            sys test_helper_fuel {
+                let mut outer_runs: u32 = 0;
+                let mut total_inner: u32 = 0;
+                for j in 0..65536 {
+                    outer_runs += 1;
+                    total_inner += burn();
+                }
+                info!("outer={} inner={}", outer_runs, total_inner);
+            }
+
+            sys test_chunk_return_and_seq_fuel {
+                let matched = query(hp: &mut Health).update(|c| {
+                    if c.hp.val >= 100.0 {
+                        return;
+                    }
+                    c.hp.val += 1.0;
+                });
+                info!("matched={}", matched);
+            }
+
+            sys test_seq_chunk_fuel_sharing {
+                let mut outer_runs: u32 = 0;
+                for j in 0..65536 {
+                    outer_runs += 1;
+                    query(hp: &mut Health).for_each(|c| {
+                        let mut acc: u32 = 0;
+                        for k in 0..65536 {
+                            acc += 1;
+                        }
+                        c.hp.val = acc as f32;
+                    });
+                }
+                info!("seq_outer={}", outer_runs);
+            }
+
+            @par sys test_par_fuel_cap {
+                for j in 0..65530 {}
+                query(hp: &mut Health).for_each(|c| {
+                    let mut inner: u32 = 0;
+                    for k in 0..65536 {
+                        inner += 1;
+                    }
+                    c.hp.val = inner as f32;
+                });
+            }
+
+            sys test_continue_break {
+                let mut sum: i32 = 0;
+                for i in 0..10 {
+                    if i == 2 { continue; }
+                    if i == 5 { break; }
+                    sum += i;
+                }
+                info!("sum={}", sum);
+            }
+
+            schedule Update { test_helper_fuel, test_chunk_return_and_seq_fuel, test_seq_chunk_fuel_sharing, test_par_fuel_cap, test_continue_break }
+        "#;
+
+        let stdout = run_wasm_in_node(
+            "p0_exec",
+            src,
+            r#"
+// 1. Helper fuel sharing
+runSys('test_helper_fuel');
+if (!logs.some(l => l.msg === 'loop fuel exhausted')) throw new Error('expected fuel log: ' + JSON.stringify(logs));
+if (!logs.some(l => l.msg === 'outer=1 inner=65535')) throw new Error('expected outer=1 inner=65535: ' + JSON.stringify(logs));
+
+// 2. Chunk return; skips only current row, keeps counting matched & updates later rows
+logs.length = 0;
+const colPtr = alloc(20, 4);
+const valsPtr = alloc(12, 4);
+const cticksPtr = alloc(12, 4);
+dv.setFloat32(valsPtr + 0, 150.0, true);
+dv.setFloat32(valsPtr + 4, 50.0, true);
+dv.setFloat32(valsPtr + 8, 80.0, true);
+dv.setUint32(cticksPtr + 0, 1, true);
+dv.setUint32(cticksPtr + 4, 1, true);
+dv.setUint32(cticksPtr + 8, 1, true);
+dv.setUint32(colPtr + 0, valsPtr, true);
+dv.setUint32(colPtr + 8, cticksPtr, true);
+dv.setUint32(colPtr + 12, 4, true); // stride
+const chunkPtr = alloc(32, 4);
+dv.setUint32(chunkPtr + 0, 1, true); // sys_ctx
+dv.setUint32(chunkPtr + 8, colPtr, true);
+dv.setUint32(chunkPtr + 16, 3, true); // len = 3
+dv.setUint32(chunkPtr + 24, 2, true); // last_run_tick
+dv.setUint32(chunkPtr + 28, 7, true); // this_run_tick
+
+let lastDirty = -1n;
+chunkRunner = (qIdx, flags, cbIdx, udPtr) => {
+  lastDirty = table.get(cbIdx)(chunkPtr, udPtr);
+};
+runSys('test_chunk_return_and_seq_fuel');
+if (!logs.some(l => l.msg === 'matched=3')) throw new Error('expected matched=3, got: ' + JSON.stringify(logs));
+if (dv.getFloat32(valsPtr + 0, true) !== 150.0) throw new Error('row 0 modified');
+if (dv.getFloat32(valsPtr + 4, true) !== 51.0) throw new Error('row 1 not modified');
+if (dv.getFloat32(valsPtr + 8, true) !== 81.0) throw new Error('row 2 not modified');
+if (dv.getUint32(cticksPtr + 0, true) !== 1) throw new Error('row 0 tick dirtied on return');
+if (dv.getUint32(cticksPtr + 4, true) !== 7 || dv.getUint32(cticksPtr + 8, true) !== 7) throw new Error('row 1/2 tick not updated');
+
+// 3. Sequential chunk fuel sharing across outer loop & chunk_cb
+logs.length = 0;
+dv.setUint32(chunkPtr + 16, 1, true);
+runSys('test_seq_chunk_fuel_sharing');
+if (!logs.some(l => l.msg === 'loop fuel exhausted')) throw new Error('expected seq chunk fuel log: ' + JSON.stringify(logs));
+if (!logs.some(l => l.msg === 'seq_outer=1')) throw new Error('expected seq_outer=1: ' + JSON.stringify(logs));
+
+// 4. @par fuel cap (65536 - 65530 = 6 left)
+logs.length = 0;
+dv.setUint32(chunkPtr + 16, 1, true);
+runSys('test_par_fuel_cap');
+if (dv.getFloat32(valsPtr + 0, true) !== 6.0) throw new Error('expected @par fuel capped at 6, got ' + dv.getFloat32(valsPtr + 0, true));
+
+// 4. continue & break
+logs.length = 0;
+runSys('test_continue_break');
+if (!logs.some(l => l.msg === 'sum=8')) throw new Error('expected sum=8 (0+1+3+4), got: ' + JSON.stringify(logs));
+console.log('P0_OK');
+"#,
+        );
+        if !stdout.is_empty() {
+            assert!(stdout.contains("P0_OK"), "stdout: {stdout}");
+        }
+    }
+
+    #[test]
+    fn wasm_exec_p1_parity_casts_ints_bounds_optwrite_inlinestr_logging_spawnbatch() {
+        let src = r#"
+            module p1_test;
+            component OptComp { x: f32 = 0.0, }
+            component BigComp { data: [u8; 65536] = [0_u8; 65536], }
+            component TagComp {}
+            enum Mode { Alpha, Beta }
+
+            sys test_opt_write_absent {
+                query(o: ?&mut OptComp).update(|c| {
+                    if let Some(opt) = c.o {
+                        opt.x = 42.0;
+                    }
+                });
+            }
+
+            sys test_casts_and_ints {
+                let c1 = 999.0_f32 as u8;
+                let c2 = (-5.0_f32) as u8;
+                let c3 = 99999.0_f64 as i16;
+                let c4 = (-99999.0_f64) as i16;
+                let c5 = (-1_i8) as u16;
+                let c6 = 300_i32 as u8;
+                let c7 = 42_i32 as bool;
+                let c8 = 0_i32 as bool;
+                let a1 = 127_i8 + 1_i8;
+                let a2 = (-128_i8) / (-1_i8);
+                let a3 = (-128_i8) % (-1_i8);
+                let a4 = -(-128_i8);
+                let a5 = 1_u8 << 8_u8;
+                let a6 = (-128_i8) >> 8_i8;
+                info!("casts={} {} {} {} {} {} {} {}", c1, c2, c3, c4, c5, c6, c7, c8);
+                info!("ints={} {} {} {} {} {}", a1, a2, a3, a4, a5, a6);
+            }
+
+            sys test_bounds_and_str_and_log {
+                let mut arr: [i32; 3] = [10, 20, 30];
+                let r_hi = arr[0x1_0000_0001_u64];
+                let r_neg = arr[-5_i64];
+                let mut empty: [i32; 0] = [];
+                empty[0] = 99;
+                let mut s: InlineStr<64> = "hi";
+                let eq1 = s == "hi";
+                let len1 = s.len();
+                let v = vec3(1.5, -2.25, 0.0);
+                let m = Mode::Beta;
+                let inf_v = 1.0 / 0.0;
+                let big_v = -1e20;
+                let rnd_v = 1.9999;
+                info!("b={} {} eq={} l={}", r_hi, r_neg, eq1, len1);
+                info!("fmt={} {} {} {} {}", v, m, inf_v, big_v, rnd_v);
+                // 510 'a' + 4-byte crab emoji = 514 B formatted via stack log -> truncates cleanly to 510 B valid UTF-8
+                let crab: InlineStr<8> = "🦀";
+                info!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{}", crab);
+                let big_arr = [7_u8; 65536];
+                info!("big65535={}", big_arr[65535]);
+            }
+
+            sys test_spawn_batch {
+                spawn_batch(0_u64..3_u64, |i| {
+                    TagComp {},
+                });
+                spawn_batch(0_u64..65536_u64, |i| {
+                    BigComp { data: [1_u8; 65536] },
+                });
+            }
+
+            schedule Update { test_opt_write_absent, test_casts_and_ints, test_bounds_and_str_and_log, test_spawn_batch }
+        "#;
+
+        let stdout = run_wasm_in_node(
+            "p1_exec",
+            src,
+            r#"
+// 1. OptWrite absent column must leave dirty_mask == 0
+const colPtr = alloc(20, 4);
+dv.setUint32(colPtr + 0, 0, true); // null ptr (absent OptWrite)
+const chunkPtr = alloc(32, 4);
+dv.setUint32(chunkPtr + 0, 1, true);
+dv.setUint32(chunkPtr + 8, colPtr, true);
+dv.setUint32(chunkPtr + 16, 2, true);
+let dm = -1n;
+chunkRunner = (qIdx, flags, cbIdx, udPtr) => { dm = table.get(cbIdx)(chunkPtr, udPtr); };
+runSys('test_opt_write_absent');
+if (dm !== 0n) throw new Error('expected dirty_mask=0 on absent OptWrite, got ' + dm);
+
+// 2. Casts & 8/16-bit arithmetic
+logs.length = 0;
+runSys('test_casts_and_ints');
+if (!logs.some(l => l.msg === 'casts=255 0 32767 -32768 65535 44 true false')) {
+  throw new Error('bad casts: ' + JSON.stringify(logs));
+}
+if (!logs.some(l => l.msg === 'ints=-128 -128 0 -128 1 -128')) {
+  throw new Error('bad ints: ' + JSON.stringify(logs));
+}
+
+// 3. Bounds, InlineStr, f64/Vec3/Enum formatting, UTF-8 512B truncation, [7_u8; 65536]
+logs.length = 0;
+runSys('test_bounds_and_str_and_log');
+if (!logs.some(l => l.msg === 'b=30 10 eq=true l=2')) {
+  throw new Error('bad bounds/str: ' + JSON.stringify(logs));
+}
+const oobCount = logs.filter(l => l.msg === 'array index out of bounds').length;
+if (oobCount !== 3) throw new Error('expected 3 oob logs (hi, neg, len==0 LHS), got ' + oobCount);
+if (!logs.some(l => l.msg === 'fmt=(1.500, -2.250, 0.000) 1 inf -<large> 2.000')) {
+  throw new Error('bad fmt: ' + JSON.stringify(logs));
+}
+if (!logs.some(l => l.msg === 'big65535=7')) {
+  throw new Error('bad [7_u8; 65536]: ' + JSON.stringify(logs));
+}
+
+// 4. SpawnBatch ZST + u32 overflow clamp
+logs.length = 0;
+cmds.length = 0;
+runSys('test_spawn_batch');
+if (!logs.some(l => l.msg === 'spawn_batch byte size overflow')) {
+  throw new Error('expected spawn_batch byte size overflow log, got: ' + JSON.stringify(logs));
+}
+console.log('P1_OK');
+"#,
+        );
+        if !stdout.is_empty() {
+            assert!(stdout.contains("P1_OK"), "stdout: {stdout}");
+        }
+    }
 }

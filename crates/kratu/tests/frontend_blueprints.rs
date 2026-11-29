@@ -1448,3 +1448,176 @@ mod regressions {
         }
     }
 }
+
+// ============================================================================
+// Section 6: Phase 2 Spec/Sema/MIR Regression Suite (From #7 Audit)
+// ============================================================================
+
+mod spec_challenger_regressions {
+    use super::*;
+
+    #[test]
+    fn p0_rejects_unguarded_opt_mut_write_and_fsm_implicit_state_alias_and_cyclic_require() {
+        // P0 #1: mutating `?&mut T` field outside `if let Some(...)`
+        let opt_mut = r#"
+module test::opt_mut_unguarded;
+component A { x: f32 = 0.0 }
+sys s { query(a: ?&mut A).update(|c| { c.a.x = 1.0; }); }
+schedule Update { s }
+"#;
+        assert!(!analyze_err(opt_mut).is_empty(), "expected error on unguarded ?&mut write");
+
+        // P0 #3: FSM explicit query borrowing its own implicit `&mut State`
+        let fsm_alias_full = "module test::fsm_alias;\nfsm State for entity query(s: &mut State) {\n    @default A,\n    B,\n    transition A -> B when |_c| true;\n}\n";
+        assert_has_diag_code!(analyze_err(fsm_alias_full), "E0201");
+
+        // P0 #4: cyclic `require(...)`
+        for cyc in [
+            "module test::cyc_self;\ncomponent A require(A) { x: f32 = 0.0 }\n",
+            "module test::cyc_ab;\ncomponent A require(B) { x: f32 = 0.0 }\ncomponent B require(A) { y: f32 = 0.0 }\n",
+        ] {
+            assert!(!analyze_err(cyc).is_empty(), "expected cycle error for:\n{cyc}");
+        }
+    }
+
+    #[test]
+    fn p0_param_set_includes_top_level_entity_queries_and_par_safety() {
+        // P0 #2: top-level query vs top-level .entity(e) query -> ParamSet
+        let src = r#"
+module test::top_entity_paramset;
+component P { x: f32 = 0.0 }
+sys s {
+    let e = spawn { P { x: 0.0 } };
+    query(p: &mut P).update(|c| { c.p.x += 1.0; });
+    query(p: &P).entity(e).for_each(|c| { info!("{}", c.p.x); });
+}
+schedule Update { s }
+"#;
+        let mir = assert_compiles_clean!(src);
+        assert!(mir.systems[0].queries[0].needs_param_set);
+        assert!(mir.systems[0].queries[1].needs_param_set);
+
+        // P0 #9: `@par` `.filter` mutating resource -> E0202; `.entity`-only `@par` -> !is_par
+        let par_filter_mut = r#"
+module test::par_filter_mut;
+component Pos { x: f32 = 0.0 }
+resource R { v: f32 = 0.0 }
+@par
+sys s(r: &mut R) {
+    query(p: &mut Pos).filter(|_c| { r.v = 1.0; true }).update(|c| { c.p.x += 1.0; });
+}
+schedule Update { s }
+"#;
+        assert_has_diag_code!(analyze_err(par_filter_mut), "E0202");
+
+        let par_entity_only = r#"
+module test::par_entity_only;
+component P { x: f32 = 0.0 }
+@par
+sys s {
+    let e = spawn { P { x: 0.0 } };
+    query(p: &mut P).entity(e).update(|c| { c.p.x += 1.0; });
+}
+schedule Update { s }
+"#;
+        let mir_par = assert_compiles_clean!(par_entity_only);
+        assert!(!mir_par.systems[0].is_par);
+    }
+
+    #[test]
+    fn p0_strict_unit_type_operand_validation_and_patterns() {
+        // P0 #5: Unit mismatch & missing returns
+        for bad in [
+            "module t;\nfn f() -> i32 {}\n",
+            "module t;\nfn g() -> i32 { return; }\n",
+            "module t;\nsys s { return 42; }\nschedule Update { s }\n",
+            "module t;\nsys s { let x: i32 = (); }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = () + 42; }\nschedule Update { s }\n",
+        ] {
+            assert!(!analyze_err(bad).is_empty(), "expected Unit error for:\n{bad}");
+        }
+
+        // P0 #6: Operand/intrinsic/cast/trigger/send/remove/for/spawn_batch validation
+        for bad in [
+            "module t;\nsys s { let _x = true + false; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = -true; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = \"hi\" as Entity; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _x = sin(\"hi\", 1); }\nschedule Update { s }\n",
+            "module t;\nsys s { let mut b = true; b /= false; }\nschedule Update { s }\n",
+            "module t;\nsys s { trigger(42); }\nschedule Update { s }\n",
+            "module t;\nsys s { send(42); }\nschedule Update { s }\n",
+            "module t;\nextern component GlobalTransform;\nsys s { let e = Entity::from_raw(0_u32); remove<GlobalTransform>(e); }\nschedule Update { s }\n",
+            "module t;\nsys s { for i in true..\"x\" {} }\nschedule Update { s }\n",
+            "module t;\ncomponent C { v: i32 = 0 }\nsys s { spawn_batch(\"a\"..true, |_i| { C {} }); }\nschedule Update { s }\n",
+        ] {
+            assert!(!analyze_err(bad).is_empty(), "expected type/effect error for:\n{bad}");
+        }
+
+        // P0 #7: enum 255 in Some, nested Some(Some(_)), mismatched enum in match
+        let e255 = "module t;\nenum E { A = 0, V255 = 255 }\nsys s { let _o: Option<E> = Some(E::V255); }\nschedule Update { s }\n";
+        assert_has_diag_code!(analyze_err(e255), "E0105");
+
+        let nested_pat = "module t;\nsys s { let opt: Option<u32> = Some(1_u32); if let Some(Some(x)) = opt { let _y = x; } }\nschedule Update { s }\n";
+        assert!(!analyze_err(nested_pat).is_empty(), "expected nested Some error");
+
+        let enum_mismatch = "module t;\nenum A { X, Y }\nenum B { X, Y }\nsys s { let _v = match A::X { B::X => 1, B::Y => 2 }; }\nschedule Update { s }\n";
+        assert!(!analyze_err(enum_mismatch).is_empty(), "expected enum prefix mismatch");
+
+        // P0 #8: Negative `for` range with `spawn` must not coalesce into invalid negative u32 SpawnBatch
+        let neg_for = "module t;\ncomponent C { v: i32 = 0 }\nsys s { for i in -5..5 { spawn { C { v: i } }; } }\nschedule Update { s }\n";
+        let mir_neg = assert_compiles_clean!(neg_for);
+        assert!(
+            !matches!(mir_neg.systems[0].body.first(), Some(MirStmt::SpawnBatch { .. })),
+            "negative ForRange must not coalesce into unsigned SpawnBatch"
+        );
+    }
+
+    #[test]
+    fn p1_syntax_const_overflow_layout_and_order_independent_decls() {
+        // P1 #10: zero-arg `|| {}` closure in spawn_batch
+        let p_empty_closure = parse("module t;\ncomponent C { v: i32 = 0 }\nsys s { spawn_batch(0..2, || { C {} }); }\nschedule Update { s }\n");
+        assert!(p_empty_closure.diagnostics.is_empty(), "{:?}", p_empty_closure.diagnostics);
+
+        // P1 #12: `Option<Option<u32>>` splits `>>` and fails with E0104 (not E0002 syntax error)
+        let nested_opt = "module t;\nsys s { let _x: Option<Option<u32>> = None; }\nschedule Update { s }\n";
+        let p_nested = parse(nested_opt);
+        assert!(p_nested.diagnostics.is_empty(), "{:?}", p_nested.diagnostics);
+        assert_has_diag_code!(analyze_err(nested_opt), "E0104");
+
+        // P1 #15: integer range overflow & repeat count
+        for bad in [
+            "module t;\nsys s { let _a: u8 = 256_u8; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _b = 99999999999999999999999; }\nschedule Update { s }\n",
+            "module t;\nsys s { let _c = [0_u32; (-1_i32) as u32]; }\nschedule Update { s }\n",
+        ] {
+            assert!(!analyze_err(bad).is_empty(), "expected overflow error for:\n{bad}");
+        }
+
+        // P1 #16: zero-length arrays / InlineStr float suffix
+        for bad in [
+            "module t;\ncomponent A { s: InlineStr<32_f32> = \"a\" }\n",
+            "module t;\ncomponent A { z: [u32; 0] = [] }\n",
+            "module t;\nsys s { let _e = []; }\nschedule Update { s }\n",
+        ] {
+            let p = parse(bad);
+            if p.diagnostics.is_empty() {
+                assert!(!analyze_err(bad).is_empty(), "expected error for:\n{bad}");
+            }
+        }
+
+        // P1 #17: order-independent struct/substate, duplicate variant/param checks
+        let forward_decls = r#"
+module test::forward_decls;
+struct A { b: B }
+struct B { x: i32 = 1 }
+substate Sub of S::V { @default X, Y }
+state S { @default V, W }
+sys tick { let _a = A {}; }
+schedule Update when in_state(Sub::X) { tick }
+"#;
+        assert_compiles_clean!(forward_decls);
+
+        assert!(!analyze_err("module t;\nstate S { A, A }\n").is_empty());
+        assert!(!analyze_err("module t;\nextern resource FrameTime, InputSnapshot;\nsys s(r: &FrameTime, r: &InputSnapshot) {}\nschedule Update { s }\n").is_empty());
+    }
+}

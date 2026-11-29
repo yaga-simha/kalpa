@@ -148,7 +148,8 @@ use cranelift_module::{FuncId, Linkage, Module};
 use crate::mir::{MirHelperFn, MirModule, MirType};
 use data::ModuleData;
 use emit::{
-    SharedEmitEnv, emit_chunk_cb, emit_helper_fn, emit_init_fn, emit_observer_fn, emit_system_fn,
+    SharedEmitEnv, emit_chunk_cb, emit_fault_log_fn, emit_helper_fn, emit_init_fn,
+    emit_log_helper_fn, emit_observer_fn, emit_system_fn,
 };
 use expr::clif_scalar_type;
 
@@ -263,9 +264,8 @@ pub(crate) fn init_signature(module: &JITModule) -> ir::Signature {
 ///
 /// # How It Delivers
 ///
-/// - Prepends `sys_ctx` (`ptr`) so any helper can emit Slot 12 logs uniformly (pure helpers
-///   still cannot read resources or emit ECS commands per `sema` `E0204`, and `host_ctx` is
-///   loaded from `__kalpa_rt`).
+/// - Prepends `sys_ctx` (`ptr`) and `fuel_ptr` (`ptr`) so any helper can emit Slot 12 logs
+///   and share the caller's remaining `loop_fuel` counter across calls.
 /// - Maps `Unit` parameters to a 1-byte `I8` placeholder so parameter indices stay 1:1 with
 ///   `MirHelperFn::params`.
 /// - Passes scalar arguments in registers and aggregate arguments (`vec*`, `quat`, `mat4`,
@@ -274,8 +274,9 @@ pub(crate) fn init_signature(module: &JITModule) -> ir::Signature {
 ///   with a `void` return for aggregates (`uses_agg_out_ptr == true`).
 pub(crate) fn helper_signature(module: &JITModule, hfn: &MirHelperFn) -> (ir::Signature, bool) {
     let ptr = module.target_config().pointer_type();
-    let mut params = Vec::with_capacity(hfn.params.len() + 2);
+    let mut params = Vec::with_capacity(hfn.params.len() + 3);
     params.push(ptr); // sys_ctx
+    params.push(ptr); // fuel_ptr
     for (_, pty) in &hfn.params {
         let ct = if *pty == MirType::Unit {
             clif_types::I8
@@ -392,9 +393,12 @@ fn compile_jit_module(
     let cranelift_ctx = module.make_context();
     let mut env = SharedEmitEnv {
         mir,
+        mod_prefix,
         helper_funcs: &helper_funcs,
         host_syms: &host_syms,
         leaf_funcs: HashMap::new(),
+        fault_log_fn: None,
+        log_fn: None,
         chunk_cb_queue: Vec::new(),
         next_cb_id: 0,
         cranelift_ctx,
@@ -460,6 +464,27 @@ fn compile_jit_module(
         )?;
     }
 
+    if let Some(fid) = env.fault_log_fn {
+        emit_fault_log_fn(
+            &mut module,
+            &mut data,
+            fid,
+            &mut env.cranelift_ctx,
+            &mut env.fb_ctx,
+            capture_clif.then_some(&mut clif_ir),
+        )?;
+    }
+    if let Some(fid) = env.log_fn {
+        emit_log_helper_fn(
+            &mut module,
+            &mut data,
+            fid,
+            &mut env.cranelift_ctx,
+            &mut env.fb_ctx,
+            capture_clif.then_some(&mut clif_ir),
+        )?;
+    }
+
     if capture_clif && !env.leaf_funcs.is_empty() {
         let mut syms: Vec<&str> = env.leaf_funcs.keys().map(String::as_str).collect();
         syms.sort_unstable();
@@ -512,4 +537,228 @@ fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{analyze, parse, standard_host_schema};
+
+    fn compile_src(src: &str) -> (CompiledKratuModule, String) {
+        let parsed = parse(src);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse errors: {:?}",
+            parsed.diagnostics
+        );
+        let schema = standard_host_schema();
+        let mir = analyze(&parsed, &schema).unwrap_or_else(|diags| {
+            panic!("analyze failed: {diags:?}");
+        });
+        compile_jit_with_clif(&mir, &[]).expect("compile_jit_with_clif")
+    }
+
+    fn fn_section<'a>(clif: &'a str, label: &str) -> &'a str {
+        let hdr = format!("; fn {label}\n");
+        let start = clif
+            .find(&hdr)
+            .unwrap_or_else(|| panic!("missing `{hdr}` in CLIF:\n{clif}"));
+        let rest = &clif[start + hdr.len()..];
+        let end = rest.find("\n; fn ").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn shared_fuel_across_helper_and_seq_chunk() {
+        let src = r#"
+module test::fuel;
+tag Tag;
+fn burn() {
+    for i in 0..10 {}
+}
+sys tick {
+    burn();
+    query().with<Tag>().for_each(|_c| {
+        for j in 0..10 {}
+    });
+}
+schedule Update { tick }
+"#;
+        let (_, clif) = compile_src(src);
+        let helper_clif = fn_section(&clif, "burn");
+        assert!(
+            helper_clif.contains("load.i32 v1"),
+            "helper fn must load shared fuel from fuel_ptr (v1):\n{helper_clif}"
+        );
+        let cb_clif = fn_section(&clif, "chunk_cb_0");
+        assert!(
+            cb_clif.contains("load.i32 "),
+            "sequential chunk_cb must load shared fuel_ptr:\n{cb_clif}"
+        );
+    }
+
+    #[test]
+    fn chunk_callback_return_branches_to_row_step() {
+        let src = r#"
+module test::cb_ret;
+component Hp { val: f32 = 0.0 }
+sys tick {
+    let n = query(hp: &mut Hp).update(|c| {
+        if c.hp.val >= 100.0 {
+            return;
+        }
+        c.hp.val += 1.0;
+    });
+}
+schedule Update { tick }
+"#;
+        let (_, clif) = compile_src(src);
+        let cb_clif = fn_section(&clif, "chunk_cb_0");
+        let ret_count = cb_clif.matches("\n    return ").count();
+        assert_eq!(
+            ret_count, 2,
+            "chunk_cb must only return at exit_ret and empty_ret, not inside body:\n{cb_clif}"
+        );
+    }
+
+    #[test]
+    fn opt_read_checks_null_before_load_and_swizzle() {
+        let src = r#"
+module test::opt_null;
+component OptVec { v: vec3 = vec3(1.0, 2.0, 3.0) }
+sys tick {
+    query(ov: ?&OptVec).for_each(|c| {
+        if let Some(ov) = c.ov {
+            let x = ov.v.x;
+            info!("x={}", x);
+        }
+    });
+}
+schedule Update { tick }
+"#;
+        let (_, clif) = compile_src(src);
+        let cb_clif = fn_section(&clif, "chunk_cb_0");
+        assert!(
+            cb_clif.contains("icmp eq"),
+            "nullable chunk column must emit null check:\n{cb_clif}"
+        );
+    }
+
+    #[test]
+    fn observer_checks_event_len_and_large_pod_eq_loops() {
+        let src = r#"
+module test::obs_and_pod;
+event Ping { val: i32 }
+struct Big { data: [u8; 256] }
+on Ping(ev) {
+    info!("ev={}", ev.val);
+}
+sys cmp {
+    let a = Big { data: [1_u8; 256] };
+    let b = Big { data: [1_u8; 256] };
+    if a == b {
+        info!("eq");
+    }
+}
+schedule Update { cmp }
+"#;
+        let (compiled, clif) = compile_src(src);
+        let obs_name = &compiled.metadata.observer_names[0];
+        let obs_clif = fn_section(&clif, obs_name);
+        assert!(
+            obs_clif.contains("icmp ult v3,"),
+            "observer must check event_len (v3) >= event_ty.size():\n{obs_clif}"
+        );
+        let cmp_clif = fn_section(&clif, "cmp");
+        assert!(
+            cmp_clif.matches("load.i8").count() < 16,
+            "large POD eq must loop instead of unrolling 256 loads:\n{cmp_clif}"
+        );
+    }
+
+    #[test]
+    fn reduce_hoists_acc_and_quat_from_euler_inlines_simd() {
+        let src = r#"
+module test::perf_codegen;
+extern component Transform;
+extern fn math::quat_from_euler(v: vec3) -> quat;
+component Spin { angle: f32 = 0.0 }
+sys tick {
+    let total = query(s: &Spin).reduce(0.0_f32, |acc, c| acc + c.s.angle);
+    query(tf: &mut Transform).update(|c| {
+        c.tf.rotation = math::quat_from_euler(vec3(0.0, total, 0.0));
+    });
+}
+schedule Update { tick }
+"#;
+        let (_, clif) = compile_src(src);
+        let cb0 = fn_section(&clif, "chunk_cb_0");
+        assert_eq!(
+            cb0.matches("load.f32").count(),
+            2,
+            "reduce should load acc once before loop + col once in loop:\n{cb0}"
+        );
+        assert_eq!(
+            cb0.matches("store.f32").count(),
+            1,
+            "reduce should flush acc once in exit_ret:\n{cb0}"
+        );
+        let cb1 = fn_section(&clif, "chunk_cb_1");
+        assert!(
+            !cb1.contains(HOST_QUAT_FROM_EULER_SYM),
+            "quat_from_euler must be inlined in SIMD:\n{cb1}"
+        );
+        assert!(
+            cb1.contains("shuffle") && cb1.contains("bitselect"),
+            "expected F32X4 SIMD sin/cos + shuffle in quat_from_euler:\n{cb1}"
+        );
+    }
+
+    #[test]
+    fn spawn_batch_zst_and_overflow_guard() {
+        let src = r#"
+module test::batch;
+tag Tag;
+sys spawn_tags {
+    for i in 0..10 {
+        spawn { Tag };
+    }
+}
+schedule Startup { spawn_tags }
+"#;
+        let (_, clif) = compile_src(src);
+        let s_clif = fn_section(&clif, "spawn_tags");
+        assert!(
+            s_clif.contains("call "),
+            "expected SpawnBatch fault log / helper path cleanly compiled:\n{s_clif}"
+        );
+    }
+
+    #[test]
+    fn if_expr_preserves_straight_line_dirty() {
+        let src = r#"
+module test::dirty_if_expr;
+component Pos { x: f32 = 0.0, y: f32 = 0.0 }
+sys tick {
+    let flag = true;
+    query(p: &mut Pos).update(|c| {
+        let v = if flag {
+            c.p.x = 1.0;
+            1.0
+        } else {
+            0.0
+        };
+        c.p.y = v;
+    });
+}
+schedule Update { tick }
+"#;
+        let (_, clif) = compile_src(src);
+        let cb0 = fn_section(&clif, "chunk_cb_0");
+        assert_eq!(
+            cb0.matches("store.i32").count(),
+            2,
+            "both conditional and post-if-expr writes must stamp changed_ticks:\n{cb0}"
+        );
+    }
 }

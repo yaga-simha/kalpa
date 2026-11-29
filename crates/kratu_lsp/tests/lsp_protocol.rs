@@ -8,7 +8,7 @@
 
 use kratu_lsp::{LspState, run_server};
 use lsp_server::{Connection, Message, Notification, Request};
-use lsp_types::{Diagnostic, DiagnosticSeverity, PublishDiagnosticsParams};
+use lsp_types::{DiagnosticSeverity, NumberOrString, PublishDiagnosticsParams};
 use serde_json::{Value, json};
 
 const FULL_SCRIPT: &str = r#"@meta(title: "Protocol Showcase")
@@ -785,17 +785,303 @@ fn unknown_methods_and_malformed_params_do_not_panic() {
         assert_eq!(res, Value::Null, "expected Null for `{method}`");
     }
 
-    // Also verify server stays alive and handles a valid didOpen afterward
+    // Also verify server stays alive, handles a valid didOpen, and emits exact UTF-16 Diagnostic ranges/codes
     send_note(
         &cli,
         "textDocument/didOpen",
         json!({"textDocument": {"uri": "file:///ok.kratu", "languageId": "kratu", "version": 1, "text": "module ok;"}}),
     );
-    let diags: Diagnostic = Diagnostic::default();
-    let _ = diags;
     assert!(recv_diags(&cli).diagnostics.is_empty());
+
+    // Verify UTF-16 Diagnostic range & code over JSON-RPC after a 4-byte emoji on the same line
+    let utf16_err_src = "module demo::utf16_diag;\nsys s { let _x = \"🦀\"; let _y = while_not_allowed; }\n";
+    send_note(
+        &cli,
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": "file:///utf16_diag.kratu", "languageId": "kratu", "version": 1, "text": utf16_err_src}}),
+    );
+    let diag_pub = recv_diags(&cli);
+    assert!(!diag_pub.diagnostics.is_empty());
+    let first_err = diag_pub
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+        .expect("expected ERROR diagnostic");
+    assert_eq!(first_err.range.start.line, 1);
+    let expected_utf16_col = "sys s { let _x = \"🦀\"; let _y = ".encode_utf16().count() as u32;
+    assert_eq!(first_err.range.start.character, expected_utf16_col);
+    assert!(matches!(
+        first_err.code,
+        Some(NumberOrString::String(ref c)) if c.starts_with('E')
+    ));
 
     send_raw_request(&cli, "shutdown", json!(null));
     send_note(&cli, "exit", json!(null));
     th.join().unwrap();
+}
+
+#[test]
+fn did_change_multi_change_and_fsm_on_spawn_batch_chain_queries() {
+    let (cli, srv) = Connection::memory();
+    let th = std::thread::spawn(move || run_server(&srv).unwrap());
+    send_raw_request(&cli, "initialize", json!({}));
+    send_note(&cli, "initialized", json!({}));
+
+    let uri = "file:///rich_queries.kratu";
+    let v1 = "module demo::rich;\n\
+              component Hp { cur: f32 = 10.0 }\n\
+              event Pulse { power: f32 = 1.0 }\n\
+              fsm Guard for entity require(Hp) query(h: &Hp) {\n\
+                  @default Idle,\n\
+                  Alert,\n\
+                  transition Idle -> Alert when |c| c.h.cur < 5.0;\n\
+              }\n\
+              sys step {\n\
+                  spawn_batch(0..3, |idx| {\n\
+                      Hp { cur: (idx as f32) + 1.0 },\n\
+                  });\n\
+                  trigger(Pulse { power: 2.0 });\n\
+              }\n\
+              on Pulse(ev) { let _p = ev.power; }\n\
+              schedule Update {\n\
+                  chain MainLoop { step, Guard }\n\
+              }\n";
+    send_note(
+        &cli,
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "kratu", "version": 1, "text": v1}}),
+    );
+    let d1 = recv_diags(&cli);
+    assert!(
+        d1.diagnostics.iter().all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
+        "unexpected error diags: {:?}",
+        d1.diagnostics
+    );
+
+    // Multi-change didChange array (TextDocumentSyncKind::FULL uses the last contentChanges entry)
+    let broken_mid = "module demo::rich;\nbroken {\n";
+    let v2_full = v1.replace("10.0", "20.0").replace("1.0", "3.0");
+    send_note(
+        &cli,
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [
+                { "text": broken_mid },
+                { "text": v2_full }
+            ]
+        }),
+    );
+    let d2 = recv_diags(&cli);
+    assert!(
+        d2.diagnostics.iter().all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
+        "multi-change didChange error diags: {:?}",
+        d2.diagnostics
+    );
+
+    // Hover & go-to-definition inside `fsm`, `on`, `spawn_batch`, and `chain`
+    let hover_fsm = send_raw_request(
+        &cli,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": uri}, "position": cursor_pos(&v2_full, "h: &Hp")}),
+    );
+    assert!(hover_fsm.is_object(), "expected hover inside fsm: {hover_fsm}");
+
+    let def_on = send_raw_request(
+        &cli,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": uri}, "position": cursor_pos(&v2_full, "Pulse(ev)")}),
+    );
+    assert!(def_on.is_object(), "expected def in on Pulse(ev): {def_on}");
+
+    let comp_spawn_batch = send_raw_request(
+        &cli,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": cursor_pos(&v2_full, "idx as f32")}),
+    );
+    assert!(comp_spawn_batch.is_array());
+
+    let def_chain = send_raw_request(
+        &cli,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": uri}, "position": cursor_pos(&v2_full, "step, Guard")}),
+    );
+    assert!(def_chain.is_object(), "expected def in chain: {def_chain}");
+
+    send_raw_request(&cli, "shutdown", json!(null));
+    send_note(&cli, "exit", json!(null));
+    th.join().unwrap();
+}
+
+struct LspSplitMix64(u64);
+
+impl LspSplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+}
+
+#[test]
+fn lsp_splitmix64_500_step_edit_and_query_fuzz() {
+    let mut state = LspState::new();
+    let uri = "file:///fuzz_doc.kratu";
+    let base = concat!(
+        "// 🦀 fuzz header\n",
+        "module demo::fuzz;\n",
+        "component Pos { x: f32 = 1.0, y: f32 = 2.0 }\n",
+        "sys step {\n",
+        "    let s = \"🦀日本語\";\n",
+        "    query(p: &mut Pos).update(|c| { c.p.x += 1.0; });\n",
+        "}\n",
+        "schedule Update { step }\n",
+    );
+    state.upsert(uri.into(), base.into());
+
+    let snippets = [
+        "🦀", "let ", "query(", "c.p.", "while ", "{", "}", "\n", "vec3(", "Some(", "/* ", " */",
+        "\"", "substate ", "fsm ",
+    ];
+    let mut doc = base.to_owned();
+    let mut rng = LspSplitMix64(0x1234_5678_9abc_def0);
+
+    for step in 0..500usize {
+        // Mutate document deterministically
+        match rng.gen_range(4) {
+            0 if !doc.is_empty() => {
+                let mut pos = rng.gen_range(doc.len() + 1);
+                while pos > 0 && !doc.is_char_boundary(pos) {
+                    pos -= 1;
+                }
+                doc.insert_str(pos, snippets[rng.gen_range(snippets.len())]);
+            }
+            1 if doc.len() > 8 => {
+                let mut a = rng.gen_range(doc.len());
+                while a > 0 && !doc.is_char_boundary(a) {
+                    a -= 1;
+                }
+                let mut b = (a + 1 + rng.gen_range(24)).min(doc.len());
+                while b < doc.len() && !doc.is_char_boundary(b) {
+                    b += 1;
+                }
+                if a < b {
+                    doc.replace_range(a..b, "");
+                }
+            }
+            2 => {
+                doc = base.to_owned();
+            }
+            _ => {
+                let mut pos = rng.gen_range(doc.len() + 1);
+                while pos > 0 && !doc.is_char_boundary(pos) {
+                    pos -= 1;
+                }
+                doc.insert(pos, '\0');
+            }
+        }
+
+        let diags = state.handle_notification(
+            "textDocument/didChange",
+            &json!({
+                "textDocument": { "uri": uri, "version": step + 2 },
+                "contentChanges": [{ "text": doc }]
+            }),
+        );
+        assert!(diags.is_some());
+
+        // Test line/character including mid-emoji UTF-16 surrogate offsets and OOB coordinates
+        let line_count = doc.lines().count().max(1);
+        let line = if rng.gen_range(5) == 0 {
+            line_count + 50
+        } else {
+            rng.gen_range(line_count)
+        };
+        let char_off = if rng.gen_range(4) == 0 {
+            9999
+        } else {
+            rng.gen_range(40)
+        };
+        let pos_params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": char_off }
+        });
+        let _ = state.handle_request("textDocument/hover", &pos_params);
+        let _ = state.handle_request("textDocument/completion", &pos_params);
+        let _ = state.handle_request("textDocument/definition", &pos_params);
+        let sym = state.handle_request(
+            "textDocument/documentSymbol",
+            &json!({ "textDocument": { "uri": uri } }),
+        );
+        assert!(sym.is_some());
+    }
+}
+
+#[test]
+fn lsp_spec_p2_regressions() {
+    let mut state = LspState::new();
+    let uri = "file:///p2_reg.kratu";
+    let src = concat!(
+        "module demo::p2;\n",
+        "state S { @meta(k: 1) Idle, Active }\n",
+        "sys alpha { let same_name = 1_i32; let _a = same_name; }\n",
+        "sys beta { let same_name = true; let _b = same_name; }\n",
+        "sys key_ctx {\n",
+        "    let _k = Key::\n",
+        "    let _v = vec3::\n",
+        "}\n",
+    );
+    state.upsert(uri.into(), src.into());
+
+    // 1. `@meta(k: 1)` must not appear as a variant completion of `S::`
+    let s_comp_src = src.replace("let _k = Key::", "let _s = S::");
+    state.upsert("file:///p2_s.kratu".into(), s_comp_src.clone());
+    let s_comps = state
+        .handle_request(
+            "textDocument/completion",
+            &json!({"textDocument": {"uri": "file:///p2_s.kratu"}, "position": cursor_pos(&s_comp_src, "S::\n")}),
+        )
+        .unwrap();
+    let s_json = s_comps.to_string();
+    assert!(s_json.contains("Idle") && s_json.contains("Active"), "{s_json}");
+    assert!(!s_json.contains("\"k\""), "@meta key leaked into state variants: {s_json}");
+
+    // 2. `Key::SuperLeft` & `vec3::X` completions
+    let key_comps = state
+        .handle_request(
+            "textDocument/completion",
+            &json!({"textDocument": {"uri": uri}, "position": cursor_pos(src, "Key::\n")}),
+        )
+        .unwrap()
+        .to_string();
+    assert!(key_comps.contains("SuperLeft"), "missing Key::SuperLeft: {key_comps}");
+
+    let vec_comps = state
+        .handle_request(
+            "textDocument/completion",
+            &json!({"textDocument": {"uri": uri}, "position": cursor_pos(src, "vec3::\n")}),
+        )
+        .unwrap()
+        .to_string();
+    assert!(vec_comps.contains("\"X\""), "missing vec3::X: {vec_comps}");
+
+    // 3. System-scoped hover: hovering `same_name` in `beta` must show `bool`, not `i32` from `alpha`
+    let hover_beta = state
+        .handle_request(
+            "textDocument/hover",
+            &json!({"textDocument": {"uri": uri}, "position": cursor_pos(src, "same_name; }\nsys key_ctx")}),
+        )
+        .unwrap()
+        .to_string();
+    assert!(hover_beta.contains("bool"), "cross-system hover leaked alpha's i32: {hover_beta}");
 }

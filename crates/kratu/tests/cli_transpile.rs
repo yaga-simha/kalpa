@@ -427,3 +427,93 @@ schedule Update { touch }
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_edge_cases_empty_stdin_non_utf8_no_fmt_out_dir_and_stem_collision() {
+    // 1. Empty stdin -> exit 1
+    let mut empty = Command::new(BIN)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn empty stdin");
+    drop(empty.stdin.take());
+    let empty_out = empty.wait_with_output().expect("wait empty stdin");
+    assert_eq!(empty_out.status.code(), Some(1));
+
+    // 2. Non-UTF-8 file bytes -> exit 1
+    let tmp = make_temp_dir("edge_cases");
+    let bad_file = tmp.join("bad_utf8.kratu");
+    fs::write(&bad_file, [0xff_u8, 0xfe, 0xfd, 0x80]).expect("write non-utf8");
+    let bad_res = Command::new(BIN)
+        .arg(&bad_file)
+        .output()
+        .expect("run on non-utf8");
+    assert_eq!(bad_res.status.code(), Some(1));
+    assert!(!bad_res.stderr.is_empty());
+
+    // 3. `--no-fmt --out-dir` writes unformatted Rust cleanly
+    let in_no_fmt = tmp.join("no_fmt_in");
+    let out_no_fmt = tmp.join("no_fmt_out");
+    fs::create_dir_all(&in_no_fmt).expect("mkdir");
+    fs::write(
+        in_no_fmt.join("solo.kratu"),
+        "module demo::solo;\nsys s {}\nschedule Update { s }\n",
+    )
+    .expect("write solo.kratu");
+    let no_fmt_res = Command::new(BIN)
+        .args(["--no-fmt", "--out-dir"])
+        .arg(&out_no_fmt)
+        .arg(&in_no_fmt)
+        .output()
+        .expect("run --no-fmt --out-dir");
+    assert_eq!(no_fmt_res.status.code(), Some(0));
+    let solo_rs = fs::read_to_string(out_no_fmt.join("solo.rs")).expect("read solo.rs");
+    assert!(solo_rs.contains("DemoSoloPlugin"));
+
+    // 4. Directory scan with colliding stems (`a/foo.kratu` vs `b/foo.kratu`) must not overwrite
+    let col_in = tmp.join("collision_in");
+    let col_out = tmp.join("collision_out");
+    fs::create_dir_all(col_in.join("a")).expect("mkdir a");
+    fs::create_dir_all(col_in.join("b")).expect("mkdir b");
+    fs::write(
+        col_in.join("a/foo.kratu"),
+        "module demo::foo_a;\nsys sa {}\nschedule Update { sa }\n",
+    )
+    .expect("write a/foo.kratu");
+    fs::write(
+        col_in.join("b/foo.kratu"),
+        "module demo::foo_b;\nsys sb {}\nschedule Update { sb }\n",
+    )
+    .expect("write b/foo.kratu");
+    let col_res = Command::new(BIN)
+        .arg("--out-dir")
+        .arg(&col_out)
+        .arg(&col_in)
+        .output()
+        .expect("run --out-dir on colliding stems");
+    assert_eq!(col_res.status.code(), Some(0));
+
+    let mut emitted_contents = Vec::new();
+    fn collect_rs(dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                collect_rs(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(fs::read_to_string(&p).expect("read emitted rs"));
+            }
+        }
+    }
+    collect_rs(&col_out, &mut emitted_contents);
+    assert_eq!(
+        emitted_contents.len(),
+        2,
+        "expected 2 distinct .rs outputs for a/foo.kratu and b/foo.kratu"
+    );
+    assert!(emitted_contents.iter().any(|s| s.contains("DemoFooAPlugin")));
+    assert!(emitted_contents.iter().any(|s| s.contains("DemoFooBPlugin")));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

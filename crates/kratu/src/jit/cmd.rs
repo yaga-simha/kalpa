@@ -422,7 +422,7 @@ impl FnEmitCtx<'_, '_> {
         Ok((s64, self.builder.ins().select(empty, z64, raw_cnt)))
     }
 
-    /// Emits a `CmdOpcode::SpawnBatch` record capped by remaining `loop_fuel`.
+    /// Emits a `CmdOpcode::SpawnBatch` record capped by remaining `loop_fuel` and `u32` payload limits.
     pub(crate) fn emit_cmd_spawn_batch(
         &mut self,
         var_name: &str,
@@ -432,19 +432,47 @@ impl FnEmitCtx<'_, '_> {
         item: &MirSpawn,
     ) -> Result<(), KratuError> {
         let var_ty = start.ty();
-        let (s64, cnt64) = self.eval_range_count(start, end, inclusive)?;
-        let non_empty = self.builder.ins().icmp_imm_u(IntCC::NotEqual, cnt64, 0);
+        let (s64, raw_cnt64) = self.eval_range_count(start, end, inclusive)?;
+        let non_empty = self.builder.ins().icmp_imm_u(IntCC::NotEqual, raw_cnt64, 0);
         self.emit_if_res(non_empty, |ctx| {
-            let count64 = ctx.consume_batch_fuel(cnt64);
+            let per_entity_bytes: u64 = item.comps.iter().map(|c| u64::from(c.size)).sum();
+            let fixed_overhead: u64 = 32 + (item.comps.len() as u64) * 31;
+            let max_batch_bytes: u64 = u64::from(u32::MAX / 2);
+            let cnt64 = if let Some(max_safe) = max_batch_bytes
+                .saturating_sub(fixed_overhead)
+                .checked_div(per_entity_bytes)
+            {
+                let too_big = ctx.builder.ins().icmp_imm_u(
+                    IntCC::UnsignedGreaterThan,
+                    raw_cnt64,
+                    max_safe as i64,
+                );
+                ctx.emit_branch_res::<KratuError, _, _>(
+                    too_big,
+                    ir::types::I64,
+                    |c| {
+                        c.emit_fault_log("spawn_batch payload exceeds limit")?;
+                        Ok(c.i64(max_safe as i64))
+                    },
+                    |_| Ok(raw_cnt64),
+                )?
+            } else {
+                raw_cnt64
+            };
+            let count64 = ctx.consume_batch_fuel(cnt64)?;
             let has_count = ctx.builder.ins().icmp_imm_u(IntCC::NotEqual, count64, 0);
             ctx.emit_if_res(has_count, |ctx| {
                 let count32 = ctx.builder.ins().ireduce(ir::types::I32, count64);
                 let mut payload_len64 = ctx.ptr_const(16);
                 for c in &item.comps {
-                    let blen = ctx.builder.ins().imul_imm_s(count64, i64::from(c.size));
-                    let aligned = align16_ir(ctx, blen);
-                    let block = ctx.builder.ins().iadd_imm_s(aligned, 16);
-                    payload_len64 = ctx.builder.ins().iadd(payload_len64, block);
+                    if c.size > 0 {
+                        let blen = ctx.builder.ins().imul_imm_s(count64, i64::from(c.size));
+                        let aligned = align16_ir(ctx, blen);
+                        let block = ctx.builder.ins().iadd_imm_s(aligned, 16);
+                        payload_len64 = ctx.builder.ins().iadd(payload_len64, block);
+                    } else {
+                        payload_len64 = ctx.builder.ins().iadd_imm_s(payload_len64, 16);
+                    }
                 }
                 let payload_len32 = ctx.builder.ins().ireduce(ir::types::I32, payload_len64);
                 let aligned_payload = align16_ir(ctx, payload_len64);
@@ -480,6 +508,13 @@ impl FnEmitCtx<'_, '_> {
                             let hdr_ptr = ctx.builder.ins().iadd(rec.0, comp_off);
                             let h_idx = ctx.data.handle_index(RESOLVE_KIND_COMP, &c.comp_name)?;
                             let ch = ctx.load_handle(h_idx);
+                            if c.size == 0 {
+                                let z32 = ctx.i32(0);
+                                ctx.write_comp_header(hdr_ptr, ch, z32, c.align);
+                                let next_off = ctx.builder.ins().iadd_imm_s(comp_off, 16);
+                                ctx.builder.def_var(cur_off_var, next_off);
+                                continue;
+                            }
                             let blen64 = ctx.builder.ins().imul_imm_s(count64, i64::from(c.size));
                             let blen32 = ctx.builder.ins().ireduce(ir::types::I32, blen64);
                             ctx.write_comp_header(hdr_ptr, ch, blen32, c.align);

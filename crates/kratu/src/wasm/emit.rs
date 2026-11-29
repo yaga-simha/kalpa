@@ -206,6 +206,21 @@ struct StackFrameInfo {
     scratch_off: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FuelMode {
+    /// Entry function (`sys`, `obs`, or `@par` `chunk_cb`): owns a 4-byte stack slot
+    /// at `[sp + slot_off]`. If `par_ud` is `Some((ud_arg, ud_off))`, initializes from
+    /// that snapshot capped to `JIT_LOOP_FUEL`; otherwise initializes to `JIT_LOOP_FUEL`.
+    OwnedStack {
+        slot_off: u32,
+        par_ud: Option<(u32, u32)>,
+    },
+    /// Helper function: receives `fuel_ptr: *mut u32` in `param_idx`.
+    PtrParam { param_idx: u32 },
+    /// Sequential `chunk_cb`: reads `fuel_ptr: *mut u32` from `[ud_arg + ud_off]`.
+    SeqUserData { ud_arg: u32, ud_off: u32 },
+}
+
 pub(crate) struct FuncEmit<'a> {
     pub(crate) builder: &'a mut WasmModuleBuilder,
     pub(crate) data: &'a mut WasmModuleData,
@@ -224,7 +239,10 @@ pub(crate) struct FuncEmit<'a> {
     ret_ty: Option<MirType>,
     pub(crate) helper_ret_out: Option<(u32, MirType)>,
     chunk_dirty_local: Option<u32>,
+    chunk_row_exit_depth: Option<u32>,
+    fuel_mode: FuelMode,
     fuel_local: u32,
+    fuel_ptr_local: u32,
     stack: StackFrameInfo,
     next_stack_off: u32,
     ctrl_depth: u32,
@@ -244,9 +262,11 @@ impl<'a> FuncEmit<'a> {
         unit_ctx_local: Option<u32>,
         in_state_map: HashMap<String, u32>,
         ret_ty: Option<MirType>,
+        fuel_mode: FuelMode,
     ) -> Self {
         let mut fb = FuncBody::new(param_count);
         let fuel_local = fb.local(ValType::I32);
+        let fuel_ptr_local = fb.local(ValType::I32);
         let orig_sp_local = fb.local(ValType::I32);
         let sp_local = fb.local(ValType::I32);
         Self {
@@ -267,7 +287,10 @@ impl<'a> FuncEmit<'a> {
             ret_ty,
             helper_ret_out: None,
             chunk_dirty_local: None,
+            chunk_row_exit_depth: None,
+            fuel_mode,
             fuel_local,
+            fuel_ptr_local,
             stack: StackFrameInfo {
                 sp_local,
                 orig_sp_local,
@@ -280,6 +303,41 @@ impl<'a> FuncEmit<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_owned_fuel(
+        builder: &'a mut WasmModuleBuilder,
+        data: &'a mut WasmModuleData,
+        mir: &'a MirModule,
+        types: &'a CommonTypes,
+        helper_func_indices: &'a [u32],
+        param_count: u32,
+        unit_idx: i32,
+        unit_ctx_local: Option<u32>,
+        in_state_map: HashMap<String, u32>,
+        ret_ty: Option<MirType>,
+        par_ud: Option<(u32, u32)>,
+    ) -> Self {
+        let mut fe = Self::new(
+            builder,
+            data,
+            mir,
+            types,
+            helper_func_indices,
+            param_count,
+            unit_idx,
+            unit_ctx_local,
+            in_state_map,
+            ret_ty,
+            FuelMode::OwnedStack {
+                slot_off: 0,
+                par_ud,
+            },
+        );
+        let slot_off = fe.alloc_stack(4, 4);
+        fe.fuel_mode = FuelMode::OwnedStack { slot_off, par_ud };
+        fe
+    }
+
     pub(crate) fn alloc_stack(&mut self, size: u32, align: u32) -> u32 {
         let al = align.max(4);
         self.next_stack_off = align_up(self.next_stack_off, al);
@@ -290,9 +348,15 @@ impl<'a> FuncEmit<'a> {
 
     pub(crate) fn finalize_body(mut self) -> Vec<u8> {
         let frame_size = align_up(self.next_stack_off, 16);
+        let raw_par_local = matches!(
+            self.fuel_mode,
+            FuelMode::OwnedStack {
+                par_ud: Some(_),
+                ..
+            }
+        )
+        .then(|| self.fb.local(ValType::I32));
         let mut pre = FuncBody::new(0);
-        pre.i32_const(JIT_LOOP_FUEL as i32);
-        pre.local_set(self.fuel_local);
         pre.global_get(GLOBAL_STACK_POINTER);
         pre.local_set(self.stack.orig_sp_local);
         pre.local_get(self.stack.orig_sp_local);
@@ -301,11 +365,74 @@ impl<'a> FuncEmit<'a> {
         pre.local_tee(self.stack.sp_local);
         pre.global_set(GLOBAL_STACK_POINTER);
 
+        match self.fuel_mode {
+            FuelMode::OwnedStack { slot_off, par_ud } => {
+                pre.local_get(self.stack.sp_local);
+                pre.i32_const(slot_off as i32);
+                pre.op(0x6A);
+                pre.local_set(self.fuel_ptr_local);
+                if let (Some((ud_arg, ud_off)), Some(raw_f)) = (par_ud, raw_par_local) {
+                    pre.local_get(ud_arg);
+                    pre.i32_load(ud_off);
+                    pre.local_tee(raw_f);
+                    pre.i32_const(JIT_LOOP_FUEL as i32);
+                    pre.op(0x4B); // i32.gt_u
+                    pre.if_val(ValType::I32);
+                    pre.i32_const(JIT_LOOP_FUEL as i32);
+                    pre.else_();
+                    pre.local_get(raw_f);
+                    pre.end();
+                    pre.local_set(self.fuel_local);
+                } else {
+                    pre.i32_const(JIT_LOOP_FUEL as i32);
+                    pre.local_set(self.fuel_local);
+                }
+                pre.local_get(self.fuel_ptr_local);
+                pre.local_get(self.fuel_local);
+                pre.i32_store(0);
+            }
+            FuelMode::PtrParam { param_idx } => {
+                pre.local_get(param_idx);
+                pre.local_tee(self.fuel_ptr_local);
+                pre.i32_load(0);
+                pre.local_set(self.fuel_local);
+            }
+            FuelMode::SeqUserData { ud_arg, ud_off } => {
+                pre.local_get(ud_arg);
+                pre.i32_load(ud_off);
+                pre.local_tee(self.fuel_ptr_local);
+                pre.i32_load(0);
+                pre.local_set(self.fuel_local);
+            }
+        }
+
         let mut combined = pre.code;
         combined.append(&mut self.fb.code);
         self.fb.code = combined;
+        self.emit_sync_fuel_out();
         self.emit_epilogue_restore();
         self.fb.finish()
+    }
+
+    fn emit_sync_fuel_out(&mut self) {
+        if matches!(
+            self.fuel_mode,
+            FuelMode::PtrParam { .. } | FuelMode::SeqUserData { .. }
+        ) {
+            self.emit_sync_fuel_to_slot();
+        }
+    }
+
+    fn emit_sync_fuel_to_slot(&mut self) {
+        self.fb.local_get(self.fuel_ptr_local);
+        self.fb.local_get(self.fuel_local);
+        self.fb.i32_store(0);
+    }
+
+    fn emit_reload_fuel_from_slot(&mut self) {
+        self.fb.local_get(self.fuel_ptr_local);
+        self.fb.i32_load(0);
+        self.fb.local_set(self.fuel_local);
     }
 
     fn emit_epilogue_restore(&mut self) {
@@ -316,6 +443,7 @@ impl<'a> FuncEmit<'a> {
     }
 
     fn emit_return_now(&mut self) {
+        self.emit_sync_fuel_out();
         self.emit_epilogue_restore();
         self.fb.ret();
     }
@@ -412,6 +540,13 @@ impl<'a> FuncEmit<'a> {
     }
 
     pub(crate) fn emit_zero_mem(&mut self, dst_local: u32, size: u32) {
+        if size > 64 {
+            let len_loc = self.fb.local(ValType::I32);
+            self.fb.i32_const(size as i32);
+            self.fb.local_set(len_loc);
+            self.emit_zero_mem_dyn(dst_local, len_loc);
+            return;
+        }
         for off in 0..size {
             self.fb.local_get(dst_local);
             self.fb.i32_const(0);
@@ -420,6 +555,42 @@ impl<'a> FuncEmit<'a> {
     }
 
     fn emit_copy_mem(&mut self, dst_local: u32, src_local: u32, size: u32) {
+        if size > 64 {
+            let off_loc = self.fb.local(ValType::I32);
+            self.fb.i32_const(0);
+            self.fb.local_set(off_loc);
+            let word_limit = size & !3;
+            if word_limit > 0 {
+                self.push_block_void();
+                self.push_loop_void();
+                self.fb.local_get(off_loc);
+                self.fb.i32_const(word_limit as i32);
+                self.fb.op(0x4F); // i32.ge_u
+                self.fb.br_if(1);
+                self.fb.local_get(dst_local);
+                self.fb.local_get(off_loc);
+                self.fb.op(0x6A);
+                self.fb.local_get(src_local);
+                self.fb.local_get(off_loc);
+                self.fb.op(0x6A);
+                self.fb.i32_load(0);
+                self.fb.i32_store(0);
+                self.fb.local_get(off_loc);
+                self.fb.i32_const(4);
+                self.fb.op(0x6A);
+                self.fb.local_set(off_loc);
+                self.fb.br(0);
+                self.pop_end();
+                self.pop_end();
+            }
+            for tail in word_limit..size {
+                self.fb.local_get(dst_local);
+                self.fb.local_get(src_local);
+                self.fb.i32_load8_u(tail);
+                self.fb.i32_store8(tail);
+            }
+            return;
+        }
         let mut off = 0u32;
         while off + 4 <= size {
             self.fb.local_get(dst_local);
@@ -624,6 +795,96 @@ impl<'a> FuncEmit<'a> {
         Ok(loc)
     }
 
+    /// Evaluates `expr`, widening/clamping `InlineStr` literals and cross-capacity strings to `expected_ty`.
+    fn emit_eval_for_type(&mut self, expr: &MirExpr, expected_ty: &MirType) -> Result<(), KratuError> {
+        if let MirType::InlineStr(dst_cap) = expected_ty {
+            if let MirExpr::Literal(MirConst::Str(s)) = expr {
+                let off = self.alloc_stack(4 + *dst_cap, 4);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                self.emit_write_str_literal(dst, s, *dst_cap);
+                self.fb.local_get(dst);
+                return Ok(());
+            }
+            let src_loc = self.emit_eval_to_local(expr, &expr.ty())?;
+            if let MirType::InlineStr(src_cap) = expr.ty() {
+                let off = self.alloc_stack(4 + *dst_cap, 4);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                self.emit_copy_inline_str(dst, *dst_cap, src_loc, src_cap);
+                self.fb.local_get(dst);
+                return Ok(());
+            }
+            self.fb.local_get(src_loc);
+            return Ok(());
+        }
+        self.eval_expr(expr)
+    }
+
+    fn emit_eval_for_type_to_local(
+        &mut self,
+        expr: &MirExpr,
+        expected_ty: &MirType,
+    ) -> Result<u32, KratuError> {
+        let loc = self.fb.local(wasm_val_type(expected_ty));
+        self.emit_eval_for_type(expr, expected_ty)?;
+        self.fb.local_set(loc);
+        Ok(loc)
+    }
+
+    fn emit_copy_inline_str(&mut self, dst: u32, dst_cap: u32, src: u32, src_cap: u32) {
+        self.emit_zero_mem(dst, 4 + dst_cap);
+        let raw_len = self.fb.local(ValType::I32);
+        self.fb.local_get(src);
+        self.fb.i32_load(0);
+        self.fb.local_set(raw_len);
+        let max_cap = dst_cap.min(src_cap);
+        let clen = self.fb.local(ValType::I32);
+        self.fb.local_get(raw_len);
+        self.fb.i32_const(max_cap as i32);
+        self.fb.op(0x4B); // i32.gt_u
+        self.push_if_val(ValType::I32);
+        self.fb.i32_const(max_cap as i32);
+        self.fb.else_();
+        self.fb.local_get(raw_len);
+        self.pop_end();
+        self.fb.local_set(clen);
+        self.fb.local_get(dst);
+        self.fb.local_get(clen);
+        self.fb.i32_store(0);
+
+        let i = self.fb.local(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.local_set(i);
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(i);
+        self.fb.local_get(clen);
+        self.fb.op(0x4F); // i32.ge_u
+        self.fb.br_if(1);
+        self.fb.local_get(dst);
+        self.fb.local_get(i);
+        self.fb.op(0x6A);
+        self.fb.local_get(src);
+        self.fb.local_get(i);
+        self.fb.op(0x6A);
+        self.fb.i32_load8_u(4);
+        self.fb.i32_store8(4);
+        self.fb.local_get(i);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(i);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+    }
+
     fn emit_call_res_ptr(&mut self, res_idx: u32) -> Result<u32, KratuError> {
         let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
             KratuError::Codegen("resource access outside runnable unit context".into())
@@ -675,7 +936,7 @@ impl<'a> FuncEmit<'a> {
             ActiveQuery::Chunk {
                 chunk_local,
                 row_local,
-                dirty_local,
+                dirty_local: _,
             } => {
                 let col_ptr = self.fb.local(ValType::I32);
                 self.fb.local_get(chunk_local);
@@ -690,30 +951,6 @@ impl<'a> FuncEmit<'a> {
                 self.fb.local_get(col_ptr);
                 self.fb.i32_load(0);
                 self.fb.local_set(base_ptr);
-
-                if write && col_idx < 63 {
-                    self.fb.local_get(dirty_local);
-                    self.fb.i64_const(1i64 << col_idx);
-                    self.fb.op(0x84);
-                    self.fb.local_set(dirty_local);
-
-                    let cticks = self.fb.local(ValType::I32);
-                    self.fb.local_get(col_ptr);
-                    self.fb.i32_load(8);
-                    self.fb.local_tee(cticks);
-                    self.fb.i32_const(0);
-                    self.fb.op(0x47);
-                    self.push_if_void();
-                    self.fb.local_get(cticks);
-                    self.fb.local_get(row_local);
-                    self.fb.i32_const(4);
-                    self.fb.op(0x6C);
-                    self.fb.op(0x6A);
-                    self.fb.local_get(chunk_local);
-                    self.fb.i32_load(28);
-                    self.fb.i32_store(0);
-                    self.pop_end();
-                }
 
                 let elem_ptr = self.fb.local(ValType::I32);
                 self.fb.local_get(base_ptr);
@@ -746,6 +983,48 @@ impl<'a> FuncEmit<'a> {
                 target_local,
             } => self.emit_call_entity_get(eq_idx, target_local, term_idx, write),
         }
+    }
+
+    fn mark_query_col_dirty(&mut self, query_idx: u32, col_idx: u32) {
+        let Some(&ActiveQuery::Chunk {
+            chunk_local,
+            row_local,
+            dirty_local,
+        }) = self.queries.get(&query_idx)
+        else {
+            return;
+        };
+        if col_idx < 63 {
+            self.fb.local_get(dirty_local);
+            self.fb.i64_const(1i64 << col_idx);
+            self.fb.op(0x84);
+            self.fb.local_set(dirty_local);
+        }
+        let col_ptr = self.fb.local(ValType::I32);
+        self.fb.local_get(chunk_local);
+        self.fb.i32_load(8);
+        if col_idx > 0 {
+            self.fb.i32_const((col_idx * 20) as i32);
+            self.fb.op(0x6A);
+        }
+        self.fb.local_set(col_ptr);
+
+        let cticks = self.fb.local(ValType::I32);
+        self.fb.local_get(col_ptr);
+        self.fb.i32_load(8);
+        self.fb.local_tee(cticks);
+        self.fb.i32_const(0);
+        self.fb.op(0x47);
+        self.push_if_void();
+        self.fb.local_get(cticks);
+        self.fb.local_get(row_local);
+        self.fb.i32_const(4);
+        self.fb.op(0x6C);
+        self.fb.op(0x6A);
+        self.fb.local_get(chunk_local);
+        self.fb.i32_load(28);
+        self.fb.i32_store(0);
+        self.pop_end();
     }
 
     // --- Statement Lowering ---
@@ -784,7 +1063,7 @@ impl<'a> FuncEmit<'a> {
                 } else {
                     let (sz, al) = ty.layout();
                     let stack_off = self.alloc_stack(sz, al);
-                    let src_loc = self.emit_eval_to_local(expr, ty)?;
+                    let src_loc = self.emit_eval_for_type_to_local(expr, ty)?;
                     let dst_loc = self.fb.local(ValType::I32);
                     self.fb.local_get(self.stack.sp_local);
                     self.fb.i32_const(stack_off as i32);
@@ -900,24 +1179,28 @@ impl<'a> FuncEmit<'a> {
             } => self.emit_for_loop(var, start, end, *inclusive, body)?,
             MirStmt::Break => {
                 if let Some(lf) = self.loop_stack.last().copied() {
-                    let rel = self.ctrl_depth - lf.block_depth_at_entry;
+                    let rel = self.ctrl_depth - (lf.block_depth_at_entry + 1);
                     self.fb.br(rel);
                     return Ok(true);
                 }
             }
             MirStmt::Continue => {
                 if let Some(lf) = self.loop_stack.last().copied() {
-                    let rel = self.ctrl_depth - (lf.block_depth_at_entry + 2);
+                    let rel = self.ctrl_depth - (lf.block_depth_at_entry + 3);
                     self.fb.br(rel);
                     return Ok(true);
                 }
             }
             MirStmt::Return(opt_expr) => {
-                if let Some(dirty_loc) = self.chunk_dirty_local {
+                if let Some(row_exit_depth) = self.chunk_row_exit_depth {
+                    let rel = self.ctrl_depth - row_exit_depth;
+                    self.fb.br(rel);
+                    return Ok(true);
+                } else if let Some(dirty_loc) = self.chunk_dirty_local {
                     self.fb.local_get(dirty_loc);
                 } else if let Some((out_ptr, ret_ty)) = self.helper_ret_out.clone() {
                     if let Some(e) = opt_expr {
-                        let val_loc = self.emit_eval_to_local(e, &ret_ty)?;
+                        let val_loc = self.emit_eval_for_type_to_local(e, &ret_ty)?;
                         self.emit_store_val(out_ptr, 0, &ret_ty, val_loc);
                     }
                 } else if let Some(e) = opt_expr {
@@ -1010,24 +1293,26 @@ impl<'a> FuncEmit<'a> {
         self.fb.op(exit_cmp);
         self.fb.br_if(1);
 
+        // Check `fuel_local == 0` before decrementing so shared fuel never wraps below 0.
+        self.fb.local_get(self.fuel_local);
+        self.fb.op(0x45); // i32.eqz
+        self.push_if_void();
+        let mod_name = self.mir.name.clone();
+        self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "loop fuel exhausted");
+        self.fb.br(2);
+        self.pop_end();
+
+        self.fb.local_get(self.fuel_local);
+        self.fb.i32_const(1);
+        self.fb.op(0x6B);
+        self.fb.local_set(self.fuel_local);
+
         self.push_block_void();
         self.loop_stack.push(LoopFrame {
             block_depth_at_entry,
         });
         let _ = self.emit_stmts(body)?;
         self.loop_stack.pop();
-        self.pop_end();
-
-        self.fb.local_get(self.fuel_local);
-        self.fb.i32_const(1);
-        self.fb.op(0x6B);
-        self.fb.local_tee(self.fuel_local);
-        self.fb.i32_const(0);
-        self.fb.op(0x4C);
-        self.push_if_void();
-        let mod_name = self.mir.name.clone();
-        self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "loop fuel exhausted");
-        self.fb.br(2);
         self.pop_end();
 
         if inclusive {
@@ -1067,7 +1352,7 @@ impl<'a> FuncEmit<'a> {
         expr: &MirExpr,
     ) -> Result<(), KratuError> {
         let lty = lvalue_ty(target);
-        let rhs_loc = self.emit_eval_to_local(expr, &expr.ty())?;
+        let rhs_loc = self.emit_eval_for_type_to_local(expr, &lty)?;
         let ptr_and_off: Option<(u32, u32)> = match target {
             MirLValue::Local { name, .. } => match self.locals.get(name).cloned() {
                 Some(LocalBinding::Scalar { local_idx, .. }) => {
@@ -1119,16 +1404,23 @@ impl<'a> FuncEmit<'a> {
             } => {
                 let p = self.resolve_lvalue_ptr(base, true)?;
                 let idx_loc = self.emit_eval_to_local(index, &index.ty())?;
+                let clamped = self.emit_bounds_guard(idx_loc, &index.ty(), *len)?;
                 if *len == 0 {
                     return Ok(());
                 }
-                let clamped = self.emit_bounds_guard(idx_loc, &index.ty(), *len)?;
                 let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(p);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_val(ValType::I32);
+                self.fb.i32_const(0);
+                self.fb.else_();
                 self.fb.local_get(p);
                 self.fb.local_get(clamped);
                 self.fb.i32_const(*elem_size as i32);
                 self.fb.op(0x6C);
                 self.fb.op(0x6A);
+                self.pop_end();
                 self.fb.local_set(dst);
                 Some((dst, 0))
             }
@@ -1166,6 +1458,9 @@ impl<'a> FuncEmit<'a> {
                 self.emit_compound_binop(op, &lty, cur_val, &expr.ty(), rhs_loc)?;
                 self.fb.local_set(new_val);
                 self.emit_store_val(ptr_loc, off, &lty, new_val);
+            }
+            if let Some((q_idx, col_idx)) = lvalue_query_col(target) {
+                self.mark_query_col_dirty(q_idx, col_idx);
             }
             self.pop_end();
         }
@@ -1225,6 +1520,11 @@ impl<'a> FuncEmit<'a> {
                 let idx = self.emit_eval_to_local(index, &index.ty())?;
                 let clamped = self.emit_bounds_guard(idx, &index.ty(), *len)?;
                 let out = self.fb.local(ValType::I32);
+                if *len == 0 {
+                    self.fb.i32_const(0);
+                    self.fb.local_set(out);
+                    return Ok(out);
+                }
                 self.fb.local_get(bp);
                 self.fb.i32_const(0);
                 self.fb.op(0x46);
@@ -1249,27 +1549,47 @@ impl<'a> FuncEmit<'a> {
         idx_ty: &MirType,
         len: u32,
     ) -> Result<u32, KratuError> {
-        let idx32 = self.fb.local(ValType::I32);
-        self.fb.local_get(idx_loc);
-        if wasm_val_type(idx_ty) == ValType::I64 {
-            self.fb.op(0xA7);
+        let res = self.fb.local(ValType::I32);
+        if len == 0 {
+            let mod_name = self.mir.name.clone();
+            self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "array index out of bounds");
+            self.fb.i32_const(0);
+            self.fb.local_set(res);
+            return Ok(res);
         }
-        self.fb.local_set(idx32);
 
-        let oob = self.fb.local(ValType::I32);
-        self.fb.local_get(idx32);
-        self.fb.i32_const(len as i32);
-        self.fb.op(0x4F);
-        self.fb.local_set(oob);
+        let signed = idx_ty.is_signed_int();
+        let idx64 = self.fb.local(ValType::I64);
+        self.fb.local_get(idx_loc);
+        if wasm_val_type(idx_ty) != ValType::I64 {
+            self.fb.op(if signed { 0xAC } else { 0xAD });
+        }
+        self.fb.local_set(idx64);
 
-        self.fb.local_get(oob);
-        self.push_if_void();
+        self.fb.local_get(idx64);
+        self.fb.i64_const(i64::from(len));
+        self.fb.op(0x56); // i64.ge_u
+        self.push_if_val(ValType::I32);
         let mod_name = self.mir.name.clone();
         self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "array index out of bounds");
-        self.fb.i32_const(0);
-        self.fb.local_set(idx32);
+        if signed {
+            self.fb.local_get(idx64);
+            self.fb.i64_const(0);
+            self.fb.op(0x53); // i64.lt_s
+            self.push_if_val(ValType::I32);
+            self.fb.i32_const(0);
+            self.fb.else_();
+            self.fb.i32_const((len - 1) as i32);
+            self.pop_end();
+        } else {
+            self.fb.i32_const((len - 1) as i32);
+        }
+        self.fb.else_();
+        self.fb.local_get(idx64);
+        self.fb.op(0xA7); // i32.wrap_i64
         self.pop_end();
-        Ok(idx32)
+        self.fb.local_set(res);
+        Ok(res)
     }
 
     // --- Queries & Callbacks ---
@@ -1389,7 +1709,12 @@ impl<'a> FuncEmit<'a> {
         self.push_if_void();
         match &chain.sink {
             MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                let prev_exit = self.chunk_row_exit_depth;
+                self.push_block_void();
+                self.chunk_row_exit_depth = Some(self.ctrl_depth);
                 let _ = self.emit_stmts(body)?;
+                self.chunk_row_exit_depth = prev_exit;
+                self.pop_end();
                 if let Some(ol) = out_loc {
                     self.fb.i64_const(1);
                     self.fb.local_set(ol);
@@ -1441,13 +1766,13 @@ impl<'a> FuncEmit<'a> {
                     let bind = if wasm_scalar_type(&ity).is_some() {
                         LocalBinding::Scalar {
                             local_idx: ol,
-                            ty: ity,
+                            ty: ity.clone(),
                         }
                     } else {
                         LocalBinding::PtrLocal { local_idx: ol }
                     };
                     let saved = self.locals.insert(acc_name.clone(), bind);
-                    self.eval_expr(expr)?;
+                    self.emit_eval_for_type(expr, &ity)?;
                     self.fb.local_set(ol);
                     if let Some(prev) = saved {
                         self.locals.insert(acc_name.clone(), prev);
@@ -1508,6 +1833,9 @@ impl<'a> FuncEmit<'a> {
             let (sz, al) = st.layout();
             alloc_ud(sz.max(8), al.max(8))
         });
+        // Fuel slot in user_data: sequential queries share caller's `*mut u32` `fuel_ptr`;
+        // parallel `@par` queries receive a per-worker `u32` fuel snapshot capped at `JIT_LOOP_FUEL`.
+        let fuel_ud_off = alloc_ud(4, 4);
 
         let mut local_names: Vec<String> = self.locals.keys().cloned().collect();
         local_names.sort();
@@ -1543,7 +1871,7 @@ impl<'a> FuncEmit<'a> {
             match &chain.sink {
                 MirSink::Reduce { init, .. } => {
                     let ity = init.ty();
-                    let il = self.emit_eval_to_local(init, &ity)?;
+                    let il = self.emit_eval_for_type_to_local(init, &ity)?;
                     self.emit_store_val(ud_ptr, soff, &ity, il);
                 }
                 MirSink::Any { .. } => {
@@ -1581,20 +1909,40 @@ impl<'a> FuncEmit<'a> {
             }
         }
 
-        let mut cb_ctx = FuncEmit::new(
-            self.builder,
-            self.data,
-            self.mir,
-            self.types,
-            self.helper_func_indices,
-            2,
-            self.unit_idx,
-            None,
-            HashMap::new(),
-            None,
-        );
         let chunk_arg = 0u32;
         let ud_arg = 1u32;
+        let mut cb_ctx = if chain.parallel {
+            FuncEmit::new_owned_fuel(
+                self.builder,
+                self.data,
+                self.mir,
+                self.types,
+                self.helper_func_indices,
+                2,
+                self.unit_idx,
+                None,
+                HashMap::new(),
+                None,
+                Some((ud_arg, fuel_ud_off)),
+            )
+        } else {
+            FuncEmit::new(
+                self.builder,
+                self.data,
+                self.mir,
+                self.types,
+                self.helper_func_indices,
+                2,
+                self.unit_idx,
+                None,
+                HashMap::new(),
+                None,
+                FuelMode::SeqUserData {
+                    ud_arg,
+                    ud_off: fuel_ud_off,
+                },
+            )
+        };
         let sys_ctx_loc = cb_ctx.fb.local(ValType::I32);
         cb_ctx.fb.local_get(chunk_arg);
         cb_ctx.fb.i32_load(0);
@@ -1639,6 +1987,24 @@ impl<'a> FuncEmit<'a> {
         let cb_rel_table_idx = self.builder.elem_func_indices.len() as u32;
         self.builder.elem_func_indices.push(cb_func_idx);
 
+        if chain.parallel {
+            self.fb.local_get(ud_ptr);
+            self.fb.local_get(self.fuel_local);
+            self.fb.i32_const(JIT_LOOP_FUEL as i32);
+            self.fb.op(0x4B); // i32.gt_u
+            self.push_if_val(ValType::I32);
+            self.fb.i32_const(JIT_LOOP_FUEL as i32);
+            self.fb.else_();
+            self.fb.local_get(self.fuel_local);
+            self.pop_end();
+            self.fb.i32_store(fuel_ud_off);
+        } else {
+            self.emit_sync_fuel_to_slot();
+            self.fb.local_get(ud_ptr);
+            self.fb.local_get(self.fuel_ptr_local);
+            self.fb.i32_store(fuel_ud_off);
+        }
+
         let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
             KratuError::Codegen("Slot 2 query outside runnable unit context".into())
         })?;
@@ -1654,6 +2020,9 @@ impl<'a> FuncEmit<'a> {
         self.emit_slot_idx(2);
         self.fb.call_indirect(self.types.ty_slot2);
         self.fb.drop_();
+        if !chain.parallel {
+            self.emit_reload_fuel_from_slot();
+        }
 
         if let (Some(soff), Some(st)) = (sink_offset, &sink_ty) {
             self.emit_load_from_addr(ud_ptr, soff, st);
@@ -1803,7 +2172,14 @@ impl<'a> FuncEmit<'a> {
         self.push_if_void();
         match &chain.sink {
             MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                // `return;` inside `.update`/`.for_each` exits only the current row's closure
+                // body so match counting and remaining rows in the chunk still execute.
+                let prev_exit = self.chunk_row_exit_depth;
+                self.push_block_void();
+                self.chunk_row_exit_depth = Some(self.ctrl_depth);
                 let _ = self.emit_stmts(body)?;
+                self.chunk_row_exit_depth = prev_exit;
+                self.pop_end();
                 if let Some(soff) = sink_offset {
                     self.fb.local_get(ud_arg);
                     self.fb.local_get(ud_arg);
@@ -1855,7 +2231,7 @@ impl<'a> FuncEmit<'a> {
                         LocalBinding::PtrLocal { local_idx: cur_acc }
                     };
                     let saved = self.locals.insert(acc_name.clone(), bind);
-                    let next_l = self.emit_eval_to_local(expr, &ity)?;
+                    let next_l = self.emit_eval_for_type_to_local(expr, &ity)?;
                     self.emit_store_val(ud_arg, soff, &ity, next_l);
                     if let Some(prev) = saved {
                         self.locals.insert(acc_name.clone(), prev);
@@ -2032,11 +2408,11 @@ impl<'a> FuncEmit<'a> {
             } => {
                 let bp = self.emit_eval_to_local(base, &base.ty())?;
                 let idx_loc = self.emit_eval_to_local(index, &index.ty())?;
+                let clamped = self.emit_bounds_guard(idx_loc, &index.ty(), *len)?;
                 if *len == 0 {
                     self.emit_zero_val(elem_ty);
                     return Ok(());
                 }
-                let clamped = self.emit_bounds_guard(idx_loc, &index.ty(), *len)?;
                 let addr = self.fb.local(ValType::I32);
                 self.fb.local_get(bp);
                 self.fb.local_get(clamped);
@@ -2106,15 +2482,53 @@ impl<'a> FuncEmit<'a> {
                 self.fb.op(0x6A);
                 self.fb.local_set(dst);
                 let esz = elem_ty.size();
-                if repeat.is_some() && !elems.is_empty() {
-                    let v = self.emit_eval_to_local(&elems[0], elem_ty)?;
-                    for i in 0..len {
-                        self.emit_store_val(dst, i * esz, elem_ty, v);
+                if let Some(rep) = repeat {
+                    if let Some(first) = elems.first() {
+                        let v = self.emit_eval_for_type_to_local(first, elem_ty)?;
+                        if esz > 0 && *rep > 0 {
+                            if *rep <= 8 {
+                                for i in 0..*rep {
+                                    self.emit_store_val(dst, i * esz, elem_ty, v);
+                                }
+                            } else {
+                                let i_loc = self.fb.local(ValType::I32);
+                                self.fb.i32_const(0);
+                                self.fb.local_set(i_loc);
+                                self.push_block_void();
+                                self.push_loop_void();
+                                self.fb.local_get(i_loc);
+                                self.fb.i32_const(*rep as i32);
+                                self.fb.op(0x4F); // i32.ge_u
+                                self.fb.br_if(1);
+                                let edst = self.fb.local(ValType::I32);
+                                self.fb.local_get(dst);
+                                self.fb.local_get(i_loc);
+                                self.fb.i32_const(esz as i32);
+                                self.fb.op(0x6C);
+                                self.fb.op(0x6A);
+                                self.fb.local_set(edst);
+                                self.emit_store_val(edst, 0, elem_ty, v);
+                                self.fb.local_get(i_loc);
+                                self.fb.i32_const(1);
+                                self.fb.op(0x6A);
+                                self.fb.local_set(i_loc);
+                                self.fb.br(0);
+                                self.pop_end();
+                                self.pop_end();
+                            }
+                        }
+                    } else if sz > 0 {
+                        self.emit_zero_mem(dst, sz);
                     }
                 } else {
                     for (i, el) in elems.iter().enumerate() {
-                        let v = self.emit_eval_to_local(el, elem_ty)?;
-                        self.emit_store_val(dst, (i as u32) * esz, elem_ty, v);
+                        if esz == 0 {
+                            self.eval_expr(el)?;
+                            self.fb.drop_();
+                        } else {
+                            let v = self.emit_eval_for_type_to_local(el, elem_ty)?;
+                            self.emit_store_val(dst, (i as u32) * esz, elem_ty, v);
+                        }
                     }
                 }
                 self.fb.local_get(dst);
@@ -2133,15 +2547,15 @@ impl<'a> FuncEmit<'a> {
                 self.fb.local_set(dst);
                 self.emit_init_bytes_into(dst, size, default_bytes);
                 for (foff, fexpr) in field_writes {
-                    let fty = fexpr.ty();
-                    let fv = self.emit_eval_to_local(fexpr, &fty)?;
+                    let fty = field_type_at_offset(ty, *foff).unwrap_or_else(|| fexpr.ty());
+                    let fv = self.emit_eval_for_type_to_local(fexpr, &fty)?;
                     self.emit_store_val(dst, *foff, &fty, fv);
                 }
                 self.fb.local_get(dst);
             }
             MirExpr::OptionNone { inner_ty } => self.eval_option_none(inner_ty),
             MirExpr::OptionSome { inner_ty, expr } => {
-                let inner_loc = self.emit_eval_to_local(expr, inner_ty)?;
+                let inner_loc = self.emit_eval_for_type_to_local(expr, inner_ty)?;
                 match MirType::option_niche_layout(inner_ty) {
                     OptionLayout::EntityNiche
                     | OptionLayout::BoolNiche
@@ -2172,19 +2586,22 @@ impl<'a> FuncEmit<'a> {
                 default,
                 inner_ty,
             } => self.eval_option_method(*kind, expr, default.as_deref(), inner_ty)?,
-            MirExpr::InlineStrMethod { kind, expr, cap: _ } => {
+            MirExpr::InlineStrMethod { kind, expr, cap } => {
                 let sp = self.emit_eval_to_local(expr, &expr.ty())?;
-                match kind {
-                    InlineStrMethodKind::Len => {
-                        self.fb.local_get(sp);
-                        self.fb.i32_load(0);
-                    }
-                    InlineStrMethodKind::IsEmpty => {
-                        self.fb.local_get(sp);
-                        self.fb.i32_load(0);
-                        self.fb.i32_const(0);
-                        self.fb.op(0x46);
-                    }
+                let raw_len = self.fb.local(ValType::I32);
+                self.fb.local_get(sp);
+                self.fb.i32_load(0);
+                self.fb.local_tee(raw_len);
+                self.fb.i32_const(*cap as i32);
+                self.fb.op(0x4B); // i32.gt_u
+                self.push_if_val(ValType::I32);
+                self.fb.i32_const(*cap as i32);
+                self.fb.else_();
+                self.fb.local_get(raw_len);
+                self.pop_end();
+                if *kind == InlineStrMethodKind::IsEmpty {
+                    self.fb.i32_const(0);
+                    self.fb.op(0x46);
                 }
             }
             MirExpr::InputMethod {
@@ -2226,9 +2643,15 @@ impl<'a> FuncEmit<'a> {
                 } else {
                     None
                 };
+                let param_tys: Vec<MirType> = self.mir.helper_fns[fn_idx]
+                    .params
+                    .iter()
+                    .map(|(_, t)| t.clone())
+                    .collect();
                 let mut arg_locs = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_locs.push(self.emit_eval_to_local(a, &a.ty())?);
+                for (ai, a) in args.iter().enumerate() {
+                    let expected = param_tys.get(ai).cloned().unwrap_or_else(|| a.ty());
+                    arg_locs.push(self.emit_eval_for_type_to_local(a, &expected)?);
                 }
                 for al in arg_locs {
                     self.fb.local_get(al);
@@ -2236,7 +2659,10 @@ impl<'a> FuncEmit<'a> {
                 if let Some(p) = out_ptr {
                     self.fb.local_get(p);
                 }
+                self.emit_sync_fuel_to_slot();
+                self.fb.local_get(self.fuel_ptr_local);
                 self.fb.call(target_fn);
+                self.emit_reload_fuel_from_slot();
                 if let Some(p) = out_ptr {
                     self.fb.local_get(p);
                 } else if *ret == MirType::Unit {
@@ -2493,6 +2919,63 @@ impl<'a> FuncEmit<'a> {
         Ok(())
     }
 
+    fn emit_canonicalize_int(&mut self, ty: &MirType) {
+        match ty {
+            MirType::I8 => {
+                self.fb.i32_const(24);
+                self.fb.op(0x74); // i32.shl
+                self.fb.i32_const(24);
+                self.fb.op(0x75); // i32.shr_s
+            }
+            MirType::U8 | MirType::Enum { .. } => {
+                self.fb.i32_const(0xFF);
+                self.fb.op(0x71); // i32.and
+            }
+            MirType::I16 => {
+                self.fb.i32_const(16);
+                self.fb.op(0x74); // i32.shl
+                self.fb.i32_const(16);
+                self.fb.op(0x75); // i32.shr_s
+            }
+            MirType::U16 => {
+                self.fb.i32_const(0xFFFF);
+                self.fb.op(0x71); // i32.and
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_clamp_i32_range(&mut self, lo: i32, hi: i32, signed: bool) {
+        let v = self.fb.local(ValType::I32);
+        self.fb.local_set(v);
+        if signed {
+            self.fb.local_get(v);
+            self.fb.i32_const(lo);
+            self.fb.op(0x48); // i32.lt_s
+            self.push_if_val(ValType::I32);
+            self.fb.i32_const(lo);
+            self.fb.else_();
+            self.fb.local_get(v);
+            self.fb.i32_const(hi);
+            self.fb.op(0x4A); // i32.gt_s
+            self.push_if_val(ValType::I32);
+            self.fb.i32_const(hi);
+            self.fb.else_();
+            self.fb.local_get(v);
+            self.pop_end();
+            self.pop_end();
+        } else {
+            self.fb.local_get(v);
+            self.fb.i32_const(hi);
+            self.fb.op(0x4B); // i32.gt_u
+            self.push_if_val(ValType::I32);
+            self.fb.i32_const(hi);
+            self.fb.else_();
+            self.fb.local_get(v);
+            self.pop_end();
+        }
+    }
+
     fn eval_unary(&mut self, op: UnaryOp, expr: &MirExpr, ty: &MirType) -> Result<(), KratuError> {
         match op {
             UnaryOp::Neg => {
@@ -2509,6 +2992,7 @@ impl<'a> FuncEmit<'a> {
                         self.fb.i32_const(0);
                         self.fb.local_get(v);
                         self.fb.op(0x6B);
+                        self.emit_canonicalize_int(ty);
                     }
                 } else if let Some(lanes) = vec_lanes(ty) {
                     let vp = self.emit_eval_to_local(expr, ty)?;
@@ -2545,6 +3029,7 @@ impl<'a> FuncEmit<'a> {
                     self.fb.local_get(v);
                     self.fb.i32_const(-1);
                     self.fb.op(0x73);
+                    self.emit_canonicalize_int(ty);
                 }
             }
         }
@@ -2653,10 +3138,23 @@ impl<'a> FuncEmit<'a> {
         op: BinOp,
         lty: &MirType,
         lv: u32,
-        _rty: &MirType,
+        rty: &MirType,
         rv: u32,
         _out_ty: &MirType,
     ) -> Result<(), KratuError> {
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && let MirType::InlineStr(a_cap) = lty
+        {
+            let b_cap = match rty {
+                MirType::InlineStr(c) => *c,
+                _ => *a_cap,
+            };
+            self.emit_inline_str_eq(lv, *a_cap, rv, b_cap);
+            if op == BinOp::Ne {
+                self.fb.op(0x45);
+            }
+            return Ok(());
+        }
         let vty = wasm_val_type(lty);
         if lty.is_float() {
             let is_f64 = vty == ValType::F64;
@@ -2735,17 +3233,23 @@ impl<'a> FuncEmit<'a> {
             }
             self.fb.else_();
             if signed {
-                // Guard T::MIN / -1 overflow trap in WASM integer division.
+                // Guard T::MIN / -1 overflow across i8/i16/i32/i64.
+                let min_val = match lty {
+                    MirType::I8 => i64::from(i8::MIN),
+                    MirType::I16 => i64::from(i16::MIN),
+                    MirType::I32 => i64::from(i32::MIN),
+                    _ => i64::MIN,
+                };
                 let min_cmp = self.fb.local(ValType::I32);
                 self.fb.local_get(lv);
                 if is64 {
-                    self.fb.i64_const(i64::MIN);
+                    self.fb.i64_const(min_val);
                     self.fb.op(0x51);
                     self.fb.local_get(rv);
                     self.fb.i64_const(-1);
                     self.fb.op(0x51);
                 } else {
-                    self.fb.i32_const(i32::MIN);
+                    self.fb.i32_const(min_val as i32);
                     self.fb.op(0x46);
                     self.fb.local_get(rv);
                     self.fb.i32_const(-1);
@@ -2756,9 +3260,9 @@ impl<'a> FuncEmit<'a> {
                 self.push_if_val(vty);
                 if op == BinOp::Div {
                     if is64 {
-                        self.fb.i64_const(i64::MIN);
+                        self.fb.i64_const(min_val);
                     } else {
-                        self.fb.i32_const(i32::MIN);
+                        self.fb.i32_const(min_val as i32);
                     }
                 } else if is64 {
                     self.fb.i64_const(0);
@@ -2789,6 +3293,48 @@ impl<'a> FuncEmit<'a> {
             return Ok(());
         }
 
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            let mask = match lty {
+                MirType::I8 | MirType::U8 => 7i64,
+                MirType::I16 | MirType::U16 => 15,
+                MirType::I32 | MirType::U32 => 31,
+                MirType::I64 | MirType::U64 | MirType::Usize => 63,
+                _ => 31,
+            };
+            let r_vty = wasm_val_type(rty);
+            self.fb.local_get(lv);
+            self.fb.local_get(rv);
+            if is64 {
+                if r_vty != ValType::I64 {
+                    self.fb.op(0xAD); // i64.extend_i32_u
+                }
+                self.fb.i64_const(mask);
+                self.fb.op(0x83); // i64.and
+                self.fb.op(match (op, signed) {
+                    (BinOp::Shl, _) => 0x86,
+                    (BinOp::Shr, true) => 0x87,
+                    (BinOp::Shr, false) => 0x88,
+                    _ => 0x86,
+                });
+            } else {
+                if r_vty == ValType::I64 {
+                    self.fb.op(0xA7); // i32.wrap_i64
+                }
+                self.fb.i32_const(mask as i32);
+                self.fb.op(0x71); // i32.and
+                self.fb.op(match (op, signed) {
+                    (BinOp::Shl, _) => 0x74,
+                    (BinOp::Shr, true) => 0x75,
+                    (BinOp::Shr, false) => 0x76,
+                    _ => 0x74,
+                });
+                if op == BinOp::Shl {
+                    self.emit_canonicalize_int(lty);
+                }
+            }
+            return Ok(());
+        }
+
         self.fb.local_get(lv);
         self.fb.local_get(rv);
         let code = match (op, is64, signed) {
@@ -2798,9 +3344,6 @@ impl<'a> FuncEmit<'a> {
             (BinOp::BitAnd, false, _) => 0x71,
             (BinOp::BitOr, false, _) => 0x72,
             (BinOp::BitXor, false, _) => 0x73,
-            (BinOp::Shl, false, _) => 0x74,
-            (BinOp::Shr, false, true) => 0x75,
-            (BinOp::Shr, false, false) => 0x76,
             (BinOp::Eq, false, _) => 0x46,
             (BinOp::Ne, false, _) => 0x47,
             (BinOp::Lt, false, true) => 0x48,
@@ -2817,9 +3360,6 @@ impl<'a> FuncEmit<'a> {
             (BinOp::BitAnd, true, _) => 0x83,
             (BinOp::BitOr, true, _) => 0x84,
             (BinOp::BitXor, true, _) => 0x85,
-            (BinOp::Shl, true, _) => 0x86,
-            (BinOp::Shr, true, true) => 0x87,
-            (BinOp::Shr, true, false) => 0x88,
             (BinOp::Eq, true, _) => 0x51,
             (BinOp::Ne, true, _) => 0x52,
             (BinOp::Lt, true, true) => 0x53,
@@ -2833,6 +3373,9 @@ impl<'a> FuncEmit<'a> {
             _ => return Err(KratuError::Codegen(format!("unsupported int op {op:?}"))),
         };
         self.fb.op(code);
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+            self.emit_canonicalize_int(lty);
+        }
         Ok(())
     }
 
@@ -3064,34 +3607,72 @@ impl<'a> FuncEmit<'a> {
         to: &MirType,
     ) -> Result<(), KratuError> {
         self.eval_expr(expr)?;
-        let fv = wasm_val_type(from);
-        let tv = wasm_val_type(to);
-        if fv == tv {
+        if from == to {
             return Ok(());
         }
-        match (fv, tv, from.is_signed_int(), to.is_signed_int()) {
-            (ValType::I32, ValType::I64, true, _) => self.fb.op(0xAC),
-            (ValType::I32, ValType::I64, false, _) => self.fb.op(0xAD),
-            (ValType::I64, ValType::I32, _, _) => self.fb.op(0xA7),
-            (ValType::I32, ValType::F32, true, _) => self.fb.op(0xB2),
-            (ValType::I32, ValType::F32, false, _) => self.fb.op(0xB3),
-            (ValType::I64, ValType::F32, true, _) => self.fb.op(0xB4),
-            (ValType::I64, ValType::F32, false, _) => self.fb.op(0xB5),
-            (ValType::I32, ValType::F64, true, _) => self.fb.op(0xB7),
-            (ValType::I32, ValType::F64, false, _) => self.fb.op(0xB8),
-            (ValType::I64, ValType::F64, true, _) => self.fb.op(0xB9),
-            (ValType::I64, ValType::F64, false, _) => self.fb.op(0xBA),
-            (ValType::F32, ValType::F64, _, _) => self.fb.op(0xBB),
-            (ValType::F64, ValType::F32, _, _) => self.fb.op(0xB6),
-            (ValType::F32, ValType::I32, _, true) => self.fb.op_fc(0),
-            (ValType::F32, ValType::I32, _, false) => self.fb.op_fc(1),
-            (ValType::F64, ValType::I32, _, true) => self.fb.op_fc(2),
-            (ValType::F64, ValType::I32, _, false) => self.fb.op_fc(3),
-            (ValType::F32, ValType::I64, _, true) => self.fb.op_fc(4),
-            (ValType::F32, ValType::I64, _, false) => self.fb.op_fc(5),
-            (ValType::F64, ValType::I64, _, true) => self.fb.op_fc(6),
-            (ValType::F64, ValType::I64, _, false) => self.fb.op_fc(7),
-            _ => {}
+        let fv = wasm_val_type(from);
+        let tv = wasm_val_type(to);
+        if *to == MirType::Bool {
+            if from.is_float() {
+                if *from == MirType::F64 {
+                    self.fb.f64_const(0.0);
+                    self.fb.op(0x62); // f64.ne
+                } else {
+                    self.fb.f32_const(0.0);
+                    self.fb.op(0x5C); // f32.ne
+                }
+            } else if fv == ValType::I64 {
+                self.fb.i64_const(0);
+                self.fb.op(0x52); // i64.ne
+            } else {
+                self.fb.i32_const(0);
+                self.fb.op(0x47); // i32.ne
+            }
+            return Ok(());
+        }
+        if from.is_float() && to.is_int() {
+            match (fv, tv, to.is_signed_int()) {
+                (ValType::F32, ValType::I32, true) => self.fb.op_fc(0),
+                (ValType::F32, ValType::I32, false) => self.fb.op_fc(1),
+                (ValType::F64, ValType::I32, true) => self.fb.op_fc(2),
+                (ValType::F64, ValType::I32, false) => self.fb.op_fc(3),
+                (ValType::F32, ValType::I64, true) => self.fb.op_fc(4),
+                (ValType::F32, ValType::I64, false) => self.fb.op_fc(5),
+                (ValType::F64, ValType::I64, true) => self.fb.op_fc(6),
+                (ValType::F64, ValType::I64, false) => self.fb.op_fc(7),
+                _ => {}
+            }
+            match to {
+                MirType::I8 => self.emit_clamp_i32_range(i32::from(i8::MIN), i32::from(i8::MAX), true),
+                MirType::I16 => {
+                    self.emit_clamp_i32_range(i32::from(i16::MIN), i32::from(i16::MAX), true);
+                }
+                MirType::U8 => self.emit_clamp_i32_range(0, i32::from(u8::MAX), false),
+                MirType::U16 => self.emit_clamp_i32_range(0, i32::from(u16::MAX), false),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if fv != tv {
+            match (fv, tv, from.is_signed_int()) {
+                (ValType::I32, ValType::I64, true) => self.fb.op(0xAC),
+                (ValType::I32, ValType::I64, false) => self.fb.op(0xAD),
+                (ValType::I64, ValType::I32, _) => self.fb.op(0xA7),
+                (ValType::I32, ValType::F32, true) => self.fb.op(0xB2),
+                (ValType::I32, ValType::F32, false) => self.fb.op(0xB3),
+                (ValType::I64, ValType::F32, true) => self.fb.op(0xB4),
+                (ValType::I64, ValType::F32, false) => self.fb.op(0xB5),
+                (ValType::I32, ValType::F64, true) => self.fb.op(0xB7),
+                (ValType::I32, ValType::F64, false) => self.fb.op(0xB8),
+                (ValType::I64, ValType::F64, true) => self.fb.op(0xB9),
+                (ValType::I64, ValType::F64, false) => self.fb.op(0xBA),
+                (ValType::F32, ValType::F64, _) => self.fb.op(0xBB),
+                (ValType::F64, ValType::F32, _) => self.fb.op(0xB6),
+                _ => {}
+            }
+        }
+        if to.is_int() || matches!(to, MirType::Enum { .. }) {
+            self.emit_canonicalize_int(to);
         }
         Ok(())
     }
@@ -3527,7 +4108,7 @@ impl<'a> FuncEmit<'a> {
                 self.push_if_val(wasm_val_type(inner));
                 self.emit_option_unwrap(inner, opt_loc);
                 self.fb.else_();
-                self.eval_expr(def)?;
+                self.emit_eval_for_type(def, inner)?;
                 self.pop_end();
             }
         }
@@ -3629,7 +4210,7 @@ impl<'a> FuncEmit<'a> {
         let t = self.emit_stmts(then_body)?;
         if !t {
             if let Some(tv) = then_val {
-                self.eval_expr(tv)?;
+                self.emit_eval_for_type(tv, ty)?;
             } else {
                 self.emit_zero_val(ty);
             }
@@ -3638,7 +4219,7 @@ impl<'a> FuncEmit<'a> {
         let e = self.emit_stmts(else_body)?;
         if !e {
             if let Some(ev) = else_val {
-                self.eval_expr(ev)?;
+                self.emit_eval_for_type(ev, ty)?;
             } else {
                 self.emit_zero_val(ty);
             }
@@ -3670,7 +4251,7 @@ impl<'a> FuncEmit<'a> {
             let term = self.emit_stmts(body)?;
             if !term {
                 if let Some(te) = tail {
-                    self.eval_expr(te)?;
+                    self.emit_eval_for_type(te, ty)?;
                     self.fb.local_set(res_loc);
                 }
                 let rel = self.ctrl_depth - (outer + 1);
@@ -3694,24 +4275,39 @@ impl<'a> FuncEmit<'a> {
     }
 
     fn emit_inline_str_eq(&mut self, a: u32, a_cap: u32, b: u32, b_cap: u32) {
+        let raw_a = self.fb.local(ValType::I32);
+        let raw_b = self.fb.local(ValType::I32);
         let alen = self.fb.local(ValType::I32);
         let blen = self.fb.local(ValType::I32);
+
         self.fb.local_get(a);
         self.fb.i32_load(0);
+        self.fb.local_tee(raw_a);
+        self.fb.i32_const(a_cap as i32);
+        self.fb.op(0x4B); // i32.gt_u
+        self.push_if_val(ValType::I32);
+        self.fb.i32_const(a_cap as i32);
+        self.fb.else_();
+        self.fb.local_get(raw_a);
+        self.pop_end();
         self.fb.local_set(alen);
+
         self.fb.local_get(b);
         self.fb.i32_load(0);
+        self.fb.local_tee(raw_b);
+        self.fb.i32_const(b_cap as i32);
+        self.fb.op(0x4B); // i32.gt_u
+        self.push_if_val(ValType::I32);
+        self.fb.i32_const(b_cap as i32);
+        self.fb.else_();
+        self.fb.local_get(raw_b);
+        self.pop_end();
         self.fb.local_set(blen);
 
-        let min_cap = a_cap.min(b_cap);
         let ok = self.fb.local(ValType::I32);
         self.fb.local_get(alen);
         self.fb.local_get(blen);
         self.fb.op(0x46);
-        self.fb.local_get(alen);
-        self.fb.i32_const(min_cap as i32);
-        self.fb.op(0x4D);
-        self.fb.op(0x71);
         self.fb.local_tee(ok);
 
         self.push_if_void();
@@ -3908,9 +4504,18 @@ impl<'a> FuncEmit<'a> {
         dst: u32,
     ) -> Result<(), KratuError> {
         self.emit_init_bytes_into(dst, c.size, &c.default_bytes);
+        let comp_fields = self
+            .mir
+            .components
+            .iter()
+            .find(|mc| mc.name == c.comp_name)
+            .map(|mc| mc.fields.as_slice());
         for (foff, fexpr) in &c.field_writes {
-            let fty = fexpr.ty();
-            let v = self.emit_eval_to_local(fexpr, &fty)?;
+            let fty = comp_fields
+                .and_then(|fs| fs.iter().find(|f| !f.is_padding && f.offset == *foff))
+                .map(|f| f.ty.clone())
+                .unwrap_or_else(|| fexpr.ty());
+            let v = self.emit_eval_for_type_to_local(fexpr, &fty)?;
             self.emit_store_val(dst, *foff, &fty, v);
         }
         Ok(())
@@ -3968,6 +4573,7 @@ impl<'a> FuncEmit<'a> {
         item: &MirSpawn,
     ) -> Result<(), KratuError> {
         let var_ty = start.ty();
+        let signed = var_ty.is_signed_int();
         let s_loc = self.emit_eval_to_local(start, &var_ty)?;
         let e_loc = self.emit_eval_to_local(end, &var_ty)?;
         let vty = wasm_val_type(&var_ty);
@@ -3976,33 +4582,103 @@ impl<'a> FuncEmit<'a> {
         for (src, dst) in [(s_loc, s64), (e_loc, e64)] {
             self.fb.local_get(src);
             if vty != ValType::I64 {
-                self.fb.op(if var_ty.is_signed_int() { 0xAC } else { 0xAD });
+                self.fb.op(if signed { 0xAC } else { 0xAD });
             }
             self.fb.local_set(dst);
         }
 
         let empty = self.fb.local(ValType::I32);
-        self.fb.local_get(s64);
         self.fb.local_get(e64);
-        self.fb.op(if inclusive { 0x55 } else { 0x59 });
+        self.fb.local_get(s64);
+        let cc_empty = match (signed, inclusive) {
+            (true, true) => 0x53,   // i64.lt_s
+            (true, false) => 0x57,  // i64.le_s
+            (false, true) => 0x54,  // i64.lt_u
+            (false, false) => 0x58, // i64.le_u
+        };
+        self.fb.op(cc_empty);
         self.fb.local_set(empty);
 
         self.fb.local_get(empty);
         self.fb.op(0x45);
         self.push_if_void();
-        let count64 = self.fb.local(ValType::I64);
+        let req64 = self.fb.local(ValType::I64);
+        let diff64 = self.fb.local(ValType::I64);
         self.fb.local_get(e64);
         self.fb.local_get(s64);
-        self.fb.op(0x7D);
+        self.fb.op(0x7D); // i64.sub
+        self.fb.local_set(diff64);
         if inclusive {
+            // Guard full-width inclusive wraparound (`i64::MIN..=i64::MAX` / `0..=u64::MAX`).
+            self.fb.local_get(diff64);
+            self.fb.i64_const(-1);
+            self.fb.op(0x51); // i64.eq
+            self.push_if_val(ValType::I64);
+            self.fb.local_get(diff64);
+            self.fb.else_();
+            self.fb.local_get(diff64);
             self.fb.i64_const(1);
-            self.fb.op(0x7C);
+            self.fb.op(0x7C); // i64.add
+            self.pop_end();
+        } else {
+            self.fb.local_get(diff64);
         }
+        self.fb.local_set(req64);
+
+        let sum_comp_sizes: u64 = item.comps.iter().map(|c| u64::from(c.size)).sum();
+        let fixed_overhead: u64 = 32 + (item.comps.len() as u64) * 32 + 16;
+        if let Some(max_safe_count) =
+            (u64::from(u32::MAX / 2))
+                .saturating_sub(fixed_overhead)
+                .checked_div(sum_comp_sizes)
+        {
+            self.fb.local_get(req64);
+            self.fb.i64_const(max_safe_count as i64);
+            self.fb.op(0x56); // i64.gt_u
+            self.push_if_void();
+            let mod_name = self.mir.name.clone();
+            self.emit_log_static(
+                LOG_LEVEL_FAULT,
+                &mod_name,
+                "spawn_batch byte size overflow",
+            );
+            self.fb.i64_const(max_safe_count as i64);
+            self.fb.local_set(req64);
+            self.pop_end();
+        }
+
+        let fuel64 = self.fb.local(ValType::I64);
+        self.fb.local_get(self.fuel_local);
+        self.fb.op(0xAD); // i64.extend_i32_u
+        self.fb.local_set(fuel64);
+
+        let count64 = self.fb.local(ValType::I64);
+        self.fb.local_get(req64);
+        self.fb.local_get(fuel64);
+        self.fb.op(0x56); // i64.gt_u
+        self.push_if_val(ValType::I64);
+        let mod_name = self.mir.name.clone();
+        self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "loop fuel exhausted");
+        self.fb.local_get(fuel64);
+        self.fb.else_();
+        self.fb.local_get(req64);
+        self.pop_end();
         self.fb.local_set(count64);
+
         let count32 = self.fb.local(ValType::I32);
         self.fb.local_get(count64);
         self.fb.op(0xA7);
         self.fb.local_set(count32);
+
+        self.fb.local_get(self.fuel_local);
+        self.fb.local_get(count32);
+        self.fb.op(0x6B); // i32.sub
+        self.fb.local_set(self.fuel_local);
+
+        self.fb.local_get(count32);
+        self.fb.i32_const(0);
+        self.fb.op(0x47); // i32.ne
+        self.push_if_void();
 
         let plen_loc = self.fb.local(ValType::I32);
         self.fb.i32_const(16);
@@ -4108,43 +4784,46 @@ impl<'a> FuncEmit<'a> {
                 ctx.fb.i32_const(!15);
                 ctx.fb.op(0x71);
                 ctx.fb.local_set(aligned_blen);
-                ctx.emit_zero_mem_dyn(data_base, aligned_blen);
+                if c.size > 0 {
+                    ctx.emit_zero_mem_dyn(data_base, aligned_blen);
 
-                let iv = ctx.fb.local(ValType::I32);
-                ctx.fb.i32_const(0);
-                ctx.fb.local_set(iv);
-                ctx.push_block_void();
-                ctx.push_loop_void();
-                ctx.fb.local_get(iv);
-                ctx.fb.local_get(count32);
-                ctx.fb.op(0x4F);
-                ctx.fb.br_if(1);
+                    let iv = ctx.fb.local(ValType::I32);
+                    ctx.fb.i32_const(0);
+                    ctx.fb.local_set(iv);
+                    ctx.push_block_void();
+                    ctx.push_loop_void();
+                    ctx.fb.local_get(iv);
+                    ctx.fb.local_get(count32);
+                    ctx.fb.op(0x4F);
+                    ctx.fb.br_if(1);
 
-                ctx.fb.local_get(s64);
-                ctx.fb.local_get(iv);
-                ctx.fb.op(0xAD);
-                ctx.fb.op(0x7C);
-                if vty != ValType::I64 {
-                    ctx.fb.op(0xA7);
+                    ctx.fb.local_get(s64);
+                    ctx.fb.local_get(iv);
+                    ctx.fb.op(0xAD);
+                    ctx.fb.op(0x7C);
+                    if vty != ValType::I64 {
+                        ctx.fb.op(0xA7);
+                        ctx.emit_canonicalize_int(&var_ty);
+                    }
+                    ctx.fb.local_set(ind_loc);
+
+                    let edst = ctx.fb.local(ValType::I32);
+                    ctx.fb.local_get(data_base);
+                    ctx.fb.local_get(iv);
+                    ctx.fb.i32_const(c.size as i32);
+                    ctx.fb.op(0x6C);
+                    ctx.fb.op(0x6A);
+                    ctx.fb.local_set(edst);
+                    ctx.emit_materialize_spawn_comp(c, edst)?;
+
+                    ctx.fb.local_get(iv);
+                    ctx.fb.i32_const(1);
+                    ctx.fb.op(0x6A);
+                    ctx.fb.local_set(iv);
+                    ctx.fb.br(0);
+                    ctx.pop_end();
+                    ctx.pop_end();
                 }
-                ctx.fb.local_set(ind_loc);
-
-                let edst = ctx.fb.local(ValType::I32);
-                ctx.fb.local_get(data_base);
-                ctx.fb.local_get(iv);
-                ctx.fb.i32_const(c.size as i32);
-                ctx.fb.op(0x6C);
-                ctx.fb.op(0x6A);
-                ctx.fb.local_set(edst);
-                ctx.emit_materialize_spawn_comp(c, edst)?;
-
-                ctx.fb.local_get(iv);
-                ctx.fb.i32_const(1);
-                ctx.fb.op(0x6A);
-                ctx.fb.local_set(iv);
-                ctx.fb.br(0);
-                ctx.pop_end();
-                ctx.pop_end();
 
                 ctx.fb.local_get(cur_off);
                 ctx.fb.local_get(aligned_blen);
@@ -4166,6 +4845,7 @@ impl<'a> FuncEmit<'a> {
                 self.locals.remove(var_name);
             }
         }
+        self.pop_end();
         self.pop_end();
         Ok(())
     }
@@ -4479,6 +5159,95 @@ impl<'a> FuncEmit<'a> {
         self.pop_end();
     }
 
+    /// Appends UTF-8 bytes from `src[0..src_len]` into `buf[cur..JIT_STACK_LOG_CAP]`,
+    /// backing up past split UTF-8 continuation bytes (`0x80..=0xBF`) when truncated.
+    fn emit_log_append_bytes(&mut self, buf: u32, cur: u32, src: u32, src_len: u32) {
+        let avail = self.fb.local(ValType::I32);
+        self.fb.local_get(cur);
+        self.fb.i32_const(JIT_STACK_LOG_CAP as i32);
+        self.fb.op(0x4F); // i32.ge_u
+        self.push_if_val(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.else_();
+        self.fb.i32_const(JIT_STACK_LOG_CAP as i32);
+        self.fb.local_get(cur);
+        self.fb.op(0x6B); // i32.sub
+        self.pop_end();
+        self.fb.local_set(avail);
+
+        let truncated = self.fb.local(ValType::I32);
+        self.fb.local_get(src_len);
+        self.fb.local_get(avail);
+        self.fb.op(0x4B); // i32.gt_u
+        self.fb.local_set(truncated);
+
+        let copy_len = self.fb.local(ValType::I32);
+        self.fb.local_get(truncated);
+        self.push_if_val(ValType::I32);
+        self.fb.local_get(avail);
+        self.fb.else_();
+        self.fb.local_get(src_len);
+        self.pop_end();
+        self.fb.local_set(copy_len);
+
+        self.fb.local_get(truncated);
+        self.push_if_void();
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(copy_len);
+        self.fb.op(0x45); // i32.eqz
+        self.fb.br_if(1);
+        self.fb.local_get(src);
+        self.fb.local_get(copy_len);
+        self.fb.op(0x6A);
+        self.fb.i32_load8_u(0);
+        self.fb.i32_const(0xC0);
+        self.fb.op(0x71); // i32.and
+        self.fb.i32_const(0x80);
+        self.fb.op(0x47); // i32.ne
+        self.fb.br_if(1);
+        self.fb.local_get(copy_len);
+        self.fb.i32_const(1);
+        self.fb.op(0x6B); // i32.sub
+        self.fb.local_set(copy_len);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+        self.pop_end();
+
+        let i = self.fb.local(ValType::I32);
+        self.fb.i32_const(0);
+        self.fb.local_set(i);
+        self.push_block_void();
+        self.push_loop_void();
+        self.fb.local_get(i);
+        self.fb.local_get(copy_len);
+        self.fb.op(0x4F); // i32.ge_u
+        self.fb.br_if(1);
+        self.fb.local_get(buf);
+        self.fb.local_get(cur);
+        self.fb.op(0x6A);
+        self.fb.local_get(i);
+        self.fb.op(0x6A);
+        self.fb.local_get(src);
+        self.fb.local_get(i);
+        self.fb.op(0x6A);
+        self.fb.i32_load8_u(0);
+        self.fb.i32_store8(0);
+        self.fb.local_get(i);
+        self.fb.i32_const(1);
+        self.fb.op(0x6A);
+        self.fb.local_set(i);
+        self.fb.br(0);
+        self.pop_end();
+        self.pop_end();
+
+        self.fb.local_get(cur);
+        self.fb.local_get(copy_len);
+        self.fb.op(0x6A);
+        self.fb.local_set(cur);
+    }
+
     fn emit_log_append_str(&mut self, buf: u32, cur: u32, s: &str) {
         if s.is_empty() {
             return;
@@ -4487,37 +5256,92 @@ impl<'a> FuncEmit<'a> {
         let src = self.fb.local(ValType::I32);
         self.emit_str_addr(off);
         self.fb.local_set(src);
-        let i = self.fb.local(ValType::I32);
-        self.fb.i32_const(0);
-        self.fb.local_set(i);
-        self.push_block_void();
-        self.push_loop_void();
-        self.fb.local_get(i);
+        let len_loc = self.fb.local(ValType::I32);
         self.fb.i32_const(len as i32);
-        self.fb.op(0x4F);
-        self.fb.local_get(cur);
-        self.fb.i32_const(JIT_STACK_LOG_CAP as i32);
-        self.fb.op(0x4F);
-        self.fb.op(0x72);
-        self.fb.br_if(1);
+        self.fb.local_set(len_loc);
+        self.emit_log_append_bytes(buf, cur, src, len_loc);
+    }
 
-        self.fb.local_get(buf);
-        self.fb.local_get(cur);
-        self.fb.op(0x6A);
-        self.fb.local_get(src);
-        self.fb.local_get(i);
-        self.fb.op(0x6A);
-        self.fb.i32_load8_u(0);
-        self.fb.i32_store8(0);
-        self.fb.local_get(cur);
-        self.fb.i32_const(1);
-        self.fb.op(0x6A);
-        self.fb.local_set(cur);
-        self.fb.local_get(i);
-        self.fb.i32_const(1);
-        self.fb.op(0x6A);
-        self.fb.local_set(i);
-        self.fb.br(0);
+    fn emit_log_append_f64(&mut self, buf: u32, cur: u32, f64_l: u32) {
+        self.fb.local_get(f64_l);
+        self.fb.local_get(f64_l);
+        self.fb.op(0x62); // f64.ne (NaN check)
+        self.push_if_void();
+        self.emit_log_append_str(buf, cur, "NaN");
+        self.fb.else_();
+        self.fb.local_get(f64_l);
+        self.fb.f64_const(0.0);
+        self.fb.op(0x63); // f64.lt
+        self.push_if_void();
+        self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'-')));
+        self.fb.local_get(f64_l);
+        self.fb.op(0x9A); // f64.neg
+        self.fb.local_set(f64_l);
+        self.pop_end();
+
+        self.fb.local_get(f64_l);
+        self.fb.f64_const(f64::MAX);
+        self.fb.op(0x64); // f64.gt
+        self.push_if_void();
+        self.emit_log_append_str(buf, cur, "inf");
+        self.fb.else_();
+
+        self.fb.local_get(f64_l);
+        self.fb.f64_const(1e15);
+        self.fb.op(0x66); // f64.ge
+        self.push_if_void();
+        self.emit_log_append_str(buf, cur, "<large>");
+        self.fb.else_();
+
+        let int_p = self.fb.local(ValType::I64);
+        self.fb.local_get(f64_l);
+        self.fb.op_fc(7); // i64.trunc_sat_f64_u
+        self.fb.local_set(int_p);
+
+        let f_raw = self.fb.local(ValType::I64);
+        self.fb.local_get(f64_l);
+        self.fb.local_get(int_p);
+        self.fb.op(0xBA); // f64.convert_i64_u
+        self.fb.op(0xA1); // f64.sub
+        self.fb.f64_const(1000.0);
+        self.fb.op(0xA2); // f64.mul
+        self.fb.f64_const(0.5);
+        self.fb.op(0xA0); // f64.add
+        self.fb.op_fc(7); // i64.trunc_sat_f64_u
+        self.fb.local_set(f_raw);
+
+        // Carry handling (e.g. `1.9999` -> `f_raw == 1000` -> `2.000`).
+        let carry = self.fb.local(ValType::I32);
+        self.fb.local_get(f_raw);
+        self.fb.i64_const(1000);
+        self.fb.op(0x5A); // i64.ge_u
+        self.fb.local_tee(carry);
+        self.push_if_void();
+        self.fb.local_get(int_p);
+        self.fb.i64_const(1);
+        self.fb.op(0x7C);
+        self.fb.local_set(int_p);
+        self.fb.local_get(f_raw);
+        self.fb.i64_const(1000);
+        self.fb.op(0x7D);
+        self.fb.local_set(f_raw);
+        self.pop_end();
+
+        self.emit_log_append_u64(buf, cur, int_p);
+        self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'.')));
+        for div in [100i64, 10, 1] {
+            self.emit_log_append_byte(buf, cur, |fb| {
+                fb.local_get(f_raw);
+                fb.i64_const(div);
+                fb.op(0x80); // i64.div_u
+                fb.i64_const(10);
+                fb.op(0x82); // i64.rem_u
+                fb.op(0xA7); // i32.wrap_i64
+                fb.i32_const(i32::from(b'0'));
+                fb.op(0x6A);
+            });
+        }
+        self.pop_end();
         self.pop_end();
         self.pop_end();
     }
@@ -4535,38 +5359,26 @@ impl<'a> FuncEmit<'a> {
                 self.pop_end();
             }
             MirType::InlineStr(cap) => {
+                let raw_len = self.fb.local(ValType::I32);
                 let slen = self.fb.local(ValType::I32);
                 self.fb.local_get(val);
                 self.fb.i32_load(0);
-                self.fb.local_tee(slen);
+                self.fb.local_tee(raw_len);
                 self.fb.i32_const(cap as i32);
-                self.fb.op(0x4B);
-                self.push_if_void();
+                self.fb.op(0x4B); // i32.gt_u
+                self.push_if_val(ValType::I32);
                 self.fb.i32_const(cap as i32);
+                self.fb.else_();
+                self.fb.local_get(raw_len);
+                self.pop_end();
                 self.fb.local_set(slen);
-                self.pop_end();
-                let i = self.fb.local(ValType::I32);
-                self.fb.i32_const(0);
-                self.fb.local_set(i);
-                self.push_block_void();
-                self.push_loop_void();
-                self.fb.local_get(i);
-                self.fb.local_get(slen);
-                self.fb.op(0x4F);
-                self.fb.br_if(1);
-                self.emit_log_append_byte(buf, cur, |fb| {
-                    fb.local_get(val);
-                    fb.local_get(i);
-                    fb.op(0x6A);
-                    fb.i32_load8_u(4);
-                });
-                self.fb.local_get(i);
-                self.fb.i32_const(1);
+
+                let spay = self.fb.local(ValType::I32);
+                self.fb.local_get(val);
+                self.fb.i32_const(4);
                 self.fb.op(0x6A);
-                self.fb.local_set(i);
-                self.fb.br(0);
-                self.pop_end();
-                self.pop_end();
+                self.fb.local_set(spay);
+                self.emit_log_append_bytes(buf, cur, spay, slen);
             }
             MirType::F32 | MirType::F64 => {
                 let f64_l = self.fb.local(ValType::F64);
@@ -4575,54 +5387,19 @@ impl<'a> FuncEmit<'a> {
                     self.fb.op(0xBB);
                 }
                 self.fb.local_set(f64_l);
-                self.fb.local_get(f64_l);
-                self.fb.local_get(f64_l);
-                self.fb.op(0x62);
-                self.push_if_void();
-                self.emit_log_append_str(buf, cur, "NaN");
-                self.fb.else_();
-                self.fb.local_get(f64_l);
-                self.fb.f64_const(0.0);
-                self.fb.op(0x63);
-                self.push_if_void();
-                self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'-')));
-                self.fb.local_get(f64_l);
-                self.fb.op(0x9A);
-                self.fb.local_set(f64_l);
-                self.pop_end();
-                let int_p = self.fb.local(ValType::I64);
-                self.fb.local_get(f64_l);
-                self.fb.op_fc(6);
-                self.fb.local_set(int_p);
-                self.emit_log_append_u64(buf, cur, int_p);
-                self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'.')));
-                let frac = self.fb.local(ValType::I64);
-                self.fb.local_get(f64_l);
-                self.fb.local_get(int_p);
-                self.fb.op(0xB9);
-                self.fb.op(0xA1);
-                self.fb.f64_const(1000.0);
-                self.fb.op(0xA2);
-                self.fb.op_fc(6);
-                self.fb.local_set(frac);
-                for div in [100i64, 10, 1] {
-                    self.emit_log_append_byte(buf, cur, |fb| {
-                        fb.local_get(frac);
-                        fb.i64_const(div);
-                        fb.op(0x80);
-                        fb.i64_const(10);
-                        fb.op(0x82);
-                        fb.op(0xA7);
-                        fb.i32_const(i32::from(b'0'));
-                        fb.op(0x6A);
-                    });
-                }
-                self.pop_end();
+                self.emit_log_append_f64(buf, cur, f64_l);
             }
             MirType::Entity => {
                 self.emit_log_append_str(buf, cur, "Entity(");
                 self.emit_log_append_u64(buf, cur, val);
                 self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b')')));
+            }
+            MirType::Enum { .. } => {
+                let uval = self.fb.local(ValType::I64);
+                self.fb.local_get(val);
+                self.fb.op(0xAD); // i64.extend_i32_u
+                self.fb.local_set(uval);
+                self.emit_log_append_u64(buf, cur, uval);
             }
             _ if ty.is_int() => {
                 let uval = self.fb.local(ValType::I64);
@@ -4655,7 +5432,23 @@ impl<'a> FuncEmit<'a> {
                 }
                 self.emit_log_append_u64(buf, cur, uval);
             }
-            _ => self.emit_log_append_str(buf, cur, "<val>"),
+            _ if vec_lanes(&ty).is_some() => {
+                let lanes = vec_lanes(&ty).unwrap_or(0);
+                self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b'(')));
+                let lane_f64 = self.fb.local(ValType::F64);
+                for i in 0..lanes {
+                    if i > 0 {
+                        self.emit_log_append_str(buf, cur, ", ");
+                    }
+                    self.fb.local_get(val);
+                    self.fb.f32_load(i * 4);
+                    self.fb.op(0xBB); // f64.promote_f32
+                    self.fb.local_set(lane_f64);
+                    self.emit_log_append_f64(buf, cur, lane_f64);
+                }
+                self.emit_log_append_byte(buf, cur, |fb| fb.i32_const(i32::from(b')')));
+            }
+            _ => self.emit_log_append_str(buf, cur, "<pod>"),
         }
         Ok(())
     }
@@ -4766,6 +5559,26 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
         AssignOp::BitXorAssign => BinOp::BitXor,
         AssignOp::ShlAssign => BinOp::Shl,
         AssignOp::ShrAssign => BinOp::Shr,
+    }
+}
+
+fn lvalue_query_col(lv: &MirLValue) -> Option<(u32, u32)> {
+    match lv {
+        MirLValue::QueryCol {
+            query_idx, col_idx, ..
+        } => Some((*query_idx, *col_idx)),
+        MirLValue::Field { base, .. } | MirLValue::Index { base, .. } => lvalue_query_col(base),
+        _ => None,
+    }
+}
+
+fn field_type_at_offset(ty: &MirType, offset: u32) -> Option<MirType> {
+    match ty {
+        MirType::Struct { fields, .. } => fields
+            .iter()
+            .find(|f| !f.is_padding && f.offset == offset)
+            .map(|f| f.ty.clone()),
+        _ => None,
     }
 }
 
