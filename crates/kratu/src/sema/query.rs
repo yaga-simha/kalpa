@@ -337,13 +337,18 @@ impl BodyChecker<'_, '_> {
             } else {
                 seen_comp.insert(cname.clone(), (mutable, sp));
             }
+            let ty = self
+                .ctx
+                .fsms
+                .get(&cname)
+                .map_or_else(|| cinfo.to_struct_type(), |f| f.enum_ty.clone());
             terms.push(QueryTermInfo {
                 binding: bname,
                 comp_name: cname,
                 mutable,
                 optional,
                 is_entity: false,
-                ty: cinfo.to_struct_type(),
+                ty,
             });
         }
         (bindings, terms)
@@ -630,7 +635,9 @@ impl BodyChecker<'_, '_> {
                             self.ctx.err(
                                 "E0102",
                                 span_of(&cl),
-                                format!("`.trigger(...)` requires a declared `event`, found `{name}`"),
+                                format!(
+                                    "`.trigger(...)` requires a declared `event`, found `{name}`"
+                                ),
                                 "expected `event` value",
                             );
                         }

@@ -720,11 +720,7 @@ impl SemaCtx<'_> {
     }
 
     /// Evaluates a negated integer literal `-tok` directly in `i128` range (so `-128_i8` succeeds).
-    fn eval_neg_int_token(
-        &mut self,
-        tok: &SyntaxToken,
-        expected: &MirType,
-    ) -> Option<MirConst> {
+    fn eval_neg_int_token(&mut self, tok: &SyntaxToken, expected: &MirType) -> Option<MirConst> {
         let Some((v, suf)) = parse_int_u64(tok.text()) else {
             self.err(
                 "E0102",

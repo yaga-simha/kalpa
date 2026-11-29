@@ -979,9 +979,11 @@ impl<'a> Parser<'a> {
                     p.expect_range_op("`..` or `..=` in `spawn_batch`");
                     p.parse_expr(true);
                     p.expect_tok(Comma);
-                    p.expect_tok(Pipe);
-                    p.expect_ident("loop index variable");
-                    p.expect_tok(Pipe);
+                    if !p.eat(OrOr) {
+                        p.expect_tok(Pipe);
+                        p.expect_ident("loop index variable");
+                        p.expect_tok(Pipe);
+                    }
                     p.parse_spawn_body();
                 });
             }),
@@ -1265,9 +1267,11 @@ impl<'a> Parser<'a> {
             (Some(KwSpawn), "spawn") => {
                 p.bump();
                 p.parens(|p| {
-                    p.expect_tok(Pipe);
-                    p.expect_ident("closure parameter");
-                    p.expect_tok(Pipe);
+                    if !p.eat(OrOr) {
+                        p.expect_tok(Pipe);
+                        p.expect_ident("closure parameter");
+                        p.expect_tok(Pipe);
+                    }
                     p.parse_spawn_body();
                 });
             }

@@ -726,7 +726,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 && let Some(ExprRef::Node(ref cn)) = cond_ref
                 && let Some(col) = self.resolve_opt_col_meta(cn)
             {
-                (col.is_some_expr(), Some((alias, LocalBinding::OptCol(col))))
+                if alias == "__none__" {
+                    (
+                        MirExpr::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(col.is_some_expr()),
+                            ty: MirType::Bool,
+                        },
+                        None,
+                    )
+                } else {
+                    let binding =
+                        (alias != "_").then_some((alias, LocalBinding::OptCol(col.clone())));
+                    (col.is_some_expr(), binding)
+                }
             } else {
                 // POD `Option<T>` `if let` -> 2-arm `MatchExpr`.
                 let scrutinee = cond_ref
@@ -1789,13 +1802,11 @@ fn lower_query_src_terms(
             (false, true) => MirQueryAccess::Write,
             (false, false) => MirQueryAccess::Read,
         };
-        terms.push(query_term_from_def(
-            cinfo,
-            bname,
-            access,
-            Some(*t_idx),
-            Some(*c_idx),
-        ));
+        let mut term = query_term_from_def(cinfo, bname, access, Some(*t_idx), Some(*c_idx));
+        if let Some(f) = ctx.fsms.get(&cinfo.name) {
+            term.ty = f.enum_ty.clone();
+        }
+        terms.push(term);
         *t_idx += 1;
         *c_idx += 1;
     }

@@ -562,13 +562,30 @@ schedule Update { first, second }
 ";
     let decls = scan_decls(src);
     let s_decl = decls.iter().find(|d| d.name == "S").unwrap();
-    assert_eq!(s_decl.variants, vec![("Idle".into(), false), ("Run".into(), true)]);
+    assert_eq!(
+        s_decl.variants,
+        vec![("Idle".into(), false), ("Run".into(), true)]
+    );
 
     assert!(crate::KEY_VARIANTS.split(',').any(|k| k == "SuperLeft"));
     assert!(crate::KEY_VARIANTS.split(',').any(|k| k == "CapsLock"));
-    assert!(crate::docs::host_type_extra("LightParams").unwrap().0.contains("1 = Directional"));
-    assert!(!crate::docs::host_type_extra("LightParams").unwrap().0.contains("Spot"));
-    assert!(crate::docs::builtin_symbol_doc("gizmo_aabb", Some("debug")).unwrap().contains("min: vec3, max: vec3"));
+    assert!(
+        crate::docs::host_type_extra("LightParams")
+            .unwrap()
+            .0
+            .contains("1 = Directional")
+    );
+    assert!(
+        !crate::docs::host_type_extra("LightParams")
+            .unwrap()
+            .0
+            .contains("Spot")
+    );
+    assert!(
+        crate::docs::builtin_symbol_doc("gizmo_aabb", Some("debug"))
+            .unwrap()
+            .contains("min: vec3, max: vec3")
+    );
 
     // Custom HostSchema should not reuse stale global cache entries.
     let mut custom_schema = HostSchema::default();

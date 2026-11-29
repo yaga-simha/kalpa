@@ -1497,14 +1497,36 @@ mod tests {
         let mir = crate::sema::analyze(&crate::parse(src), &crate::HostSchema::default())
             .expect("analyzes cleanly");
 
-        let s_pset = mir.systems.iter().find(|s| s.name == "top_entity_conflict").unwrap();
+        let s_pset = mir
+            .systems
+            .iter()
+            .find(|s| s.name == "top_entity_conflict")
+            .unwrap();
         assert!(s_pset.queries[0].needs_param_set && s_pset.queries[1].needs_param_set);
 
-        let s_neg = mir.systems.iter().find(|s| s.name == "neg_for_no_batch").unwrap();
-        assert!(s_neg.body.iter().any(|st| matches!(st, MirStmt::ForRange { .. })));
-        assert!(!s_neg.body.iter().any(|st| matches!(st, MirStmt::SpawnBatch { .. })));
+        let s_neg = mir
+            .systems
+            .iter()
+            .find(|s| s.name == "neg_for_no_batch")
+            .unwrap();
+        assert!(
+            s_neg
+                .body
+                .iter()
+                .any(|st| matches!(st, MirStmt::ForRange { .. }))
+        );
+        assert!(
+            !s_neg
+                .body
+                .iter()
+                .any(|st| matches!(st, MirStmt::SpawnBatch { .. }))
+        );
 
-        let s_par = mir.systems.iter().find(|s| s.name == "vacuous_par").unwrap();
+        let s_par = mir
+            .systems
+            .iter()
+            .find(|s| s.name == "vacuous_par")
+            .unwrap();
         assert!(!s_par.is_par);
     }
 }

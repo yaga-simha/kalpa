@@ -401,12 +401,9 @@ impl LspState {
                     K::CONSTANT,
                     "math constant",
                 ),
-                "vec4" => push_csv_completions(
-                    &mut out,
-                    "ZERO,ONE,X,Y,Z,W",
-                    K::CONSTANT,
-                    "math constant",
-                ),
+                "vec4" => {
+                    push_csv_completions(&mut out, "ZERO,ONE,X,Y,Z,W", K::CONSTANT, "math constant")
+                }
                 "quat" | "mat4" => {
                     push_csv_completions(&mut out, "IDENTITY", K::CONSTANT, "math constant")
                 }

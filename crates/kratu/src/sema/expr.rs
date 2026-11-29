@@ -161,9 +161,7 @@ impl BodyChecker<'_, '_> {
                                 );
                                 return SemaTy::Error;
                             }
-                            self.ctx
-                                .expr_types
-                                .insert(key_of(node), (**elem).clone());
+                            self.ctx.expr_types.insert(key_of(node), (**elem).clone());
                             return SemaTy::Known((**elem).clone());
                         }
                         self.ctx.err(
@@ -372,7 +370,11 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Type-checks any composite expression CST node and caches the result in `SemaCtx::expr_types`.
-    pub(super) fn check_expr_node(&mut self, node: &SyntaxNode, expected: Option<&MirType>) -> SemaTy {
+    pub(super) fn check_expr_node(
+        &mut self,
+        node: &SyntaxNode,
+        expected: Option<&MirType>,
+    ) -> SemaTy {
         let ty = match node.kind() {
             SyntaxKind::ParenExpr => nth_expr_child(node, 0)
                 .map_or_else(SemaTy::unit, |i| self.check_expr_ref(&i, expected)),
@@ -382,8 +384,9 @@ impl BodyChecker<'_, '_> {
             SyntaxKind::CastExpr => {
                 let src_ty = nth_expr_child(node, 0)
                     .map_or(SemaTy::Error, |ex| self.check_expr_ref(&ex, None));
-                let tgt_ty = first_child(node, SyntaxKind::Type)
-                    .map_or(SemaTy::Error, |t| self.ctx.resolve_type_node_sema(&t, false));
+                let tgt_ty = first_child(node, SyntaxKind::Type).map_or(SemaTy::Error, |t| {
+                    self.ctx.resolve_type_node_sema(&t, false)
+                });
                 if let (Some(src), Some(tgt)) = (src_ty.as_known(), tgt_ty.as_known()) {
                     let valid = ((src.is_int() || src.is_float())
                         && (tgt.is_int() || tgt.is_float()))
@@ -815,6 +818,9 @@ impl BodyChecker<'_, '_> {
                                 | MirType::Entity
                                 | MirType::Enum { .. }
                                 | MirType::InlineStr(_)
+                                | MirType::Option(_)
+                                | MirType::Struct { .. }
+                                | MirType::Array(..)
                         )
                 };
                 if !valid_cmp {
@@ -1431,17 +1437,19 @@ impl BodyChecker<'_, '_> {
             | IntrinsicKind::Cos
             | IntrinsicKind::Length
             | IntrinsicKind::Normalize => 1,
-            IntrinsicKind::Min
-            | IntrinsicKind::Max
-            | IntrinsicKind::Dot
-            | IntrinsicKind::Cross => 2,
+            IntrinsicKind::Min | IntrinsicKind::Max | IntrinsicKind::Dot | IntrinsicKind::Cross => {
+                2
+            }
             IntrinsicKind::Clamp | IntrinsicKind::Mix => 3,
         };
         if tys.len() != expected_arity {
             self.ctx.err(
                 "E0102",
                 sp,
-                format!("math intrinsic expects {expected_arity} argument(s), found {}", tys.len()),
+                format!(
+                    "math intrinsic expects {expected_arity} argument(s), found {}",
+                    tys.len()
+                ),
                 "wrong argument count",
             );
             return match ik {
@@ -1499,7 +1507,10 @@ impl BodyChecker<'_, '_> {
                 self.ctx.err(
                     "E0102",
                     sp,
-                    format!("invalid argument type(s) `{}` for math intrinsic", ks[0].canonical_name()),
+                    format!(
+                        "invalid argument type(s) `{}` for math intrinsic",
+                        ks[0].canonical_name()
+                    ),
                     "incompatible intrinsic argument types",
                 );
                 return match ik {
@@ -1521,7 +1532,11 @@ impl BodyChecker<'_, '_> {
 
     /// Type-checks `if` / `if let Some(x) = ...` expressions and records optional query column
     /// aliases (`?&T` / `?&mut T`) in `SemaCtx::query_opt_aliases`.
-    pub(super) fn check_if_expr(&mut self, node: &SyntaxNode, expected: Option<&MirType>) -> SemaTy {
+    pub(super) fn check_if_expr(
+        &mut self,
+        node: &SyntaxNode,
+        expected: Option<&MirType>,
+    ) -> SemaTy {
         self.check_if_expr_impl(node, expected, false)
     }
 
@@ -1582,10 +1597,12 @@ impl BodyChecker<'_, '_> {
                     if let Some(info) = opt_info {
                         let (_, direct_var) =
                             self.check_pattern_node(&pat, Some(&scrut_ty), false, false);
-                        if tokens_non_trivia(&pat)
-                            .first()
-                            .is_some_and(|t| t.text() == "Some")
-                        {
+                        let is_some_pat = non_trivia_tokens(&pat)
+                            .next()
+                            .is_some_and(|t| t.text() == "Some");
+                        let is_none_pat = first_child(&pat, SyntaxKind::Path)
+                            .is_some_and(|p| path_text(&p) == "None");
+                        if is_some_pat {
                             opt_col_narrow =
                                 Some((info.cursor_name.clone(), info.binding_name.clone()));
                         }
@@ -1593,20 +1610,30 @@ impl BodyChecker<'_, '_> {
                             self.ctx
                                 .query_opt_aliases
                                 .insert(key_of(node), bname.clone());
-                            opt_col_alias =
-                                Some((bname, info.inner_ty.clone(), bsp, info));
-                        } else if tokens_non_trivia(&pat)
-                            .first()
-                            .is_some_and(|t| t.text() == "Some")
-                            && first_child(&pat, SyntaxKind::Pattern)
-                                .is_some_and(|ip| tokens_non_trivia(&ip).first().is_some_and(|t| t.text() != "_"))
-                        {
-                            self.ctx.err(
-                                "E0201",
-                                span_of(&pat),
-                                "optional query column `if let` only supports `Some(binding)`, `Some(_)`, or `None`",
-                                "nested pattern not allowed on `?&T` column",
-                            );
+                            opt_col_alias = Some((bname, info.inner_ty.clone(), bsp, info));
+                        } else if is_some_pat {
+                            let inner_is_wild = first_child(&pat, SyntaxKind::Pattern)
+                                .and_then(|ip| first_child(&ip, SyntaxKind::Path))
+                                .is_some_and(|p| {
+                                    path_text(&p) == "_"
+                                        && p.parent().is_some_and(|par| par.children().count() == 1)
+                                });
+                            if inner_is_wild {
+                                self.ctx
+                                    .query_opt_aliases
+                                    .insert(key_of(node), "_".to_owned());
+                            } else {
+                                self.ctx.err(
+                                    "E0201",
+                                    span_of(&pat),
+                                    "optional query column `if let` only supports `Some(binding)`, `Some(_)`, or `None`",
+                                    "nested pattern not allowed on `?&T` column",
+                                );
+                            }
+                        } else if is_none_pat {
+                            self.ctx
+                                .query_opt_aliases
+                                .insert(key_of(node), "__none__".to_owned());
                         }
                     } else if scrut_ty != MirType::Unit {
                         let_pat = Some((pat, scrut_ty));
@@ -1761,8 +1788,7 @@ impl BodyChecker<'_, '_> {
         for arm in children_of(node, SyntaxKind::MatchArm) {
             self.push_scope();
             if let Some(pat) = first_child(&arm, SyntaxKind::Pattern) {
-                let (cov, _) =
-                    self.check_pattern_node(&pat, scrut_sema.as_known(), false, true);
+                let (cov, _) = self.check_pattern_node(&pat, scrut_sema.as_known(), false, true);
                 covers.push(cov);
             }
             let arm_hint = if discard_result {
@@ -1832,7 +1858,8 @@ impl BodyChecker<'_, '_> {
             && let Some(itok) = toks.get(1)
             && itok.kind() == SyntaxKind::IntLit
         {
-            let valid_int = expected.is_none_or(|e| e.is_int() && int_fits_negated_pat(itok.text(), e));
+            let valid_int =
+                expected.is_none_or(|e| e.is_int() && int_fits_negated_pat(itok.text(), e));
             if !valid_int {
                 self.ctx.err(
                     "E0102",
@@ -1846,8 +1873,7 @@ impl BodyChecker<'_, '_> {
         match toks.first().map(|t| (t.kind(), t.text())) {
             Some((SyntaxKind::IntLit, s)) => {
                 let valid_int = expected.is_none_or(|e| {
-                    e.is_int()
-                        && parse_int_u64(s).is_some_and(|(v, _)| int_fits_nonneg(v, e))
+                    e.is_int() && parse_int_u64(s).is_some_and(|(v, _)| int_fits_nonneg(v, e))
                 });
                 if !valid_int {
                     self.ctx.err(
@@ -1919,7 +1945,9 @@ impl BodyChecker<'_, '_> {
                     return (PatCover::Invalid, None);
                 };
                 let enum_spec = match expected {
-                    Some(MirType::Enum { name, variants }) => Some((name.as_str(), variants.as_slice())),
+                    Some(MirType::Enum { name, variants }) => {
+                        Some((name.as_str(), variants.as_slice()))
+                    }
                     Some(MirType::Struct { name, .. }) => self
                         .ctx
                         .fsms
@@ -1933,9 +1961,7 @@ impl BodyChecker<'_, '_> {
                             self.ctx.err(
                                 "E0102",
                                 span_of(pat),
-                                format!(
-                                    "mismatched enum pattern `{txt}` for `{name}`"
-                                ),
+                                format!("mismatched enum pattern `{txt}` for `{name}`"),
                                 "wrong enum type",
                             );
                             return (PatCover::Invalid, None);
@@ -1968,16 +1994,13 @@ impl BodyChecker<'_, '_> {
                 }
             }
             _ if allow_var_bind => {
-                if bind_in_scope && let Some(btok) = first_child(pat, SyntaxKind::Path).or_else(|| Some(pat.clone())).and_then(|n| tokens_non_trivia(&n).into_iter().next()) {
+                if bind_in_scope
+                    && let Some(btok) = first_child(pat, SyntaxKind::Path)
+                        .or_else(|| Some(pat.clone()))
+                        .and_then(|n| tokens_non_trivia(&n).into_iter().next())
+                {
                     let bty = expected.cloned().unwrap_or(MirType::Unit);
-                    self.insert_var(
-                        txt.clone(),
-                        bty,
-                        false,
-                        token_span(&btok),
-                        false,
-                        None,
-                    );
+                    self.insert_var(txt.clone(), bty, false, token_span(&btok), false, None);
                 }
                 (PatCover::Wildcard, Some((txt, span_of(pat))))
             }
@@ -1985,7 +2008,9 @@ impl BodyChecker<'_, '_> {
                 self.ctx.err(
                     "E0102",
                     span_of(pat),
-                    format!("unknown match pattern `{txt}` (use `_` for wildcard or `Enum::Variant`)"),
+                    format!(
+                        "unknown match pattern `{txt}` (use `_` for wildcard or `Enum::Variant`)"
+                    ),
                     "invalid pattern",
                 );
                 (PatCover::Invalid, None)
@@ -2022,11 +2047,7 @@ enum PatCover {
     Invalid,
 }
 
-fn is_pattern_exhaustive(
-    ctx: &super::SemaCtx<'_>,
-    ty: &MirType,
-    covers: &[&PatCover],
-) -> bool {
+fn is_pattern_exhaustive(ctx: &super::SemaCtx<'_>, ty: &MirType, covers: &[&PatCover]) -> bool {
     if covers.iter().any(|c| matches!(c, PatCover::Wildcard)) {
         return true;
     }
@@ -2046,20 +2067,29 @@ fn is_pattern_exhaustive(
                 .collect();
             has_none && !some_inners.is_empty() && is_pattern_exhaustive(ctx, inner, &some_inners)
         }
-        MirType::Enum { variants, .. } => variants
-            .iter()
-            .all(|(v, _)| covers.iter().any(|c| matches!(c, PatCover::EnumVar(cv) if cv == v))),
-        MirType::Struct { name, .. } if ctx.fsms.contains_key(name) => ctx.fsms[name]
-            .variants
-            .iter()
-            .all(|(v, _)| covers.iter().any(|c| matches!(c, PatCover::EnumVar(cv) if cv == v))),
+        MirType::Enum { variants, .. } => variants.iter().all(|(v, _)| {
+            covers
+                .iter()
+                .any(|c| matches!(c, PatCover::EnumVar(cv) if cv == v))
+        }),
+        MirType::Struct { name, .. } if ctx.fsms.contains_key(name) => {
+            ctx.fsms[name].variants.iter().all(|(v, _)| {
+                covers
+                    .iter()
+                    .any(|c| matches!(c, PatCover::EnumVar(cv) if cv == v))
+            })
+        }
         _ => false,
     }
 }
 
 fn extract_direct_var_pat(inner_p: &SyntaxNode) -> Option<(String, Range<usize>)> {
     let p = first_child(inner_p, SyntaxKind::Path)?;
-    if inner_p.children().count() != 1 || tokens_non_trivia(inner_p).iter().any(|t| t.kind() == SyntaxKind::Minus) {
+    if inner_p.children().count() != 1
+        || tokens_non_trivia(inner_p)
+            .iter()
+            .any(|t| t.kind() == SyntaxKind::Minus)
+    {
         return None;
     }
     let txt = path_text(&p);

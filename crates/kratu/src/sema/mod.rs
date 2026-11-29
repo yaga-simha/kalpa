@@ -174,8 +174,8 @@ pub(crate) use const_eval::{ConstVal, RepeatCountEval};
 pub(crate) use cst::{
     ExprRef, SpanKey, binary_op_kind, expr_children, expr_children_after_lparen,
     expr_children_iter, has_attr, is_expr_kind, key_of, non_trivia_tokens, nth_expr_child,
-    parse_float_f64, parse_int_u64, paths_before_lparen, token_key,
-    two_expr_children, unescape_str,
+    parse_float_f64, parse_int_u64, paths_before_lparen, token_key, two_expr_children,
+    unescape_str,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -1209,9 +1209,7 @@ impl<'a> SemaCtx<'a> {
             let disc = if let Some(int_tok) = vtoks.iter().find(|t| t.kind() == SyntaxKind::IntLit)
             {
                 match parse_int_u64(int_tok.text()) {
-                    Some((val, suf))
-                        if val <= 255 && !matches!(suf, Some("_f32" | "_f64")) =>
-                    {
+                    Some((val, suf)) if val <= 255 && !matches!(suf, Some("_f32" | "_f64")) => {
                         next_disc = (val as u16) + 1;
                         val as u8
                     }
@@ -1366,7 +1364,10 @@ impl<'a> SemaCtx<'a> {
             self.err_help(
                 "E0105",
                 sp.clone(),
-                format!("`fsm {name}` has {} variants (maximum 256 `#[repr(u8)]`)", var_names.len()),
+                format!(
+                    "`fsm {name}` has {} variants (maximum 256 `#[repr(u8)]`)",
+                    var_names.len()
+                ),
                 "exceeds 256 variants",
                 "split into sub-states or reduce variants to <= 256",
             );
@@ -1465,10 +1466,7 @@ impl<'a> SemaCtx<'a> {
                         if self.require_component(&target, sp.clone(), "in `require(...)`")
                             && let Some(ref owner) = cname
                         {
-                            req_adj
-                                .entry(owner.clone())
-                                .or_default()
-                                .push((target, sp));
+                            req_adj.entry(owner.clone()).or_default().push((target, sp));
                         }
                     }
                 }
@@ -2062,19 +2060,45 @@ mod tests {
     #[test]
     fn p0_optional_write_fsm_dup_require_cycle_and_par_filter_rejected() {
         let opt_write = "module t;\ncomponent A { x: f32 }\nsys s { query(a: ?&mut A).update(|c| { c.a.x = 1.0; }); }\nschedule Update { s }\n";
-        assert!(analyze(&parse(opt_write), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+        assert!(
+            analyze(&parse(opt_write), &HostSchema::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "E0201")
+        );
 
         let fsm_dup = "module t;\nfsm State for entity query(s: &mut State) { A, B, transition A -> B when true; }\n";
-        assert!(analyze(&parse(fsm_dup), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+        assert!(
+            analyze(&parse(fsm_dup), &HostSchema::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "E0201")
+        );
 
-        let req_cycle = "module t;\ncomponent A require(B) { x: f32 }\ncomponent B require(A) { y: f32 }\n";
-        assert!(analyze(&parse(req_cycle), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+        let req_cycle =
+            "module t;\ncomponent A require(B) { x: f32 }\ncomponent B require(A) { y: f32 }\n";
+        assert!(
+            analyze(&parse(req_cycle), &HostSchema::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "E0201")
+        );
 
         let par_filter = "module t;\ncomponent P { x: f32 }\nresource R { d: f32 }\n@par sys s(r: &mut R) { query(p: &mut P).filter(|c| { r.d = 0.0; true }).update(|c| {}); }\nschedule Update { s }\n";
-        assert!(analyze(&parse(par_filter), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0202"));
+        assert!(
+            analyze(&parse(par_filter), &HostSchema::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "E0202")
+        );
 
         let nested_changed = "module t;\ncomponent P { x: f32 }\nsys s { query(e: Entity, p: &mut P).for_each(|c| { query(q: Entity).changed<P>().entity(c.e).count(); }); }\nschedule Update { s }\n";
-        assert!(analyze(&parse(nested_changed), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0201"));
+        assert!(
+            analyze(&parse(nested_changed), &HostSchema::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "E0201")
+        );
     }
 
     #[test]
@@ -2106,7 +2130,12 @@ mod tests {
         }
 
         let enum_255 = "module t;\nenum E { V255 = 255 }\nsys s { let _o = Some(E::V255); }\nschedule Update { s }\n";
-        assert!(analyze(&parse(enum_255), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0105"));
+        assert!(
+            analyze(&parse(enum_255), &HostSchema::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "E0105")
+        );
 
         let ok_ret = "module t;\nfn f() -> i32 { return 42; }\nsys s { let _ = f(); }\nschedule Update { s }\n";
         assert!(analyze(&parse(ok_ret), &HostSchema::default()).is_ok());
@@ -2138,7 +2167,12 @@ mod tests {
             huge_fsm.push_str(&format!("    V{i},\n"));
         }
         huge_fsm.push_str("}\n");
-        assert!(analyze(&parse(&huge_fsm), &HostSchema::default()).unwrap_err().iter().any(|d| d.code == "E0105"));
+        assert!(
+            analyze(&parse(&huge_fsm), &HostSchema::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "E0105")
+        );
 
         let forward_ok = r#"
             module t::fwd;

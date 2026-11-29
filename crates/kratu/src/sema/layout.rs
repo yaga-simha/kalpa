@@ -48,13 +48,13 @@ use std::ops::Range;
 
 use kalpa_abi::FIELD_TYPE_ARRAY;
 
-use super::{SemaCtx, SemaTy};
 use super::builtins::{PrimitiveLookup, lookup_primitive_type};
 use super::const_eval::ConstVal;
 use super::cst::{
     after_eq_lit_token, first_ident, first_ident_name_span, is_expr_kind, key_of, parse_int_u64,
     token_span,
 };
+use super::{SemaCtx, SemaTy};
 use crate::mir::types::{MirConst, MirField, MirType, align_up};
 use crate::syntax::{
     SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,

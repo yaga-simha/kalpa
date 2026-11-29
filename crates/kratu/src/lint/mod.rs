@@ -244,6 +244,7 @@ pub fn lint_kratu(source: &str, schema: &HostSchema, config: &LintConfig) -> Lin
             raw_diags.extend(errors);
             if let Some(root) = parsed.root() {
                 lint_missing_module_header(&root, &mut raw_diags);
+                lint_unused_externs(&root, &mut raw_diags);
             }
         }
     }
@@ -819,9 +820,21 @@ schedule Update { s }
             .filter(|d| d.code == "W0205")
             .map(|d| d.message.as_str())
             .collect();
-        assert!(w0205_msgs.iter().any(|m| m.contains("HitEv")), "{w0205_msgs:?}");
-        assert!(w0205_msgs.iter().any(|m| m.contains("GlobalTransform")), "{w0205_msgs:?}");
-        assert!(!w0205_msgs.iter().any(|m| m.contains("`entity`")), "{w0205_msgs:?}");
-        assert!(!w0205_msgs.iter().any(|m| m.contains("`Transform`")), "{w0205_msgs:?}");
+        assert!(
+            w0205_msgs.iter().any(|m| m.contains("HitEv")),
+            "{w0205_msgs:?}"
+        );
+        assert!(
+            w0205_msgs.iter().any(|m| m.contains("GlobalTransform")),
+            "{w0205_msgs:?}"
+        );
+        assert!(
+            !w0205_msgs.iter().any(|m| m.contains("`entity`")),
+            "{w0205_msgs:?}"
+        );
+        assert!(
+            !w0205_msgs.iter().any(|m| m.contains("`Transform`")),
+            "{w0205_msgs:?}"
+        );
     }
 }

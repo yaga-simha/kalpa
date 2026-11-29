@@ -143,7 +143,9 @@ pub(crate) fn check_bodies(ctx: &mut SemaCtx<'_>, root: &SyntaxNode) {
 fn collect_schedule_set_names(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     for ch in children_of(node, SyntaxKind::SchedNode) {
         let toks = tokens_non_trivia(&ch);
-        if toks.first().is_some_and(|t| matches!(t.text(), "set" | "chain"))
+        if toks
+            .first()
+            .is_some_and(|t| matches!(t.text(), "set" | "chain"))
             && let Some(name_tok) = toks.get(1)
         {
             ctx.schedule_sets.insert(name_tok.text().to_owned());
@@ -834,7 +836,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 self.has_entity_cmds = true;
                 for p in paths_before_lparen(stmt) {
                     let cname = path_text(&p);
-                    if self.ctx.require_component(&cname, span_of(&p), "in `remove`")
+                    if self
+                        .ctx
+                        .require_component(&cname, span_of(&p), "in `remove`")
                         && let Some(cinfo) = self.ctx.components.get(&cname)
                         && (cinfo.readonly || cinfo.is_relation)
                     {
@@ -1035,11 +1039,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         let _ = toks.next(); // `let`
         let mutable = has_token(stmt, SyntaxKind::KwMut);
         let name_tok = toks.find(|t| t.kind() == SyntaxKind::Ident);
-        let ann_ty = first_child(stmt, SyntaxKind::Type)
-            .map(|t| self.ctx.resolve_type_node_sema(&t, false));
+        let ann_ty =
+            first_child(stmt, SyntaxKind::Type).map(|t| self.ctx.resolve_type_node_sema(&t, false));
         let hint = ann_ty.as_ref().and_then(SemaTy::as_known);
-        let init_ty = nth_expr_child(stmt, 0)
-            .map_or(SemaTy::Error, |ex| self.check_expr_ref(&ex, hint));
+        let init_ty =
+            nth_expr_child(stmt, 0).map_or(SemaTy::Error, |ex| self.check_expr_ref(&ex, hint));
         if let Some(ref ann) = ann_ty {
             self.expect_ty(
                 &init_ty,
@@ -1073,13 +1077,13 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     .into_iter()
                     .find(|t| t.kind().is_assign_op())
                     .map(|t| t.kind());
-                let valid_vec_scale = matches!(
-                    assign_op,
-                    Some(SyntaxKind::StarEq | SyntaxKind::SlashEq)
-                ) && matches!(
-                    lhs_ty.as_known(),
-                    Some(MirType::Vec2 | MirType::Vec3 | MirType::Vec4)
-                ) && rhs_ty.as_known() == Some(&MirType::F32);
+                let valid_vec_scale =
+                    matches!(assign_op, Some(SyntaxKind::StarEq | SyntaxKind::SlashEq))
+                        && matches!(
+                            lhs_ty.as_known(),
+                            Some(MirType::Vec2 | MirType::Vec3 | MirType::Vec4)
+                        )
+                        && rhs_ty.as_known() == Some(&MirType::F32);
                 if !valid_vec_scale {
                     self.expect_ty(
                         &rhs_ty,
