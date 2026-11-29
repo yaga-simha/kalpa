@@ -4322,36 +4322,38 @@ schedule Update { tick }
         assert!(rust.contains("continue;"), "{rust}");
         assert!(rust.contains("break 'cb"), "{rust}");
 
-        let mut mir = MirModule::default();
-        mir.name = "test::mir_edges".into();
-        mir.systems.push(MirSystem {
-            name: "f".into(),
-            is_par: false,
-            params: vec![],
-            queries: vec![],
-            body: vec![
-                MirStmt::Let {
-                    name: "b".into(),
-                    ty: MirType::Bool,
-                    mutable: false,
-                    expr: MirExpr::Cast {
-                        expr: Box::new(MirExpr::Literal(MirConst::I32(1))),
-                        from: MirType::I32,
-                        to: MirType::Bool,
+        let mir = MirModule {
+            name: "test::mir_edges".into(),
+            systems: vec![MirSystem {
+                name: "f".into(),
+                is_par: false,
+                params: vec![],
+                queries: vec![],
+                body: vec![
+                    MirStmt::Let {
+                        name: "b".into(),
+                        ty: MirType::Bool,
+                        mutable: false,
+                        expr: MirExpr::Cast {
+                            expr: Box::new(MirExpr::Literal(MirConst::I32(1))),
+                            from: MirType::I32,
+                            to: MirType::Bool,
+                        },
                     },
-                },
-                MirStmt::Let {
-                    name: "u".into(),
-                    ty: MirType::U32,
-                    mutable: false,
-                    expr: MirExpr::MathIntrinsic {
-                        kind: IntrinsicKind::Abs,
-                        args: vec![MirExpr::Literal(MirConst::U32(1))],
+                    MirStmt::Let {
+                        name: "u".into(),
                         ty: MirType::U32,
+                        mutable: false,
+                        expr: MirExpr::MathIntrinsic {
+                            kind: IntrinsicKind::Abs,
+                            args: vec![MirExpr::Literal(MirConst::U32(1))],
+                            ty: MirType::U32,
+                        },
                     },
-                },
-            ],
-        });
+                ],
+            }],
+            ..Default::default()
+        };
         let mir_rust = transpile_rust(&mir).expect("transpile mir");
         assert!(mir_rust.contains("1_i32 != 0"), "{mir_rust}");
         assert!(!mir_rust.contains(".abs()"), "{mir_rust}");
