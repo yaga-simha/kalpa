@@ -1064,13 +1064,18 @@ fn lsp_spec_p2_regressions() {
     );
     state.upsert(uri.into(), src.into());
 
+    let pos_after = |text: &str, needle: &str, offset: u64| {
+        let p = cursor_pos(text, needle);
+        json!({ "line": p["line"], "character": p["character"].as_u64().unwrap() + offset })
+    };
+
     // 1. `@meta(k: 1)` must not appear as a variant completion of `S::`
     let s_comp_src = src.replace("let _k = Key::", "let _s = S::");
     state.upsert("file:///p2_s.kratu".into(), s_comp_src.clone());
     let s_comps = state
         .handle_request(
             "textDocument/completion",
-            &json!({"textDocument": {"uri": "file:///p2_s.kratu"}, "position": cursor_pos(&s_comp_src, "S::\n")}),
+            &json!({"textDocument": {"uri": "file:///p2_s.kratu"}, "position": pos_after(&s_comp_src, "S::\n", 3)}),
         )
         .unwrap();
     let s_json = s_comps.to_string();
@@ -1087,7 +1092,7 @@ fn lsp_spec_p2_regressions() {
     let key_comps = state
         .handle_request(
             "textDocument/completion",
-            &json!({"textDocument": {"uri": uri}, "position": cursor_pos(src, "Key::\n")}),
+            &json!({"textDocument": {"uri": uri}, "position": pos_after(src, "Key::\n", 5)}),
         )
         .unwrap()
         .to_string();
@@ -1099,22 +1104,32 @@ fn lsp_spec_p2_regressions() {
     let vec_comps = state
         .handle_request(
             "textDocument/completion",
-            &json!({"textDocument": {"uri": uri}, "position": cursor_pos(src, "vec3::\n")}),
+            &json!({"textDocument": {"uri": uri}, "position": pos_after(src, "vec3::\n", 6)}),
         )
         .unwrap()
         .to_string();
     assert!(vec_comps.contains("\"X\""), "missing vec3::X: {vec_comps}");
 
-    // 3. System-scoped hover: hovering `same_name` in `beta` must show `bool`, not `i32` from `alpha`
+    // 3. System-scoped hover: hovering `c.same_name` in `beta` must show `CompB`, not `CompA` from `alpha`
+    let hover_uri = "file:///p2_hover.kratu";
+    let hover_src = concat!(
+        "module demo::p2_hover;\n",
+        "component CompA { a: i32 = 1 }\n",
+        "component CompB { b: bool = true }\n",
+        "sys alpha { query(same_name: &CompA).for_each(|c| { let _a = c.same_name.a; }); }\n",
+        "sys beta { query(same_name: &CompB).for_each(|c| { let _b = c.same_name.b; }); }\n",
+        "schedule Update { alpha, beta }\n",
+    );
+    state.upsert(hover_uri.into(), hover_src.into());
     let hover_beta = state
         .handle_request(
             "textDocument/hover",
-            &json!({"textDocument": {"uri": uri}, "position": cursor_pos(src, "same_name; }\nsys key_ctx")}),
+            &json!({"textDocument": {"uri": hover_uri}, "position": pos_after(hover_src, "let _b = c.", 11)}),
         )
         .unwrap()
         .to_string();
     assert!(
-        hover_beta.contains("bool"),
-        "cross-system hover leaked alpha's i32: {hover_beta}"
+        hover_beta.contains("CompB") && !hover_beta.contains("CompA"),
+        "cross-system hover leaked alpha's CompA: {hover_beta}"
     );
 }

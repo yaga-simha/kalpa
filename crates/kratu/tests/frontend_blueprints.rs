@@ -1492,10 +1492,10 @@ schedule Update { s }
         let src = r#"
 module test::top_entity_paramset;
 component P { x: f32 = 0.0 }
-sys s {
-    let e = spawn { P { x: 0.0 } };
+resource Target { e: Entity }
+sys s(t: &Target) {
     query(p: &mut P).update(|c| { c.p.x += 1.0; });
-    query(p: &P).entity(e).for_each(|c| { info!("{}", c.p.x); });
+    query(p: &P).entity(t.e).for_each(|c| { info!("{}", c.p.x); });
 }
 schedule Update { s }
 "#;
@@ -1519,10 +1519,10 @@ schedule Update { s }
         let par_entity_only = r#"
 module test::par_entity_only;
 component P { x: f32 = 0.0 }
+resource Target { e: Entity }
 @par
-sys s {
-    let e = spawn { P { x: 0.0 } };
-    query(p: &mut P).entity(e).update(|c| { c.p.x += 1.0; });
+sys s(t: &Target) {
+    query(p: &mut P).entity(t.e).update(|c| { c.p.x += 1.0; });
 }
 schedule Update { s }
 "#;
@@ -1555,7 +1555,7 @@ schedule Update { s }
             "module t;\nsys s { let mut b = true; b /= false; }\nschedule Update { s }\n",
             "module t;\nsys s { trigger(42); }\nschedule Update { s }\n",
             "module t;\nsys s { send(42); }\nschedule Update { s }\n",
-            "module t;\nextern component GlobalTransform;\nsys s { let e = Entity::from_raw(0_u32); remove<GlobalTransform>(e); }\nschedule Update { s }\n",
+            "module t;\nextern component GlobalTransform;\ncomponent P { x: f32 = 0.0 }\nsys s { query(e: Entity, p: &P).for_each(|c| { remove<GlobalTransform>(c.e); }); }\nschedule Update { s }\n",
             "module t;\nsys s { for i in true..\"x\" {} }\nschedule Update { s }\n",
             "module t;\ncomponent C { v: i32 = 0 }\nsys s { spawn_batch(\"a\"..true, |_i| { C {} }); }\nschedule Update { s }\n",
         ] {
@@ -1610,16 +1610,20 @@ schedule Update { s }
             p_empty_closure.diagnostics
         );
 
-        // P1 #12: `Option<Option<u32>>` splits `>>` and fails with E0104 (not E0002 syntax error)
-        let nested_opt =
+        // P1 #12: `Option<Option<u32>>` splits `>>` and compiles cleanly, while oversized
+        // `Option<Option<[vec4; 65536]>>` splits `>>` and fails with E0104 (not E0002 syntax error)
+        let nested_ok =
             "module t;\nsys s { let _x: Option<Option<u32>> = None; }\nschedule Update { s }\n";
-        let p_nested = parse(nested_opt);
+        let _ = assert_compiles_clean!(nested_ok);
+
+        let nested_oversized = "module t;\nsys s { let _x: Option<Option<[vec4; 65536]>> = None; }\nschedule Update { s }\n";
+        let p_nested = parse(nested_oversized);
         assert!(
             p_nested.diagnostics.is_empty(),
             "{:?}",
             p_nested.diagnostics
         );
-        assert_has_diag_code!(analyze_err(nested_opt), "E0104");
+        assert_has_diag_code!(analyze_err(nested_oversized), "E0104");
 
         // P1 #15: integer range overflow & repeat count
         for bad in [
@@ -1633,10 +1637,10 @@ schedule Update { s }
             );
         }
 
-        // P1 #16: zero-length arrays / InlineStr float suffix
+        // P1 #16: zero-length array indexing / InlineStr float suffix / untyped empty literal
         for bad in [
             "module t;\ncomponent A { s: InlineStr<32_f32> = \"a\" }\n",
-            "module t;\ncomponent A { z: [u32; 0] = [] }\n",
+            "module t;\nsys s { let z: [u32; 0] = []; let _x = z[0]; }\nschedule Update { s }\n",
             "module t;\nsys s { let _e = []; }\nschedule Update { s }\n",
         ] {
             let p = parse(bad);
