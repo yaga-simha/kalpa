@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use kalpa_abi::{
     CmdOpcode, ENTITY_REF_EXISTING, ENTITY_REF_ROOT, ENTITY_REF_TEMP, GIZMO_KIND_SPHERE,
-    LOG_LEVEL_ERROR, LOG_LEVEL_FAULT, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG,
-    RESOLVE_KIND_REL, RESOLVE_KIND_STATE,
+    LOG_LEVEL_ERROR, LOG_LEVEL_FAULT, OBS_CTX_STOP_PROPAGATE, RESOLVE_KIND_COMP,
+    RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_STATE,
 };
 
 use crate::backend_types::{
@@ -1254,7 +1254,11 @@ impl<'a> FuncEmit<'a> {
                 inclusive,
                 item,
             } => self.emit_cmd_spawn_batch(var, start, end, *inclusive, item)?,
-            MirStmt::Insert { entity, comps } => self.emit_cmd_insert(entity, comps)?,
+            MirStmt::Insert {
+                entity,
+                comps,
+                observers,
+            } => self.emit_cmd_insert(entity, comps, observers)?,
             MirStmt::Remove { entity, comps } => self.emit_cmd_remove(entity, comps)?,
             MirStmt::Despawn { entity } => {
                 let ent = self.emit_eval_to_local(entity, &MirType::Entity)?;
@@ -1273,6 +1277,19 @@ impl<'a> FuncEmit<'a> {
                 payload,
             } => self.emit_cmd_trigger(target.as_ref(), event, payload)?,
             MirStmt::SendMsg { message, payload } => self.emit_cmd_send_msg(message, payload)?,
+            MirStmt::StopPropagation => {
+                if let Some(ctx_loc) = self.unit_ctx_local {
+                    let next = self.fb.local(ValType::I32);
+                    self.fb.local_get(ctx_loc);
+                    self.fb.i32_load(0);
+                    self.fb.i32_const(OBS_CTX_STOP_PROPAGATE as i32);
+                    self.fb.op(0x72); // i32.or
+                    self.fb.local_set(next);
+                    self.fb.local_get(ctx_loc);
+                    self.fb.local_get(next);
+                    self.fb.i32_store(0);
+                }
+            }
             MirStmt::QueryChain(q) => {
                 self.emit_query_chain(q, q.bind_result.is_some())?;
                 if let Some(bname) = &q.bind_result {
@@ -5553,6 +5570,20 @@ impl<'a> FuncEmit<'a> {
                 ctx.emit_comp_entries(rec, 32, &sp.comps)
             },
         )?;
+        for &obs_idx in &sp.observers {
+            self.emit_cmd_static_record(cb, CmdOpcode::Observe, 0, 16, |ctx, rec| {
+                ctx.fb.local_get(rec);
+                ctx.fb.i64_const(i64::from(temp_slot));
+                ctx.fb.i64_store(16);
+                ctx.fb.local_get(rec);
+                ctx.fb.i32_const(obs_idx as i32);
+                ctx.fb.i32_store(24);
+                ctx.fb.local_get(rec);
+                ctx.fb.i32_const(i32::from(ENTITY_REF_TEMP));
+                ctx.fb.i32_store(28);
+                Ok(())
+            })?;
+        }
         for ch in &sp.children {
             self.emit_spawn_tree(cb, ch, Some(temp_slot), temp_ids)?;
         }
@@ -5837,25 +5868,43 @@ impl<'a> FuncEmit<'a> {
         &mut self,
         entity: &MirExpr,
         comps: &[MirSpawnComp],
+        observers: &[u32],
     ) -> Result<(), KratuError> {
         let ent = self.emit_eval_to_local(entity, &MirType::Entity)?;
-        let plen = comps_payload_len(comps);
         self.emit_with_cmd_buf(|ctx, cb| {
-            ctx.emit_cmd_static_record(
-                cb,
-                CmdOpcode::Insert,
-                ENTITY_REF_EXISTING,
-                plen,
-                |c, rec| {
+            if !comps.is_empty() {
+                let plen = comps_payload_len(comps);
+                ctx.emit_cmd_static_record(
+                    cb,
+                    CmdOpcode::Insert,
+                    ENTITY_REF_EXISTING,
+                    plen,
+                    |c, rec| {
+                        c.fb.local_get(rec);
+                        c.fb.local_get(ent);
+                        c.fb.i64_store(16);
+                        c.fb.local_get(rec);
+                        c.fb.i32_const(comps.len() as i32);
+                        c.fb.i32_store(24);
+                        c.emit_comp_entries(rec, 32, comps)
+                    },
+                )?;
+            }
+            for &obs_idx in observers {
+                ctx.emit_cmd_static_record(cb, CmdOpcode::Observe, 0, 16, |c, rec| {
                     c.fb.local_get(rec);
                     c.fb.local_get(ent);
                     c.fb.i64_store(16);
                     c.fb.local_get(rec);
-                    c.fb.i32_const(comps.len() as i32);
+                    c.fb.i32_const(obs_idx as i32);
                     c.fb.i32_store(24);
-                    c.emit_comp_entries(rec, 32, comps)
-                },
-            )
+                    c.fb.local_get(rec);
+                    c.fb.i32_const(i32::from(ENTITY_REF_EXISTING));
+                    c.fb.i32_store(28);
+                    Ok(())
+                })?;
+            }
+            Ok(())
         })
     }
 

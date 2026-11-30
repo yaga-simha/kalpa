@@ -1,0 +1,139 @@
+// ============================================================================
+// Stress 7: Hot-Reload & Lifecycle (States/SubStates, DespawnOnExit, OncePre/Post, Observers)
+// ============================================================================
+@meta(title: "Stress: Hot-Reload & Lifecycle", color: "#10b981")
+module stress::stress_hotreload_lifecycle;
+
+use kalpa::prelude;
+
+state CyclePhase { @default Warmup, Active, Teardown }
+substate InnerStage of CyclePhase::Active { @default StageOne, StageTwo }
+
+tag CycleToken, InnerToken;
+
+@sparse component EphemeralTag { generation: u32 = 0 }
+
+component CycleEntity require(Transform) {
+    seq: u32 = 0,
+    alive_ticks: u32 = 0,
+}
+
+// Structured resource designed for live field-wise migration across hot-reloads
+resource LifecycleCounters {
+    reload_epoch: u32 = 1,
+    once_pre_hits: u32 = 0,
+    once_post_hits: u32 = 0,
+    phase_entries: u32 = 0,
+    phase_exits: u32 = 0,
+    observer_fires: u32 = 0,
+    last_order_tag: u32 = 0,
+}
+
+entity event LifecyclePing { seq: u32 }
+
+on on_token_ping(ev: LifecyclePing, target: Entity, cnt: &mut LifecycleCounters) {
+    let _t = target;
+    let _s = ev.seq;
+    cnt.observer_fires += 1_u32;
+}
+
+on add<EphemeralTag>(target: Entity, cnt: &mut LifecycleCounters) {
+    let _t = target;
+    cnt.observer_fires += 1_u32;
+}
+
+on remove<EphemeralTag>(target: Entity, cnt: &mut LifecycleCounters) {
+    let _t = target;
+    cnt.observer_fires += 1_u32;
+}
+
+sys setup_lifecycle_root {
+    spawn {
+        EntityName("lifecycle_cam"),
+        Transform { translation: vec3(0.0, 6.0, 12.0), rotation: math::quat_from_euler(vec3(-0.45, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.02, 0.04, 0.03, 1.0) },
+    };
+}
+
+sys enter_active_phase(cnt: &mut LifecycleCounters) {
+    cnt.phase_entries += 1_u32;
+    let gen_id = cnt.phase_entries;
+
+    spawn_batch(0..8, |i| {
+        DespawnOnExit(CyclePhase::Active),
+        CycleToken,
+        EphemeralTag { generation: gen_id },
+        CycleEntity { seq: i, alive_ticks: 0_u32 },
+        Transform { translation: vec3((i as f32 - 3.5) * 1.3, 1.0, 0.0) },
+        MeshSource { kind: 0_u8, dims: vec4(0.5, 0.5, 0.5, 0.0) },
+        SurfaceParams { base_color: vec4(0.15, 0.9, 0.55, 1.0) },
+    });
+
+    // Dynamic entity-scoped observer on a DespawnOnExit entity (must prune cleanly on exit/reload)
+    spawn {
+        EntityName("active_scoped_observer"),
+        DespawnOnExit(CyclePhase::Active),
+        CycleToken,
+        CycleEntity { seq: 99_u32, alive_ticks: 0_u32 },
+        Transform { translation: vec3(0.0, 2.2, 0.0) },
+        observe(on_token_ping),
+    };
+}
+
+sys enter_inner_stage(cnt: &LifecycleCounters) {
+    let _ep = cnt.reload_epoch;
+    spawn {
+        EntityName("inner_stage_token"),
+        DespawnOnExit(InnerStage::StageOne),
+        InnerToken,
+        CycleEntity { seq: 100_u32, alive_ticks: 0_u32 },
+        Transform { translation: vec3(0.0, 3.0, 0.0) },
+        observe(on_token_ping),
+    };
+}
+
+sys exit_active_phase(cnt: &mut LifecycleCounters) {
+    cnt.phase_exits += 1_u32;
+}
+
+sys once_pre_marker(cnt: &mut LifecycleCounters) {
+    cnt.once_pre_hits += 1_u32;
+    cnt.last_order_tag = 1_u32;
+}
+
+sys once_post_marker(cnt: &mut LifecycleCounters) {
+    cnt.once_post_hits += 1_u32;
+    assert!(cnt.last_order_tag == 2_u32 || cnt.last_order_tag == 1_u32, "Unexpected OncePre/OncePost order");
+    cnt.last_order_tag = 3_u32;
+}
+
+sys cycle_state_machine(cnt: &mut LifecycleCounters) {
+    cnt.last_order_tag = 2_u32;
+    query(ce: &mut CycleEntity).with<CycleToken>().update(|c| {
+        c.ce.alive_ticks += 1_u32;
+    });
+
+    if let Some(obs_e) = single(e: Entity).named("active_scoped_observer") {
+        trigger(obs_e, LifecyclePing { seq: cnt.phase_entries });
+    }
+
+    if in_state(CyclePhase::Warmup) {
+        set_state(CyclePhase::Active);
+    } else if in_state(InnerStage::StageOne) {
+        set_state(InnerStage::StageTwo);
+    } else if in_state(InnerStage::StageTwo) {
+        set_state(CyclePhase::Teardown);
+    } else if in_state(CyclePhase::Teardown) {
+        set_state(CyclePhase::Warmup);
+    }
+}
+
+schedule Startup { setup_lifecycle_root }
+schedule OnEnter(CyclePhase::Active) { enter_active_phase }
+schedule OnExit(CyclePhase::Active) { exit_active_phase }
+schedule OnEnter(InnerStage::StageOne) { enter_inner_stage }
+schedule FixedUpdate {
+    once(pre) once_pre_marker,
+    chain LifecycleLoop { cycle_state_machine }
+    once once_post_marker,
+}

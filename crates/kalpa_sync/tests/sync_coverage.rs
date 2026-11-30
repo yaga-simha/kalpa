@@ -6,7 +6,15 @@
 fn schema_catalog_and_default_bytes_are_consistent() {
     let enabled = kalpa_sync::schema::sync_type_schemas();
     let disabled = kalpa_sync::schema::disabled_sync_feature_catalog();
-    assert_eq!(enabled.len() + disabled.len(), 23);
+    assert!(enabled.len() + disabled.len() >= 23);
+    #[cfg(feature = "bevy_ui")]
+    assert!(enabled.iter().any(|m| m.name == "UiLayout"));
+    #[cfg(not(feature = "bevy_ui"))]
+    assert!(disabled.iter().any(|(n, feat)| *n == "UiLayout" && *feat == "bevy_ui"));
+    #[cfg(feature = "bevy_feathers")]
+    assert!(enabled.iter().any(|m| m.name == "UiButton"));
+    #[cfg(not(feature = "bevy_feathers"))]
+    assert!(disabled.iter().any(|(n, feat)| *n == "UiButton" && *feat == "bevy_feathers"));
     for meta in &enabled {
         assert_eq!(meta.default_bytes.len(), meta.size as usize);
         assert!(meta.rust_import_path.starts_with("kalpa_sync::"));

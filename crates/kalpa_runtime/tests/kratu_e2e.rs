@@ -4,9 +4,10 @@
 //!
 //! # Intent
 //!
-//! Prove that real `.kratu` programs—from minimal hot-swapped systems up to the sandbox `cube.kratu`,
-//! the state/substate/FSM/observer arena, and `@par` direct-linked `extern fn` fields—compile,
-//! execute, hot-swap, roll back atomically on failure, and unload cleanly inside Bevy `0.20`.
+//! Prove that real `.kratu` programs—from minimal hot-swapped systems up to the sandbox
+//! `features/01_ecs_queries.kratu`, the state/substate/FSM/observer arena, and `@par` direct-linked
+//! `extern fn` fields—compile, execute, hot-swap, roll back atomically on failure, and unload
+//! cleanly inside Bevy `0.20`.
 //!
 //! # How the Kratu JIT E2E Harness Works
 //!
@@ -22,8 +23,8 @@
 //!   `AssetServer`, simulate live edits via `AssetEvent::Modified`, and verify atomic topological
 //!   cascades and last-known-good (LKG) rollbacks at `ModLifecycleFlush`.
 //! - **Feature-integration tests** exercise complete multi-feature Kratu programs: the live
-//!   sandbox `cube.kratu` script, the state/substate/FSM/relation/observer arena, and the `@par`
-//!   hologram field calling a direct-linked `extern fn` leaf symbol.
+//!   sandbox `features/01_ecs_queries.kratu` script, the state/substate/FSM/relation/observer arena,
+//!   and the `@par` hologram field calling a direct-linked `extern fn` leaf symbol.
 //!
 //! # Constraints & Outcomes
 //!
@@ -47,8 +48,8 @@ use bevy::prelude::{Assets, ChildOf, Time, Transform, World};
 use bevy::time::Fixed;
 use kalpa_runtime::{
     BlobAsset, DEFAULT_MOD_HEAP_LIMIT, DynamicStates, FrameTime, KalpaDespawnOnExit,
-    KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry, KratuLoadError, LightParams, MeshSource,
-    ModId, ShaderUniforms, SurfaceAssets, SurfaceParams, build_host_schema, host_api_syms,
+    KalpaInspectorExt, KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry, KratuLoadError,
+    MeshSource, ModId, ShaderUniforms, build_host_schema, host_api_syms,
 };
 
 use common::{TempAssetDir, TestApp, assert_approx_f32};
@@ -566,25 +567,20 @@ schedule FixedUpdate { move_it }
     );
 }
 
-/// **Live execution of the real `examples/sandbox/assets/scripts/cube.kratu` script.**
+/// **Live execution of the real `examples/sandbox/assets/scripts/features/01_ecs_queries.kratu` script.**
 ///
-/// Why it matters: Regression guard ensuring the flagship sandbox script compiles with zero
-/// warnings, spawns its hero cube + child orbit light + 12 `SpawnBatch` pillars, animates
-/// `Transform` via `host_quat_from_euler`, and re-triggers `verify_scene` cleanly via `O`.
-///
-/// Flow:
-/// 1. Run one initial `update()` to simulate `Startup` already having completed before async load.
-/// 2. Compile & load `cube.kratu`, insert 60 Hz `Time<Fixed>`, and run `update()` + `FixedUpdate`.
-/// 3. Verify `hero_cube` mesh/shader assets, `orbit_light` `ChildOf(hero_cube)` + `LightParams`,
-///    non-identity hero rotation, 12 spawned pillars, and `trigger_once_systems() == 1`.
+/// Why it matters: Regression guard ensuring the flagship ECS feature script compiles with zero
+/// warnings, spawns its `ecs_anchor` + 4 `SpawnBatch` `ecs_mover` entities, animates
+/// `Transform`, and collects `QueryMetrics`.
 #[test]
-fn sandbox_cube_kratu_live_execution() {
+fn sandbox_ecs_queries_kratu_live_execution() {
     let mut app = KratuHarness::new();
     // Simulate Startup already having run (async AssetServer load case).
     app.update();
 
-    let cube_src = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
-    let (_mod_id, ms) = app.compile_and_load_timed(cube_src, "sandbox_cube", |_| {}, &[]);
+    let ecs_src =
+        include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
+    let (_mod_id, ms) = app.compile_and_load_timed(ecs_src, "sandbox_ecs_queries", |_| {}, &[]);
     assert!(ms < 15.0 || cfg!(debug_assertions), "compile took {ms} ms");
 
     // Advance FixedTime and run main update + FixedUpdate.
@@ -593,41 +589,36 @@ fn sandbox_cube_kratu_live_execution() {
     app.update();
     app.run_fixed();
 
-    let hero = app.expect_entity("hero_cube");
-    let light = app.expect_entity("orbit_light");
-    assert_eq!(
-        app.world().get::<ChildOf>(light).map(ChildOf::parent),
-        Some(hero)
-    );
-    assert!(app.world().get::<LightParams>(light).is_some());
+    let anchor = app.expect_entity("ecs_anchor");
+    let mesh = app.world().get::<MeshSource>(anchor).expect("MeshSource");
+    assert_eq!(mesh.kind, 1);
+    let tf = *app.world().get::<Transform>(anchor).expect("Transform");
+    assert!(tf.translation.y > 0.5);
 
-    let mesh = app.world().get::<MeshSource>(hero).expect("MeshSource");
-    assert_eq!(mesh.kind, 0);
-    assert_eq!(mesh.dims, [1.0, 1.0, 1.0, 0.0]);
-    let assets = app
+    let mover_count = app.count_named("ecs_mover");
+    assert_eq!(mover_count, 4);
+
+    let metrics_meta = app
         .world()
-        .get::<SurfaceAssets>(hero)
-        .expect("SurfaceAssets");
-    assert_eq!(assets.frag_shader.as_str(), "shaders/hologram.wesl");
-
-    // Verify `orbit_cubes` wrote Transform.translation & rotation (`host_quat_from_euler`).
-    let tf = *app.world().get::<Transform>(hero).expect("Transform");
-    assert!((tf.translation.y - 1.35).abs() < 0.5);
-    assert_ne!(tf.rotation, bevy::math::Quat::IDENTITY);
-
-    // Verify `Pillar` count (12 spawned via SpawnBatch).
-    let pillar_count = {
-        let world = app.world_mut();
-        let mut q = world.query::<(&MeshSource, &SurfaceParams)>();
-        q.iter(world)
-            .filter(|(m, _)| m.kind == 0 && m.dims == [0.5, 1.0, 0.5, 0.0])
-            .count()
-    };
-    assert_eq!(pillar_count, 12);
-
-    // Verify `O` hotkey re-triggers `verify_scene` cleanly.
-    assert_eq!(app.world_mut().trigger_once_systems(), 1);
-    app.run_fixed();
+        .kalpa_types()
+        .iter()
+        .find(|t| t.name == "QueryMetrics")
+        .expect("QueryMetrics meta");
+    let mut buf = Vec::new();
+    assert!(app.world().read_pod_resource_into(metrics_meta.handle, &mut buf));
+    let active_off = metrics_meta
+        .fields
+        .iter()
+        .find(|f| f.name == "active_count")
+        .expect("active_count")
+        .offset as usize;
+    let active_count = u32::from_le_bytes([
+        buf[active_off],
+        buf[active_off + 1],
+        buf[active_off + 2],
+        buf[active_off + 3],
+    ]);
+    assert_eq!(active_count, 4);
 }
 
 /// **States, substates, FSM, `@sparse` components, observers, messages, and `ChildOf`.**

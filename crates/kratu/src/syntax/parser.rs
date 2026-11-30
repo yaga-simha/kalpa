@@ -737,11 +737,11 @@ impl<'a> Parser<'a> {
                 p.expect(KwEvent, "`event` after `extern entity`");
             } else if p.eat_ctx("opaque") {
                 p.expect(KwResource, "`resource` after `extern opaque`");
-            } else if !p.eat_any(&[KwComponent, KwResource, KwEvent, KwMessage, KwSys])
+            } else if !p.eat_any(&[KwStruct, KwComponent, KwResource, KwEvent, KwMessage, KwSys])
                 && !p.eat_ctx("set")
             {
                 p.err_e0002(
-                    "expected `component`, `resource`, `opaque resource`, `event`, `message`, `sys`, `set`, or `fn` after `extern`",
+                    "expected `struct`, `component`, `resource`, `opaque resource`, `event`, `message`, `sys`, `set`, or `fn` after `extern`",
                     "invalid `extern` item",
                 );
             }
@@ -1027,6 +1027,9 @@ impl<'a> Parser<'a> {
                 p.parse_path();
                 p.parens(|p| {
                     p.expect_ident("event parameter");
+                    if p.eat(Colon) {
+                        p.parse_path();
+                    }
                     if p.eat(Comma) && !p.at(RParen) {
                         if p.nth_is(1, Colon) && p.nth_ident(2, "Entity") {
                             p.expect_ident("target parameter");

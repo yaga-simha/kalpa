@@ -5,14 +5,14 @@ This guide walks through the entire `crates/kratu` compiler (`#![forbid(unsafe_c
 1. **`kratu::compile_jit`** — In-memory `cranelift-jit` machine code running inside `kalpa_runtime` (`KalpaPlugin`) via the frozen 13-slot ABI.
 2. **`kratu::transpile_rust`** — Standalone, `#![forbid(unsafe_code)]` Bevy `0.20.1` Rust `Plugin` source with **zero `kalpa_runtime`** and **zero `CmdBuf`** dependencies.
 
-To keep everything concrete, we trace a single real script—[`examples/sandbox/assets/scripts/cube.kratu`](../examples/sandbox/assets/scripts/cube.kratu)—from characters on disk all the way to Cranelift CLIF IR and generated Bevy Rust.
+To keep everything concrete, we trace a classic orbit-cube blueprint (`sandbox::cube`, preserved in [`crates/kratu/tests/common/mod.rs`](../crates/kratu/tests/common/mod.rs) and mirrored by [`examples/sandbox/assets/scripts/features/01_ecs_queries.kratu`](../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu)) from characters on disk all the way to Cranelift CLIF IR and generated Bevy Rust.
 
 ---
 
 ## Compiler Pipeline Overview
 
 ```text
-  examples/sandbox/assets/scripts/cube.kratu (&str)
+  .kratu source (&str, e.g. features/01_ecs_queries.kratu)
      │
      ▼ 1. kratu::parse(source)                      [syntax/{lexer,parser}.rs]
   ParseOutput (lossless rowan GreenNode + syntax Diagnostics)
@@ -36,9 +36,9 @@ To keep everything concrete, we trace a single real script—[`examples/sandbox/
 
 ---
 
-## Concrete Example: `cube.kratu`
+## Concrete Blueprint: `sandbox::cube`
 
-Here are the key excerpts from [`examples/sandbox/assets/scripts/cube.kratu`](../examples/sandbox/assets/scripts/cube.kratu) that exercise every major compiler subsystem:
+Here are the key excerpts from the `sandbox::cube` blueprint that exercise every major compiler subsystem:
 
 ```kratu
 @meta(title: "Kalpa Live Cube Sandbox", color: "#38bdf8")
@@ -142,7 +142,7 @@ Tokenize and parse `.kratu` without losing a single byte—so `@meta(...)` visua
    - Emits a `rowan::GreenNode` preserving every trivia token (`parse(src).root().unwrap().text() == src`).
    - Never panics or stalls on syntax errors: wraps unexpected tokens in `SyntaxKind::Error` and immediately emits `E0205` if a user writes forbidden `while` or `loop`.
 
-### Concrete Output on `cube.kratu`
+### Concrete Output on `sandbox::cube`
 
 ```text
 SourceFile
@@ -188,7 +188,7 @@ If any error occurs, `analyze` returns `Err(Vec<Diagnostic>)` (rendered cleanly 
 
 Turn the validated CST into a backend-agnostic `MirModule` (`mir/types.rs`) and apply four deterministic ECS optimizations with **no hidden data-layout splitting**.
 
-### Concrete Lowering & Pass Transformations on `cube.kratu`
+### Concrete Lowering & Pass Transformations on `sandbox::cube`
 
 1. **`mir::lower` ([`crates/kratu/src/mir/lower.rs`](../crates/kratu/src/mir/lower.rs)):**
    - Lowers `setup_scene`'s nested `spawn { ..., children [ spawn { ... } ] }` into `MirStmt::Spawn(MirSpawn)` with `children: [MirSpawn]` and each component carrying `default_bytes` + `(byte_offset, MirExpr)` field writes.
@@ -203,7 +203,7 @@ Turn the validated CST into a backend-agnostic `MirModule` (`mir/types.rs`) and 
 4. **Pass 2 — Selective `Changed<T>` Dirty Mask & Lazy `entity_get`:**
    - Scans `MirLValue::QueryCol` writes inside `.update`: `c.tf` (`col 1`), `c.m` (`col 0`), and `c.surf` (`col 2`) are all assigned → `selective_dirty_cols = [0, 1, 2]`. If an `if` branch skipped writing `c.surf`, `changed_ticks` would not be stamped on skipped rows.
 5. **Pass 3 — Static `FilteredAccessSet` / `ParamSet` Inference & `?&T` Hoisting:**
-   - Checks pairwise top-level queries in each system for Bevy-style archetype disjointness (`needs_param_set = true` if conflicting) and validates nested `.entity(id)` disjointness. `cube.kratu` has no conflicts (`needs_param_set = false`).
+   - Checks pairwise top-level queries in each system for Bevy-style archetype disjointness (`needs_param_set = true` if conflicting) and validates nested `.entity(id)` disjointness. `sandbox::cube` has no conflicts (`needs_param_set = false`).
 6. **Pass 4 — `SpawnBatch` Coalescing & 1-Based `TempSlot` Indexing:**
    - Coalesces any child-free `for i in 0..N { spawn { ... }; }` loop into `MirStmt::SpawnBatch`.
    - Walks `setup_scene`'s `MirSpawn` tree pre-order and assigns **`temp_slot = Some(1)`** to `"hero_cube"` because it has `children [...]`, while `"orbit_light"` gets `temp_slot = None` and `parent` resolved from slot `1` (`ENTITY_REF_TEMP`).
@@ -216,7 +216,7 @@ Turn the validated CST into a backend-agnostic `MirModule` (`mir/types.rs`) and 
 
 Compile `MirModule` straight into executable RAM in `< 15 ms` with **zero heap allocation**, **zero hardware traps (`SIGILL`/`SIGFPE`)**, **zero `libc` symbols**, and **fuel-bounded loops**.
 
-### How It Delivers (Tracing `cube.kratu` Into Cranelift)
+### How It Delivers (Tracing `sandbox::cube` Into Cranelift)
 
 1. **Static Data & Two-Step Registration ([`data.rs`](../crates/kratu/src/jit/data.rs)):**
    - Emits `__kalpa_rt` (`104 B` ABI slots `0..=12` + `host_ctx` + `mod_ctx` + `handles[0..N]`), `__kalpa_comps`, `__kalpa_defaults` (holding `CubeMotion`'s `16 B` default + `Transform`'s `48 B` identity, etc.), `__kalpa_sys`, and `__kalpa_strs`.
@@ -263,7 +263,7 @@ function %__kalpa_chunk_cb_orbit_cubes(i64 %chunk_ptr, i64 %ud_ptr) -> i64 {
 
 Graduate any proven `.kratu` script into production Rust with **zero `kalpa_runtime`**, **zero Cranelift**, **zero `CmdBuf`**, and **zero string-templated `MaterialExtension` code**.
 
-### How It Delivers (Actual Output Pattern for `cube.kratu`)
+### How It Delivers (Actual Output Pattern for `sandbox::cube`)
 
 [`crates/kratu/src/transpile/mod.rs`](../crates/kratu/src/transpile/mod.rs) walks `MirModule` directly (after `ReleaseStripper` removes `.probe(...)` and `debug::gizmo_*`) and emits:
 
@@ -377,7 +377,7 @@ impl Plugin for SandboxCubePlugin {
 
 ```bash
 # Transpile a script to a Rust file
-cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/cube.kratu -o generated/cube.rs
+cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/features/01_ecs_queries.kratu -o generated/ecs_queries.rs
 
 # Build a standalone release binary (target/release/kratu-transpile)
 cargo build --release -p kratu --bin kratu-transpile
@@ -390,10 +390,10 @@ cat script.kratu | kratu-transpile -
 kratu-transpile --out-dir generated/ examples/sandbox/assets/scripts/
 
 # Type-check and verify transpilation in CI without writing files
-kratu-transpile --check --deny-warnings examples/sandbox/assets/scripts/cube.kratu
+kratu-transpile --check --deny-warnings examples/sandbox/assets/scripts/features/
 ```
 
-**Usage:** `kratu-transpile [OPTIONS] <INPUT>...` (each `<INPUT>` is a `.kratu` file, `-` for stdin, or a directory when `--out-dir` is given).
+**Usage:** `kratu-transpile [OPTIONS] <INPUT>...` (each `<INPUT>` is a `.kratu` file, `-` for stdin, or a directory when `--out-dir` or `--check` is given).
 
 | Flag | Description |
 |---|---|
@@ -402,7 +402,8 @@ kratu-transpile --check --deny-warnings examples/sandbox/assets/scripts/cube.kra
 | `--check` | Run parse, semantic analysis, and transpilation without writing output files. |
 | `--deny-warnings` | Treat parse/semantic warnings as fatal errors (exit `1`). |
 | `-q, --quiet` | Suppress warning output on stderr (errors are still printed). |
-| `--no-std-schema` | Use an empty `HostSchema::default()` instead of the built-in Kalpa/Bevy `HostSchema::standard()`. |
+| `--manifest <PATH>` | Load `HostSchema` from a `.kalpa/schema_manifest.json` file (default: auto-discover by walking upward from input/CWD, falling back to `HostSchema::standard()`). |
+| `--no-std-schema` | Use an empty `HostSchema::default()` instead of discovered/standard `HostSchema`. |
 | `--no-fmt` | Skip formatting generated Rust output with `rustfmt --edition 2024`. |
 | `-h, --help` | Print usage, flags, and examples to stdout and exit `0`. |
 | `-V, --version` | Print `kratu-transpile <version>` to stdout and exit `0`. |
@@ -411,4 +412,4 @@ kratu-transpile --check --deny-warnings examples/sandbox/assets/scripts/cube.kra
 
 ### Verification of JIT vs. Transpiled Parity
 
-[`examples/sandbox/build.rs`](../examples/sandbox/build.rs) runs `kratu::transpile_rust` at build time on both `cube.kratu` and `arena.kratu`, and [`examples/sandbox/tests/parity.rs`](../examples/sandbox/tests/parity.rs) steps two Bevy apps side by side—one running `KalpaPlugin` + `cranelift-jit`, the other running the transpiled `SandboxCubePlugin` / `DemoArenaPlugin`—asserting identical entity transforms, state transitions, sparse components, observers, messages, and resource values.
+[`examples/sandbox/build.rs`](../examples/sandbox/build.rs) runs `kratu::transpile_rust` at build time across the 28 canonical examples and 3 fixtures (`arena.kratu`, `hologram_field.kratu`, `semantics_matrix.kratu`), and [`examples/sandbox/tests/parity.rs`](../examples/sandbox/tests/parity.rs) / [`examples/sandbox/tests/ui_parity.rs`](../examples/sandbox/tests/ui_parity.rs) step paired Bevy apps side by side—one running `KalpaPlugin` + `cranelift-jit`, the other running the transpiled Rust `Plugin`—asserting identical entity transforms, state transitions, sparse components, observers, messages, UI layouts, and resource values.

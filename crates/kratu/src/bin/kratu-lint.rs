@@ -36,7 +36,8 @@ OPTIONS:
         --allow <CODE|NAME>      Allow (suppress) a specific lint (repeatable)
         --warn <CODE|NAME>       Set a specific lint to warning level (repeatable)
         --deny <CODE|NAME>       Promote a specific lint to error level (repeatable)
-        --no-std-schema          Use empty HostSchema::default() instead of HostSchema::standard()
+        --manifest <PATH>        Load HostSchema from a schema_manifest.json file (default: auto-discover .kalpa/schema_manifest.json)
+        --no-std-schema          Use empty HostSchema::default() instead of discovered/standard HostSchema
         --list-lints             Print all lint codes, names, default levels, and descriptions
     -q, --quiet                  Suppress warning output on stderr (errors are still printed)
     -h, --help                   Print this help message and exit
@@ -48,7 +49,7 @@ EXIT CODES:
     2    CLI usage error
 
 EXAMPLES:
-    kratu-lint examples/sandbox/assets/scripts/cube.kratu
+    kratu-lint examples/sandbox/tests/fixtures/arena.kratu
     kratu-lint --deny-warnings examples/sandbox/assets/scripts/
     kratu-lint --allow W0203 --deny naming_convention script.kratu
     cat script.kratu | kratu-lint -
@@ -58,6 +59,7 @@ EXAMPLES:
 struct CliArgs {
     inputs: Vec<String>,
     config: LintConfig,
+    manifest: Option<PathBuf>,
     no_std_schema: bool,
     quiet: bool,
 }
@@ -126,8 +128,29 @@ fn run() -> Result<(), u8> {
     let resolved = resolve_inputs(&args.inputs)?;
     let schema = if args.no_std_schema {
         HostSchema::default()
+    } else if let Some(manifest_path) = &args.manifest {
+        match HostSchema::load_manifest(manifest_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return Err(1);
+            }
+        }
     } else {
-        HostSchema::standard()
+        let probe_paths: Vec<&Path> = resolved
+            .iter()
+            .filter_map(|src| match src {
+                InputSource::File(path) => Some(path.as_path()),
+                InputSource::Stdin => None,
+            })
+            .collect();
+        match HostSchema::load_discovered_or_standard(&probe_paths) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return Err(1);
+            }
+        }
     };
 
     let mut had_error = false;
@@ -148,6 +171,7 @@ where
     let mut args = iter.into_iter();
     let mut inputs = Vec::new();
     let mut config = LintConfig::default();
+    let mut manifest: Option<PathBuf> = None;
     let mut no_std_schema = false;
     let mut quiet = false;
     let mut positional_only = false;
@@ -165,6 +189,14 @@ where
             "--list-lints" => return ParseOutcome::ListLints,
             "--deny-warnings" => config.deny_warnings = true,
             "--no-std-schema" => no_std_schema = true,
+            "--manifest" => match args.next() {
+                Some(val) if !val.is_empty() => manifest = Some(PathBuf::from(val)),
+                _ => {
+                    return ParseOutcome::UsageError(
+                        "option `--manifest` requires a <PATH>".into(),
+                    );
+                }
+            },
             "-q" | "--quiet" => quiet = true,
             "-D" => match args.next() {
                 Some(val) if val == "warnings" => config.deny_warnings = true,
@@ -216,6 +248,15 @@ where
                 }
             },
             "-" => inputs.push(arg),
+            other if other.starts_with("--manifest=") => {
+                let val = &other["--manifest=".len()..];
+                if val.is_empty() {
+                    return ParseOutcome::UsageError(
+                        "option `--manifest=` requires a non-empty <PATH>".into(),
+                    );
+                }
+                manifest = Some(PathBuf::from(val));
+            }
             other if other.starts_with("--allow=") => {
                 let val = &other["--allow=".len()..];
                 if let Err(err) = apply_lint_override(&mut config, val, LintLevel::Allow) {
@@ -244,10 +285,16 @@ where
     if inputs.is_empty() {
         return ParseOutcome::UsageError("missing required <INPUT> argument".into());
     }
+    if no_std_schema && manifest.is_some() {
+        return ParseOutcome::UsageError(
+            "cannot combine `--no-std-schema` with `--manifest`".into(),
+        );
+    }
 
     ParseOutcome::Run(CliArgs {
         inputs,
         config,
+        manifest,
         no_std_schema,
         quiet,
     })

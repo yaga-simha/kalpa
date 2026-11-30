@@ -1,77 +1,206 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
-//! Criterion benchmarks for the `examples/sandbox` Kratu arcade games and JIT-vs-transpiled-Rust
-//! step parity (`--features kratu-jit`).
+//! Criterion benchmarks for `examples/sandbox` canonical Kratu examples (`features/`, `combined/`,
+//! `stress/`) and fair 3-way Native Bevy vs. Transpiled Rust vs. Kalpa JIT parity (`--features kratu-jit`).
 
 include!(concat!(env!("OUT_DIR"), "/parity_mods.rs"));
 
 use std::hint::black_box;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy::MinimalPlugins;
+use bevy::app::Plugins;
+use bevy::ecs::batching::BatchingStrategy;
 use bevy::input::ButtonInput;
 use bevy::input::keyboard::KeyCode;
 use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
+use bevy::tasks::ComputeTaskPool;
 use bevy::time::{Fixed, TimeUpdateStrategy};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use kalpa::avian3d::KalpaAvianPlugin;
 use kalpa::runtime::{
-    DEFAULT_MOD_HEAP_LIMIT, KalpaPlugin, KalpaWorldExt, build_host_schema, host_api_syms,
+    DEFAULT_MOD_HEAP_LIMIT, KalpaPlugin, KalpaWorldExt, MeshSource, SurfaceParams,
+    build_host_schema, host_api_syms_for_world,
 };
 
-const CUBE_SRC: &str = include_str!("../assets/scripts/cube.kratu");
 const ARENA_SRC: &str = include_str!("../tests/fixtures/arena.kratu");
 
-const NEON_BREAKER_SRC: &str = include_str!("../assets/scripts/games/neon_breaker.kratu");
-const CYBER_SNAKE_SRC: &str = include_str!("../assets/scripts/games/cyber_snake.kratu");
-const ASTRO_VECTOR_SRC: &str = include_str!("../assets/scripts/games/astro_vector.kratu");
-const DUNGEON_TACTICS_SRC: &str = include_str!("../assets/scripts/games/dungeon_tactics.kratu");
-const SKY_HOPPER_SRC: &str = include_str!("../assets/scripts/games/sky_hopper.kratu");
-const ORBITAL_TD_SRC: &str = include_str!("../assets/scripts/games/orbital_td.kratu");
-const MARBLE_LABYRINTH_SRC: &str = include_str!("../assets/scripts/games/marble_labyrinth.kratu");
-const COLISEUM_FX_SRC: &str = include_str!("../assets/scripts/games/coliseum_fx.kratu");
-const COLISEUM_SRC: &str = include_str!("../assets/scripts/games/coliseum.kratu");
+// Feature highlights
+const FEAT_01_ECS_SRC: &str = include_str!("../assets/scripts/features/01_ecs_queries.kratu");
+const FEAT_05_SIMD_SRC: &str = include_str!("../assets/scripts/features/05_parallel_simd.kratu");
+const FEAT_06_PBR_SRC: &str = include_str!("../assets/scripts/features/06_3d_pbr_camera.kratu");
+const FEAT_10_AVIAN_SRC: &str = include_str!("../assets/scripts/features/10_physics_avian3d.kratu");
+const FEAT_11_UI_SRC: &str = include_str!("../assets/scripts/features/11_ui_layout.kratu");
+const FEAT_12_FEATHERS_SRC: &str =
+    include_str!("../assets/scripts/features/12_feathers_widgets.kratu");
 
-fn new_headless_app<P: Plugin>(plugin: P) -> App {
+// Combined multi-feature projects (4 projects, 6 files)
+const COMB_PHYSICS_UI_SRC: &str =
+    include_str!("../assets/scripts/combined/physics_ui_sandbox.kratu");
+const COMB_TACTICAL_FSM_SRC: &str =
+    include_str!("../assets/scripts/combined/tactical_fsm_hud.kratu");
+const COMB_ARCADE_2D_SRC: &str =
+    include_str!("../assets/scripts/combined/arcade_2d_shader_audio.kratu");
+const COMB_DAG_CORE_SRC: &str =
+    include_str!("../assets/scripts/combined/multi_module_world_core.kratu");
+const COMB_DAG_FX_SRC: &str =
+    include_str!("../assets/scripts/combined/multi_module_world_fx.kratu");
+const COMB_DAG_UI_SRC: &str =
+    include_str!("../assets/scripts/combined/multi_module_world_ui.kratu");
+
+// Stress scripts (7)
+const STRESS_PAR_SWARM_SRC: &str =
+    include_str!("../assets/scripts/stress/stress_par_swarm.kratu");
+const STRESS_CMD_CHURN_SRC: &str =
+    include_str!("../assets/scripts/stress/stress_cmd_churn.kratu");
+const STRESS_OBSERVER_CASCADE_SRC: &str =
+    include_str!("../assets/scripts/stress/stress_observer_cascade.kratu");
+const STRESS_MATERIAL_COW_SRC: &str =
+    include_str!("../assets/scripts/stress/stress_material_sync_cow.kratu");
+const STRESS_PHYSICS_QUERIES_SRC: &str =
+    include_str!("../assets/scripts/stress/stress_physics_queries.kratu");
+const STRESS_COMPILER_MEGA_SRC: &str =
+    include_str!("../assets/scripts/stress/stress_compiler_mega.kratu");
+const STRESS_HOTRELOAD_SRC: &str =
+    include_str!("../assets/scripts/stress/stress_hotreload_lifecycle.kratu");
+
+/// Exact 3-step Cody-Waite + degree-7 minimax `(sin(x), cos(x))` matching `crates/kratu/src/jit/expr.rs`.
+#[inline(always)]
+fn minimax_sin_cos(x: f32) -> (f32, f32) {
+    let q_f = (x * core::f32::consts::FRAC_2_PI).round_ties_even();
+    let neg_p1 = -f32::from_bits(0x3fc9_0000);
+    let neg_p2 = -f32::from_bits(0x39fd_a000);
+    let neg_p3 = -f32::from_bits(0x33a2_2169);
+    let r = q_f.mul_add(neg_p3, q_f.mul_add(neg_p2, q_f.mul_add(neg_p1, x)));
+    let r2 = r * r;
+    let r3 = r * r2;
+    let r4 = r2 * r2;
+
+    let s1 = -1.666_665_5e-1_f32;
+    let s2 = 8.332_161e-3_f32;
+    let s3 = -1.951_529_6e-4_f32;
+    let sin_r = r3.mul_add(r2.mul_add(r2.mul_add(s3, s2), s1), r);
+
+    let c1 = 4.166_664_6e-2_f32;
+    let c2 = -1.388_731_6e-3_f32;
+    let c3 = 2.443_315_7e-5_f32;
+    let cos_r = r4.mul_add(r2.mul_add(r2.mul_add(c3, c2), c1), (-0.5_f32).mul_add(r2, 1.0));
+
+    let q_i = q_f as i32;
+    let use_cos = (q_i & 1) != 0;
+    let sin_mag = if use_cos { cos_r } else { sin_r };
+    let cos_mag = if use_cos { sin_r } else { cos_r };
+    let sign_sin = ((q_i & 2) as u32) << 30;
+    let sign_cos = (((q_i.wrapping_add(1)) & 2) as u32) << 30;
+    (
+        f32::from_bits(sin_mag.to_bits() ^ sign_sin),
+        f32::from_bits(cos_mag.to_bits() ^ sign_cos),
+    )
+}
+
+#[inline(always)]
+fn minimax_quat_from_euler(e: Vec3) -> Quat {
+    let half = e * 0.5;
+    let (sx, cx) = minimax_sin_cos(half.x);
+    let (sy, cy) = minimax_sin_cos(half.y);
+    let (sz, cz) = minimax_sin_cos(half.z);
+    Quat::from_xyzw(
+        sx * cy * cz + cx * sy * sz,
+        cx * sy * cz - sx * cy * sz,
+        cx * cy * sz + sx * sy * cz,
+        cx * cy * cz - sx * sy * sz,
+    )
+}
+
+fn new_headless_app<M>(plugin: impl Plugins<M>) -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, StatesPlugin, plugin));
     app.init_resource::<ButtonInput<KeyCode>>();
     app.init_resource::<ButtonInput<MouseButton>>();
     app.insert_resource(Time::<Fixed>::from_hz(60.0));
     app.insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    app.finish();
+    app.cleanup();
+    app
+}
+
+fn new_headless_full_app<M>(plugin: impl Plugins<M>) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        StatesPlugin,
+        TransformPlugin,
+        bevy::asset::AssetPlugin {
+            file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").to_owned(),
+            ..default()
+        },
+        bevy::world_serialization::WorldSerializationPlugin,
+        bevy::mesh::MeshPlugin,
+        plugin,
+    ));
+    app.init_asset::<Shader>();
+    app.init_asset::<Image>();
+    app.init_asset::<Font>();
+    app.init_asset::<bevy::audio::AudioSource>();
+    app.init_resource::<ButtonInput<KeyCode>>();
+    app.init_resource::<ButtonInput<MouseButton>>();
+    app.insert_resource(Time::<Fixed>::from_hz(60.0));
+    app.insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    app.finish();
+    app.cleanup();
     app
 }
 
 fn compile_and_mount(app: &mut App, src: &str) {
     let schema = build_host_schema(app.world());
+    let syms = host_api_syms_for_world(app.world());
     let parsed = kratu::parse(src);
-    assert!(parsed.diagnostics.is_empty());
-    let (mir, _) = kratu::sema::analyze_with_warnings(&parsed, &schema).expect("sema");
-    let compiled = kratu::compile_jit(&mir, &host_api_syms()).expect("compile_jit");
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let (mir, warnings) = kratu::sema::analyze_with_warnings(&parsed, &schema).expect("sema");
+    let unexpected: Vec<_> = warnings
+        .into_iter()
+        .filter(|d| d.code != "W0105")
+        .collect();
+    assert!(unexpected.is_empty(), "sema warnings: {unexpected:#?}");
+    let compiled = kratu::compile_jit(&mir, &syms).expect("compile_jit");
     app.world_mut()
         .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
         .expect("load_compiled_kratu");
 }
 
-fn bench_arcade_compile_and_mount(c: &mut Criterion) {
-    let mut group = c.benchmark_group("arcade_compile_and_mount");
+fn bench_sandbox_compile_and_mount(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sandbox_compile_and_mount");
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(4));
 
-    let single_games: [(&str, &str); 7] = [
-        ("neon_breaker", NEON_BREAKER_SRC),
-        ("cyber_snake", CYBER_SNAKE_SRC),
-        ("astro_vector", ASTRO_VECTOR_SRC),
-        ("dungeon_tactics", DUNGEON_TACTICS_SRC),
-        ("sky_hopper", SKY_HOPPER_SRC),
-        ("orbital_td", ORBITAL_TD_SRC),
-        ("marble_labyrinth", MARBLE_LABYRINTH_SRC),
+    let single_scripts: [(&str, &str); 16] = [
+        ("feat_01_ecs_queries", FEAT_01_ECS_SRC),
+        ("feat_05_parallel_simd", FEAT_05_SIMD_SRC),
+        ("feat_06_3d_pbr_camera", FEAT_06_PBR_SRC),
+        ("feat_10_physics_avian3d", FEAT_10_AVIAN_SRC),
+        ("feat_11_ui_layout", FEAT_11_UI_SRC),
+        ("feat_12_feathers_widgets", FEAT_12_FEATHERS_SRC),
+        ("combined_physics_ui_sandbox", COMB_PHYSICS_UI_SRC),
+        ("combined_tactical_fsm_hud", COMB_TACTICAL_FSM_SRC),
+        ("combined_arcade_2d_shader_audio", COMB_ARCADE_2D_SRC),
+        ("stress_par_swarm", STRESS_PAR_SWARM_SRC),
+        ("stress_cmd_churn", STRESS_CMD_CHURN_SRC),
+        ("stress_observer_cascade", STRESS_OBSERVER_CASCADE_SRC),
+        ("stress_material_sync_cow", STRESS_MATERIAL_COW_SRC),
+        ("stress_physics_queries", STRESS_PHYSICS_QUERIES_SRC),
+        ("stress_compiler_mega", STRESS_COMPILER_MEGA_SRC),
+        ("stress_hotreload_lifecycle", STRESS_HOTRELOAD_SRC),
     ];
 
-    for (name, src) in single_games {
+    for (name, src) in single_scripts {
         group.bench_function(name, |b| {
             b.iter_batched(
-                || new_headless_app(KalpaPlugin::default()),
+                || new_headless_full_app((KalpaPlugin::default(), KalpaAvianPlugin)),
                 |mut app| {
                     compile_and_mount(&mut app, black_box(src));
                     let _ = black_box(app);
@@ -81,12 +210,13 @@ fn bench_arcade_compile_and_mount(c: &mut Criterion) {
         });
     }
 
-    group.bench_function("coliseum_fx_plus_coliseum", |b| {
+    group.bench_function("combined_multi_module_world_3_file_dag", |b| {
         b.iter_batched(
-            || new_headless_app(KalpaPlugin::default()),
+            || new_headless_full_app((KalpaPlugin::default(), KalpaAvianPlugin)),
             |mut app| {
-                compile_and_mount(&mut app, black_box(COLISEUM_FX_SRC));
-                compile_and_mount(&mut app, black_box(COLISEUM_SRC));
+                compile_and_mount(&mut app, black_box(COMB_DAG_CORE_SRC));
+                compile_and_mount(&mut app, black_box(COMB_DAG_FX_SRC));
+                compile_and_mount(&mut app, black_box(COMB_DAG_UI_SRC));
                 let _ = black_box(app);
             },
             BatchSize::PerIteration,
@@ -96,24 +226,34 @@ fn bench_arcade_compile_and_mount(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_arcade_frame_tick_60hz(c: &mut Criterion) {
-    let mut group = c.benchmark_group("arcade_frame_tick_60hz");
-    group.sample_size(40);
+fn bench_sandbox_frame_tick_60hz(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sandbox_frame_tick_60hz");
+    group.sample_size(25);
     group.measurement_time(Duration::from_secs(3));
 
-    let games: [(&str, &[&str]); 4] = [
-        ("neon_breaker_2d", &[NEON_BREAKER_SRC]),
-        ("cyber_snake_2d", &[CYBER_SNAKE_SRC]),
-        ("orbital_td_3d", &[ORBITAL_TD_SRC]),
-        ("coliseum_3d", &[COLISEUM_FX_SRC, COLISEUM_SRC]),
+    let scenarios: [(&str, &[&str]); 11] = [
+        ("combined_physics_ui_sandbox", &[COMB_PHYSICS_UI_SRC]),
+        ("combined_tactical_fsm_hud", &[COMB_TACTICAL_FSM_SRC]),
+        ("combined_arcade_2d_shader_audio", &[COMB_ARCADE_2D_SRC]),
+        (
+            "combined_multi_module_world_dag",
+            &[COMB_DAG_CORE_SRC, COMB_DAG_FX_SRC, COMB_DAG_UI_SRC],
+        ),
+        ("stress_par_swarm", &[STRESS_PAR_SWARM_SRC]),
+        ("stress_cmd_churn", &[STRESS_CMD_CHURN_SRC]),
+        ("stress_observer_cascade", &[STRESS_OBSERVER_CASCADE_SRC]),
+        ("stress_material_sync_cow", &[STRESS_MATERIAL_COW_SRC]),
+        ("stress_physics_queries", &[STRESS_PHYSICS_QUERIES_SRC]),
+        ("stress_compiler_mega", &[STRESS_COMPILER_MEGA_SRC]),
+        ("stress_hotreload_lifecycle", &[STRESS_HOTRELOAD_SRC]),
     ];
 
-    for (label, srcs) in games {
-        let mut app = new_headless_app(KalpaPlugin::default());
+    for (label, srcs) in scenarios {
+        let mut app = new_headless_full_app((KalpaPlugin::default(), KalpaAvianPlugin));
         for src in srcs {
             compile_and_mount(&mut app, src);
         }
-        for _ in 0..3 {
+        for _ in 0..4 {
             app.update();
         }
         group.bench_function(label, |b| {
@@ -137,155 +277,189 @@ fn press_enter_once(app: &mut App) {
     app.update();
 }
 
-/// Hand-written idiomatic Bevy `0.20.1` plugin mirroring `assets/scripts/cube.kratu`.
+/// Hand-written idiomatic Bevy `0.20.1` plugin mirroring `assets/scripts/features/05_parallel_simd.kratu`.
 #[allow(unreachable_pub)]
-mod native_orbit_cube {
-    use bevy::prelude::*;
-    use kalpa::abi::InlineStr;
-    use kalpa::sync::{KalpaSyncPlugin, LightParams, MeshSource, SurfaceAssets, SurfaceParams};
+mod native_parallel_simd {
+    use super::*;
+    use kalpa::sync::KalpaSyncPlugin;
 
-    const COLOR_CYAN: Vec4 = Vec4::new(0.18, 0.76, 1.0, 1.0);
-    const COLOR_MAGENTA: Vec4 = Vec4::new(0.96, 0.34, 0.74, 1.0);
-
-    #[derive(Component, Copy, Clone, Default)]
-    pub struct Cube;
+    const COLOR_LO: Vec4 = Vec4::new(0.16, 0.68, 0.98, 1.0);
+    const COLOR_HI: Vec4 = Vec4::new(0.98, 0.36, 0.68, 1.0);
 
     #[derive(Component, Copy, Clone, Default)]
-    pub struct Frozen;
-
-    #[derive(Component, Copy, Clone, Default)]
-    pub struct Pillar;
+    pub struct SimdParticle;
 
     #[derive(Component, Copy, Clone)]
-    #[require(Transform)]
-    pub struct CubeMotion {
-        pub euler: Vec3,
+    #[require(Transform, SurfaceParams)]
+    pub struct SimdBody {
+        pub phase: f32,
+        pub orbit_radius: f32,
+        pub uv_vel: Vec2,
         pub active: bool,
     }
 
-    impl Default for CubeMotion {
-        fn default() -> Self {
-            Self {
-                euler: Vec3::ZERO,
-                active: true,
-            }
-        }
+    #[derive(Resource, Copy, Clone, Default)]
+    pub struct SimdSummary {
+        pub energy_sum: f32,
+        pub active_count: u32,
+        pub changed_count: u32,
     }
 
-    #[derive(Resource, Copy, Clone)]
-    pub struct SandboxConfig {
-        pub orbit_speed: f32,
-        pub pulse_amp: f32,
+    #[derive(SystemSet, Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    pub enum SimdSet {
+        Integrate,
+        Reduce,
     }
 
-    impl Default for SandboxConfig {
-        fn default() -> Self {
-            Self {
-                orbit_speed: 1.4,
-                pulse_amp: 0.28,
-            }
-        }
-    }
-
-    fn pulse_01(t: f32, freq: f32) -> f32 {
-        0.5 + 0.5 * (t * freq).sin()
-    }
-
-    fn setup_scene(mut commands: Commands) {
-        commands
-            .spawn((
-                Name::new("hero_cube"),
-                Cube,
-                CubeMotion::default(),
-                Transform::from_xyz(0.0, 1.35, 0.0),
-                MeshSource {
-                    kind: 0,
-                    dims: [1.0, 1.0, 1.0, 0.0],
-                    ..Default::default()
-                },
-                SurfaceParams {
-                    base_color: COLOR_CYAN.to_array(),
-                    metallic: 0.35,
-                    roughness: 0.25,
-                    ..Default::default()
-                },
-                SurfaceAssets {
-                    frag_shader: InlineStr::from_str_trunc("shaders/hologram.wesl"),
-                    ..Default::default()
-                },
-            ))
-            .with_children(|parent| {
-                parent.spawn((
-                    Name::new("orbit_light"),
-                    Transform::from_xyz(1.8, 1.5, 1.8),
-                    LightParams {
-                        color: [1.0, 0.96, 0.9, 1.0],
-                        intensity: 1_200_000.0,
-                        range: 20.0,
-                        shadows_enabled: 1,
-                        ..Default::default()
-                    },
-                ));
-            });
-
-        let pillars: Vec<_> = (0..12)
+    fn spawn_simd_ring(mut commands: Commands) {
+        let batch: Vec<_> = (0..32u32)
             .map(|i| {
+                let ph = (i as f32) * 0.19635;
                 (
-                    Pillar,
-                    Transform::from_xyz((i as f32 - 5.5) * 1.4, 0.5, -4.0),
+                    SimdParticle,
+                    SimdBody {
+                        phase: ph,
+                        orbit_radius: 1.8 + ((i % 4) as f32) * 0.45,
+                        uv_vel: Vec2::new(0.15, 0.25),
+                        active: i % 8 != 7,
+                    },
+                    Transform::from_xyz(ph.cos() * 2.0, 1.0, ph.sin() * 2.0),
                     MeshSource {
                         kind: 0,
-                        dims: [0.5, 1.0, 0.5, 0.0],
+                        dims: [0.24, 0.24, 0.24, 0.0],
                         ..Default::default()
                     },
                     SurfaceParams {
-                        base_color: [0.25, 0.3, 0.4, 1.0],
-                        roughness: 0.6,
+                        base_color: COLOR_LO.to_array(),
+                        metallic: 0.3,
+                        roughness: 0.25,
                         ..Default::default()
                     },
                 )
             })
             .collect();
-        commands.spawn_batch(pillars);
+        commands.spawn_batch(batch);
     }
 
-    #[allow(clippy::type_complexity)]
-    fn orbit_cubes(
-        time: Res<Time>,
-        fixed_time: Res<Time<Fixed>>,
-        cfg: Res<SandboxConfig>,
-        mut q: Query<
-            (&mut CubeMotion, &mut Transform, &mut SurfaceParams),
-            (With<Cube>, Without<Frozen>),
-        >,
+    #[inline(always)]
+    fn update_row(
+        b: &mut SimdBody,
+        tf: &mut Transform,
+        surf: &mut SurfaceParams,
+        dt: f32,
+        t: f32,
+        minimax: bool,
     ) {
-        let t = time.elapsed_secs_f64() as f32;
-        let dt = fixed_time.delta_secs();
-        let speed = cfg.orbit_speed;
-        let amp = cfg.pulse_amp;
+        if !b.active {
+            return;
+        }
+        b.phase += dt * 1.35;
+        let (p, rot, alignment) = if minimax {
+            let (s1, c1) = minimax_sin_cos(b.phase);
+            let (s2, _) = minimax_sin_cos(b.phase * 2.0 + t);
+            let pos = Vec3::new(c1 * b.orbit_radius, 1.0 + s2 * 0.35, s1 * b.orbit_radius);
+            let tangent = Vec3::Y.cross(pos).normalize();
+            let alignment = (0.5 + 0.5 * tangent.dot(Vec3::X)).clamp(0.0, 1.0);
+            (
+                pos,
+                minimax_quat_from_euler(Vec3::new(0.0, b.phase, alignment * 0.5)),
+                alignment,
+            )
+        } else {
+            let pos = Vec3::new(
+                b.phase.cos() * b.orbit_radius,
+                1.0 + (b.phase * 2.0 + t).sin() * 0.35,
+                b.phase.sin() * b.orbit_radius,
+            );
+            let tangent = Vec3::Y.cross(pos).normalize();
+            let alignment = (0.5 + 0.5 * tangent.dot(Vec3::X)).clamp(0.0, 1.0);
+            (
+                pos,
+                Quat::from_euler(EulerRot::XYZ, 0.0, b.phase, alignment * 0.5),
+                alignment,
+            )
+        };
+        let transformed = Mat4::IDENTITY * Vec4::new(p.x, p.y, p.z, 1.0);
+        tf.translation = transformed.truncate();
+        tf.rotation = rot * Quat::IDENTITY;
+        let speed_mag = b.uv_vel.length();
+        let factor = dt * speed_mag.clamp(0.1, 1.0);
+        surf.uv_offset[0] += b.uv_vel.x * factor;
+        surf.uv_offset[1] += b.uv_vel.y * factor;
+        surf.base_color = COLOR_LO.lerp(COLOR_HI, alignment).to_array();
+    }
 
-        q.par_iter_mut().for_each(|(mut m, mut tf, mut surf)| {
-            if m.active {
-                tf.translation = Vec3::new(
-                    (t * speed).cos() * 0.75,
-                    1.35 + (t * 2.6).sin() * amp,
-                    (t * speed).sin() * 0.75,
-                );
-                m.euler += Vec3::new(0.65, 1.35, 0.35) * dt;
-                tf.rotation = Quat::from_euler(EulerRot::XYZ, m.euler.x, m.euler.y, m.euler.z);
-                surf.base_color = COLOR_CYAN.lerp(COLOR_MAGENTA, pulse_01(t, 1.8)).to_array();
+    fn integrate_libm_default(
+        fixed_time: Res<Time<Fixed>>,
+        time: Res<Time>,
+        mut q: Query<(&mut SimdBody, &mut Transform, &mut SurfaceParams), With<SimdParticle>>,
+    ) {
+        let dt = fixed_time.timestep().as_secs_f32();
+        let t = time.elapsed_secs_f64() as f32;
+        q.par_iter_mut().for_each(|(mut b, mut tf, mut surf)| {
+            if !b.active {
+                return;
             }
+            update_row(&mut b, &mut tf, &mut surf, dt, t, false);
         });
     }
 
-    pub struct NativeCubePlugin;
+    fn integrate_minimax_chunked(
+        fixed_time: Res<Time<Fixed>>,
+        time: Res<Time>,
+        mut q: Query<(&mut SimdBody, &mut Transform, &mut SurfaceParams), With<SimdParticle>>,
+    ) {
+        let dt = fixed_time.timestep().as_secs_f32();
+        let t = time.elapsed_secs_f64() as f32;
+        let threads = ComputeTaskPool::try_get().map_or(1, |p| p.thread_num()).max(1);
+        let bs = 32usize.div_ceil(threads).max(1);
+        if let Ok(iter) = q.contiguous_par_iter_mut() {
+            iter.batching_strategy(BatchingStrategy::fixed(bs))
+                .for_each(|(mut bs_s, mut tfs_s, mut surfs_s)| {
+                    let b_slice: &mut [SimdBody] = &mut bs_s;
+                    let tf_slice: &mut [Transform] = &mut tfs_s;
+                    let s_slice: &mut [SurfaceParams] = &mut surfs_s;
+                    for ((b, tf), surf) in b_slice
+                        .iter_mut()
+                        .zip(tf_slice.iter_mut())
+                        .zip(s_slice.iter_mut())
+                    {
+                        update_row(b, tf, surf, dt, t, true);
+                    }
+                });
+        }
+    }
 
-    impl Plugin for NativeCubePlugin {
+    fn reduce_simd_summary(
+        mut summary: ResMut<SimdSummary>,
+        tf_all: Query<&Transform, With<SimdParticle>>,
+        body_all: Query<&SimdBody, With<SimdParticle>>,
+        tf_changed: Query<&Transform, (With<SimdParticle>, Changed<Transform>)>,
+    ) {
+        summary.energy_sum = tf_all.iter().map(|tf| tf.translation.length()).sum();
+        summary.active_count = body_all.iter().filter(|b| b.active).count() as u32;
+        summary.changed_count = tf_changed.iter().count() as u32;
+    }
+
+    pub struct NativeSimdPlugin {
+        pub minimax_chunked: bool,
+    }
+
+    impl Plugin for NativeSimdPlugin {
         fn build(&self, app: &mut App) {
             app.add_plugins(KalpaSyncPlugin);
-            app.init_resource::<SandboxConfig>();
-            app.add_systems(Startup, setup_scene);
-            app.add_systems(FixedUpdate, orbit_cubes);
+            app.init_resource::<SimdSummary>();
+            app.configure_sets(FixedUpdate, (SimdSet::Integrate, SimdSet::Reduce).chain());
+            app.add_systems(Startup, spawn_simd_ring);
+            if self.minimax_chunked {
+                app.add_systems(
+                    FixedUpdate,
+                    integrate_minimax_chunked.in_set(SimdSet::Integrate),
+                );
+            } else {
+                app.add_systems(FixedUpdate, integrate_libm_default.in_set(SimdSet::Integrate));
+            }
+            app.add_systems(FixedUpdate, reduce_simd_summary.in_set(SimdSet::Reduce));
         }
     }
 }
@@ -578,94 +752,99 @@ mod native_combat_arena {
     }
 }
 
+fn sum_simd_translations(app: &mut App) -> Vec3 {
+    let world = app.world_mut();
+    let mut q = world.query::<(&Transform, &SurfaceParams)>();
+    q.iter(world).fold(Vec3::ZERO, |acc, (tf, _)| acc + tf.translation)
+}
+
 fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
     let mut group = c.benchmark_group("native_vs_transpiled_vs_jit_10_ticks");
     group.sample_size(30);
     group.measurement_time(Duration::from_secs(3));
 
+    // 1. `05_parallel_simd.kratu`: 32 @par entities + trig/mat4/quat + reduce/count/changed
     {
-        let mut cube_native = new_headless_app(native_orbit_cube::NativeCubePlugin);
-        cube_native.update();
-        assert_eq!(
-            cube_native
-                .world_mut()
-                .query_filtered::<Entity, With<native_orbit_cube::Pillar>>()
-                .iter(cube_native.world())
-                .count(),
-            12
+        let mut simd_nat_libm =
+            new_headless_app(native_parallel_simd::NativeSimdPlugin { minimax_chunked: false });
+        let mut simd_nat_mm =
+            new_headless_app(native_parallel_simd::NativeSimdPlugin { minimax_chunked: true });
+        let mut simd_tr =
+            new_headless_app(features_05_parallel_simd_mod::FeaturesParallelSimdPlugin);
+        let mut simd_jit = new_headless_app(KalpaPlugin::default());
+        compile_and_mount(&mut simd_jit, FEAT_05_SIMD_SRC);
+
+        for _ in 0..10 {
+            simd_nat_libm.update();
+            simd_nat_mm.update();
+            simd_tr.update();
+            simd_jit.update();
+        }
+
+        // Pre-bench numerical + count parity assertions across all 4 targets
+        let sum_libm = simd_nat_libm
+            .world()
+            .resource::<native_parallel_simd::SimdSummary>();
+        let sum_mm = simd_nat_mm
+            .world()
+            .resource::<native_parallel_simd::SimdSummary>();
+        let sum_tr = simd_tr
+            .world()
+            .resource::<features_05_parallel_simd_mod::SimdSummary>();
+        assert_eq!(sum_libm.active_count, 28);
+        assert_eq!(sum_libm.changed_count, 28);
+        assert_eq!(sum_mm.active_count, 28);
+        assert_eq!(sum_tr.active_count, 28);
+        assert_eq!(sum_tr.changed_count, 28);
+        assert!((sum_libm.energy_sum - sum_mm.energy_sum).abs() < 1e-3);
+        assert!((sum_libm.energy_sum - sum_tr.energy_sum).abs() < 1e-3);
+
+        let pos_libm = sum_simd_translations(&mut simd_nat_libm);
+        let pos_mm = sum_simd_translations(&mut simd_nat_mm);
+        let pos_tr = sum_simd_translations(&mut simd_tr);
+        let pos_jit = sum_simd_translations(&mut simd_jit);
+        assert!(pos_libm.abs_diff_eq(pos_mm, 1e-3));
+        assert!(pos_libm.abs_diff_eq(pos_tr, 1e-3));
+        assert!(
+            pos_libm.abs_diff_eq(pos_jit, 1e-2),
+            "parallel_simd parity mismatch: libm={pos_libm:?} jit={pos_jit:?}"
         );
-        group.bench_function("orbit_cube_native_bevy", |b| {
+
+        group.bench_function("parallel_simd_native_libm", |b| {
             b.iter(|| {
                 for _ in 0..10 {
-                    black_box(&mut cube_native).update();
+                    black_box(&mut simd_nat_libm).update();
                 }
             });
         });
-
-        let mut cube_rust = new_headless_app(orbit_cube_mod::SandboxCubePlugin);
-        cube_rust.update();
-        assert_eq!(
-            cube_rust
-                .world_mut()
-                .query_filtered::<Entity, With<orbit_cube_mod::Pillar>>()
-                .iter(cube_rust.world())
-                .count(),
-            12
-        );
-        group.bench_function("orbit_cube_transpiled_rust", |b| {
+        group.bench_function("parallel_simd_native_minimax_chunked", |b| {
             b.iter(|| {
                 for _ in 0..10 {
-                    black_box(&mut cube_rust).update();
+                    black_box(&mut simd_nat_mm).update();
                 }
             });
         });
-
-        let mut cube_jit = new_headless_app(KalpaPlugin::default());
-        compile_and_mount(&mut cube_jit, CUBE_SRC);
-        cube_jit.update();
-        assert_eq!(
-            cube_jit
-                .world_mut()
-                .query_filtered::<Entity, With<kalpa::runtime::SurfaceParams>>()
-                .iter(cube_jit.world())
-                .count(),
-            13
-        );
-        group.bench_function("orbit_cube_kalpa_jit", |b| {
+        group.bench_function("parallel_simd_transpiled_rust", |b| {
             b.iter(|| {
                 for _ in 0..10 {
-                    black_box(&mut cube_jit).update();
+                    black_box(&mut simd_tr).update();
+                }
+            });
+        });
+        group.bench_function("parallel_simd_kalpa_jit", |b| {
+            b.iter(|| {
+                for _ in 0..10 {
+                    black_box(&mut simd_jit).update();
                 }
             });
         });
     }
 
+    // 2. `tests/fixtures/arena.kratu`: States/SubStates, FSM, @sparse Shield, Relations, EntityEvent, Messages
     {
         let mut arena_native = new_headless_app(native_combat_arena::NativeArenaPlugin);
         arena_native.update();
         press_enter_once(&mut arena_native);
-        let check_arena_native = |app: &mut App| {
-            assert_eq!(
-                *app.world()
-                    .resource::<State<native_combat_arena::MatchState>>()
-                    .get(),
-                native_combat_arena::MatchState::Active
-            );
-            assert_eq!(
-                *app.world()
-                    .resource::<State<native_combat_arena::WavePhase>>()
-                    .get(),
-                native_combat_arena::WavePhase::Fighting
-            );
-            assert_eq!(
-                app.world_mut()
-                    .query_filtered::<Entity, With<native_combat_arena::Raider>>()
-                    .iter(app.world())
-                    .count(),
-                4
-            );
-        };
-        check_arena_native(&mut arena_native);
         let reset_arena_native = |app: &mut App| {
             app.world_mut()
                 .resource_mut::<NextState<native_combat_arena::MatchState>>()
@@ -673,48 +852,10 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
             app.update();
             press_enter_once(app);
         };
-        group.bench_function("combat_arena_native_bevy", |b| {
-            b.iter_custom(|iters| {
-                let mut total = Duration::ZERO;
-                for i in 0..iters {
-                    if i > 0 && i % 10 == 0 {
-                        reset_arena_native(&mut arena_native);
-                    }
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..10 {
-                        black_box(&mut arena_native).update();
-                    }
-                    total += t0.elapsed();
-                }
-                total
-            });
-        });
 
         let mut arena_rust = new_headless_app(combat_arena_mod::DemoArenaPlugin);
         arena_rust.update();
         press_enter_once(&mut arena_rust);
-        let check_arena_rust = |app: &mut App| {
-            assert_eq!(
-                *app.world()
-                    .resource::<State<combat_arena_mod::MatchState>>()
-                    .get(),
-                combat_arena_mod::MatchState::Active
-            );
-            assert_eq!(
-                *app.world()
-                    .resource::<State<combat_arena_mod::WavePhase>>()
-                    .get(),
-                combat_arena_mod::WavePhase::Fighting
-            );
-            assert_eq!(
-                app.world_mut()
-                    .query_filtered::<Entity, With<combat_arena_mod::Raider>>()
-                    .iter(app.world())
-                    .count(),
-                4
-            );
-        };
-        check_arena_rust(&mut arena_rust);
         let reset_arena_rust = |app: &mut App| {
             app.world_mut()
                 .resource_mut::<NextState<combat_arena_mod::MatchState>>()
@@ -722,22 +863,6 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
             app.update();
             press_enter_once(app);
         };
-        group.bench_function("combat_arena_transpiled_rust", |b| {
-            b.iter_custom(|iters| {
-                let mut total = Duration::ZERO;
-                for i in 0..iters {
-                    if i > 0 && i % 10 == 0 {
-                        reset_arena_rust(&mut arena_rust);
-                    }
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..10 {
-                        black_box(&mut arena_rust).update();
-                    }
-                    total += t0.elapsed();
-                }
-                total
-            });
-        });
 
         let mut arena_jit = new_headless_app(KalpaPlugin::default());
         compile_and_mount(&mut arena_jit, ARENA_SRC);
@@ -761,18 +886,6 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
                     .handle,
             )
         };
-        let check_arena_jit = |app: &mut App| {
-            let ds = app.world().resource::<kalpa::runtime::DynamicStates>();
-            assert_eq!(ds.current_variant(match_h), Some(1));
-            assert_eq!(ds.current_variant(wave_h), Some(0));
-            let scoped = app
-                .world_mut()
-                .query_filtered::<Entity, With<kalpa::runtime::KalpaDespawnOnExit>>()
-                .iter(app.world())
-                .count();
-            assert_eq!(scoped, 5); // 1 boss + 4 raiders
-        };
-        check_arena_jit(&mut arena_jit);
         let reset_arena_jit = |app: &mut App| {
             app.world_mut()
                 .resource_mut::<kalpa::runtime::DynamicStates>()
@@ -780,6 +893,100 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
             app.update();
             press_enter_once(app);
         };
+
+        // Pre-bench 10-tick parity assertion across Native, Transpiled, and JIT
+        for _ in 0..10 {
+            arena_native.update();
+            arena_rust.update();
+            arena_jit.update();
+        }
+        assert_eq!(
+            arena_native
+                .world_mut()
+                .query_filtered::<Entity, With<native_combat_arena::Raider>>()
+                .iter(arena_native.world())
+                .count(),
+            4
+        );
+        assert_eq!(
+            arena_rust
+                .world_mut()
+                .query_filtered::<Entity, With<combat_arena_mod::Raider>>()
+                .iter(arena_rust.world())
+                .count(),
+            4
+        );
+        let ds = arena_jit
+            .world()
+            .resource::<kalpa::runtime::DynamicStates>();
+        assert_eq!(ds.current_variant(match_h), Some(1));
+        assert_eq!(ds.current_variant(wave_h), Some(0));
+        assert_eq!(
+            arena_jit
+                .world_mut()
+                .query_filtered::<Entity, With<kalpa::runtime::KalpaDespawnOnExit>>()
+                .iter(arena_jit.world())
+                .count(),
+            5
+        );
+        // Verify boss took 4 * 15 = 60 damage (40 absorbed by Shield -> Shield shattered, 230 HP left)
+        let nat_boss_hp = arena_native
+            .world_mut()
+            .query::<(&Name, &native_combat_arena::Health)>()
+            .iter(arena_native.world())
+            .find(|(n, _)| n.as_str() == "arena_boss")
+            .expect("native boss")
+            .1
+            .current;
+        let tr_boss_hp = arena_rust
+            .world_mut()
+            .query::<(&Name, &combat_arena_mod::Health)>()
+            .iter(arena_rust.world())
+            .find(|(n, _)| n.as_str() == "arena_boss")
+            .expect("tr boss")
+            .1
+            .current;
+        assert!((nat_boss_hp - 230.0).abs() < 1e-4);
+        assert!((tr_boss_hp - 230.0).abs() < 1e-4);
+
+        reset_arena_native(&mut arena_native);
+        reset_arena_rust(&mut arena_rust);
+        reset_arena_jit(&mut arena_jit);
+
+        group.bench_function("combat_arena_native_bevy", |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for i in 0..iters {
+                    if i > 0 && i % 10 == 0 {
+                        reset_arena_native(&mut arena_native);
+                    }
+                    let t0 = Instant::now();
+                    for _ in 0..10 {
+                        black_box(&mut arena_native).update();
+                    }
+                    total += t0.elapsed();
+                }
+                total
+            });
+        });
+
+        group.bench_function("combat_arena_transpiled_rust", |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for i in 0..iters {
+                    if i > 0 && i % 10 == 0 {
+                        reset_arena_rust(&mut arena_rust);
+                    }
+                    let t0 = Instant::now();
+                    for _ in 0..10 {
+                        black_box(&mut arena_rust).update();
+                    }
+                    total += t0.elapsed();
+                }
+                total
+            });
+        });
+
         group.bench_function("combat_arena_kalpa_jit", |b| {
             b.iter_custom(|iters| {
                 let mut total = Duration::ZERO;
@@ -787,7 +994,7 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
                     if i > 0 && i % 10 == 0 {
                         reset_arena_jit(&mut arena_jit);
                     }
-                    let t0 = std::time::Instant::now();
+                    let t0 = Instant::now();
                     for _ in 0..10 {
                         black_box(&mut arena_jit).update();
                     }
@@ -803,8 +1010,8 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_arcade_compile_and_mount,
-    bench_arcade_frame_tick_60hz,
+    bench_sandbox_compile_and_mount,
+    bench_sandbox_frame_tick_60hz,
     bench_native_vs_transpiled_vs_jit_10_ticks
 );
 criterion_main!(benches);

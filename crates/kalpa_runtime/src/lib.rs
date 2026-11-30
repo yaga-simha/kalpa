@@ -98,7 +98,7 @@
 //!
 //! let mod_id = app
 //!     .world_mut()
-//!     .reload_kratu_source(src, "cube.kratu", DEFAULT_MOD_HEAP_LIMIT)?;
+//!     .reload_kratu_source(src, "01_ecs_queries.kratu", DEFAULT_MOD_HEAP_LIMIT)?;
 //! ```
 
 /// Live `.kratu` DAG cascade loaders and [`BlobAsset`] loader.

@@ -39,9 +39,9 @@ EXIT CODES:
     2    CLI usage error
 
 EXAMPLES:
-    kratu-fmt examples/sandbox/assets/scripts/cube.kratu
+    kratu-fmt examples/sandbox/assets/scripts/features/01_ecs_queries.kratu
     kratu-fmt --check examples/sandbox/assets/scripts/
-    kratu-fmt --diff examples/sandbox/assets/scripts/cube.kratu
+    kratu-fmt --diff examples/sandbox/assets/scripts/features/01_ecs_queries.kratu
     cat script.kratu | kratu-fmt -
 ";
 

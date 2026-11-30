@@ -1,0 +1,68 @@
+// ============================================================================
+// Feature 14: glTF Scene Loading, Animation Playback & Gamepad Control
+// ============================================================================
+// Demonstrates `kalpa/bevy_gltf` (`SceneSource`) and `kalpa/bevy_animation`
+// (`AnimPlayback`), driven via keyboard + `bevy_gilrs` gamepad inputs on
+// `InputSnapshot` (`gamepad_pressed`, `gamepad_just_pressed`, `gamepad_left_trigger`).
+//
+// Note: `bevy_gilrs` has no separate sync component/resource; its controller
+// axes/triggers/buttons are exposed directly on `InputSnapshot`.
+
+@meta(title: "14 - glTF & Animation", color: "#eab308")
+module features::gltf_animation;
+
+use kalpa::prelude;
+
+extern component SceneSource, AnimPlayback;
+
+tag AnimatedRig;
+
+resource AnimDemoState {
+    active_clip: u32 = 0,
+    paused: bool = false,
+}
+
+sys spawn_gltf_actor {
+    spawn {
+        EntityName("gltf_animated_rig"),
+        AnimatedRig,
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+        SceneSource { scene_index: 0_u32, path: "models/character.glb" },
+        AnimPlayback {
+            clip_index: 0_u32,
+            speed: 1.0,
+            transition_secs: 0.25,
+            playing: 1_u8,
+            repeat: 1_u8,
+        },
+    };
+}
+
+sys control_gltf_animation(input: &InputSnapshot, st: &mut AnimDemoState) {
+    let mut dirty = false;
+    if input.just_pressed(Key::Space) || input.gamepad_just_pressed(GamepadButton::South) {
+        st.paused = !st.paused;
+        dirty = true;
+    }
+    if input.just_pressed(Key::N) || input.gamepad_just_pressed(GamepadButton::East) {
+        st.active_clip = (st.active_clip + 1_u32) % 3_u32;
+        dirty = true;
+    }
+
+    let boost = input.gamepad_left_trigger();
+    let target_speed = 1.0 + boost * 1.5;
+    let target_clip = st.active_clip;
+    let target_playing = if st.paused { 0_u8 } else { 1_u8 };
+
+    query(anim: &mut AnimPlayback)
+        .with<AnimatedRig>()
+        .filter(|(anim)| dirty || abs(anim.speed - target_speed) > 0.05)
+        .update(|(anim)| {
+            anim.clip_index = target_clip;
+            anim.playing = target_playing;
+            anim.speed = target_speed;
+        });
+}
+
+schedule Startup { spawn_gltf_actor }
+schedule Update { control_gltf_animation }

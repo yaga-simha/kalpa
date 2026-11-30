@@ -9,13 +9,14 @@ members = [
     "crates/kratu",
     "crates/kratu_lsp",
     "crates/kalpa_cli",
-    "crates/ved",
     "examples/sandbox",
 ]
 # Isolated only because Zed extensions compile to wasm32-wasip1/wasip2 & tree-sitter uses C/JS toolchains.
+# `crates/ved` is abandoned for now and excluded from workspace builds.
 exclude = [
     "editors/zed",
     "editors/tree-sitter-kratu",
+    "crates/ved",
 ]
 
 [workspace.package]
@@ -68,7 +69,6 @@ kalpa_runtime = { path = "crates/kalpa_runtime" }
 kalpa_avian3d = { path = "crates/kalpa_avian3d" }
 kalpa = { path = "crates/kalpa" }
 kratu = { path = "crates/kratu" }
-ved = { path = "crates/ved" }
 
 # Individual Bevy 0.20.1 subcrates (all default-features = false for granular feature lockstep)
 bevy_app = { version = "0.20.1", default-features = false }
@@ -81,10 +81,12 @@ bevy_color = { version = "0.20.1", default-features = false }
 bevy_core_pipeline = { version = "0.20.1", default-features = false }
 bevy_curve = { version = "0.20.1", default-features = false }
 bevy_ecs = { version = "0.20.1", default-features = false }
+bevy_feathers = { version = "0.20.1", default-features = false }
 bevy_gilrs = { version = "0.20.1", default-features = false }
 bevy_gltf = { version = "0.20.1", default-features = false }
 bevy_image = { version = "0.20.1", default-features = false }
 bevy_input = { version = "0.20.1", default-features = false }
+bevy_input_focus = { version = "0.20.1", default-features = false }
 bevy_light = { version = "0.20.1", default-features = false }
 bevy_material = { version = "0.20.1", default-features = false }
 bevy_math = { version = "0.20.1", default-features = false }
@@ -94,12 +96,17 @@ bevy_picking = { version = "0.20.1", default-features = false }
 bevy_post_process = { version = "0.20.1", default-features = false }
 bevy_reflect = { version = "0.20.1", default-features = false }
 bevy_render = { version = "0.20.1", default-features = false }
+bevy_scene = { version = "0.20.1", default-features = false }
 bevy_shader = { version = "0.20.1", default-features = false }
 bevy_sprite = { version = "0.20.1", default-features = false }
 bevy_text = { version = "0.20.1", default-features = false }
 bevy_transform = { version = "0.20.1", default-features = false }
+bevy_ui = { version = "0.20.1", default-features = false }
+bevy_ui_render = { version = "0.20.1", default-features = false }
+bevy_ui_widgets = { version = "0.20.1", default-features = false }
 bevy_window = { version = "0.20.1", default-features = false }
 bevy_world_serialization = { version = "0.20.1", default-features = false }
+smol_str = { version = "0.2", default-features = false }
 
 # Avian 3D physics engine (Bevy 0.20.1 compatible)
 avian3d = { version = "0.8.0", default-features = false, features = ["3d", "parry-f32", "parallel"] }

@@ -29,6 +29,21 @@ bevy_text = ["dep:bevy_text", "bevy_sprite", "bevy_sprite/bevy_text"]
 bevy_audio = ["dep:bevy_audio"]
 bevy_picking = ["dep:bevy_picking"]
 bevy_camera_controller = ["dep:bevy_camera_controller", "bevy_camera"]
+bevy_ui = [
+    "dep:bevy_ui",
+    "bevy_ui/bevy_picking",
+    "dep:bevy_ui_render",
+    "dep:bevy_ui_widgets",
+    "dep:bevy_input_focus",
+    "bevy_input_focus/bevy_picking",
+    "dep:bevy_render",
+    "dep:bevy_shader",
+    "dep:bevy_reflect",
+    "dep:bevy_image",
+    "bevy_text",
+    "bevy_picking",
+]
+bevy_feathers = ["bevy_ui", "dep:bevy_feathers", "dep:bevy_scene", "dep:smol_str"]
 # Opt-in hotpath profiling (ZERO compile cost in normal builds).
 profiling = ["dep:hotpath", "hotpath/hotpath"]
 profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
@@ -62,6 +77,13 @@ bevy_text = { workspace = true, optional = true }
 bevy_audio = { workspace = true, optional = true }
 bevy_picking = { workspace = true, optional = true }
 bevy_camera_controller = { workspace = true, optional = true, features = ["free_camera", "pan_orbit_camera"] }
+bevy_ui = { workspace = true, optional = true }
+bevy_ui_render = { workspace = true, optional = true }
+bevy_ui_widgets = { workspace = true, optional = true }
+bevy_input_focus = { workspace = true, optional = true }
+bevy_feathers = { workspace = true, optional = true }
+bevy_scene = { workspace = true, optional = true }
+smol_str = { workspace = true, optional = true }
 hotpath = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

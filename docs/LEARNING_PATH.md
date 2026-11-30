@@ -119,10 +119,10 @@ See the intended real-world integration pattern: a developer-built Bevy app with
 
 ### Exact Reading Order
 
-1. [`examples/sandbox/src/main.rs`](../examples/sandbox/src/main.rs) — Native `FeathersPlugins` + `bsn!` HUD + `KalpaPlugin` + `ActiveKratuScript`.
-2. [`examples/sandbox/assets/scripts/cube.kratu`](../examples/sandbox/assets/scripts/cube.kratu) — Live 3D cube script (`setup_scene`, `@par orbit_cubes`, `once verify_scene`).
+1. [`examples/sandbox/src/main.rs`](../examples/sandbox/src/main.rs) and [`examples/sandbox/src/bin/arcade.rs`](../examples/sandbox/src/bin/arcade.rs) — Starter 3D app and the interactive `kalpa-arcade` studio launcher for all 28 `.kratu` examples ([`EXAMPLES_GUIDE.md`](../examples/sandbox/EXAMPLES_GUIDE.md)).
+2. [`examples/sandbox/assets/scripts/features/01_ecs_queries.kratu`](../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu) — Core ECS queries, `@sparse` tags, `spawn_batch`, and commands.
 3. [`examples/sandbox/assets/shaders/hologram.wesl`](../examples/sandbox/assets/shaders/hologram.wesl) — Bevy `0.20.1` WESL shader using `@group(constants::MATERIAL_BIND_GROUP) @binding(100..=102)`.
-4. [`examples/sandbox/build.rs`](../examples/sandbox/build.rs) and [`examples/sandbox/tests/parity.rs`](../examples/sandbox/tests/parity.rs) — Build-time transpilation of `cube.kratu` and the combat arena script (`arena.kratu`) compared tick-for-tick against `cranelift-jit`.
+4. [`examples/sandbox/build.rs`](../examples/sandbox/build.rs) and [`examples/sandbox/tests/parity.rs`](../examples/sandbox/tests/parity.rs) — Build-time transpilation of the full example catalog and fixtures compared tick-for-tick against `cranelift-jit`.
 
 ---
 

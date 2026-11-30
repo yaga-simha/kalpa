@@ -213,12 +213,15 @@ fn recursive_directory_scan() {
 }
 
 #[test]
-fn idempotent_on_cube_and_arena_fixtures() {
+fn idempotent_on_ecs_and_arena_fixtures() {
     let root = workspace_root();
     let tmp = make_temp_dir("fixtures");
 
     for (name, rel) in [
-        ("cube.kratu", "examples/sandbox/assets/scripts/cube.kratu"),
+        (
+            "01_ecs_queries.kratu",
+            "examples/sandbox/assets/scripts/features/01_ecs_queries.kratu",
+        ),
         ("arena.kratu", "examples/sandbox/tests/fixtures/arena.kratu"),
     ] {
         let src = fs::read_to_string(root.join(rel)).expect("read fixture");

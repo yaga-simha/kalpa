@@ -83,7 +83,7 @@ use crate::types::{
     EntityName, ExternalSetRegistry, FrameTime, InputSnapshot, KalpaDespawnOnExit, KratuLoadError,
     ModId, TransformLayoutRes,
 };
-use kalpa_sync::schema::{SyncFieldType, SyncItemKind, sync_type_schemas};
+use kalpa_sync::schema::{SyncFieldType, SyncItemKind, sync_leaf_fns, sync_type_schemas};
 
 const _: () = {
     assert!(size_of::<ChildOf>() == 8 && align_of::<ChildOf>() == 8);
@@ -204,6 +204,10 @@ pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
         "kalpa_slot_call_exported" => HOST_API.call_exported,
         "kalpa_slot_log_or_fault" => HOST_API.log_or_fault,
     );
+
+    for leaf in sync_leaf_fns() {
+        syms.push((leaf.symbol, (leaf.ptr)()));
+    }
 
     syms
 }
@@ -336,22 +340,29 @@ macro_rules! host_type {
     };
 }
 
-fn mir_type_from_sync_field(ft: SyncFieldType) -> MirType {
+fn mir_type_from_sync_field(ft: SyncFieldType, known_structs: &[HostTypeSchema]) -> MirType {
     match ft {
+        SyncFieldType::Bool => MirType::Bool,
         SyncFieldType::U8 => MirType::U8,
         SyncFieldType::I8 => MirType::I8,
         SyncFieldType::U16 => MirType::U16,
+        SyncFieldType::I16 => MirType::I16,
         SyncFieldType::U32 => MirType::U32,
+        SyncFieldType::I32 => MirType::I32,
+        SyncFieldType::U64 => MirType::U64,
         SyncFieldType::F32 => MirType::F32,
+        SyncFieldType::F64 => MirType::F64,
         SyncFieldType::Vec2 => MirType::Vec2,
         SyncFieldType::Vec3 => MirType::Vec3,
         SyncFieldType::Vec4 => MirType::Vec4,
+        SyncFieldType::Entity => MirType::Entity,
         SyncFieldType::InlineStr(cap) => MirType::InlineStr(cap as u32),
         SyncFieldType::U32Array(n) => MirType::Array(Box::new(MirType::U32), n as u32),
         SyncFieldType::Vec4Array(n) => MirType::Array(Box::new(MirType::Vec4), n as u32),
         SyncFieldType::InlineStrArray { str_cap, count } => {
             MirType::Array(Box::new(MirType::InlineStr(str_cap as u32)), count as u32)
         }
+        SyncFieldType::Struct(name) => parse_mir_type(name, known_structs),
     }
 }
 
@@ -512,10 +523,13 @@ pub fn build_host_schema(world: &World) -> HostSchema {
     messages[0].kind = HostItemKind::Message;
     messages[0].rust_import_path = "bevy::app::AppExit".to_owned();
 
+    let mut structs = Vec::new();
     for st in sync_type_schemas() {
         let kind = match st.kind {
             SyncItemKind::Component => HostItemKind::Component,
+            SyncItemKind::Struct => HostItemKind::Struct,
             SyncItemKind::Resource => HostItemKind::Resource,
+            SyncItemKind::OpaqueResource => HostItemKind::OpaqueResource,
             SyncItemKind::Message => HostItemKind::Message,
             SyncItemKind::EventPayload => HostItemKind::EntityEvent,
         };
@@ -525,18 +539,18 @@ pub fn build_host_schema(world: &World) -> HostSchema {
             schema_hash: 0,
             size: st.size,
             align: st.align,
-            readonly: false,
-            is_sparse: false,
+            readonly: st.readonly,
+            is_sparse: st.is_sparse,
             fields: st
                 .fields
                 .iter()
                 .map(|f| HostFieldSchema {
                     name: f.name.to_owned(),
-                    ty: mir_type_from_sync_field(f.ty),
+                    ty: mir_type_from_sync_field(f.ty, &structs),
                     offset: f.offset,
                     size: f.size,
                     align: f.align,
-                    readonly: false,
+                    readonly: st.readonly,
                 })
                 .collect(),
             default_bytes: st.default_bytes,
@@ -546,7 +560,8 @@ pub fn build_host_schema(world: &World) -> HostSchema {
         };
         match st.kind {
             SyncItemKind::Component => components.push(ty_schema),
-            SyncItemKind::Resource => resources.push(ty_schema),
+            SyncItemKind::Struct => structs.push(ty_schema),
+            SyncItemKind::Resource | SyncItemKind::OpaqueResource => resources.push(ty_schema),
             SyncItemKind::Message => messages.push(ty_schema),
             SyncItemKind::EventPayload => {
                 if st.name == "PointerEventPayload" {
@@ -594,6 +609,34 @@ pub fn build_host_schema(world: &World) -> HostSchema {
         });
     }
 
+    let mut type_lookup = Vec::with_capacity(structs.len() + components.len());
+    type_lookup.extend(structs.iter().cloned());
+    type_lookup.extend(components.iter().cloned());
+
+    for leaf in sync_leaf_fns() {
+        extern_fns.push(HostFnSig {
+            path: leaf.path.to_owned(),
+            symbol: leaf.symbol.to_owned(),
+            params: leaf
+                .params
+                .iter()
+                .map(|p| parse_mir_type(p.type_name, &type_lookup))
+                .collect(),
+            param_modes: leaf
+                .params
+                .iter()
+                .map(|p| match p.mode {
+                    0 => ExternParamMode::Value,
+                    1 => ExternParamMode::Ref,
+                    _ => ExternParamMode::RefMut,
+                })
+                .collect(),
+            ret: parse_mir_type(leaf.ret_type_name, &type_lookup),
+            rust_import_path: Some(leaf.rust_import_path.to_owned()),
+            required_feature: Some(format!("kalpa/{}", leaf.required_feature)),
+        });
+    }
+
     let mut extern_sets = Vec::new();
     let mut disabled_catalog = Vec::new();
     if let Some(reg) = world.get_resource::<KalpaHostRegistry>() {
@@ -635,7 +678,7 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                     .iter()
                     .map(|f| HostFieldSchema {
                         name: f.name.clone(),
-                        ty: parse_mir_type(&f.type_name, &components),
+                        ty: parse_mir_type(&f.type_name, &type_lookup),
                         offset: f.offset,
                         size: f.size,
                         align: f.align,
@@ -647,13 +690,23 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                 rust_plugin_path: meta.rust_plugin_path.clone(),
                 required_feature: meta.required_feature.clone(),
             };
+            let track_in_lookup =
+                matches!(item_kind, HostItemKind::Component | HostItemKind::Struct);
             let target_vec = match item_kind {
                 HostItemKind::Component => &mut components,
+                HostItemKind::Struct => &mut structs,
                 HostItemKind::Resource | HostItemKind::OpaqueResource => &mut resources,
-                HostItemKind::EntityEvent => &mut events,
+                HostItemKind::Event | HostItemKind::EntityEvent => &mut events,
                 HostItemKind::Message => &mut messages,
                 _ => continue,
             };
+            if track_in_lookup {
+                if let Some(existing) = type_lookup.iter_mut().find(|t| t.name == ty_schema.name) {
+                    *existing = ty_schema.clone();
+                } else {
+                    type_lookup.push(ty_schema.clone());
+                }
+            }
             if let Some(existing) = target_vec.iter_mut().find(|t| t.name == ty_schema.name) {
                 *existing = ty_schema;
             } else {
@@ -667,7 +720,7 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                 params: leaf
                     .params
                     .iter()
-                    .map(|(ty, _)| parse_mir_type(ty, &components))
+                    .map(|(ty, _)| parse_mir_type(ty, &type_lookup))
                     .collect(),
                 param_modes: leaf
                     .params
@@ -678,7 +731,7 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                         _ => ExternParamMode::RefMut,
                     })
                     .collect(),
-                ret: parse_mir_type(&leaf.ret_type_name, &components),
+                ret: parse_mir_type(&leaf.ret_type_name, &type_lookup),
                 rust_import_path: leaf.rust_import_path.clone(),
                 required_feature: leaf.required_feature.clone(),
             });
@@ -693,6 +746,7 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                 canonical_name: d.canonical_name.clone(),
                 kind: match d.kind {
                     ManifestHostItemKind::Component => HostItemKind::Component,
+                    ManifestHostItemKind::Struct => HostItemKind::Struct,
                     ManifestHostItemKind::Resource => HostItemKind::Resource,
                     ManifestHostItemKind::OpaqueResource => HostItemKind::OpaqueResource,
                     ManifestHostItemKind::Event => HostItemKind::Event,
@@ -714,6 +768,7 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                 canonical_name: sym_name.to_owned(),
                 kind: match kind {
                     ManifestHostItemKind::Component => HostItemKind::Component,
+                    ManifestHostItemKind::Struct => HostItemKind::Struct,
                     ManifestHostItemKind::Resource => HostItemKind::Resource,
                     ManifestHostItemKind::OpaqueResource => HostItemKind::OpaqueResource,
                     ManifestHostItemKind::Event => HostItemKind::Event,
@@ -736,6 +791,7 @@ pub fn build_host_schema(world: &World) -> HostSchema {
 
     HostSchema {
         components,
+        structs,
         resources,
         events,
         messages,

@@ -24,7 +24,7 @@
 //!   2. Imperative [`SpatialWorld`] opaque resource + [`avian_raycast`] / [`avian_shapecast`]
 //!      direct-linked `extern "C"` leaf functions (plus safe [`raycast`] / [`shapecast`] helpers).
 //! - **Collision observers:** Global Bevy observers on `CollisionStart` / `CollisionEnd` construct
-//!   [`CollisionHit`] / [`CollisionEnded`] (`24 B`) payloads for Kratu entity-event dispatch.
+//!   [`CollisionHit`] / [`CollisionEnded`] (`32 B`) [`EntityEvent`] payloads for Kratu and native Bevy dispatch.
 
 mod plugin;
 mod spatial;
@@ -38,7 +38,7 @@ use core::mem::{align_of, offset_of, size_of};
 pub use avian3d::prelude::{
     AngularVelocity, ConstantForce, Dominance, GravityScale, LinearVelocity,
 };
-use bevy_ecs::prelude::Component;
+use bevy_ecs::prelude::{Component, Entity, EntityEvent};
 
 pub use plugin::{
     AVIAN_ENTITY_EVENT_SPECS, AVIAN_LEAF_FN_SPECS, AVIAN_OPAQUE_RESOURCE_SPECS,
@@ -189,13 +189,17 @@ pub struct RayProbeHit {
 /// Canonical alias for [`RayProbeHit`] (`24 B`, align `8`; `entity == 0` is `None`).
 pub type RayHit = RayProbeHit;
 
-/// POD entity-targeted collision start event payload (`24 B`, align `8`).
+/// POD entity-targeted collision start event payload (`32 B`, align `8`).
 ///
-/// Forwarded from Avian `0.8.0`'s `CollisionStart` observer into Kratu's `"CollisionHit"` entity
-/// event.
+/// Forwarded from Avian `0.8.0`'s `CollisionStart` observer both into Kratu's `"CollisionHit"`
+/// entity event and as a native Bevy [`EntityEvent`].
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(EntityEvent, Copy, Clone, Debug, PartialEq)]
+#[entity_event(propagate, auto_propagate)]
 pub struct CollisionHit {
+    /// Target entity whose [`BodyCollider`] received the collision start.
+    #[event_target]
+    pub entity: Entity,
     /// Raw Bevy `Entity::to_bits()` of the other colliding entity.
     pub other: u64,
     /// World-space contact normal pointing from the target collider toward `other` (or zero if
@@ -205,11 +209,46 @@ pub struct CollisionHit {
     pub impulse: f32,
 }
 
-/// POD entity-targeted collision end event payload (`24 B`, align `8`).
+impl Default for CollisionHit {
+    fn default() -> Self {
+        Self {
+            entity: Entity::PLACEHOLDER,
+            other: 0,
+            normal: [0.0; 3],
+            impulse: 0.0,
+        }
+    }
+}
+
+/// POD entity-targeted collision end event payload (`32 B`, align `8`).
 ///
-/// Forwarded from Avian `0.8.0`'s `CollisionEnd` observer into Kratu's `"CollisionEnded"` entity
-/// event with zeroed `normal` and `impulse`.
-pub type CollisionEnded = CollisionHit;
+/// Forwarded from Avian `0.8.0`'s `CollisionEnd` observer both into Kratu's `"CollisionEnded"`
+/// entity event and as a distinct native Bevy [`EntityEvent`] with zeroed `normal` and `impulse`.
+#[repr(C)]
+#[derive(EntityEvent, Copy, Clone, Debug, PartialEq)]
+#[entity_event(propagate, auto_propagate)]
+pub struct CollisionEnded {
+    /// Target entity whose [`BodyCollider`] ended contact.
+    #[event_target]
+    pub entity: Entity,
+    /// Raw Bevy `Entity::to_bits()` of the other colliding entity.
+    pub other: u64,
+    /// Zeroed contact normal (`[0.0; 3]`) matching [`CollisionHit`]'s POD layout.
+    pub normal: [f32; 3],
+    /// Zeroed impulse (`0.0`) matching [`CollisionHit`]'s POD layout.
+    pub impulse: f32,
+}
+
+impl Default for CollisionEnded {
+    fn default() -> Self {
+        Self {
+            entity: Entity::PLACEHOLDER,
+            other: 0,
+            normal: [0.0; 3],
+            impulse: 0.0,
+        }
+    }
+}
 
 // Compile-time verification of native Avian 0.8.0 POD layouts and kalpa_avian3d wire layouts.
 assert_pod_layout!(
@@ -232,5 +271,6 @@ assert_pod_layout!(
     ],
     RayProbe        => (32, 4) [origin_offset = 0, dir = 12, max_toi = 24, solid = 28, _pad = 29],
     RayProbeHit     => (24, 8) [entity = 0, toi = 8, normal = 12],
-    CollisionHit    => (24, 8) [other = 0, normal = 8, impulse = 20],
+    CollisionHit    => (32, 8) [entity = 0, other = 8, normal = 16, impulse = 28],
+    CollisionEnded  => (32, 8) [entity = 0, other = 8, normal = 16, impulse = 28],
 );

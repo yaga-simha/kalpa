@@ -1,0 +1,272 @@
+// ============================================================================
+// Physics + 3D PBR + Raycast/Shapecast Picking + Live Feathers Inspector HUD
+// ============================================================================
+@meta(title: "Physics UI Sandbox", color: "#38bdf8")
+module combined::physics_ui_sandbox;
+
+use kalpa::prelude;
+
+extern struct UiVal, UiTextHandle;
+extern opaque resource SpatialWorld, UiPool, UiTheme;
+extern resource AmbientParams, FeathersTheme;
+
+extern component PostProcessParams, KalpaPickable;
+extern component BodyCollider, LinearVelocity, AngularVelocity, GravityScale, ExternalImpulse, RayProbe, RayProbeHit;
+extern component UiLayout, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiSlider, UiToggleSwitch, UiProgressBar;
+
+extern entity event UiActivate, UiValueChange, UiCheckedChange, CollisionHit, pointer_click, pointer_over, pointer_out;
+
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui::pct(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+extern fn feathers_theme::set_token(theme: &mut UiTheme, token: InlineStr<48>, color: vec4);
+extern fn avian::raycast(world: &SpatialWorld, origin: vec3, dir: vec3, max_toi: f32, exclude: Option<Entity>) -> RayProbeHit;
+extern fn avian::shapecast(world: &SpatialWorld, shape_kind: u8, dims: vec4, origin: vec3, rot: quat, dir: vec3, max_toi: f32, exclude: Option<Entity>) -> RayProbeHit;
+
+const ACCENT_CYAN: vec4 = vec4(0.18, 0.84, 1.0, 1.0);
+const ACCENT_AMBER: vec4 = vec4(1.0, 0.56, 0.16, 1.0);
+
+tag PhysicsCrate, SelectedCrate;
+
+component CrateState require(Transform, SurfaceParams, BodyCollider) {
+    hovered: bool = false,
+    selected: bool = false,
+    hit_flash: f32 = 0.0,
+}
+
+resource SandboxHudState {
+    gravity_scale: f32 = 1.0,
+    roughness: f32 = 0.28,
+    metallic: f32 = 0.35,
+    bloom_enabled: bool = true,
+    dark_theme: bool = true,
+    selected_entity: Option<Entity> = None,
+    ray_hits: u32 = 0,
+    shape_hits: u32 = 0,
+    collisions: u32 = 0,
+    clicks: u32 = 0,
+    status_handle: UiTextHandle,
+    parent_bubbles: u32 = 0,
+}
+
+on on_crate_click(ev: pointer_click, target: Entity, hud: &mut SandboxHudState) {
+    hud.clicks += 1_u32;
+    hud.selected_entity = Some(target);
+    insert(target, { SelectedCrate });
+    query(cs: &mut CrateState, imp: &mut ExternalImpulse, surf: &mut SurfaceParams)
+        .entity(target)
+        .update(|c| {
+            c.cs.selected = true;
+            c.cs.hit_flash = 1.0;
+            c.imp.impulse = vec3(0.0, 6.5, 0.0);
+            c.surf.base_color = ACCENT_AMBER;
+            c.surf.emissive = vec4(0.35, 0.18, 0.04, 1.0);
+        });
+    if ev.count > 1_u8 {
+        info!("Double-clicked crate {} at {}", target, ev.world_pos);
+    }
+}
+
+on on_crate_over(ev: pointer_over, target: Entity) {
+    let _p = ev.position;
+    query(cs: &mut CrateState).entity(target).update(|c| { c.cs.hovered = true; });
+}
+
+on on_crate_out(ev: pointer_out, target: Entity) {
+    let _p = ev.position;
+    query(cs: &mut CrateState).entity(target).update(|c| { c.cs.hovered = false; });
+}
+
+on on_crate_collision(ev: CollisionHit, target: Entity, hud: &mut SandboxHudState) {
+    if ev.impulse > 0.25 {
+        hud.collisions += 1_u32;
+        query(cs: &mut CrateState).entity(target).update(|c| { c.cs.hit_flash = 0.85; });
+    }
+}
+
+on on_hud_parent_activate(ev: UiActivate, target: Entity, hud: &mut SandboxHudState) {
+    let _src = ev.source;
+    let _t = target;
+    hud.parent_bubbles += 1_u32;
+}
+
+on on_impulse_burst_btn(ev: UiActivate, target: Entity, hud: &mut SandboxHudState) {
+    let _s = ev.source;
+    let _t = target;
+    let _prev = hud.collisions;
+    query(imp: &mut ExternalImpulse, av: &mut AngularVelocity)
+        .with<PhysicsCrate>()
+        .update(|c| {
+            c.imp.impulse = vec3(0.0, 7.5, 0.0);
+            c.av.value = vec3(0.4, 1.8, -0.3);
+        });
+    stop_propagation();
+}
+
+on on_theme_btn(ev: UiActivate, target: Entity, hud: &mut SandboxHudState, ft: &mut FeathersTheme, ut: &mut UiTheme) {
+    let _s = ev.source;
+    let _t = target;
+    hud.dark_theme = !hud.dark_theme;
+    ft.preset = if hud.dark_theme { 0_u8 } else { 1_u8 };
+    let tok = if hud.dark_theme { ACCENT_CYAN } else { ACCENT_AMBER };
+    feathers_theme::set_token(ut, "feathers.text.main", tok);
+    stop_propagation();
+}
+
+on on_gravity_slider(ev: UiValueChange, target: Entity, hud: &mut SandboxHudState) {
+    let _t = target;
+    hud.gravity_scale = ev.value;
+    query(gs: &mut GravityScale).with<PhysicsCrate>().update(|c| { c.gs.value = ev.value; });
+}
+
+on on_roughness_slider(ev: UiValueChange, target: Entity, hud: &mut SandboxHudState) {
+    let _t = target;
+    hud.roughness = ev.value;
+    hud.metallic = clamp(1.0 - ev.value * 0.65, 0.05, 0.95);
+    query(surf: &mut SurfaceParams).with<PhysicsCrate>().update(|c| {
+        c.surf.roughness = hud.roughness;
+        c.surf.metallic = hud.metallic;
+    });
+}
+
+on on_bloom_toggle(ev: UiCheckedChange, target: Entity, hud: &mut SandboxHudState) {
+    let _t = target;
+    hud.bloom_enabled = ev.checked != 0_u8;
+    query(pp: &mut PostProcessParams).update(|c| {
+        c.pp.bloom_enabled = if hud.bloom_enabled { 1_u8 } else { 0_u8 };
+    });
+}
+
+sys setup_sandbox(pool: &mut UiPool, hud: &mut SandboxHudState, amb: &mut AmbientParams) {
+    amb.color = vec4(0.85, 0.92, 1.0, 1.0);
+    amb.brightness = 140.0;
+
+    let st_h = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, st_h, "Physics UI Inspector Ready");
+    hud.status_handle = st_h;
+
+    spawn {
+        EntityName("phys_cam"),
+        Transform { translation: vec3(0.0, 5.5, 11.5), rotation: math::quat_from_euler(vec3(-0.38, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.03, 0.04, 0.08, 1.0), fov_deg: 48.0, hdr: 1_u8 },
+        PostProcessParams { bloom_intensity: 0.24, bloom_threshold: 0.9, bloom_enabled: 1_u8, fog_mode: 1_u8, fog_start: 16.0, fog_end: 55.0 },
+    };
+
+    spawn {
+        EntityName("phys_key_light"),
+        Transform { translation: vec3(6.0, 12.0, 6.0), rotation: math::quat_from_euler(vec3(-0.9, 0.55, 0.0)) },
+        LightParams { kind: 1_u8, color: vec4(1.0, 0.97, 0.92, 1.0), intensity: 6200.0, shadows_enabled: 1_u8 },
+    };
+
+    spawn {
+        EntityName("phys_floor"),
+        Transform { translation: vec3(0.0, -0.5, 0.0) },
+        MeshSource { kind: 2_u8, dims: vec4(24.0, 0.0, 24.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.14, 0.18, 0.26, 1.0), roughness: 0.45 },
+        ShaderUniforms { params: [0: vec4(0.0, 1.0, 0.0, 0.05), 1: ACCENT_CYAN, ..] },
+        SurfaceAssets { frag_shader: "shaders/neon_grid.wesl", tex_paths: [..] },
+        BodyCollider { body_kind: 1_u8, shape_kind: 0_u8, dims: vec4(24.0, 1.0, 24.0, 0.0), friction: 0.7 },
+    };
+
+    spawn {
+        EntityName("overhead_scanner"),
+        Transform { translation: vec3(0.0, 7.0, 0.0) },
+        RayProbe { origin_offset: vec3::ZERO, dir: vec3(0.0, -1.0, 0.0), max_toi: 12.0, solid: 1_u8 },
+    };
+
+    spawn_batch(0..8, |i| {
+        PhysicsCrate,
+        CrateState {},
+        KalpaPickable,
+        Transform { translation: vec3(((i % 4) as f32 - 1.5) * 1.9, 2.5 + (i / 4) as f32 * 1.8, ((i / 4) as f32 - 0.5) * 2.0) },
+        MeshSource { kind: if i % 2 == 0 { 0_u8 } else { 1_u8 }, dims: vec4(0.9, 0.9, 0.9, 0.0) },
+        SurfaceParams { base_color: ACCENT_CYAN, metallic: 0.35, roughness: 0.28 },
+        ShaderUniforms { params: [0: vec4(0.0, 2.2, 0.0, 0.0), 1: ACCENT_CYAN, 2: vec4(0.2, 0.9, 1.0, 1.0), ..] },
+        SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: [0: "textures/clm_aether.png", ..] },
+        BodyCollider { body_kind: 0_u8, shape_kind: if i % 2 == 0 { 0_u8 } else { 1_u8 }, dims: vec4(0.9, 0.9, 0.9, 0.0), restitution: 0.45 },
+        LinearVelocity { value: vec3::ZERO },
+        AngularVelocity { value: vec3::ZERO },
+        GravityScale { value: 1.0 },
+        ExternalImpulse { impulse: vec3::ZERO },
+    });
+
+    spawn {
+        EntityName("inspector_root"),
+        UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::px(290.0), height: ui::pct(75.0), row_gap: ui::px(8.0) },
+        UiStyle { bg_color: vec4(0.06, 0.08, 0.12, 0.90), border_color: vec4(0.20, 0.45, 0.65, 0.9), border_radius: vec4(8.0) },
+        children [
+            spawn {
+                EntityName("inspector_pane"),
+                UiPane { collapsible: 1_u8, bordered: 1_u8, padding: 10.0, gap: 6.0 },
+                observe(on_hud_parent_activate),
+                children [
+                    spawn { EntityName("hud_title"), UiSlot { slot: 1_u8 }, UiLabel { pool_handle: st_h, variant: 0_u8 } },
+                    spawn { EntityName("btn_impulse"), UiSlot { slot: 3_u8 }, UiButton { label: "Impulse Wave", variant: 1_u8 }, observe(on_impulse_burst_btn) },
+                    spawn { EntityName("btn_theme"), UiSlot { slot: 3_u8 }, UiButton { label: "Toggle Theme", variant: 0_u8 }, observe(on_theme_btn) },
+                    spawn { EntityName("sld_grav"), UiSlot { slot: 3_u8 }, UiSlider { value: 1.0, min: 0.0, max: 2.5, step: 0.1, precision: 1_i32 }, observe(on_gravity_slider) },
+                    spawn { EntityName("sld_rough"), UiSlot { slot: 3_u8 }, UiSlider { value: 0.28, min: 0.05, max: 1.0, step: 0.05, precision: 2_i32 }, observe(on_roughness_slider) },
+                    spawn { EntityName("tgl_bloom"), UiSlot { slot: 3_u8 }, UiToggleSwitch { checked: 1_u8 }, observe(on_bloom_toggle) },
+                    spawn { EntityName("bar_energy"), UiSlot { slot: 3_u8 }, UiProgressBar { value: 0.25, min: 0.0, max: 1.0 } },
+                ],
+            },
+        ],
+    };
+}
+
+sys step_physics_fx(time: &FrameTime, world: &SpatialWorld, hud: &mut SandboxHudState, pool: &mut UiPool) {
+    let t = time.elapsed as f32;
+    let dt = time.fixed_dt;
+
+    let mut rays: u32 = 0;
+    let mut shapes: u32 = 0;
+    let mut ke: f32 = 0.0;
+
+    query(e: Entity, tf: &Transform, vel: &LinearVelocity, cs: &mut CrateState, surf: &mut SurfaceParams, uni: &mut ShaderUniforms)
+        .with<PhysicsCrate>()
+        .update(|c| {
+            c.cs.hit_flash = max(0.0, c.cs.hit_flash - dt * 2.5);
+            c.uni.params[0] = vec4(t, 2.5, c.cs.hit_flash, 0.0);
+            if c.cs.hovered && !c.cs.selected {
+                c.surf.emissive = vec4(0.12, 0.35, 0.45, 1.0);
+            } else if !c.cs.selected {
+                c.surf.emissive = vec4(c.cs.hit_flash * 0.4, c.cs.hit_flash * 0.2, 0.05, 1.0);
+            }
+            let rhit = avian::raycast(world, c.tf.translation, vec3(0.0, -1.0, 0.0), 4.0, Some(c.e));
+            if rhit.entity != 0_u64 { rays += 1_u32; }
+            let shit = avian::shapecast(world, 1_u8, vec4(0.35, 0.0, 0.0, 0.0), c.tf.translation + vec3(0.0, 1.2, 0.0), quat::IDENTITY, vec3(0.0, -1.0, 0.0), 3.0, Some(c.e));
+            if shit.entity != 0_u64 { shapes += 1_u32; }
+            ke += dot(c.vel.value, c.vel.value);
+        });
+
+    let probe_hits = query(hit: &RayProbeHit).filter(|c| c.hit.entity != 0_u64).count() as u32;
+    hud.ray_hits = rays + probe_hits;
+    hud.shape_hits = shapes;
+
+    if let Some(sel) = hud.selected_entity {
+        let _active = query(tf: &Transform).entity(sel).count();
+    }
+
+    let norm_ke = clamp(ke * 0.02, 0.0, 1.0);
+    query(bar: &mut UiProgressBar).named("bar_energy").update(|c| { c.bar.value = norm_ke; });
+    if hud.ray_hits > 0_u32 {
+        ui_pool::set_text(pool, hud.status_handle, "Ray/Shape Active");
+    }
+}
+
+sys attach_crate_observers {
+    query(e: Entity).with<PhysicsCrate>().for_each(|c| {
+        insert(c.e, {
+            observe(on_crate_click),
+            observe(on_crate_over),
+            observe(on_crate_out),
+            observe(on_crate_collision),
+        });
+    });
+}
+
+schedule Startup { setup_sandbox }
+schedule FixedUpdate {
+    once(pre) attach_crate_observers,
+    step_physics_fx,
+}

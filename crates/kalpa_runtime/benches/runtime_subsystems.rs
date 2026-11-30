@@ -221,7 +221,7 @@ fn bench_ed25519_verify(c: &mut Criterion) {
     let pk = sk.verifying_key().to_bytes();
     let mode = TrustMode::Signed(pk);
 
-    let kratu_src = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+    let kratu_src = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
     let signed_kratu = sign_kratu_envelope(&sk, kratu_src);
     let binary_payload = kratu_src.as_bytes();
     let signed_binary = sign_binary_envelope(&sk, binary_payload);

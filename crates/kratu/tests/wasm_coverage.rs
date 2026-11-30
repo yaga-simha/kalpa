@@ -13,14 +13,15 @@ use kratu::{HostSchema, KratuError, Severity, analyze, compile_wasm, parse, stan
 
 use common::{MirModuleBuilder, QueryBuilder, SystemBuilder, lit};
 
-const CUBE_FILE: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+const ECS_QUERIES_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 const ARENA_FILE: &str = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
-const COLISEUM_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
-const ORBITAL_TD_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/orbital_td.kratu");
-const DUNGEON_TACTICS_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/dungeon_tactics.kratu");
+const PHYSICS_UI_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/physics_ui_sandbox.kratu");
+const TACTICAL_HUD_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/tactical_fsm_hud.kratu");
+const COMPILER_MEGA_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/stress/stress_compiler_mega.kratu");
 
 #[derive(Debug)]
 struct WasmInspect {
@@ -255,14 +256,17 @@ fn compile_src_to_wasm(label: &str, src: &str, schema: &HostSchema) -> WasmInspe
 }
 
 #[test]
-fn wasm_cube_arena_and_flagship_fixtures_valid_sections_and_exports() {
-    let schema = standard_host_schema();
+fn wasm_arena_and_flagship_fixtures_valid_sections_and_exports() {
+    let schema = HostSchema::from_manifest_json(include_str!(
+        "../../../.kalpa/schema_manifest.json"
+    ))
+    .expect("parse schema_manifest.json");
     for (name, src) in [
-        ("cube.kratu", CUBE_FILE),
+        ("01_ecs_queries.kratu", ECS_QUERIES_FILE),
         ("arena.kratu", ARENA_FILE),
-        ("coliseum.kratu", COLISEUM_FILE),
-        ("orbital_td.kratu", ORBITAL_TD_FILE),
-        ("dungeon_tactics.kratu", DUNGEON_TACTICS_FILE),
+        ("physics_ui_sandbox.kratu", PHYSICS_UI_FILE),
+        ("tactical_fsm_hud.kratu", TACTICAL_HUD_FILE),
+        ("stress_compiler_mega.kratu", COMPILER_MEGA_FILE),
     ] {
         let info = compile_src_to_wasm(name, src, &schema);
         assert!(info.section_ids.contains(&1)); // Type

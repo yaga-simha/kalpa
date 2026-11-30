@@ -1,353 +1,336 @@
-# Kalpa Benchmark, Profiling & Verification Report
+# Kalpa & Kratu Benchmark Suite
 
-Single consolidated performance, `hotpath.rs` CPU/allocation optimization, and verification report across all **9 native workspace crates** (`kalpa_abi`, `kalpa_sync`, `kalpa_avian3d`, `kalpa_runtime`, `kratu`, `kratu_lsp`, `kalpa_cli`, `ved`, `sandbox`).
+Honest, parity-verified Criterion and wire benchmarks across all 8 active native crates in the `kalpa` workspace (`kalpa_abi`, `kalpa_sync`, `kalpa_avian3d`, `kalpa_runtime`, `kratu`, `kratu_lsp`, `kalpa_cli`, and `examples/sandbox`).
 
-- **Measured Comparison:** `pre_opt` (`main` at `e08a95a`) -> `post_opt` (strictly sequential runs on 100% idle CPU)
-- **Host & Toolchain:** Apple M4 Pro (14 cores, 48 GiB unified RAM), `rustc 1.98.1 (48a229cea 2026-09-01)`
-- **Profiles:** Release `[profile.bench]` (Criterion `--warm-up-time 1 --measurement-time 2 --sample-size 25`) & `[profile.profiling]` with opt-in `--features profiling` / `profiling-alloc` (`hotpath` — **zero cost in default/release builds**)
-
-### Workspace Verification Gates (10/10 PASS + `cargo fmt`)
-
-| Gate | Command | Result | Observed Counts |
-|---|---|---|---|
-| Formatting | `cargo fmt --all -- --check` | **PASS** | `0` diffs |
-| Workspace tests | `cargo test --workspace` | **PASS** | `767` passed, `0` failed, `26` ignored |
-| `kalpa_sync` all features | `cargo test -p kalpa_sync --all-features` | **PASS** | `38` passed, `0` failed, `0` ignored |
-| `kalpa_runtime` JIT tests | `cargo test -p kalpa_runtime --features kratu-jit` | **PASS** | `182` passed, `0` failed, `14` ignored |
-| `kalpa_avian3d` tests | `cargo test -p kalpa_avian3d` | **PASS** | `13` passed, `0` failed, `0` ignored |
-| `sandbox` JIT parity | `cargo test -p sandbox --features kratu-jit --test parity` | **PASS** | `13` passed, `0` failed, `0` ignored |
-| `sandbox` transpile `rustc` | `cargo test -p sandbox --test transpile_rustc` | **PASS** | `23` passed, `0` failed, `0` ignored |
-| Miri `kalpa_abi` | `MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p kalpa_abi` | **PASS** | `25` passed, `0` failed, `1` ignored |
-| Miri `kalpa_runtime` formal | `cargo +nightly miri test -p kalpa_runtime --lib formal_tests` | **PASS** | `13` passed, `0` failed, `0` ignored |
-| Workspace Clippy | `cargo clippy --workspace --lib --tests -- -D warnings` | **PASS** | `0` warnings |
-| Release feature tree | `cargo tree -p kalpa --no-default-features --features 3d \| rg "hotpath\|cranelift"` | **PASS** | `0` hits |
+> **Scope note:** The legacy `ved` crate is archived out of the active build and benchmark suite (`scripts/bench-report.sh`).
 
 ---
 
-## 1. True Native Bevy vs. Transpiled Rust vs. Kalpa + Kratu JIT (`post_opt`)
+## 1. Environment, Toolchain & Measurement Protocol
 
-### 1.1 End-to-End 3-Way Game Loops (10 Full `App::update()` Ticks)
-
-Direct apples-to-apples comparison across hand-written idiomatic **True Native Bevy `0.20.1`**, standalone **`kratu::transpile_rust`**, and live **Kalpa + Kratu Cranelift JIT** ([sandbox_games.rs](../../examples/sandbox/benches/sandbox_games.rs)):
-
-| Scenario (10 ticks) | Native Bevy (`post_opt`) | Transpiled Rust (`post_opt`) | Kalpa + Kratu JIT (`pre_opt` -> `post_opt`) | JIT Delta | Transpiled / Native | JIT / Native |
-|---|---:|---:|---:|---:|---:|---:|
-| `orbit_cube` (3D orbit, child light, 12 pillars, color pulse) | `525.52 µs` | `534.23 µs` | `818.43 µs` -> **`717.16 µs`** | **`-12.23%`** | **`1.02×`** | **`1.36×`** |
-| `combat_arena` (States, SubStates, `fsm`, `@sparse`, `EntityEvent`, `Message`, `Relation`, reset) | `1.1009 ms` | `1.0876 ms` | `1.1629 ms` -> **`1.0543 ms`** | **`-9.70%`** | **`0.99×`** | **`0.96×`** (**faster than Native!**) |
-
----
-
-### 1.2 ECS Queries, Iteration & 100k Kernels ([native_vs_jit.rs](../../crates/kalpa_runtime/benches/native_vs_jit.rs))
-
-All 3 targets run inside `FixedUpdate` via `ComputeTaskPool` (`@par` / `par_iter_mut`, now with 64-row-aligned intra-table parallel partitioning + inline `aarch64` `FMA`/`NEON` SIMD lowering) or single-threaded loops:
-
-| Benchmark | Entities | Native Bevy | Transpiled Rust | Kalpa + Kratu JIT (`pre_opt` -> `post_opt`) | JIT Delta | JIT / Native |
-|---|---:|---:|---:|---:|---:|---:|
-| `par_vec_integrate` (`tf.translation += tf.rotation * (vel * dt)`) | 10,000 | `28.054 µs` | `26.095 µs` | `31.547 µs` -> **`27.521 µs`** | **`-10.21%`** | **`0.98×`** |
-| `par_vec_integrate` (`tf.translation += tf.rotation * (vel * dt)`) | 100,000 | `90.771 µs` | `91.428 µs` | `215.40 µs` -> **`77.858 µs`** | **`-63.92%`** | **`0.86×`** (**faster than Native!**) |
-| `serial_vec_integrate` (single-threaded) | 10,000 | `31.596 µs` | `31.848 µs` | `32.013 µs` -> **`24.807 µs`** | **`-23.22%`** | **`0.79×`** |
-| `par_trig_orbit` (`sin`/`cos`/`quat_from_euler`/`mix`, varying `elapsed`) | 10,000 | `84.274 µs` | `84.073 µs` | `140.16 µs` -> **`58.441 µs`** | **`-58.50%`** | **`0.69×`** |
-| `par_trig_orbit` (`sin`/`cos`/`quat_from_euler`/`mix`, varying `elapsed`) | 100,000 | `362.03 µs` | `364.54 µs` | `1.3725 ms` -> **`229.52 µs`** | **`-83.18%`** | **`0.63×`** (**`1.58×` faster than Native!**) |
-| `sparse_filter_10pct` | 10,000 | `14.855 µs` | `15.398 µs` | `19.167 µs` -> **`19.776 µs`** | `+0.17%` | **`1.33×`** |
-
-**Isolated 100k Kernel Benchmarks (`native_vs_jit_kernels_100k`):**
-
-| Kernel Benchmark (100,000 Entities) | Native Bevy | Transpiled Rust | Kalpa + Kratu JIT (`pre_opt` -> `post_opt`) | JIT Delta | Transpiled / Native | JIT / Native |
-|---|---:|---:|---:|---:|---:|---:|
-| `par_sin_cos_100k` | `92.196 µs` | `114.28 µs` | `266.52 µs` -> **`89.147 µs`** | **`-66.64%`** | `1.24×` | **`0.97×`** |
-| `par_quat_euler_100k` | `209.99 µs` | `206.43 µs` | `591.83 µs` -> **`143.30 µs`** | **`-75.87%`** | `0.98×` | **`0.68×`** |
-| `par_vec3_12b_add_100k` | `57.509 µs` | `55.385 µs` | `104.76 µs` -> **`51.115 µs`** | **`-51.12%`** | `0.96×` | **`0.89×`** |
-| `reduce_i32_100k` | `11.419 µs` | `36.559 µs` | `60.679 µs` -> **`12.718 µs`** | **`-78.99%`** | `3.20×` | **`1.11×`** |
-
-**Direct `ChunkView` Push Iteration (`runtime_kpis` — `chunk_view_jit_vs_native`):**
-
-| Benchmark | Entities | Native Par | JIT Par (`pre_opt` -> `post_opt`) | JIT Delta | JIT / Native |
-|---|---:|---:|---:|---:|---:|
-| `vec_par` | 10,000 | `25.394 µs` | `31.718 µs` -> **`24.153 µs`** | **`-23.82%`** | **`0.95×`** |
-| `vec_par` | 100,000 | `91.163 µs` | `149.37 µs` -> **`58.400 µs`** | **`-60.97%`** | **`0.64×`** |
-| `trig_par` | 10,000 | `84.807 µs` | `146.93 µs` -> **`57.922 µs`** | **`-60.68%`** | **`0.68×`** |
-| `trig_par` | 100,000 | `362.59 µs` | `909.97 µs` -> **`172.50 µs`** | **`-81.18%`** | **`0.48×`** |
+- **Hardware:** Apple M4 Pro (14 cores: `hw.physicalcpu = 14`, `hw.logicalcpu = 14`), 48 GiB RAM (`51,539,607,552` bytes)
+- **OS / Kernel:** `Darwin 27.2.0` (`RELEASE_ARM64_T6041 arm64`)
+- **Toolchain:** `rustc 1.98.1 (48a229cea 2026-09-01)` / `cargo 1.98.1 (797e8a9bc 2026-08-05)`
+- **Revision:** `63aadf5`
+- **Build profile:** `cargo bench` (`[profile.bench]`, `opt-level = 3`) with `--all-features` / `--features kratu-jit,signed-mods` where applicable
+- **Execution hygiene:**
+  - All benchmarks ran **strictly sequentially** while the host CPU had zero concurrent build/test workers.
+  - Every `native_vs_jit`, `runtime_kpis`, `sync_pipeline`, and `sandbox_games` comparison runs **pre-bench numerical, ULP, entity-count, and state parity assertions** before Criterion timing begins.
+  - Benchmarks with accumulating state reset or bound entity state every 256 iterations outside `Instant::now()` via Criterion `iter_custom` so repeated samples never drift to `Inf`/`NaN` or stall on stale state.
+  - Criterion defaults (`3.0 s` warmup, `5.0 s` measurement, `100` samples) apply unless explicitly configured per group (`sample_size(20|25|30)` or `sample_size(10)` for compile+mount groups).
 
 ---
 
-### 1.3 Reductions & Filtered Counts ([native_vs_jit.rs](../../crates/kalpa_runtime/benches/native_vs_jit.rs))
+## 2. Forensic Revision: Why Earlier "Faster Than Native" Claims Were Invalid
 
-| Benchmark | Entities | Native Bevy | Transpiled Rust | Kalpa + Kratu JIT (`pre_opt` -> `post_opt`) | JIT Delta | JIT / Native |
-|---|---:|---:|---:|---:|---:|---:|
-| `reduce_sum` | 10,000 | `20.157 µs` | `19.724 µs` | `23.190 µs` -> **`23.464 µs`** | `+0.80%` | **`1.16×`** |
-| `reduce_sum` | 100,000 | `121.52 µs` | `120.44 µs` | `128.69 µs` -> **`130.05 µs`** | `+2.49%` | **`1.07×`** |
-| `count_filtered_25pct` | 10,000 | `9.7828 µs` | `10.551 µs` | `17.326 µs` -> **`8.9187 µs`** | **`-48.58%`** | **`0.91×`** |
-| `count_filtered_25pct` | 100,000 | `23.650 µs` | `34.965 µs` | `87.330 µs` -> **`10.452 µs`** | **`-88.04%`** | **`0.44×`** (**`2.26×` faster than Native!**) |
+An audit of the prior benchmark suite identified seven concrete flaws that artificially penalized Native Bevy `0.20.1` and made Kalpa Cranelift JIT appear faster than native Rust on workloads where native Rust is actually at parity or faster:
 
----
-
-### 1.4 Structural Commands, States, FSM, Messages & Observers ([native_vs_jit.rs](../../crates/kalpa_runtime/benches/native_vs_jit.rs))
-
-| Category | Benchmark | Scale | Native Bevy | Transpiled Rust | Kalpa + Kratu JIT (`pre_opt` -> `post_opt`) | JIT Delta | JIT / Native |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Commands | `spawn_batch_1000` | 1,000 | `29.670 µs` | `27.189 µs` | `63.371 µs` -> **`51.716 µs`** | **`-18.50%`** | **`1.74×`** |
-| Commands | `insert_component_1000` | 1,000 | `46.248 µs` | `47.135 µs` | `59.656 µs` -> **`59.937 µs`** | `+0.28%` | **`1.30×`** |
-| Commands | `despawn_1000` | 1,000 | `44.861 µs` | `45.031 µs` | `72.064 µs` -> **`46.410 µs`** | **`-35.39%`** | **`1.03×`** |
-| States | `state_despawn_on_exit_1000` | 1,000 | `69.955 µs` | `70.090 µs` | `41.401 µs` -> **`38.989 µs`** | **`-6.13%`** | **`0.56×`** (**`1.79×` faster!**) |
-| FSM | `fsm_transition_1000` | 1,000 | `8.4164 µs` | `10.537 µs` | `10.417 µs` -> **`10.041 µs`** | **`-3.89%`** | **`1.19×`** |
-| Messages | `message_send_read_1000` | 1,000 | `9.9562 µs` | `10.777 µs` | `22.394 µs` -> **`22.276 µs`** | `-0.75%` | **`2.24×`** |
-| Observers | `entity_event_trigger_256` | 256 | `12.691 µs` | `12.547 µs` | `25.596 µs` -> **`24.335 µs`** | **`-5.05%`** | **`1.92×`** |
+1. **Minimax polynomial trig + `F32X4` SIMD vs. scalar IEEE-754 `libm`:**
+   Kratu's JIT (`crates/kratu/src/jit/expr.rs`) lowers `sin`/`cos`/`tan` to a branchless 3-step Cody-Waite range reduction + degree-7 minimax polynomial (with CSE `sincos_cache` and `F32X4` lane vectorization for `math::quat_from_euler`), whereas the prior native baselines exclusively called full-precision IEEE-754 `f32::sin_cos()` and `glam::Quat::from_euler()`. On `trig_orbit/100k`, switching native Rust from `libm` (`676.33 µs`) to the exact same minimax polynomial (`271.65 µs`) removes **~2.5×** of the apparent gap before changing anything else.
+2. **Bevy default `Query::par_iter_mut()` vs. matched intra-table batching:**
+   Kalpa's `for_each_chunk` (`crates/kalpa_runtime/src/ffi/chunk_push.rs`) slices dense archetypes into `64`-row-aligned chunks (`PAR_CHUNK_ALIGN_ROWS = 64`, `MIN_PAR_CHUNK_ROWS = 512`) and hoists `ChunkView` dirty-tick updates (`dm_hoisted_mask`). The prior benchmarks compared against Bevy's unaligned `Query::par_iter_mut()` (`BatchingStrategy::new()`) without also benchmarking `Query::contiguous_par_iter_mut().batching_strategy(BatchingStrategy::fixed(bs))` matched to Kalpa's granularity. On `par_sin_cos_100k`, matched contiguous batching drops Native minimax from `73.84 µs` to **`44.92 µs`**—nearly **2× faster** than Kalpa JIT (`89.76 µs`).
+3. **`16 B` vs. `1 B` struct layout mismatch & iterator choice in `reduce`/`count`:**
+   Prior `count_filtered_25pct` packed native entities with a 16-byte `NativeMotion { euler: Vec3, active: bool }` against a 1-byte Kratu component, letting the JIT's 64-byte `I8X16` fast-path stream 16× fewer bytes; and `reduce_i32_100k` compared `q.iter().fold(...)` against contiguous slices. With an identical 1-byte `NativeFlag` layout, Native contiguous slice scan (`10.08 µs` @ 100k) beats Kalpa JIT (`10.81 µs`).
+4. **Uncached Bevy `DespawnOnExit` vs. cached `DespawnQueryCache`:**
+   Bevy's built-in `DespawnOnExit` (`despawn_all_where_with_caller`) allocates a fresh `QueryState` + `VecDeque` and queues per-entity `Commands::despawn`, whereas `kalpa_state_transition_system` uses a cached `DespawnQueryCache` and executes direct reverse-order `world.despawn` at `ModLifecycleFlush`. The revised suite separates both `native_bevy_despawn_on_exit_1000` and `native_cached_despawn_on_exit_1000` from `jit_state_despawn_on_exit_1000`.
+5. **Unbounded iteration state drift & `jit_replay_insert_1000` no-op bug:**
+   `jit_replay_insert_1000` previously never removed `ExtraTag` between iterations, turning iterations 2..N into zero-migration overwrites while Native benchmarks didn't even exist for `Commands::spawn_batch` / `insert`. Unreset `Transform`/`euler` loops also risked `Inf`/`NaN` drift (and `runtime_kpis` `trig_par` froze `elapsed`). Both are now reset/bounded every 256 iterations and paired with `native_commands_spawn_batch_1000` / `native_commands_insert_1000`.
+6. **Non-equivalent micro-game benchmarks & missing parity checks:**
+   The legacy 5-entity `combat_arena` schedule benchmark mixed app schedule boilerplate and `!has_pending` short-circuits with zero post-run numerical or state parity assertions. Every multi-target benchmark now asserts pre-bench numerical, ULP, count, and FSM state parity.
+7. **Stale references:**
+   Old `cube.kratu`, `games/*.kratu`, and archived `ved` crate references are removed across benches, scripts, and this report.
 
 ---
 
-### 1.5 Allocator (`std::alloc` vs. `ModHeap`) & Material Sync (`StandardMaterial` vs. `KalpaSyncPlugin`)
+## 3. Native Bevy vs. Transpiled Rust vs. Kalpa JIT (`kalpa_runtime`)
 
-**Allocator ([mod_heap.rs](../../crates/kalpa_runtime/benches/mod_heap.rs)):**
+Source: [`crates/kalpa_runtime/benches/native_vs_jit.rs`](../../crates/kalpa_runtime/benches/native_vs_jit.rs) (`cargo bench -p kalpa_runtime --features kratu-jit --bench native_vs_jit`).
 
-| Operation | Native `std::alloc` | Kalpa `ModHeap` (`TalcLock` v5) | ModHeap Delta | Ratio (`ModHeap` / Native) |
-|---|---:|---:|---:|---:|
-| Single `alloc` + `dealloc` (`64 B`) | `7.6643 ns` | `12.417 ns` | `+0.49%` | **`1.62×`** |
-| Single `alloc` + `dealloc` (`256 B`) | `7.8339 ns` | `12.395 ns` | `-0.44%` | **`1.58×`** |
-| Single `alloc` + `dealloc` (`4,096 B`) | `11.713 ns` | `12.158 ns` | `-2.73%` | **`1.04×`** |
-| Ring churn (`256 × 256 B`) | `2.7281 µs` | `3.0715 µs` | `-1.26%` | **`1.13×`** |
-| Drop `2 MiB` (`1,024` leaked `2 KiB` allocs) | `20.436 µs` | **`544.79 ns`** | `+2.90%` | **`0.027×`** (**`37.5×` faster O(1) drop!**) |
+> **Accuracy parity verified pre-bench:** Across 100,000 angles in `[0, 100)` radians, the Cranelift degree-7 minimax `(sin, cos)` matches IEEE-754 `libm` within `< 3e-7` max absolute error and `<= 4` ULP, and `trig_orbit` / `par_quat_euler` outputs agree with Native minimax within `< 1e-5`.
 
-**Material Sync ([sync_pipeline.rs](../../crates/kalpa_sync/benches/sync_pipeline.rs), all 11 domain features):**
+### 3.1 `@par` & Serial ECS Query Updates (`native_vs_jit_query_update`)
 
-| Workload | Entities | Native `Assets<StandardMaterial>` | `KalpaSyncPlugin` (`pre_opt` -> `post_opt`) | KalpaSync Delta | Ratio (`KalpaSync` / Native) |
-|---|---:|---:|---:|---:|---:|
-| Animated 100% / frame (`roughness` + `base_color`) | 1,000 | `24.517 µs` | `59.010 µs` -> **`39.480 µs`** | **`-32.99%`** | **`1.61×`** |
-| Animated 100% / frame (`roughness` + `base_color`) | 10,000 | `90.710 µs` | `247.97 µs` -> **`144.12 µs`** | **`-40.68%`** | **`1.59×`** |
-| Static 0% changed no-op / frame | 1,000 | `9.1288 µs` | `25.402 µs` -> **`16.323 µs`** | **`-36.70%`** | **`1.79×`** |
-| Static 0% changed no-op / frame | 10,000 | `9.2113 µs` | `35.330 µs` -> **`16.537 µs`** | **`-53.72%`** | **`1.80×`** |
+| Workload | Entities | Native Default `par_iter_mut` | Native Chunked `contiguous_par_iter_mut` | Transpiled Rust (`kratu::transpile_rust`) | Kalpa JIT (`ChunkView`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `par_vec_integrate` | 10,000 | 28.59 µs | 27.00 µs | 27.35 µs | **24.99 µs** |
+| `par_vec_integrate` | 100,000 | 105.47 µs | 93.46 µs | 94.60 µs | **80.13 µs** |
+| `par_trig_orbit` (`libm` / Transpiled `libm`) | 10,000 | 85.25 µs | — | 85.39 µs | — |
+| `par_trig_orbit` (matched **minimax** / JIT) | 10,000 | 66.16 µs | 64.76 µs | — | **61.75 µs** |
+| `par_trig_orbit` (`libm` / Transpiled `libm`) | 100,000 | 676.33 µs | — | 631.00 µs | — |
+| `par_trig_orbit` (matched **minimax** / JIT) | 100,000 | 271.65 µs | 256.52 µs | — | **244.45 µs** |
+| `serial_vec_integrate` (`iter` / `contiguous`) | 10,000 | 32.55 µs (`iter`) | 33.57 µs (`contig`) | 32.75 µs | **26.97 µs** |
+| `sparse_filter_10pct` (`@par`) | 10,000 | 18.03 µs | **16.47 µs** | 17.60 µs | 19.00 µs |
 
----
+*Takeaway:* Once minimax math and chunked batching are held equal, Kalpa JIT's hoisted dirty-tick mask (`dm_hoisted_mask`) gives only a modest edge on dense transform writes (`~1.05×–1.17×` vs. `contiguous_par_iter_mut`), while Native `contiguous_par_iter_mut` wins on sparse filtered updates (`16.47 µs` vs. `19.00 µs`).
 
-## 2. All 9 Workspace Crates — `hotpath.rs` Profiles & Criterion Benchmarks
+### 3.2 `reduce` & Filtered `count` (`native_vs_jit_reduce_and_count`, 1 B Layout Parity)
 
-### 2.1 Workspace Overview (`pre_opt` -> `post_opt`)
+| Workload | Entities | Native `iter()` | Native `contiguous` | Transpiled Rust | Kalpa JIT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `reduce_sum` (`f32`) | 10,000 | 19.86 µs | **13.11 µs** | 19.16 µs | 23.69 µs |
+| `reduce_sum` (`f32`) | 100,000 | 115.57 µs | **67.19 µs** | 119.81 µs | 135.25 µs |
+| `count_filtered_25pct` (1 B `MotionFlag`) | 10,000 | 8.21 µs | **8.03 µs** | 8.30 µs | 9.25 µs |
+| `count_filtered_25pct` (1 B `MotionFlag`) | 100,000 | 11.12 µs | **10.08 µs** | 11.19 µs | 10.81 µs |
 
-| Crate | `hotpath` CPU (`profiling`) | `hotpath` Alloc (`profiling-alloc`) | Key Optimization Landed | Headline Criterion Result |
-|---|---|---|---|---|
-| `kalpa_abi` | Via `kalpa_sync` harness (`0` deps) | `0 B` across all wire ops | Pointer-backed `RecordWriter`, `#[inline]` wire hot paths, `MaybeUninit` `InlineStr::from_str_trunc` | `mixed_frame_stream` **`3.67 ns`** (`-43.2%`), `insert_1000` **`9.56 µs`** (`-40.4%`) |
-| `kalpa_sync` | `19.97 ms` -> **`11.78 ms`** (`-41.0%`) | `49.4 MB` -> **`38.9 MB`** (`-21.3%`) | `Weak<StrongHandle>` `WeakAssetCache` (`0 B` hits), 56 B `SurfaceOnlyKey` + MRU, `summary_tick` + `contiguous_iter_mut()`, consolidated `sync_kalpa_scene` | `cold_static_dedup/10k` **`545.1 µs`** (`-57.3%`), `noop_0pct/10k` **`16.24 µs`** (`-54.2%`) |
-| `kalpa_avian3d` | **`42.64 ms`** *(NEW)* | **`33.2 MB`** *(NEW; `0 B` in ray/shape casts & probes)* | 24 B SoA `SpatialAabb` broadphase, stack-allocated `StackCastShape`, `cast_ray_predicate`, batched `insert_batch` | `raycast_hit/100` **`93.81 ns`**, `shapecast_sphere_100` **`92.95 ns`**, `noop_steady_1000` **`222.5 µs`** |
-| `kalpa_runtime` | `7.76 ms` -> `8.47 ms` (`8.98 ms` -> **`6.37 ms`** w/ alloc) | `6.3 MB` -> **`5.6 MB`** (`-11.1%`; `0 B` Kalpa steady-state) | 64-row-aligned intra-table `FOR_EACH_PAR`, incremental `QueryMatchCache`, cached `ReplayContext`, zero-atomic Slot 11, pooled observer scratch | `jit_par_trig_orbit/100k` **`229.5 µs`** (`-83.2%`), `jit_count_filtered/100k` **`10.45 µs`** (`-88.0%`) |
-| `kratu` | `320.60 ms` -> **`214.13 ms`** (`-33.2%`) | `485.1 MB` -> **`312.2 MB`** (`-35.6%`) | Thread-local Cranelift context reuse, tiered `Fast`/`Speed` JIT, outlined helpers, `FMA`/`NEON` SIMD kernels, `OnceLock` `HostSchema`, single `sync_queries` | `cube_jit_only` **`2.069 ms`** (`-40.6%`), `transpile_rust_raw/*` **`-30%` to `-60%`** |
-| `kratu_lsp` | `96.34 ms` -> **`77.66 ms`** (`-19.4%`) | `252.7 MB` -> **`198.6 MB`** (`-21.4%`) | Lazy `OnceCell` indices, `uri_probe_cache`, cached host hover cards, `O(log N)` enclosing callable, `hover_token_indexed` (`36 ns`, `0 B`) | `definition_large_50kb` **`452.3 ns`** (`-97.9%`), `hover_cube` **`503.9 ns`** (`-85.7%`) |
-| `kalpa_cli` | `217.34 ms` -> **`126.91 ms`** (`-41.6%`) | `106.1 MB` -> **`87.1 MB`** (`-17.9%`) | `OnceLock` `HostSchema`, batched/cached `format_rust_batch` + skip-if-unchanged writes, streamlined templates | `templates/render_3d` **`671.7 ns`** (`-59.3%`), `transpile_out_dir_batch` **`1.938 ms`** (vs `44.88 ms`) |
-| `ved` | **`138.61 ms`** *(NEW)* | **`82.6 MB`** *(NEW; `< 1 µs` & `0 B` collapsed)* | `Display::None` hidden roots, `run_if` collapsed gates, eliminated spurious `DerefMut` triggers, fast `collect_picker_data` | `collapsed_idle/10k` **`355.4 µs`** (`-2.4%`), `0` regressions across 10/10 benches |
-| `sandbox` | **`142.46 ms`** *(NEW)* | **`105.9 MB`** *(NEW)* | Empty-drain guard on `LogRingBuffer` + inherited `kratu`/`kalpa_runtime`/`kalpa_sync` wins | All 8 `arcade_compile_and_mount/*` **`-28%` to `-39%`**, `combat_arena` JIT **`1.054 ms`** (`0.96×` native) |
+### 3.3 Isolated 100,000-Entity Kernels (`native_vs_jit_kernels_100k`)
 
----
+| Kernel (100,000 entities) | Native Default `par_iter_mut` | Native Chunked `contiguous_par_iter_mut` | Transpiled Rust | Kalpa JIT |
+| --- | ---: | ---: | ---: | ---: |
+| `par_sin_cos_100k` (`libm`) | 85.16 µs | — | 118.92 µs | — |
+| `par_sin_cos_100k` (matched **minimax**) | 73.84 µs | **44.92 µs** | — | 89.76 µs |
+| `par_quat_euler_100k` (`libm`) | 207.71 µs | — | 211.00 µs | — |
+| `par_quat_euler_100k` (matched **minimax**) | 163.39 µs | 161.08 µs | — | **142.35 µs** (`F32X4`) |
+| `par_vec3_12b_add_100k` | 56.79 µs | **47.75 µs** | 56.85 µs | 52.06 µs |
+| `reduce_i32_100k` | 11.34 µs (`iter`) | 11.49 µs (`contig`) | **11.22 µs** | 13.08 µs |
 
-### 2.2 `kalpa_abi` ([abi_wire.rs](../../crates/kalpa_abi/benches/abi_wire.rs) — `#![no_std]`, zero external deps)
+*Takeaway:* `rustc`/LLVM auto-vectorizes Native `contiguous_par_iter_mut` minimax `sin_cos` (`44.92 µs`) to nearly **2× faster** than Cranelift JIT (`89.76 µs`). Kalpa JIT wins only on `par_quat_euler_100k` (`142.35 µs` vs. `161.08 µs`) where Cranelift explicitly emits `F32X4` SIMD lanes for the quaternion cross-terms (`emit_quat_from_euler_simd`).
 
-| Benchmark | `pre_opt` med | `post_opt` med | Delta | `pre_opt` MiB/s | `post_opt` MiB/s |
-|---|---:|---:|---:|---:|---:|
-| `cmd_writer_spawn_batch_1000` *(custom harness; see §2.5 Criterion `400.21 ns` / `-4.58%`)* | `246.46 ns` | **`1520.42 ns`** | `+516.90%` | `89,573.8` | `14,165.3` |
-| `cmd_writer_insert_1000` | `16,033.33 ns` | **`9,557.27 ns`** | **`-40.39%`** | `5,626.3` | `9,550.4` |
-| `cmd_writer_mixed_frame_stream` | `6.46 ns` | **`3.67 ns`** | **`-43.19%`** | `6,924.9` | `11,248.3` |
-| `cmd_frame_decode_walk_64kib` | `2.35 ns` | **`2.17 ns`** | **`-7.66%`** | `18,863.6` | `20,277.5` |
-| `inline_str_64_ascii_trunc` | `3.91 ns` | **`3.03 ns`** | **`-22.51%`** | `15,247.3` | `20,228.3` |
-| `inline_str_64_utf8_trunc` | `3.84 ns` | **`3.02 ns`** | **`-21.35%`** | `15,521.4` | `19,449.2` |
-| `inline_str_128_as_str_valid` | `4.70 ns` | **`4.42 ns`** | **`-5.96%`** | `18,886.0` | `21,185.2` |
-| `cmd_opcode_from_u8_sweep` | `0.33 ns` | **`0.32 ns`** | **`-3.03%`** | `2,768.8` | `2,915.8` |
+### 3.4 Commands, States, FSM, Messages & Observers (`native_vs_jit`)
 
-*`hotpath.rs` wire counters inside `kalpa_sync` (`profiling` / `profiling-alloc`, all `0 B` alloc):* `abi_insert_1000` `25.87 µs -> 9.47 µs`, `abi_inline_str_trunc` `50 ns -> 24 ns`, `abi_spawn_batch_1000` `1.00 µs -> 304 ns`, `abi_decode_walk` `772 ns -> 381 ns`, `abi_mixed_commands` `76 ns -> 19 ns`.
+| Operation | Native Default / Bevy | Native Cached / Chunked | Transpiled Rust | Kalpa JIT |
+| --- | ---: | ---: | ---: | ---: |
+| `spawn_batch_1000` | 29.28 µs | — | **27.31 µs** | 54.25 µs |
+| `insert_component_1000` | 47.26 µs | — | **46.83 µs** | 60.64 µs |
+| `despawn_1000` | **46.29 µs** | — | 46.45 µs | 46.32 µs |
+| `despawn_on_exit_1000` (`DespawnOnExit`) | 72.28 µs | 76.07 µs (`QueryState`) | 72.57 µs | **40.26 µs** (direct `world.despawn`) |
+| `fsm_transition_1000` | 10.89 µs | **10.38 µs** | 11.10 µs | 10.39 µs |
+| `message_send_read_1000` | **10.35 µs** | — | 11.38 µs | 22.73 µs |
+| `entity_event_trigger_256` | 12.73 µs | — | **12.51 µs** | 25.00 µs |
+| `observer_cascade_64x4` (256 triggers) | **13.18 µs** | — | 13.27 µs | 31.98 µs |
 
----
+### 3.5 Runtime KPI Suite (`kalpa_runtime/benches/runtime_kpis.rs`)
 
-### 2.3 `kalpa_sync` ([sync_pipeline.rs](../../crates/kalpa_sync/benches/sync_pipeline.rs), all 11 domain features — 19/21 improved, 0 regressions)
-
-| Benchmark | `pre_opt` | `post_opt` | Delta |
-|---|---:|---:|---:|
-| `surface_material_key_from_components/surface_only` | `22.820 ns` | **`20.029 ns`** | **`-13.60%`** |
-| `surface_material_key_from_components/with_uniforms_and_assets` | `40.027 ns` | **`31.498 ns`** | **`-21.36%`** |
-| `sync_surface_materials/cold_static_dedup` (`1k` / `10k`) | `213.63 µs` / `1.2909 ms` | **`109.12 µs`** / **`545.10 µs`** | **`-49.74%`** / **`-57.34%`** |
-| `sync_surface_materials/cow_fork_10_percent` (`1k` / `10k`) | `57.815 µs` / `331.65 µs` | **`33.724 µs`** / **`154.84 µs`** | **`-42.18%`** / **`-53.38%`** |
-| `sync_surface_materials/animated_owned_in_place_100_percent` (`1k` / `10k`) | `50.908 µs` / `266.79 µs` | **`32.575 µs`** / **`151.79 µs`** | **`-36.08%`** / **`-42.60%`** |
-| `sync_surface_materials/noop_0_percent_changed` (`1k` / `10k`) | `25.937 µs` / `35.180 µs` | **`16.184 µs`** / **`16.240 µs`** | **`-37.67%`** / **`-54.21%`** |
-| `scene_sync_1000/sync_meshes_1000` | `184.45 µs` | **`125.58 µs`** | **`-33.52%`** |
-| `scene_sync_1000/sync_lights_1000` | `32.525 µs` | **`23.755 µs`** | **`-26.81%`** |
-| `scene_sync_1000/sync_cameras_1000` | `37.921 µs` | **`25.790 µs`** | **`-31.68%`** |
-
-*`hotpath.rs` (`pre_opt` -> `post_opt`):* Total CPU `19.97 ms -> 11.78 ms`, alloc `49.4 MB -> 38.9 MB`; `sync::sync_surface_materials` `4.15 ms -> 1.57 ms`; `sync::sync_meshes` `2.02 ms / 635.4 KB -> 821.94 µs / 313.3 KB`; `material::get_or_insert` `1.16 ms / 1.9 MB -> 331.89 µs / 574.6 KB`; `material::get_or_insert_ref`/`_surface_only` `1.49 ms / 1.8 MB -> 298.02 µs / 128.8 KB`; `sync::sync_cameras` `383.59 µs / 751.6 KB -> 149.09 µs / 344.1 KB`; `sync::sync_lights` `338.23 µs -> 58.60 µs`.
+| Group / Benchmark | Native Default | Native Chunked / Commands | Kalpa JIT / Wire |
+| --- | ---: | ---: | ---: |
+| `chunk_view_jit_vs_native/vec_par` (10k) | 25.87 µs | 26.18 µs | **24.46 µs** |
+| `chunk_view_jit_vs_native/vec_par` (100k) | 91.14 µs | 91.92 µs | **78.90 µs** |
+| `chunk_view_jit_vs_native/trig_par` (10k, `libm` / minimax / JIT) | 80.35 µs (`libm`) / 61.44 µs (mm) | 61.40 µs (mm) | **58.66 µs** |
+| `chunk_view_jit_vs_native/trig_par` (100k, `libm` / minimax / JIT) | 380.80 µs (`libm`) / 265.22 µs (mm) | 255.16 µs (mm) | **235.83 µs** |
+| `cmd_buf_16b/spawn_batch_1000` (wire encode / Native `Commands` / JIT replay) | — | **29.35 µs** (Native) | 410.48 ns (encode) / 53.89 µs (replay) |
+| `cmd_buf_16b/insert_1000` (wire encode / Native `Commands` / JIT replay) | — | **44.61 µs** (Native) | 7.00 µs (encode) / 59.90 µs (replay) |
+| `kratu_e2e_compile_and_load/orbit` (fresh / hot-swap) | — | — | **1.465 ms** / **1.364 ms** |
+| `kratu_e2e_compile_and_load/arena` (fresh / hot-swap) | — | — | **3.173 ms** / **3.079 ms** |
 
 ---
 
-### 2.4 `kalpa_avian3d` ([physics_sync.rs](../../crates/kalpa_avian3d/benches/physics_sync.rs) — NEW `post_opt` baseline, 10 benchmarks)
+## 4. Canonical Sandbox Examples & 3-Way Parity (`examples/sandbox`)
 
-| Benchmark | `post_opt` Median | 95% CI |
-|---|---:|---:|
-| `avian_body_collider_sync/cold_1000` | **`3.1356 ms`** | `[3.1086 ms 3.1356 ms 3.1649 ms]` |
-| `avian_body_collider_sync/noop_steady_state_1000` | **`222.48 µs`** | `[217.52 µs 222.48 µs 228.76 µs]` |
-| `avian_external_forces_1000/apply_force_and_impulse_1000` | **`591.27 µs`** | `[577.76 µs 591.27 µs 610.38 µs]` |
-| `avian_external_forces_1000/noop_zero_forces_1000` | **`591.36 µs`** | `[587.61 µs 591.36 µs 595.43 µs]` |
-| `avian_ray_probes_1000/sync_ray_probes_1000` | **`313.35 µs`** | `[311.67 µs 313.35 µs 315.56 µs]` |
-| `avian_spatial_world_queries/raycast_hit/100` | **`93.814 ns`** | `[93.483 ns 93.814 ns 94.212 ns]` |
-| `avian_spatial_world_queries/avian_raycast_c_abi/100` | **`94.255 ns`** | `[93.747 ns 94.255 ns 94.710 ns]` |
-| `avian_spatial_world_queries/raycast_hit/1000` | **`499.88 ns`** | `[497.15 ns 499.88 ns 502.59 ns]` |
-| `avian_spatial_world_queries/avian_raycast_c_abi/1000` | **`489.91 ns`** | `[488.82 ns 489.91 ns 491.26 ns]` |
-| `avian_spatial_world_queries/shapecast_sphere_100` | **`92.949 ns`** | `[92.540 ns 92.949 ns 93.502 ns]` |
+Source: [`examples/sandbox/benches/sandbox_games.rs`](../../examples/sandbox/benches/sandbox_games.rs) (`cargo bench -p sandbox --features kratu-jit --bench sandbox_games`).
 
-*`hotpath.rs` (`post_opt`, NEW):* Total CPU `42.64 ms` (`34.85 ms` w/ alloc), alloc `33.2 MB`; `spatial::raycast` (1k×256) `243 ns avg` (`0 B`); `spatial::shapecast` (200×256) `511 ns avg` (`0 B`); `spatial::sync_ray_probes` `35.30 µs avg` (`0 B`); `sync::sync_external_forces` `1.71 µs avg` (`0 B`); `sync::sync_body_colliders` `1.41 µs avg` (`211.4 KB` total across cold+warm).
+### 4.1 Fair 3-Way 10-Tick Parity (`native_vs_transpiled_vs_jit_10_ticks`)
 
----
+| Example (10 ticks) | Native `libm` | Native `minimax_chunked` | Transpiled Rust | Kalpa JIT |
+| --- | ---: | ---: | ---: | ---: |
+| `05_parallel_simd` (32 entities, trig/mat4/quat + reduce/count/changed) | **1.083 ms** | 1.085 ms | 1.090 ms | 1.352 ms (+24.8%) |
+| `combat_arena` (arena fixture combat + FSM waves + `DespawnOnExit`) | **1.048 ms** | — | 1.071 ms (+2.2%) | 1.586 ms (+51.3%) |
 
-### 2.5 `kalpa_runtime` Subsystems, KPIs & Allocator ([mod_heap.rs](../../crates/kalpa_runtime/benches/mod_heap.rs), [runtime_kpis.rs](../../crates/kalpa_runtime/benches/runtime_kpis.rs), [runtime_subsystems.rs](../../crates/kalpa_runtime/benches/runtime_subsystems.rs))
+### 4.2 End-to-End Compile + Mount Latency (`sandbox_compile_and_mount`)
 
-| Benchmark | `pre_opt` | `post_opt` | Delta |
-|---|---:|---:|---:|
-| `mod_heap_alloc_free_churn/single_alloc_dealloc/{64,256,4096}` | `12.52 / 12.44 / 12.10 ns` | **`12.94 / 12.42 / 12.33 ns`** | `+3.41% / -0.25% / +0.92%` |
-| `mod_heap_alloc_free_churn/ring_256x256B_churn` | `3.0913 µs` | **`3.0717 µs`** | `-0.17%` |
-| `mod_heap_alloc_free_churn/alloc_realloc_dealloc_128_to_1024B` | `12.826 ns` | **`12.539 ns`** | **`-2.27%`** |
-| `mod_heap_o1_slab_drop/drop_2MiB_across_1024_leaked_allocs` | `439.41 ns` | **`438.16 ns`** | `-0.43%` |
-| `mod_heap_fragmentation_and_quota/{multi_size_256,quota_rejection_64kib}` | `4.8775 µs` / `4.3928 ns` | **`4.8136 µs`** / **`4.3638 ns`** | `-1.17%` / `-0.54%` |
-| `cmd_buf_16b_spawn_batch_and_insert/cmd_writer_encode_spawn_batch_1000` | `421.08 ns` | **`400.21 ns`** | **`-4.58%`** |
-| `cmd_buf_16b_spawn_batch_and_insert/cmd_writer_encode_insert_1000` | `10.117 µs` | **`6.8115 µs`** | **`-32.82%`** |
-| `cmd_buf_16b_spawn_batch_and_insert/jit_replay_spawn_batch_1000` | `60.245 µs` | **`48.395 µs`** | **`-20.38%`** |
-| `cmd_buf_16b_spawn_batch_and_insert/jit_replay_insert_1000` | `36.206 µs` | **`37.000 µs`** | `+2.56%` |
-| `kratu_e2e_compile_and_load/cube_{fresh,hot_swap}` | `4.0706 ms` / `3.9558 ms` | **`2.5879 ms`** / **`2.3802 ms`** | **`-36.92%`** / **`-41.33%`** |
-| `kratu_e2e_compile_and_load/arena_{fresh,hot_swap}` | `4.3318 ms` / `4.0558 ms` | **`3.2130 ms`** / **`3.2127 ms`** | **`-28.73%`** / **`-21.68%`** |
-| `runtime_host_schema/build_host_schema` | `4.4684 µs` | **`4.6603 µs`** | `+4.37%` |
-| `runtime_inspector_ext/read_write_{transform,dynamic_component}_pod` | `34.15 / 36.17 ns` | **`34.49 / 37.97 ns`** | `+0.96% / +4.73%` |
-| `runtime_dynamic_states/transition_and_despawn_1000_entities` | `15.466 µs` | **`16.800 µs`** | `+7.94%` |
-| `runtime_logging/push_512_entries_wraparound` | `11.004 µs` | **`11.149 µs`** | `+1.39%` |
-| `runtime_logging/layer_capture_and_drain_512` | `54.206 µs` | **`44.947 µs`** | **`-17.16%`** |
+| Script | Compile + Mount Median |
+| --- | ---: |
+| `features/01_ecs_queries.kratu` | 4.336 ms |
+| `features/05_parallel_simd.kratu` | 2.956 ms |
+| `features/06_3d_pbr_camera.kratu` | 2.915 ms |
+| `features/10_physics_avian3d.kratu` | 2.893 ms |
+| `features/11_ui_layout.kratu` | 3.813 ms |
+| `features/12_feathers_widgets.kratu` | 3.893 ms |
+| `combined/physics_ui_sandbox.kratu` | 8.114 ms |
+| `combined/tactical_fsm_hud.kratu` | 7.072 ms |
+| `combined/arcade_2d_shader_audio.kratu` | 6.436 ms |
+| `combined/multi_module_world_{core,fx,ui}.kratu` (3-file DAG) | 8.011 ms |
+| `stress/stress_par_swarm.kratu` | 3.989 ms |
+| `stress/stress_cmd_churn.kratu` | 3.968 ms |
+| `stress/stress_observer_cascade.kratu` | 4.265 ms |
+| `stress/stress_material_sync_cow.kratu` | 5.311 ms |
+| `stress/stress_physics_queries.kratu` | 4.556 ms |
+| `stress/stress_compiler_mega.kratu` | 5.385 ms |
+| `stress/stress_hotreload_lifecycle.kratu` | 3.342 ms |
 
-*`hotpath.rs` (`pre_opt` -> `post_opt`, `kratu-jit,profiling-alloc`):* Total `8.98 ms / 6.3 MB -> 6.37 ms / 5.6 MB`; `exec_with_reused_worker` alloc `641.9 KB -> 320 B`; `replay_spawn_batch` `1.30 ms / 51.9 KB -> 844.74 µs / 0 B`; `replay_insert` `11.5 KB -> 0 B`; `replay_trigger` `4.7 KB -> 368 B`; `apply_transitions` `1.2 KB -> 0 B`; `collect_matching_tables` `17.49 µs / 2.5 KB -> 3.98 µs / 608 B`; `push_message_chunks` `20.25 µs -> 6.25 µs`.
+### 4.3 Steady-State 60 Hz Single-Frame Tick (`sandbox_frame_tick_60hz`)
 
----
-
-### 2.6 `kratu` Pipeline & Subsystems ([kratu_pipeline.rs](../../crates/kratu/benches/kratu_pipeline.rs), [kratu_subsystems.rs](../../crates/kratu/benches/kratu_subsystems.rs) — 101 benchmarks)
-
-**End-to-End Compiler Pipeline (`kratu_pipeline`, `pre_opt` -> `post_opt`):**
-
-| Benchmark | `hologram` | `cube` | `arena` |
-|---|---:|---:|---:|
-| `e2e` (parse + sema/MIR + JIT) | `1.5458 ms` -> **`977.74 µs`** (`-36.94%`) | `3.6728 ms` -> **`2.4487 ms`** (`-34.87%`) | `4.2642 ms` -> **`3.2707 ms`** (`-24.36%`) |
-| `jit_only` | `1.3473 ms` -> **`869.36 µs`** (`-35.19%`) | `3.5756 ms` -> **`2.0685 ms`** (`-40.61%`) | `3.7159 ms` -> **`2.6820 ms`** (`-27.20%`) |
-| `transpile_rust` (formatted) | `31.974 ms` -> **`30.305 ms`** (`-5.22%`) | `32.857 ms` -> **`32.937 ms`** (`+0.24%`) | `32.608 ms` -> **`32.023 ms`** (`-1.79%`) |
-
-**Subsystems (`kratu_subsystems`, `post_opt` with `--baseline pre_opt` delta):**
-
-| Stage | `hologram` | `cube` | `arena` | `orbital_td` | `dungeon_tactics` | `coliseum` | `stress_50_sys` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `parse` | `17.78 µs` (`-2.2%`) | `36.53 µs` (`-0.4%`) | `39.79 µs` (`-1.5%`) | `168.8 µs` (`-1.6%`) | `192.7 µs` (`-2.0%`) | `220.9 µs` (`+1.6%`) | `308.0 µs` (`-3.5%`) |
-| `sema_and_mir` | **`76.56 µs`** (`-19.4%`) | **`150.3 µs`** (`-18.1%`) | **`187.5 µs`** (`-17.8%`) | **`894.2 µs`** (`-20.3%`) | **`1.218 ms`** (`-20.3%`) | **`1.290 ms`** (`-22.2%`) | **`2.177 ms`** (`-26.9%`) |
-| `compile_jit` | **`927.1 µs`** (`-28.9%`) | **`1.966 ms`** (`-40.5%`) | **`2.517 ms`** (`-29.3%`) | **`10.21 ms`** (`-40.2%`) | **`16.70 ms`** (`-30.7%`) | **`12.13 ms`** (`-31.1%`) | **`11.84 ms`** (`-6.9%`) |
-| `compile_wasm` | **`18.34 µs`** (`-10.9%`) | **`29.07 µs`** (`-12.1%`) | **`38.34 µs`** (`-14.7%`) | **`144.5 µs`** (`-10.4%`) | **`196.6 µs`** (`-8.5%`) | **`205.5 µs`** (`-9.1%`) | **`247.9 µs`** (`-15.0%`) |
-| `transpile_rust_raw` | **`48.44 µs`** (`-40.7%`) | **`79.87 µs`** (`-38.7%`) | **`139.1 µs`** (`-49.6%`) | **`531.6 µs`** (`-35.3%`) | **`705.6 µs`** (`-33.1%`) | **`918.3 µs`** (`-30.2%`) | **`1.348 ms`** (`-37.4%`) |
-| `transpile_rust_formatted` | `29.96 ms` (`-0.1%`) | `30.82 ms` (`+0.8%`) | `31.41 ms` (`+1.2%`) | `37.43 ms` (`+1.4%`) | `43.77 ms` (`+2.5%`) | `38.90 ms` (`-1.6%`) | `38.01 ms` (`-0.1%`) |
-| `format_kratu` | `38.01 µs` (`+3.5%`) | `74.60 µs` (`+2.2%`) | `86.14 µs` (`+3.0%`) | `361.3 µs` (`+1.9%`) | `434.4 µs` (`+3.4%`) | `457.8 µs` (`+0.9%`) | `765.0 µs` (`+5.0%`) |
-| `lint_kratu` | **`124.0 µs`** (`-15.6%`) | **`230.0 µs`** (`-19.6%`) | **`281.0 µs`** (`-21.6%`) | **`1.323 ms`** (`-23.0%`) | **`1.747 ms`** (`-21.8%`) | **`1.963 ms`** (`-20.3%`) | **`2.706 ms`** (`-32.6%`) |
-
-*(Also measured: `kratu_subsystems_incremental_1fn_edit_jit/stress_50_sys_1fn_edit` `12.778 ms -> 12.164 ms` (`-4.75%`); and all 35 `kratu_m1..m5` feature benchmarks, where `transpile_rust_raw` improved `-51%` to `-60%`, `lint_kratu` `-28%` to `-33%`, `sema_and_mir` `-17%` to `-24%`, `compile_jit` `-9%` to `-41%`, `compile_wasm` `-9%` to `-18%`.)*
-
-*`hotpath.rs` flagship (`pre_opt` -> `post_opt`):* Total CPU `320.60 ms -> 214.13 ms` (`-33.2%`), alloc `485.1 MB -> 312.2 MB` (`-35.6%`); `jit::compile_jit_module` `231.28 ms -> 142.60 ms`; `emit::verify_and_define` `215.60 ms / 265.6 MB -> 129.06 ms / 153.7 MB`; `emit::emit_system_fn` `121.38 ms / 13.7 MB -> 54.43 ms / 4.9 MB`; `transpile_rust_unformatted` `17.41 ms / 26.5 MB -> 11.81 ms / 9.4 MB`; `passes::sync_queries` `4.27 ms / 19.2 MB -> 1.36 ms / 4.8 MB`; `lint::lint_kratu` `31.77 ms / 11.8 MB -> 23.86 ms / 7.4 MB`.
+| Scenario (1 `FixedUpdate` + `Update` + `ModLifecycleFlush` frame) | Median Frame Time | % of 16.67 ms (60 Hz) Budget |
+| --- | ---: | ---: |
+| `combined_physics_ui_sandbox` | 330.80 µs | 1.98% |
+| `combined_tactical_fsm_hud` | 267.16 µs | 1.60% |
+| `combined_arcade_2d_shader_audio` | 271.37 µs | 1.63% |
+| `combined_multi_module_world_dag` (3 modules) | 344.04 µs | 2.06% |
+| `stress_par_swarm` | 338.71 µs | 2.03% |
+| `stress_cmd_churn` | 356.54 µs | 2.14% |
+| `stress_observer_cascade` | 272.96 µs | 1.64% |
+| `stress_material_sync_cow` | 297.65 µs | 1.79% |
+| `stress_physics_queries` | 375.00 µs | 2.25% |
+| `stress_compiler_mega` | 270.56 µs | 1.62% |
+| `stress_hotreload_lifecycle` | 302.99 µs | 1.82% |
 
 ---
 
-### 2.7 `kratu_lsp` ([lsp_latency.rs](../../crates/kratu_lsp/benches/lsp_latency.rs) — 27 benchmarks, 22/27 improved, 0 regressions)
+## 5. Sync Pipeline (`kalpa_sync`) — PBR, Scene, UI & Feathers
 
-| Operation | `cube` | `arena` | `coliseum` | `large_50kb` | `broken_lkg_cube` |
-|---|---:|---:|---:|---:|---:|
-| `didOpen` | **`202.38 µs`** (`-26.5%`) | **`238.95 µs`** (`-30.4%`) | **`1.5474 ms`** (`-29.9%`) | **`6.3960 ms`** (`-29.5%`) | — |
-| `didChange` | **`191.66 µs`** (`-29.7%`) | **`246.53 µs`** (`-28.3%`) | **`1.6492 ms`** (`-25.7%`) | **`6.6264 ms`** (`-31.2%`) | **`41.394 µs`** (`-51.7%`) |
-| `hover` | **`503.94 ns`** (`-85.7%`) | **`977.60 ns`** (`-33.9%`) | **`590.78 ns`** (`-76.9%`) | **`730.72 ns`** (`-69.3%`) | **`495.67 ns`** (`-86.6%`) |
-| `completion` | `1.7102 µs` (`-1.8%`) | `1.7302 µs` (`-0.3%`) | **`1.7190 µs`** (`-3.3%`) | **`65.913 µs`** (`-9.5%`) | **`6.3214 µs`** (`-13.7%`) |
-| `definition` | **`431.34 ns`** (`-81.0%`) | **`439.32 ns`** (`-79.2%`) | **`452.64 ns`** (`-94.1%`) | **`452.30 ns`** (`-97.9%`) | — |
-| `documentSymbol` | `6.8765 µs` (`-0.6%`) | **`10.565 µs`** (`-10.5%`) | `19.494 µs` (`-0.2%`) | **`308.04 µs`** (`-5.9%`) | — |
+Source: [`crates/kalpa_sync/benches/sync_pipeline.rs`](../../crates/kalpa_sync/benches/sync_pipeline.rs) (`cargo bench -p kalpa_sync --all-features --bench sync_pipeline`).
 
-*`hotpath.rs` (`pre_opt` -> `post_opt`):* Total CPU `96.34 ms -> 77.66 ms` (`-19.4%`), alloc `252.7 MB -> 198.6 MB` (`-21.4%`); `upsert_with_probe` `85.47 ms / 190.3 MB -> 68.60 ms / 137.3 MB`; `handle_request` `6.77 ms -> 4.38 ms`; `hover_token` -> `hover_token_indexed` `2.48 ms (3.10 µs) -> 29.40 µs (36 ns, 0 B)`; `scan_decls` `1.97 ms (60 calls) / 742.2 KB -> 42.46 µs (2 calls) / 29.0 KB`.
-
----
-
-### 2.8 `kalpa_cli` ([cli_ops.rs](../../crates/kalpa_cli/benches/cli_ops.rs) — 11 benchmarks, 0 regressions)
-
-| Benchmark | `pre_opt` | `post_opt` | Delta |
-|---|---:|---:|---:|
-| `templates/render_3d` | `1.6526 µs` | **`671.68 ns`** | **`-59.33%`** |
-| `templates/render_hud` | `2.0181 µs` | **`905.25 ns`** | **`-55.36%`** |
-| `templates/render_headless` | `1.1125 µs` | **`497.14 ns`** | **`-55.10%`** |
-| `scaffold/project_3d` | `304.48 µs` | **`275.08 µs`** | **`-14.13%`** |
-| `scaffold/project_hud` | `333.04 µs` | **`333.47 µs`** | `-3.25%` *(no change)* |
-| `scaffold/project_headless` | `280.25 µs` | **`275.68 µs`** | `-5.63%` *(no change)* |
-| `workflow/discover_scripts` | `29.912 µs` | **`27.683 µs`** | `-7.45%` *(median)* |
-| `workflow/fmt_check_batch` | `575.62 µs` | **`551.14 µs`** | `-4.25%` *(median)* |
-| `workflow/lint_batch` | `1.8806 ms` | **`1.4304 ms`** | **`-23.94%`** *(median)* |
-| `workflow/transpile_check_batch` | `2.5227 ms` | **`1.7832 ms`** | **`-29.31%`** *(median)* |
-| `workflow/transpile_out_dir_batch` | `44.883 ms` | **`1.9377 ms`** | **`-95.68%`** *(cached `rustfmt`)* |
-
-*`hotpath.rs` (`pre_opt` -> `post_opt`):* Total CPU `217.34 ms -> 126.91 ms` (`-41.6%`), alloc `106.1 MB -> 87.1 MB` (`-17.9%`); `cmd_transpile` `147.23 ms -> 58.30 ms`; `format_rust_batch` `127.33 ms -> 45.83 ms`; `cmd_lint` `25.15 ms -> 20.33 ms`; `render_template_files` `475.01 µs -> 273.47 µs`.
+| Group / Benchmark | 1,000 (or 250) Entities | 10,000 Entities |
+| --- | ---: | ---: |
+| `surface_material_key_from_components/surface_only` | 28.76 ns | — |
+| `surface_material_key_from_components/with_uniforms_and_assets` | 38.62 ns | — |
+| `sync_surface_materials/cold_static_dedup` | 441.77 µs | 1.067 ms |
+| `sync_surface_materials/cow_fork_10_percent` | 95.05 µs | 241.56 µs |
+| `sync_surface_materials/animated_owned_in_place_100_percent` | 100.50 µs | 318.54 µs |
+| `sync_surface_materials/noop_0_percent_changed` | 71.12 µs | 72.40 µs |
+| `scene_sync_1000/sync_meshes_1000` | 451.87 µs | — |
+| `scene_sync_1000/sync_lights_1000` | 80.58 µs | — |
+| `scene_sync_1000/sync_cameras_1000` | 80.89 µs | — |
+| `native_vs_kalpa_sync_materials/native_animated_standard_material` | **26.66 µs** | **90.51 µs** |
+| `native_vs_kalpa_sync_materials/kalpa_sync_animated_surface_params` | 105.63 µs | 323.07 µs |
+| `native_vs_kalpa_sync_materials/native_static_noop_0pct` | **9.27 µs** | **9.37 µs** |
+| `native_vs_kalpa_sync_materials/kalpa_sync_static_noop_0pct` | 72.48 µs | 74.47 µs |
+| `ui_sync_1000/cold_layout_style_text_1000` (`bevy_ui`) | 1.700 ms | — |
+| `ui_sync_1000/animated_layout_style_1000` (`bevy_ui`) | 150.27 µs | — |
+| `ui_sync_1000/noop_0_percent_changed_1000` (`bevy_ui`) | 81.12 µs | — |
+| `ui_sync_1000/ui_shader_material_cow_10pct_1000` (`bevy_ui`) | 125.90 µs | — |
+| `feathers_sync_250/cold_widgets_and_panes_250` (`bevy_feathers`) | 1.328 ms | — |
+| `feathers_sync_250/animated_sliders_toggles_250` (`bevy_feathers`) | 86.27 µs | — |
+| `feathers_sync_250/noop_0_percent_changed_250` (`bevy_feathers`) | 78.63 µs | — |
 
 ---
 
-### 2.9 `ved` ([ved_overhead.rs](../../crates/ved/benches/ved_overhead.rs) — 10 benchmarks, 0 regressions)
+## 6. Physics Integration (`kalpa_avian3d`)
 
-| Benchmark | `pre_opt` | `post_opt` | Delta |
-|---|---:|---:|---:|
-| `ved_blender_theme` | `2.7471 µs` | **`2.7270 µs`** | `-0.88%` |
-| `ved_headless_frame/collapsed_idle` (`1k` / `10k`) | `354.36 µs` / `364.83 µs` | **`340.07 µs`** / **`355.37 µs`** | `-3.80%` / **`-2.41%`** |
-| `ved_headless_frame/expanded_10hz_refresh` (`1k` / `10k`) | `555.45 µs` / `575.54 µs` | **`547.07 µs`** / **`572.61 µs`** | `-1.66%` / `-0.13%` |
-| `ved_headless_frame/expanded_picker_rebuild` (`1k` / `10k`) | `670.93 µs` / `694.30 µs` | **`656.34 µs`** / **`680.73 µs`** | `-2.41%` / `-2.75%` |
-| `ved_input_focus_arbitration` | `354.20 µs` | **`359.02 µs`** | `+0.30%` |
-| `inspector_euler_cache_hit` / `_miss` | `2.9555 ns` / `13.740 ns` | **`2.9555 ns`** / **`13.682 ns`** | `-0.08%` / `-0.82%` |
+Source: [`crates/kalpa_avian3d/benches/physics_sync.rs`](../../crates/kalpa_avian3d/benches/physics_sync.rs) (`cargo bench -p kalpa_avian3d --bench physics_sync`).
 
-*`hotpath.rs` (`post_opt`, NEW):* Total CPU `138.61 ms` (`140.64 ms` w/ alloc), alloc `82.6 MB`; when collapsed, all VEd systems combined take `< 1 µs` and `0 B` (`ved_refresh_10hz` `392 ns`, `ved_arbitrate_input_focus` `163 ns / 0 B`, `ved_apply_detach_camera` `52 ns / 0 B`, `ved_hotkeys_and_visibility` `44 ns / 0 B`, `ved_update_toasts_and_clipboard` `41 ns / 0 B`, `ved_refresh_systems_world_10hz` `17 ns / 0 B`, `ved_mount_systems_world_tabs` `13 ns / 0 B`).
-
----
-
-### 2.10 `sandbox` ([sandbox_games.rs](../../examples/sandbox/benches/sandbox_games.rs) — `--features kratu-jit`, 16/18 improved, 0 regressions)
-
-| Game Cartridge | Compile + Mount (`pre_opt` -> `post_opt`) | Mount Delta | Steady-State 60 Hz Tick (`pre_opt` -> `post_opt`) | Tick Delta | Headroom vs. 16.67 ms |
-|---|---:|---:|---:|---:|---:|
-| `sky_hopper` | `13.074 ms` -> **`8.3927 ms`** | **`-35.69%`** | — | — | — |
-| `neon_breaker` (`_2d`) | `16.474 ms` -> **`10.783 ms`** | **`-35.08%`** | `120.85 µs` -> **`108.26 µs`** | **`-9.07%`** | `154×` |
-| `cyber_snake` (`_2d`) | `16.976 ms` -> **`11.789 ms`** | **`-30.69%`** | `115.15 µs` -> **`108.51 µs`** | **`-6.27%`** | `154×` |
-| `orbital_td` (`_3d`) | `19.342 ms` -> **`11.868 ms`** | **`-38.95%`** | `125.18 µs` -> **`113.01 µs`** | **`-10.27%`** | `148×` |
-| `marble_labyrinth` | `17.863 ms` -> **`12.823 ms`** | **`-28.10%`** | — | — | — |
-| `astro_vector` | `22.895 ms` -> **`13.972 ms`** | **`-39.04%`** | — | — | — |
-| `dungeon_tactics` | `27.186 ms` -> **`18.294 ms`** | **`-32.69%`** | — | — | — |
-| `coliseum` (2-file DAG) | `29.070 ms` -> **`19.616 ms`** | **`-32.76%`** | `143.94 µs` -> **`133.22 µs`** | **`-7.79%`** | `125×` |
-
-*`hotpath.rs` (`post_opt`, NEW):* Total CPU `142.46 ms` (`144.83 ms` w/ alloc), alloc `105.9 MB`; `compile_and_mount` `9.95 ms avg` (`12.4 MB avg`); `tick_orbit_cube_10` `881.05 µs` (`73.7 KB`); `tick_combat_arena_10` `1.10 ms` (`80.9 KB`); 60 Hz arcade frames `99.96–130.03 µs` (`7.9–8.6 KB`). (See §1.1 for 10-tick 3-way medians.)
+| Benchmark | Median Time |
+| --- | ---: |
+| `avian_body_collider_sync/cold_1000` | 2.936 ms |
+| `avian_body_collider_sync/noop_steady_state_1000` | 221.60 µs |
+| `avian_external_forces_1000/apply_force_and_impulse_1000` | 561.24 µs |
+| `avian_external_forces_1000/noop_zero_forces_1000` | 564.69 µs |
+| `avian_ray_probes_1000/sync_ray_probes_1000` | 314.60 µs |
+| `avian_spatial_world_queries/raycast_hit/100` vs. `avian_raycast_c_abi/100` | **90.90 ns** vs. 91.45 ns |
+| `avian_spatial_world_queries/raycast_hit/1000` vs. `avian_raycast_c_abi/1000` | 486.31 ns vs. **485.02 ns** |
+| `avian_spatial_world_queries/shapecast_sphere_100` | 89.08 ns |
 
 ---
 
-## 3. Observed Variances & Remaining Opportunities
+## 7. Runtime Subsystems & `ModHeap` (`kalpa_runtime`)
 
-- **Observed `> +3%` variances (`20` across `299` benches; zero severe):**
-  - `10` are untouched `native_*`/`transpiled_*` reference baselines in `kalpa_runtime` (`+3.25%` to `+7.26%`, cross-session thermal/frequency drift).
-  - `4` minor runtime/allocator items: `transition_and_despawn_1000_entities` (`15.47 -> 16.80 µs`, `+7.94%`), `read_write_dynamic_component_pod` (`36.17 -> 37.97 ns`, `+4.73%`), `build_host_schema` (`4.47 -> 4.66 µs`, `+4.37%`), `single_alloc_dealloc/64` (`12.52 -> 12.94 ns`, `+3.41%`).
-  - `5` minor `kratu` parse/format items (`+3.10%` to `+5.24%`: `m2_remedy2/parse`, `m3_remedy1/parse`, `format_kratu/{hologram,dungeon_tactics,stress_50_sys}`).
-  - `1` custom `abi_wire` harness entry: `cmd_writer_spawn_batch_1000` (`246.46 -> 1520.42 ns` in the custom loop, whereas Criterion `cmd_writer_encode_spawn_batch_1000` improved `421.08 -> 400.21 ns`, `-4.58%`, and `kalpa_sync` `hotpath` `abi_spawn_batch_1000` improved `1.00 µs -> 304 ns`).
-  - **0 regressions `> +3%`** in `kalpa_sync`, `kratu_lsp`, `kalpa_cli`, `ved`, and `sandbox`.
-- **Prioritized Next Opportunities:**
-  1. **Per-function MIR-hash Cranelift JIT caching (`crates/kratu/src/jit/`):** 6 of 8 arcade cartridges now compile & mount under `15 ms` (`8.39–13.97 ms`); per-function MIR caching will pull live-edit reloads on `dungeon_tactics` (`18.29 ms`) and 2-file `coliseum` (`19.62 ms`) well below `15 ms`.
-  2. **Coalesced `SpawnBatch` archetype table writes (`crates/kalpa_runtime/src/ffi/cmd_replay.rs`):** `jit_spawn_batch_1000` dropped to `51.72 µs` (`-18.5%`, `1.74×` native); direct archetype batch initialization can close the remaining gap to Bevy `Commands::spawn_batch` (`29.67 µs`).
+### 7.1 `ModHeap` (`TalcLock` Sandbox Allocator vs. Native Global Allocator)
+
+Source: [`crates/kalpa_runtime/benches/mod_heap.rs`](../../crates/kalpa_runtime/benches/mod_heap.rs).
+
+| Workload | Native Global Alloc | `ModHeap` (`TalcLock`) |
+| --- | ---: | ---: |
+| `single_alloc_dealloc/64` | **7.66 ns** | 11.63 ns |
+| `single_alloc_dealloc/256` | **7.99 ns** | 11.60 ns |
+| `single_alloc_dealloc/4096` | 13.81 ns | **11.57 ns** |
+| `ring_256x256B_churn` | **2.74 µs** | 3.09 µs |
+| `alloc_realloc_dealloc_128_to_1024B` | — | 13.30 ns |
+| `multi_size_fragmentation_256` | — | 4.85 µs |
+| `quota_boundary_rejection_64kib` | — | 4.39 ns |
+| `drop_2MiB_1024_allocs` ($O(1)$ slab drop vs. 1,024 frees) | 21.82 µs | **462.36 ns** (~47× faster teardown) |
+
+### 7.2 Runtime Subsystems (`runtime_subsystems`, `--features kratu-jit,signed-mods`)
+
+| Benchmark | Median Time |
+| --- | ---: |
+| `runtime_host_schema/build_host_schema` | 15.12 µs |
+| `runtime_inspector_ext/read_write_transform_pod` | 34.23 ns |
+| `runtime_inspector_ext/read_write_dynamic_component_pod` | 36.39 ns |
+| `runtime_dynamic_states/transition_and_despawn_1000_entities` | 16.79 µs |
+| `runtime_logging/push_512_entries_wraparound` | 10.90 µs |
+| `runtime_logging/layer_capture_and_drain_512` | 42.12 µs |
+| `runtime_ed25519_verify/verify_kratu_inline_envelope` | 31.90 µs |
+| `runtime_ed25519_verify/verify_binary_bundle_envelope` | 31.71 µs |
 
 ---
 
-## 4. Running Profiling & Benchmarks
+## 8. ABI Wire Microbenchmarks (`kalpa_abi`)
+
+Source: [`crates/kalpa_abi/benches/abi_wire.rs`](../../crates/kalpa_abi/benches/abi_wire.rs) (`warmup=5, batches=50`).
+
+| Benchmark | Min (ns) | Median (ns) | Mean (ns) | p95 (ns) | Throughput |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cmd_writer_spawn_batch_1000` | 202.08 | 235.21 | 260.68 | 351.25 | 88,036.48 MiB/s |
+| `cmd_writer_insert_1000` | 9,354.15 | 10,027.10 | 10,287.25 | 11,306.25 | 8,899.63 MiB/s |
+| `cmd_writer_mixed_frame_stream` | 3.99 | 4.10 | 4.15 | 4.55 | 10,768.44 MiB/s |
+| `cmd_frame_decode_walk_64kib` | 2.10 | 2.35 | 2.36 | 2.50 | 18,927.86 MiB/s |
+| `inline_str_64_ascii_trunc` | 2.93 | 3.12 | 3.18 | 3.51 | 19,163.82 MiB/s |
+| `inline_str_64_utf8_trunc` | 2.76 | 3.18 | 3.21 | 3.65 | 19,040.27 MiB/s |
+| `inline_str_128_as_str_valid` | 4.70 | 5.51 | 5.25 | 5.96 | 18,156.47 MiB/s |
+| `cmd_opcode_from_u8_sweep` | 0.32 | 0.33 | 0.34 | 0.36 | 2,843.19 MiB/s |
+
+---
+
+## 9. Compiler, LSP & CLI Tooling (`kratu`, `kratu_lsp`, `kalpa_cli`)
+
+### 9.1 `kratu` Compiler Pipeline & Stage Breakdown (`kratu_pipeline`, `kratu_subsystems`)
+
+| Fixture | Parse | Sema + MIR | Compile JIT | Compile Wasm | Transpile Rust (raw / formatted) | Format | Lint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_ecs_queries` | 50.34 µs | 285.68 µs | 2.891 ms | 38.75 µs | 165.46 µs / 32.922 ms | 108.31 µs | 363.09 µs |
+| `arena` | 39.60 µs | 189.46 µs | 2.634 ms | 37.59 µs | 136.57 µs / 30.597 ms | 84.43 µs | 276.41 µs |
+| `hologram` | 17.87 µs | 78.22 µs | 844.48 µs | 17.85 µs | 46.91 µs / 30.809 ms | 36.32 µs | 120.31 µs |
+| `physics_ui_sandbox` | 117.39 µs | 647.61 µs | 6.502 ms | 99.31 µs | 357.01 µs / 35.165 ms | 253.80 µs | 1.042 ms |
+| `tactical_fsm_hud` | 98.48 µs | 513.66 µs | 5.331 ms | 88.45 µs | 324.05 µs / 34.010 ms | 205.75 µs | 728.91 µs |
+| `stress_compiler_mega` | 64.85 µs | 375.43 µs | 3.661 ms | 61.73 µs | 248.23 µs / 32.937 ms | 142.28 µs | 507.37 µs |
+| `stress_50_sys` (50 systems) | 306.97 µs | 2.254 ms | 12.398 ms (12.211 ms inc. 1-fn edit) | 242.39 µs | 1.341 ms / 37.314 ms | 752.31 µs | 2.734 ms |
+
+`kratu_pipeline` end-to-end (`e2e_parse_analyze_jit` / `jit_only` / `transpile_rust` with formatting):
+- `ecs_queries`: `3.620 ms` / `2.990 ms` / `33.045 ms`
+- `arena`: `3.048 ms` / `2.670 ms` / `31.636 ms`
+- `hologram`: `1.016 ms` / `869.26 µs` / `30.971 ms`
+
+Microbenchmarks (`M1`–`M5`):
+- `kratu_m1_remedy6`: parse `13.74 µs`, sema `77.48 µs`, jit `828.15 µs`, wasm `27.26 µs`, transpile `5.831 ms`, fmt `29.14 µs`, lint `100.53 µs`
+- `kratu_m2_remedy2`: parse `15.23 µs`, sema `89.73 µs`, jit `1.058 ms`, wasm `19.17 µs`, transpile `60.29 µs`, fmt `33.88 µs`, lint `116.41 µs`
+- `kratu_m3_remedy1`: parse `17.14 µs`, sema `89.39 µs`, jit `1.083 ms`, wasm `22.88 µs`, transpile `51.76 µs`, fmt `35.88 µs`, lint `112.09 µs`
+- `kratu_m4_when_immutable`: parse `13.82 µs`, sema `58.51 µs`, jit `833.75 µs`, wasm `15.07 µs`, transpile `43.31 µs`, fmt `28.65 µs`, lint `77.87 µs`
+- `kratu_m5_fsm_behavior`: parse `19.90 µs`, sema `120.74 µs`, jit `1.127 ms`, wasm `20.15 µs`, transpile `66.76 µs`, fmt `42.56 µs`, lint `149.22 µs`
+
+### 9.2 Language Server (`kratu_lsp/benches/lsp_latency.rs`)
+
+| Fixture | `didOpen` | `didChange` | Hover | Completion | Definition | DocumentSymbol |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ecs_queries` | 338.81 µs | 344.57 µs | 509.32 ns | 1.79 µs | 449.03 ns | 8.77 µs |
+| `arena` | 239.05 µs | 239.55 µs | 976.28 ns | 1.73 µs | 441.67 ns | 10.77 µs |
+| `parallel_simd` | 201.27 µs | 199.87 µs | 448.00 ns | 1.74 µs | 436.35 ns | 4.64 µs |
+| `large_50kb` | 6.107 ms | 6.542 ms | 719.21 ns | 66.92 µs | 454.33 ns | 310.88 µs |
+| `broken_syntax_lkg_ecs` | — | 55.18 µs | 513.79 ns | 6.98 µs | — | — |
+
+### 9.3 CLI Operations (`kalpa_cli/benches/cli_ops.rs`)
+
+| Operation | Median Time |
+| --- | ---: |
+| `templates/render_{3d,hud,headless}` | `668.24 ns` / `948.50 ns` / `535.94 ns` |
+| `scaffold/project_{3d,hud,headless}` | `480.49 µs` / `344.18 µs` / `279.60 µs` |
+| `workflow/discover_scripts` | `27.88 µs` |
+| `workflow/fmt_check_batch` | `555.34 µs` |
+| `workflow/lint_batch` | `1.426 ms` |
+| `workflow/transpile_check_batch` | `1.866 ms` |
+| `workflow/transpile_out_dir_batch` | `2.037 ms` |
+
+---
+
+## 10. Reproducing & Verifying
+
+Run the workspace lint, compile, and single-iteration parity checks:
 
 ```bash
-# 1. Opt-in hotpath.rs CPU & allocation profiling (zero cost in default builds)
-cargo test --profile profiling -p kalpa_sync --features profiling --test profiling_harness -- --nocapture
-cargo test --profile profiling -p kalpa_avian3d --features profiling --test hotpath_profile -- --nocapture
-cargo test --profile profiling -p kalpa_runtime --features kratu-jit,profiling --test hotpath_profile -- --nocapture
-cargo test --profile profiling -p kratu --features profiling --test profiling_flagship -- --nocapture
-cargo test --profile profiling -p kratu_lsp --features profiling --test hotpath_profile -- --nocapture
-cargo test --profile profiling -p kalpa_cli --features profiling --test hotpath_profile -- --nocapture
-cargo test --profile profiling -p ved --features profiling --test hotpath_profile -- --nocapture
-cargo test --profile profiling -p sandbox --features kratu-jit,profiling --test hotpath_profile -- --nocapture
-# Swap `profiling` -> `profiling-alloc` for per-function exclusive heap allocation bytes & counts!
+cargo clippy --workspace --all-features --benches --lib --tests -- -D warnings
+cargo test --workspace --benches --all-features --no-run
+```
 
-# 2. Criterion benchmarks across all 9 crates
+Run the full sequential benchmark & verification report via [`scripts/bench-report.sh`](../../scripts/bench-report.sh) or individual Criterion targets:
+
+```bash
 cargo bench -p kalpa_abi --bench abi_wire
-cargo bench -p kalpa_sync --no-default-features --features "bevy_camera,bevy_light,bevy_pbr,bevy_post_process,bevy_gltf,bevy_animation,bevy_sprite,bevy_text,bevy_audio,bevy_picking,bevy_camera_controller" --bench sync_pipeline
+cargo bench -p kalpa_sync --all-features --bench sync_pipeline
 cargo bench -p kalpa_avian3d --bench physics_sync
+cargo bench -p kalpa_runtime --bench mod_heap
+cargo bench -p kalpa_runtime --features kratu-jit,signed-mods --bench runtime_subsystems
+cargo bench -p kalpa_runtime --features kratu-jit --bench runtime_kpis
 cargo bench -p kalpa_runtime --features kratu-jit --bench native_vs_jit
 cargo bench -p kratu --bench kratu_pipeline
 cargo bench -p kratu --bench kratu_subsystems
 cargo bench -p kratu_lsp --bench lsp_latency
 cargo bench -p kalpa_cli --bench cli_ops
-cargo bench -p ved --bench ved_overhead
 cargo bench -p sandbox --features kratu-jit --bench sandbox_games
 ```

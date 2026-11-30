@@ -548,7 +548,7 @@ mod tests {
             .expect("workspace root");
 
         for rel in [
-            "examples/sandbox/assets/scripts/cube.kratu",
+            "examples/sandbox/assets/scripts/features/01_ecs_queries.kratu",
             "examples/sandbox/tests/fixtures/arena.kratu",
         ] {
             let path = root.join(rel);

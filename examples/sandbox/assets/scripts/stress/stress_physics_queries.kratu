@@ -1,0 +1,163 @@
+// ============================================================================
+// Stress 5: Dense Avian3D Collider Grid + Raycast/Shapecast + Collision Bursts
+// ============================================================================
+@meta(title: "Stress: Physics Spatial Queries", color: "#22d3ee")
+module stress::stress_physics_queries;
+
+use kalpa::prelude;
+
+extern opaque resource SpatialWorld;
+extern component BodyCollider, LinearVelocity, AngularVelocity, ExternalImpulse, RayProbe, RayProbeHit;
+extern entity event CollisionHit, CollisionEnded;
+extern fn avian::raycast(world: &SpatialWorld, origin: vec3, dir: vec3, max_toi: f32, exclude: Option<Entity>) -> RayProbeHit;
+extern fn avian::shapecast(world: &SpatialWorld, shape_kind: u8, dims: vec4, origin: vec3, rot: quat, dir: vec3, max_toi: f32, exclude: Option<Entity>) -> RayProbeHit;
+
+tag StaticGridCell, DynamicBall, SensorPad;
+
+component GridMeta {
+    idx: u32 = 0,
+    is_sensor: bool = false,
+}
+
+resource PhysicsStressStats {
+    frame: u32 = 0,
+    ray_hits: u32 = 0,
+    shape_hits: u32 = 0,
+    probe_hits: u32 = 0,
+    col_starts: u32 = 0,
+    col_ends: u32 = 0,
+    sensor_flips: u32 = 0,
+    last_toi: f32 = 0.0,
+}
+
+on on_ball_hit(ev: CollisionHit, target: Entity, stats: &mut PhysicsStressStats) {
+    let _t = target;
+    let _o = ev.other;
+    let _imp = ev.impulse;
+    stats.col_starts += 1_u32;
+}
+
+on on_ball_end(ev: CollisionEnded, target: Entity, stats: &mut PhysicsStressStats) {
+    let _t = target;
+    let _o = ev.other;
+    stats.col_ends += 1_u32;
+}
+
+sys setup_physics_stress {
+    spawn {
+        EntityName("pstress_cam"),
+        Transform { translation: vec3(0.0, 12.0, 16.0), rotation: math::quat_from_euler(vec3(-0.62, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.02, 0.03, 0.06, 1.0) },
+    };
+
+    // Static 6x6 dense collider grid (36 bodies)
+    spawn_batch(0..36, |i| {
+        StaticGridCell,
+        GridMeta { idx: i, is_sensor: false },
+        Transform { translation: vec3(((i % 6) as f32 - 2.5) * 2.1, -0.5, ((i / 6) as f32 - 2.5) * 2.1) },
+        MeshSource { kind: 0_u8, dims: vec4(1.8, 1.0, 1.8, 0.0) },
+        SurfaceParams { base_color: vec4(0.18, 0.24, 0.34, 1.0), roughness: 0.5 },
+        BodyCollider { body_kind: 1_u8, shape_kind: 0_u8, dims: vec4(1.8, 1.0, 1.8, 0.0), friction: 0.5 },
+    });
+
+    // Sensor pads
+    spawn_batch(0..6, |i| {
+        SensorPad,
+        GridMeta { idx: i, is_sensor: true },
+        Transform { translation: vec3((i as f32 - 2.5) * 2.1, 0.6, 0.0) },
+        MeshSource { kind: 0_u8, dims: vec4(1.2, 0.4, 1.2, 0.0) },
+        SurfaceParams { base_color: vec4(0.2, 0.9, 0.65, 0.45), alpha_mode: 2_u8 },
+        BodyCollider { body_kind: 1_u8, shape_kind: 0_u8, sensor: 1_u8, dims: vec4(1.2, 0.4, 1.2, 0.0) },
+    });
+
+    // Dynamic physics balls with RayProbe + ExternalImpulse
+    spawn_batch(0..24, |i| {
+        DynamicBall,
+        Transform { translation: vec3(((i % 6) as f32 - 2.5) * 1.9, 2.2 + (i / 6) as f32 * 1.4, ((i / 6) as f32 - 1.5) * 1.9) },
+        MeshSource { kind: 1_u8, dims: vec4(0.42, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.22, 0.85, 1.0, 1.0), roughness: 0.2 },
+        BodyCollider { body_kind: 0_u8, shape_kind: 1_u8, dims: vec4(0.42, 0.0, 0.0, 0.0), restitution: 0.65 },
+        LinearVelocity { value: vec3::ZERO },
+        AngularVelocity { value: vec3::ZERO },
+        ExternalImpulse { impulse: vec3::ZERO },
+        RayProbe { origin_offset: vec3::ZERO, dir: vec3(0.0, -1.0, 0.0), max_toi: 8.0, solid: 1_u8 },
+    });
+}
+
+sys sweep_spatial_queries(time: &FrameTime, world: &SpatialWorld, stats: &mut PhysicsStressStats) {
+    stats.frame += 1_u32;
+    let t = time.elapsed as f32;
+
+    let mut r_hits: u32 = 0;
+    let mut s_hits: u32 = 0;
+    let mut last_t: f32 = 0.0;
+
+    // Continuous raycast + shapecast fan sweep (24 rays + 24 shapecasts per tick)
+    for i in 0..24 {
+        let ang = (i as f32) * 0.2618 + t * 0.8;
+        let orig = vec3(cos(ang) * 4.0, 4.5, sin(ang) * 4.0);
+        let dir = normalize(vec3(-cos(ang) * 0.35, -1.0, -sin(ang) * 0.35));
+        let rh = avian::raycast(world, orig, dir, 14.0, None);
+        if rh.entity != 0_u64 {
+            r_hits += 1_u32;
+            last_t = rh.toi;
+        }
+        let sh = avian::shapecast(world, 1_u8, vec4(0.35, 0.0, 0.0, 0.0), orig, quat::IDENTITY, vec3(0.0, -1.0, 0.0), 10.0, None);
+        if sh.entity != 0_u64 {
+            s_hits += 1_u32;
+        }
+    }
+
+    stats.ray_hits = r_hits;
+    stats.shape_hits = s_hits;
+    stats.last_toi = last_t;
+    stats.probe_hits = query(hit: &RayProbeHit).filter(|c| c.hit.entity != 0_u64).count() as u32;
+}
+
+sys drive_impulse_and_sensors(time: &FrameTime, stats: &mut PhysicsStressStats) {
+    let t = time.elapsed as f32;
+    let pulse_tick = (stats.frame % 12_u32) == 1_u32;
+
+    if pulse_tick {
+        query(tf: &Transform, imp: &mut ExternalImpulse)
+            .with<DynamicBall>()
+            .update(|c| {
+                let rad = vec3(c.tf.translation.x, 0.0, c.tf.translation.z);
+                let outward = if length(rad) > 0.05 { normalize(rad) } else { vec3::X };
+                c.imp.impulse = vec3(outward.x * 1.4, 4.8 + sin(t) * 1.2, outward.z * 1.4);
+            });
+    }
+
+    if (stats.frame % 10_u32) == 0_u32 {
+        stats.sensor_flips += 1_u32;
+        query(gm: &mut GridMeta, bc: &mut BodyCollider, surf: &mut SurfaceParams)
+            .with<SensorPad>()
+            .update(|c| {
+                c.gm.is_sensor = !c.gm.is_sensor;
+                c.bc.sensor = if c.gm.is_sensor { 1_u8 } else { 0_u8 };
+                c.surf.base_color = if c.gm.is_sensor {
+                    vec4(0.2, 0.9, 0.65, 0.45)
+                } else {
+                    vec4(1.0, 0.45, 0.2, 1.0)
+                };
+            });
+    }
+}
+
+sys attach_ball_observers {
+    query(e: Entity).with<DynamicBall>().for_each(|c| {
+        insert(c.e, {
+            observe(on_ball_hit),
+            observe(on_ball_end),
+        });
+    });
+}
+
+schedule Startup { setup_physics_stress }
+schedule FixedUpdate {
+    once(pre) attach_ball_observers,
+    chain PhysicsStressTick {
+        sweep_spatial_queries,
+        drive_impulse_and_sensors,
+    }
+}

@@ -10,7 +10,8 @@ use kalpa_abi::{
     ABI_VERSION, COL_FLAG_OPTIONAL, COL_FLAG_READ, COL_FLAG_SPARSE, COL_FLAG_UNTRACKED,
     COL_FLAG_WRITE, COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE,
     COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, LOCAL_COMP_HANDLE_BIT, OBS_FLAG_ON_ADD,
-    OBS_FLAG_ON_REMOVE, QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET,
+    OBS_FLAG_ON_REMOVE, OBS_FLAG_TEMPLATE, QUERY_KIND_ECS, QUERY_KIND_MESSAGE,
+    QUERY_KIND_RELATION_TARGET,
     RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES,
     RESOLVE_KIND_STATE, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL,
     TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH, TERM_FILTER_WITHOUT,
@@ -608,11 +609,12 @@ impl WasmModuleData {
         for (o_idx, obs) in mir.observers.iter().enumerate() {
             let plan = &obs_plans[o_idx];
             let name = str_pool.intern(&obs.name);
-            let (rkind, obs_flags) = match obs.kind {
+            let (rkind, base_flags) = match obs.kind {
                 MirObserverKind::Global | MirObserverKind::Entity => (RESOLVE_KIND_EVENT, 0u32),
                 MirObserverKind::OnAdd => (RESOLVE_KIND_COMP, OBS_FLAG_ON_ADD),
                 MirObserverKind::OnRemove => (RESOLVE_KIND_COMP, OBS_FLAG_ON_REMOVE),
             };
+            let obs_flags = base_flags | if obs.is_template { OBS_FLAG_TEMPLATE } else { 0 };
             let h_idx = intern_handle(&mut str_pool, rkind, &obs.target_name);
             let ob = &mut sections[SecId::Observers as usize];
             ob.str_view32(name);
@@ -1016,7 +1018,7 @@ fn walk_stmts<'a, F: FnMut(WalkItem<'a>)>(stmts: &'a [MirStmt], f: &mut F) {
                 walk_expr(end, f);
                 walk_spawn(item, f);
             }
-            MirStmt::Insert { entity, comps } => {
+            MirStmt::Insert { entity, comps, .. } => {
                 walk_expr(entity, f);
                 for c in comps {
                     for (_, ex) in &c.field_writes {
@@ -1081,6 +1083,7 @@ fn walk_stmts<'a, F: FnMut(WalkItem<'a>)>(stmts: &'a [MirStmt], f: &mut F) {
             MirStmt::SetState { .. }
             | MirStmt::Break
             | MirStmt::Continue
+            | MirStmt::StopPropagation
             | MirStmt::Return(None) => {}
         }
     }

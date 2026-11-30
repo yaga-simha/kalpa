@@ -335,7 +335,7 @@ macro_rules! define_mir_visitor {
                     v.visit_expr(end);
                     v.visit_spawn(item);
                 }
-                MirStmt::Insert { entity, comps } => {
+                MirStmt::Insert { entity, comps, .. } => {
                     v.visit_expr(entity);
                     for c in comps {
                         for (_, fw) in &$($m)? c.field_writes {
@@ -343,6 +343,7 @@ macro_rules! define_mir_visitor {
                         }
                     }
                 }
+                MirStmt::StopPropagation => {}
                 MirStmt::If { cond, then_body, else_body } => {
                     v.visit_expr(cond);
                     v.visit_stmts(then_body);
@@ -1510,6 +1511,7 @@ impl MirVisitMut for SpawnBatchAndTempSlotPass {
                 if body.len() == 1
                     && let MirStmt::Spawn(item) = &body[0]
                     && item.children.is_empty()
+                    && item.observers.is_empty()
                     && is_nonneg_batch_bound(start)
                     && is_nonneg_batch_bound(end)
                     && !spawn_has_escaping_control_flow(item)
@@ -1608,9 +1610,9 @@ fn spawn_has_escaping_control_flow(sp: &MirSpawn) -> bool {
     f.found
 }
 
-/// Assigns 1-based `TempSlot` IDs in pre-order to [`MirSpawn`] nodes that have children.
+/// Assigns 1-based `TempSlot` IDs in pre-order to [`MirSpawn`] nodes that have `children` or `observers`.
 fn assign_temp_slots(sp: &mut MirSpawn, next_slot: &mut u32) {
-    if !sp.children.is_empty() {
+    if !sp.children.is_empty() || !sp.observers.is_empty() {
         sp.temp_slot = Some(*next_slot);
         *next_slot += 1;
         for ch in &mut sp.children {
@@ -1742,15 +1744,18 @@ mod tests {
     fn pass4_assigns_1_based_temp_slots_only_to_parents() {
         let leaf = MirSpawn {
             comps: Vec::new(),
+            observers: Vec::new(),
             children: Vec::new(),
             temp_slot: None,
         };
         let mut tree = MirSpawn {
             comps: Vec::new(),
+            observers: Vec::new(),
             children: vec![
                 leaf.clone(),
                 MirSpawn {
                     comps: Vec::new(),
+                    observers: Vec::new(),
                     children: vec![leaf],
                     temp_slot: None,
                 },

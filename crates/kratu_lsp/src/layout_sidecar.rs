@@ -74,7 +74,7 @@ impl ModuleLayoutSidecar {
 
 /// Computes the `<module>.kratu.layout` sidecar path for a `.kratu` module file path.
 ///
-/// For example, `assets/scripts/cube.kratu` maps to `assets/scripts/cube.kratu.layout`.
+/// For example, `assets/scripts/features/01_ecs_queries.kratu` maps to `assets/scripts/features/01_ecs_queries.kratu.layout`.
 pub fn sidecar_path_for_module(module_path: &Path) -> PathBuf {
     let mut os = module_path.as_os_str().to_os_string();
     os.push(".layout");

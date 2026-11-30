@@ -650,6 +650,7 @@ pub(crate) fn standard_host_schema() -> &'static HostSchema {
         ],
         extern_systems: vec!["host::sync_bounds".into()],
         extern_sets: Vec::new(),
+        structs: Vec::new(),
         disabled_catalog: Vec::new(),
     })
 }
@@ -1268,6 +1269,7 @@ impl SpawnBuilder {
     pub(crate) fn new() -> Self {
         Self(MirSpawn {
             comps: Vec::new(),
+            observers: Vec::new(),
             children: Vec::new(),
             temp_slot: None,
         })
@@ -1550,6 +1552,7 @@ impl ObserverBuilder {
     pub(crate) fn new(name: &str, kind: MirObserverKind, target_name: &str) -> Self {
         Self(MirObserver {
             name: name.into(),
+            is_template: false,
             kind,
             target_name: target_name.into(),
             target_is_extern: false,

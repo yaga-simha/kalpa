@@ -1069,6 +1069,128 @@ fn drain_wave_queue(world: &mut World, ctx: &mut ReplayContext) {
     }
 }
 
+/// Triggers registered Kratu `entity event` observers for `(event_name, target)` with raw POD
+/// `payload` bytes, optionally bubbling up `ChildOf` ancestors unless `OBS_CTX_STOP_PROPAGATE`
+/// is set, and drains emitted observer commands through the FIFO breadth-first wave queue.
+///
+/// Returns `true` if any observer halted propagation via `OBS_CTX_STOP_PROPAGATE`.
+pub(crate) fn trigger_kalpa_entity_event_bytes_impl(
+    world: &mut World,
+    event_name: &str,
+    target: Entity,
+    payload: &[u8],
+    bubble: bool,
+) -> bool {
+    let ev_ptr = if payload.is_empty() {
+        ptr::null()
+    } else {
+        payload.as_ptr()
+    };
+    // SAFETY: `ev_ptr` is null (when empty) or valid for `payload.len()` readable bytes.
+    unsafe { trigger_kalpa_entity_event_raw(world, event_name, target, ev_ptr, payload.len(), bubble) }
+}
+
+/// Shared internal entry point dispatching `(ev_ptr, ev_len)` to `event_name` observers on `target`.
+///
+/// # Safety
+/// - `ev_ptr` MUST be null when `ev_len == 0` or point to `ev_len` readable bytes.
+unsafe fn trigger_kalpa_entity_event_raw(
+    world: &mut World,
+    event_name: &str,
+    target: Entity,
+    ev_ptr: *const u8,
+    ev_len: usize,
+    bubble: bool,
+) -> bool {
+    if !world.entities().contains(target) {
+        return false;
+    }
+    let Some(event_handle) = world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
+        let h = reg.lookup_by_name(HandleKind::Event, event_name)?;
+        let entry = reg.get(h)?;
+        if entry.size != ev_len {
+            return None;
+        }
+        Some(h)
+    }) else {
+        return false;
+    };
+
+    let mut ctx = take_replay_ctx(world);
+    // SAFETY: Caller guarantees `(ev_ptr, ev_len)` validity across observer execution.
+    let stopped = unsafe {
+        dispatch_entity_event_with_ctx(
+            world,
+            &mut ctx,
+            event_handle,
+            Some(target),
+            ev_ptr,
+            ev_len,
+            0,
+            bubble,
+        )
+    };
+    drain_wave_queue(world, &mut ctx);
+    restore_replay_ctx(world, ctx);
+    stopped
+}
+
+/// Dispatches `event_handle` on `target` (or global if `None`), optionally bubbling along
+/// `ChildOf` ancestors for up to 256 hops unless `OBS_CTX_STOP_PROPAGATE` is set.
+///
+/// # Safety
+/// - `ev_ptr` MUST be null when `ev_len == 0` or readable for `ev_len` bytes.
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_entity_event_with_ctx(
+    world: &mut World,
+    ctx: &mut ReplayContext,
+    event_handle: HandleId,
+    target: Option<Entity>,
+    ev_ptr: *const u8,
+    ev_len: usize,
+    depth: usize,
+    bubble: bool,
+) -> bool {
+    let mut cur = target;
+    let max_hops = if bubble && cur.is_some() { 256 } else { 1 };
+    let mut stopped = false;
+
+    for hop in 0..max_hops {
+        let cur_bits = cur.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
+        if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
+            if hop == 0 {
+                rt.matching_observers_into(event_handle, 0, cur_bits, &mut ctx.matched_obs);
+            } else {
+                rt.matching_entity_observers_into(event_handle, cur_bits, &mut ctx.matched_obs);
+            }
+        } else {
+            ctx.matched_obs.clear();
+        }
+        if !ctx.matched_obs.is_empty() {
+            // SAFETY: Caller upholds `(ev_ptr, ev_len)` readability.
+            if unsafe {
+                run_matched_observers_raw(world, ctx, cur_bits, ev_ptr, ev_len, depth)
+            } {
+                stopped = true;
+                break;
+            }
+        }
+        if !bubble {
+            break;
+        }
+        cur = cur.and_then(|e| {
+            world
+                .get_entity(e)
+                .ok()
+                .and_then(|er| er.get::<ChildOf>().map(ChildOf::parent))
+        });
+        if cur.is_none() {
+            break;
+        }
+    }
+    stopped
+}
+
 /// Triggers registered Kratu `entity event` observers for `(event_name, target)` with POD `payload`
 /// and drains emitted observer commands through the FIFO breadth-first wave queue.
 pub(crate) fn trigger_kalpa_entity_event_impl<T: Copy + Send + Sync + 'static>(
@@ -1077,42 +1199,22 @@ pub(crate) fn trigger_kalpa_entity_event_impl<T: Copy + Send + Sync + 'static>(
     target: Entity,
     payload: &T,
 ) {
-    if !world.entities().contains(target) {
-        return;
-    }
-    let Some(event_handle) = world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
-        let h = reg.lookup_by_name(HandleKind::Event, event_name)?;
-        let entry = reg.get(h)?;
-        if entry.size != size_of::<T>() {
-            return None;
-        }
-        Some(h)
-    }) else {
-        return;
-    };
-
-    let target_bits = EntityBits(target.to_bits());
-    let mut ctx = take_replay_ctx(world);
-    if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
-        rt.matching_observers_into(event_handle, 0, target_bits, &mut ctx.matched_obs);
-    }
-    if ctx.matched_obs.is_empty() {
-        restore_replay_ctx(world, ctx);
-        return;
-    }
-
     let ev_ptr = if size_of::<T>() == 0 {
         ptr::null()
     } else {
         ptr::from_ref(payload).cast::<u8>()
     };
-    // SAFETY: `ev_ptr` is null (when ZST) or points to `payload` for the duration of
-    // `run_matched_observers_raw`.
+    // SAFETY: `ev_ptr` is null (when ZST) or points to `payload` for the duration of this call.
     unsafe {
-        run_matched_observers_raw(world, &mut ctx, target_bits, ev_ptr, size_of::<T>(), 0);
+        let _ = trigger_kalpa_entity_event_raw(
+            world,
+            event_name,
+            target,
+            ev_ptr,
+            size_of::<T>(),
+            false,
+        );
     }
-    drain_wave_queue(world, &mut ctx);
-    restore_replay_ctx(world, ctx);
 }
 
 /// Dispatches one decoded `CmdOpcode` record against `world` and `ctx`.
@@ -1770,15 +1872,25 @@ fn replay_trigger(
         );
         return;
     }
-    let target_bits = resolved.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
-    if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
-        rt.matching_observers_into(event_handle, 0, target_bits, &mut ctx.matched_obs);
+    let ev_ptr = if event_bytes.is_empty() {
+        ptr::null()
     } else {
-        ctx.matched_obs.clear();
-    }
-    if !ctx.matched_obs.is_empty() {
-        run_matched_observers(world, ctx, target_bits, event_bytes, depth);
-    }
+        event_bytes.as_ptr()
+    };
+    let bubble = resolved.is_some();
+    // SAFETY: `ev_ptr` is null (when empty) or valid for `event_bytes.len()` readable bytes.
+    let _ = unsafe {
+        dispatch_entity_event_with_ctx(
+            world,
+            ctx,
+            event_handle,
+            resolved,
+            ev_ptr,
+            event_bytes.len(),
+            depth,
+            bubble,
+        )
+    };
 }
 
 /// Dispatches `OBS_FLAG_ON_ADD` or `OBS_FLAG_ON_REMOVE` lifecycle observers for `(comp_handle, entity)`.
@@ -1798,12 +1910,13 @@ fn fire_lifecycle_observers(
         ctx.matched_obs.clear();
     }
     if !ctx.matched_obs.is_empty() {
-        run_matched_observers(world, ctx, target_bits, &[], depth);
+        let _ = run_matched_observers(world, ctx, target_bits, &[], depth);
     }
 }
 
 /// Executes matched observers synchronously and enqueues any emitted `CmdBuf` slabs into
 /// `ctx.wave_queue` at `depth + 1` for FIFO breadth-first wave replay.
+/// Returns `true` if any observer set [`kalpa_abi::OBS_CTX_STOP_PROPAGATE`].
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn run_matched_observers(
     world: &mut World,
@@ -1811,7 +1924,7 @@ fn run_matched_observers(
     target_bits: EntityBits,
     event_bytes: &[u8],
     depth: usize,
-) {
+) -> bool {
     let ev_ptr = if event_bytes.is_empty() {
         ptr::null()
     } else {
@@ -1819,13 +1932,12 @@ fn run_matched_observers(
     };
     // SAFETY: `ev_ptr` is null (when empty) or valid for `event_bytes.len()` readable bytes for
     // the duration of `run_matched_observers_raw`.
-    unsafe {
-        run_matched_observers_raw(world, ctx, target_bits, ev_ptr, event_bytes.len(), depth);
-    }
+    unsafe { run_matched_observers_raw(world, ctx, target_bits, ev_ptr, event_bytes.len(), depth) }
 }
 
 /// Executes matched observers synchronously with raw event pointer `(ev_ptr, ev_len)` and pushes
 /// emitted non-empty command slabs to `ctx.wave_queue` at `depth + 1`.
+/// Returns `true` if any observer set [`kalpa_abi::OBS_CTX_STOP_PROPAGATE`].
 ///
 /// # Safety
 /// - `ev_ptr` MUST be null (when `ev_len == 0`) or readable for `ev_len` bytes for the duration
@@ -1837,9 +1949,9 @@ unsafe fn run_matched_observers_raw(
     ev_ptr: *const u8,
     ev_len: usize,
     depth: usize,
-) {
+) -> bool {
     if ctx.matched_obs.is_empty() {
-        return;
+        return false;
     }
     if depth + 1 > MAX_OBSERVER_DEPTH {
         tracing::error!(
@@ -1847,9 +1959,10 @@ unsafe fn run_matched_observers_raw(
             max = MAX_OBSERVER_DEPTH,
             "kalpa: observer cascade exceeded MAX_OBSERVER_DEPTH; skipping observer execution"
         );
-        return;
+        return false;
     }
 
+    let mut stopped = false;
     let observers = core::mem::take(&mut ctx.matched_obs);
     for obs in &observers {
         let this_run = world.change_tick();
@@ -1868,7 +1981,7 @@ unsafe fn run_matched_observers_raw(
             worker_cmds: parking_lot::Mutex::new(Vec::new()),
         };
         ctx.observer_slabs.clear();
-        shared.exec_with_reused_worker(
+        let obs_flags = shared.exec_with_reused_worker_flags(
             &mut ctx.observer_cmd_slab,
             &mut ctx.observer_worker_scratch,
             &mut ctx.observer_slabs,
@@ -1878,6 +1991,9 @@ unsafe fn run_matched_observers_raw(
                 unsafe { (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, ev_len) };
             },
         );
+        if (obs_flags & kalpa_abi::OBS_CTX_STOP_PROPAGATE) != 0 {
+            stopped = true;
+        }
 
         if !ctx.observer_slabs.is_empty() {
             let mut next_wave = ctx.wave_vec_pool.pop().unwrap_or_default();
@@ -1898,8 +2014,12 @@ unsafe fn run_matched_observers_raw(
                 ctx.wave_vec_pool.push(next_wave);
             }
         }
+        if stopped {
+            break;
+        }
     }
     ctx.matched_obs = observers;
+    stopped
 }
 
 #[cfg(feature = "bevy_audio")]

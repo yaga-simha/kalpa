@@ -1,0 +1,157 @@
+// ============================================================================
+// Feature 09: Audio, Keyboard/Mouse/Gamepad Input & Pointer Picking
+// ============================================================================
+// Demonstrates `bevy_audio` (`AudioEmitter`, `AudioAsset`, `PlaySound` message),
+// `InputSnapshot` (keyboard, mouse, and `bevy_gilrs` gamepad inputs), and
+// `bevy_picking` (`KalpaPickable` + `pointer_press`/`pointer_release`/
+// `pointer_click`/`pointer_over`/`pointer_out` via `on` + `observe` + `stop_propagation`).
+
+@meta(title: "09 - Audio, Input & Picking", color: "#10b981")
+module features::audio_input_picking;
+
+use kalpa::prelude;
+
+extern component AudioEmitter, AudioAsset, KalpaPickable;
+extern message PlaySound;
+extern entity event pointer_press, pointer_release, pointer_click, pointer_over, pointer_out;
+
+tag PickStage, PickTarget;
+
+resource InteractionState {
+    press_count: u32 = 0,
+    release_count: u32 = 0,
+    click_count: u32 = 0,
+    hovered_count: u32 = 0,
+    muted: bool = false,
+    move_vec: vec2 = vec2::ZERO,
+}
+
+on on_stage_click(ev: pointer_click, _target: Entity, st: &mut InteractionState) {
+    st.click_count += ev.count as u32;
+}
+
+on on_target_press(ev: pointer_press, target: Entity, st: &mut InteractionState) {
+    st.press_count += 1_u32;
+    let _pos = ev.position;
+    query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
+            surf.emissive = vec4(0.45, 0.35, 0.08, 1.0);
+        });
+}
+
+on on_target_release(_ev: pointer_release, target: Entity, st: &mut InteractionState) {
+    st.release_count += 1_u32;
+    query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
+            surf.emissive = vec4::ZERO;
+        });
+}
+
+on on_target_click(ev: pointer_click, target: Entity, st: &mut InteractionState) {
+    st.click_count += 1_u32;
+    if ev.button == 0_u8 {
+        send(PlaySound { path: "audio/click.ogg", volume: 0.75, speed: 1.0, spatial: 1_u8 });
+    }
+    query(tf: &mut Transform).entity(target).update(|(tf)| {
+            tf.translation.y += 0.15;
+        });
+    stop_propagation();
+}
+
+on on_target_over(_ev: pointer_over, target: Entity, st: &mut InteractionState) {
+    st.hovered_count += 1_u32;
+    query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
+            surf.base_color = vec4(0.35, 0.96, 0.75, 1.0);
+        });
+}
+
+on on_target_out(_ev: pointer_out, target: Entity, st: &mut InteractionState) {
+    if st.hovered_count > 0_u32 {
+        st.hovered_count -= 1_u32;
+    }
+    query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
+            surf.base_color = vec4(0.20, 0.70, 0.95, 1.0);
+        });
+}
+
+sys spawn_audio_and_pickables {
+    spawn {
+        EntityName("ambient_emitter"),
+        Transform { translation: vec3(0.0, 1.0, 0.0) },
+        AudioEmitter { volume: 0.45, speed: 1.0, playing: 1_u8, looping: 1_u8, spatial: 1_u8, muted: 0_u8 },
+        AudioAsset { path: "audio/ambient_loop.ogg" },
+    };
+
+    spawn {
+        EntityName("pick_stage"),
+        PickStage,
+        KalpaPickable,
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+        MeshSource { kind: 2_u8, dims: vec4(10.0, 0.0, 10.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.14, 0.17, 0.22, 1.0), roughness: 0.7 },
+        observe(on_stage_click),
+        children [
+            spawn {
+                EntityName("pick_cube"),
+                PickTarget,
+                KalpaPickable,
+                Transform { translation: vec3(0.0, 1.0, 0.0) },
+                MeshSource { kind: 0_u8, dims: vec4(1.0, 1.0, 1.0, 0.0) },
+                SurfaceParams { base_color: vec4(0.20, 0.70, 0.95, 1.0), roughness: 0.25 },
+                observe(on_target_press),
+                observe(on_target_release),
+                observe(on_target_click),
+                observe(on_target_over),
+                observe(on_target_out),
+            },
+        ],
+    };
+}
+
+sys poll_input_and_audio(time: &FrameTime, input: &InputSnapshot, st: &mut InteractionState) {
+    let mut move_dir = input.gamepad_left_stick();
+    if input.is_pressed(Key::A) || input.is_pressed(Key::ArrowLeft) {
+        move_dir.x -= 1.0;
+    }
+    if input.is_pressed(Key::D) || input.is_pressed(Key::ArrowRight) {
+        move_dir.x += 1.0;
+    }
+    if input.is_pressed(Key::W) || input.is_pressed(Key::ArrowUp) {
+        move_dir.y += 1.0;
+    }
+    if input.is_pressed(Key::S) || input.is_pressed(Key::ArrowDown) {
+        move_dir.y -= 1.0;
+    }
+    st.move_vec = move_dir;
+
+    if input.just_pressed(Key::M) || input.gamepad_just_pressed(GamepadButton::Select) {
+        st.muted = !st.muted;
+        let muted_flag = if st.muted { 1_u8 } else { 0_u8 };
+        query(em: &mut AudioEmitter).update(|(em)| {
+                em.muted = muted_flag;
+            });
+    }
+
+    if input.just_pressed(Key::Space) || input.gamepad_just_pressed(GamepadButton::South) {
+        send(PlaySound { path: "audio/pulse.ogg", volume: 0.8, speed: 1.05, spatial: 0_u8 });
+    }
+
+    let trigger_boost = input.gamepad_left_trigger();
+    let zoom = input.scroll_delta.y;
+    let speed = 3.0 + trigger_boost * 2.0 + clamp(zoom, -1.0, 1.0);
+    let dt = time.fixed_dt;
+
+    query(tf: &mut Transform)
+        .with<PickTarget>()
+        .update(|(tf)| {
+            if length(move_dir) > 0.01 {
+                let d = normalize(move_dir);
+                tf.translation.x += d.x * speed * dt;
+                tf.translation.z -= d.y * speed * dt;
+            }
+            if input.mouse_pressed(MouseButton::Right) {
+                tf.rotation = math::quat_from_euler(vec3(0.0, input.cursor_pos.x * 0.01, 0.0));
+            }
+        });
+}
+
+schedule Startup { spawn_audio_and_pickables }
+schedule FixedUpdate { poll_input_and_audio }

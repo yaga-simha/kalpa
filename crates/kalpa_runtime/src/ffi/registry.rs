@@ -87,7 +87,7 @@ use crate::types::{
     OnceSystemInfo, TransformLayoutRes,
 };
 use kalpa_sync::schema::{
-    SyncFieldType, SyncItemKind, disabled_sync_feature_catalog, sync_type_schemas,
+    SyncFieldType, SyncItemKind, disabled_sync_feature_catalog, sync_leaf_fns, sync_type_schemas,
 };
 
 /// Maximum alignment (`16 B`) guaranteed directly by 16-byte-aligned `CmdBuf` slabs.
@@ -641,6 +641,65 @@ impl KalpaHostRegistry {
                     PodBytes::from_value(kalpa_sync::PointerEventPayload::default());
                 self.alloc_entry(ev_entry);
             }
+        }
+
+        for st in sync_type_schemas() {
+            let (kind, comp_flags, size, align) = match st.kind {
+                SyncItemKind::Component => (
+                    HandleKind::Component,
+                    if st.is_sparse { COMP_FLAG_SPARSE } else { 0 },
+                    st.size as usize,
+                    st.align as usize,
+                ),
+                SyncItemKind::Resource => (
+                    HandleKind::Resource,
+                    COMP_FLAG_RESOURCE,
+                    st.size as usize,
+                    st.align as usize,
+                ),
+                SyncItemKind::OpaqueResource => (
+                    HandleKind::Resource,
+                    COMP_FLAG_RESOURCE | COMP_FLAG_OPAQUE_RES,
+                    0,
+                    1,
+                ),
+                SyncItemKind::EventPayload => (
+                    HandleKind::Event,
+                    COMP_FLAG_ENTITY_EVENT,
+                    st.size as usize,
+                    st.align as usize,
+                ),
+                SyncItemKind::Message => (
+                    HandleKind::Message,
+                    COMP_FLAG_MESSAGE,
+                    st.size as usize,
+                    st.align as usize,
+                ),
+                SyncItemKind::Struct => continue,
+            };
+            if self.by_name.contains_key(&(kind, st.name.to_owned())) {
+                continue;
+            }
+            let comp_id = st.register_in_world.map(|reg_fn| reg_fn(world));
+            let mut entry = RegisteredEntry::new(st.name, kind, size, align.max(1));
+            entry.storage_type = if st.is_sparse {
+                StorageType::SparseSet
+            } else {
+                StorageType::Table
+            };
+            entry.comp_flags = comp_flags;
+            entry.readonly = st.readonly;
+            entry.comp_id = comp_id;
+            if (comp_flags & COMP_FLAG_OPAQUE_RES) == 0 && !st.default_bytes.is_empty() {
+                entry.default_bytes = PodBytes(
+                    st.default_bytes
+                        .iter()
+                        .copied()
+                        .map(MaybeUninit::new)
+                        .collect(),
+                );
+            }
+            self.alloc_entry(entry);
         }
 
         self.rebuild_type_meta_cache();
@@ -2743,11 +2802,25 @@ pub(crate) fn runtime_disabled_sync_catalog() -> Vec<(&'static str, ManifestHost
     let mut picking_disabled = cfg!(not(feature = "bevy_picking"));
     for (sym_name, feat) in disabled_sync_feature_catalog() {
         let kind = match sym_name {
-            "AmbientParams" => ManifestHostItemKind::Resource,
+            "AmbientParams" | "UiFocusState" | "UiScaleConfig" | "FeathersTheme" => {
+                ManifestHostItemKind::Resource
+            }
+            "UiPool" | "UiTheme" => ManifestHostItemKind::OpaqueResource,
+            "UiVal" | "UiRectVal" | "UiTextHandle" | "UiSliceHandle" | "UiGradientStop"
+            | "UiShadowSpec" => ManifestHostItemKind::Struct,
             "PlaySound" => ManifestHostItemKind::Message,
             "PointerEventPayload" => {
                 picking_disabled = true;
                 ManifestHostItemKind::EntityEvent
+            }
+            "UiActivate" | "UiValueChange" | "UiValueCommit" | "UiCheckedChange"
+            | "UiTextChange" | "UiTextSubmit" | "UiMenuSelect" | "UiDialogClose"
+            | "UiLazyMenuOpen" => ManifestHostItemKind::EntityEvent,
+            _ if sym_name.starts_with("ui::")
+                || sym_name.starts_with("ui_pool::")
+                || sym_name.starts_with("feathers_theme::") =>
+            {
+                ManifestHostItemKind::ExternFn
             }
             _ => ManifestHostItemKind::Component,
         };
@@ -2851,22 +2924,29 @@ enum ManifestMirType {
 }
 
 impl ManifestMirType {
-    fn from_sync_field(ft: SyncFieldType) -> Self {
+    fn from_sync_field(ft: SyncFieldType, known_structs: &[ManifestHostTypeSchema]) -> Self {
         match ft {
+            SyncFieldType::Bool => Self::Bool,
             SyncFieldType::U8 => Self::U8,
             SyncFieldType::I8 => Self::I8,
             SyncFieldType::U16 => Self::U16,
+            SyncFieldType::I16 => Self::I16,
             SyncFieldType::U32 => Self::U32,
+            SyncFieldType::I32 => Self::I32,
+            SyncFieldType::U64 => Self::U64,
             SyncFieldType::F32 => Self::F32,
+            SyncFieldType::F64 => Self::F64,
             SyncFieldType::Vec2 => Self::Vec2,
             SyncFieldType::Vec3 => Self::Vec3,
             SyncFieldType::Vec4 => Self::Vec4,
+            SyncFieldType::Entity => Self::Entity,
             SyncFieldType::InlineStr(cap) => Self::InlineStr(cap as u32),
             SyncFieldType::U32Array(n) => Self::Array(Box::new(Self::U32), n as u32),
             SyncFieldType::Vec4Array(n) => Self::Array(Box::new(Self::Vec4), n as u32),
             SyncFieldType::InlineStrArray { str_cap, count } => {
                 Self::Array(Box::new(Self::InlineStr(str_cap as u32)), count as u32)
             }
+            SyncFieldType::Struct(name) => Self::parse_with_schemas(name, known_structs),
         }
     }
 
@@ -3000,6 +3080,7 @@ struct ManifestHostFnSig {
 #[derive(Clone, Debug, Serialize)]
 struct ManifestHostSchema {
     components: Vec<ManifestHostTypeSchema>,
+    structs: Vec<ManifestHostTypeSchema>,
     resources: Vec<ManifestHostTypeSchema>,
     events: Vec<ManifestHostTypeSchema>,
     messages: Vec<ManifestHostTypeSchema>,
@@ -3371,10 +3452,13 @@ impl ManifestHostSchema {
             vec![manifest_field("code", U8, 0, 1, 1, false)],
         )];
 
+        let mut structs = Vec::new();
         for st in sync_type_schemas() {
             let item_kind = match st.kind {
                 SyncItemKind::Component => Component,
+                SyncItemKind::Struct => Struct,
                 SyncItemKind::Resource => Resource,
+                SyncItemKind::OpaqueResource => crate::types::KalpaHostItemKind::OpaqueResource,
                 SyncItemKind::Message => Message,
                 SyncItemKind::EventPayload => EntityEvent,
             };
@@ -3384,18 +3468,18 @@ impl ManifestHostSchema {
                 schema_hash: 0,
                 size: st.size,
                 align: st.align,
-                readonly: false,
-                is_sparse: false,
+                readonly: st.readonly,
+                is_sparse: st.is_sparse,
                 fields: st
                     .fields
                     .iter()
                     .map(|f| ManifestHostFieldSchema {
                         name: f.name.to_owned(),
-                        ty: ManifestMirType::from_sync_field(f.ty),
+                        ty: ManifestMirType::from_sync_field(f.ty, &structs),
                         offset: f.offset,
                         size: f.size,
                         align: f.align,
-                        readonly: false,
+                        readonly: st.readonly,
                     })
                     .collect(),
                 default_bytes: st.default_bytes,
@@ -3405,7 +3489,8 @@ impl ManifestHostSchema {
             };
             match st.kind {
                 SyncItemKind::Component => components.push(ty_schema),
-                SyncItemKind::Resource => resources.push(ty_schema),
+                SyncItemKind::Struct => structs.push(ty_schema),
+                SyncItemKind::Resource | SyncItemKind::OpaqueResource => resources.push(ty_schema),
                 SyncItemKind::Message => messages.push(ty_schema),
                 SyncItemKind::EventPayload => {
                     if st.name == "PointerEventPayload" {
@@ -3478,6 +3563,7 @@ impl ManifestHostSchema {
             };
             let target_vec = match item_kind {
                 ManifestHostItemKind::Component => &mut components,
+                ManifestHostItemKind::Struct => &mut structs,
                 ManifestHostItemKind::Resource | ManifestHostItemKind::OpaqueResource => {
                     &mut resources
                 }
@@ -3521,6 +3607,29 @@ impl ManifestHostSchema {
                 required_feature: None,
             });
         }
+        let mut type_lookup = Vec::with_capacity(structs.len() + components.len());
+        type_lookup.extend(structs.iter().cloned());
+        type_lookup.extend(components.iter().cloned());
+
+        for leaf in sync_leaf_fns() {
+            extern_fns.push(ManifestHostFnSig {
+                path: leaf.path.to_owned(),
+                symbol: leaf.symbol.to_owned(),
+                params: leaf
+                    .params
+                    .iter()
+                    .map(|p| ManifestMirType::parse_with_schemas(p.type_name, &type_lookup))
+                    .collect(),
+                param_modes: leaf
+                    .params
+                    .iter()
+                    .map(|p| ManifestExternParamMode::from_u8(p.mode))
+                    .collect(),
+                ret: ManifestMirType::parse_with_schemas(leaf.ret_type_name, &type_lookup),
+                rust_import_path: Some(leaf.rust_import_path.to_owned()),
+                required_feature: Some(format!("kalpa/{}", leaf.required_feature)),
+            });
+        }
         for leaf in &reg.leaf_fns {
             extern_fns.push(ManifestHostFnSig {
                 path: leaf.path.clone(),
@@ -3528,14 +3637,14 @@ impl ManifestHostSchema {
                 params: leaf
                     .params
                     .iter()
-                    .map(|(ty, _)| ManifestMirType::parse_with_schemas(ty, &components))
+                    .map(|(ty, _)| ManifestMirType::parse_with_schemas(ty, &type_lookup))
                     .collect(),
                 param_modes: leaf
                     .params
                     .iter()
                     .map(|(_, mode)| ManifestExternParamMode::from_u8(*mode))
                     .collect(),
-                ret: ManifestMirType::parse_with_schemas(&leaf.ret_type_name, &components),
+                ret: ManifestMirType::parse_with_schemas(&leaf.ret_type_name, &type_lookup),
                 rust_import_path: leaf.rust_import_path.clone(),
                 required_feature: leaf.required_feature.clone(),
             });
@@ -3565,6 +3674,7 @@ impl ManifestHostSchema {
 
         Self {
             components,
+            structs,
             resources,
             events,
             messages,

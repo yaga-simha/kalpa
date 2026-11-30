@@ -1,0 +1,187 @@
+// ============================================================================
+// Stress 3: Observer Cascade (Deep ChildOf Bubbling, StopProp, Re-Entrant Depth, Messages)
+// ============================================================================
+@meta(title: "Stress: Observer Cascade", color: "#ef4444")
+module stress::stress_observer_cascade;
+
+use kalpa::prelude;
+
+extern entity event UiActivate;
+
+const TARGET_CHAIN_DEPTH: u32 = 12;
+
+tag CascadeRoot, CascadeStopMid, CascadeLeaf, CascadeDynamic, CascadeEcho;
+
+@sparse component CascadeMarker { hops: u32 = 0 }
+
+component CascadeNode require(Transform) {
+    depth_idx: u32 = 0,
+    hits: u32 = 0,
+}
+
+resource CascadeStats {
+    root_hits: u32 = 0,
+    mid_stops: u32 = 0,
+    leaf_hits: u32 = 0,
+    reentrant_fires: u32 = 0,
+    add_events: u32 = 0,
+    remove_events: u32 = 0,
+    msg_sum: u64 = 0,
+    leaf_entity: Option<Entity> = None,
+    root_entity: Option<Entity> = None,
+}
+
+entity event CascadePing { hop: u32, max_hops: u32 }
+message CascadeTelemetryMsg { hits: u32 }
+
+on on_node_ui_bubble(ev: UiActivate, target: Entity, stats: &mut CascadeStats) {
+    let _src = ev.source;
+    query(n: &mut CascadeNode, stop: ?&CascadeStopMid, root: ?&CascadeRoot)
+        .entity(target)
+        .update(|c| {
+            c.n.hits += 1_u32;
+            if c.root.is_some() {
+                stats.root_hits += 1_u32;
+            }
+            if c.stop.is_some() {
+                stats.mid_stops += 1_u32;
+                stop_propagation();
+            }
+        });
+}
+
+on on_leaf_ui_activate(ev: UiActivate, target: Entity, stats: &mut CascadeStats) {
+    let _s = ev.source;
+    let _t = target;
+    stats.leaf_hits += 1_u32;
+    send(CascadeTelemetryMsg { hits: 1_u32 });
+}
+
+on on_cascade_ping(ev: CascadePing, target: Entity, stats: &mut CascadeStats) {
+    stop_propagation();
+    stats.reentrant_fires += 1_u32;
+    send(CascadeTelemetryMsg { hits: ev.hop + 1_u32 });
+    if ev.hop == 0_u32 {
+        insert(target, { CascadeMarker { hops: ev.hop } });
+        spawn {
+            CascadeEcho,
+            Transform { translation: vec3(0.0, 0.5, 0.0) },
+        };
+    }
+    // Bounded re-entrant trigger near MAX_OBSERVER_DEPTH (16): caps safely at 14
+    if ev.hop < ev.max_hops && ev.hop < 14_u32 {
+        trigger(target, CascadePing { hop: ev.hop + 1_u32, max_hops: ev.max_hops });
+    } else {
+        remove<CascadeMarker>(target);
+        query(echo: Entity).with<CascadeEcho>().for_each(|c| {
+            despawn(c.echo);
+        });
+    }
+}
+
+on add<CascadeMarker>(target: Entity, stats: &mut CascadeStats) {
+    stats.add_events += 1_u32;
+    let _t = target;
+}
+
+on remove<CascadeMarker>(target: Entity, stats: &mut CascadeStats) {
+    stats.remove_events += 1_u32;
+    let _t = target;
+}
+
+sys setup_cascade_tree(stats: &mut CascadeStats) {
+    // 5-level static nested tree with mid-tree stop_propagation()
+    spawn {
+        EntityName("cascade_root"),
+        CascadeRoot,
+        CascadeNode { depth_idx: 0_u32 },
+        Transform { translation: vec3::ZERO },
+        observe(on_node_ui_bubble),
+        children [
+            spawn {
+                EntityName("cascade_mid_stop"),
+                CascadeStopMid,
+                CascadeNode { depth_idx: 1_u32 },
+                Transform { translation: vec3(0.0, 1.0, 0.0) },
+                observe(on_node_ui_bubble),
+                children [
+                    spawn {
+                        EntityName("cascade_leaf_stopped"),
+                        CascadeLeaf,
+                        CascadeNode { depth_idx: 2_u32 },
+                        Transform { translation: vec3(0.0, 2.0, 0.0) },
+                        observe(on_leaf_ui_activate),
+                    },
+                ],
+            },
+        ],
+    };
+
+    // Unstopped chain for full bubbling + re-entrant ping
+    spawn {
+        EntityName("unstopped_root"),
+        CascadeRoot,
+        CascadeNode { depth_idx: 0_u32 },
+        Transform { translation: vec3(2.0, 0.0, 0.0) },
+        observe(on_node_ui_bubble),
+    };
+}
+
+sys wire_deep_chain(stats: &mut CascadeStats) {
+    let Some(root_e) = single(e: Entity).named("unstopped_root") else { return; };
+    stats.root_entity = Some(root_e);
+
+    // Spawn 12-node batch and wire deep ChildOf chain via parent tracking
+    spawn_batch(0..TARGET_CHAIN_DEPTH, |i| {
+        CascadeDynamic,
+        CascadeNode { depth_idx: i + 1_u32 },
+        Transform { translation: vec3(2.0, (i + 1_u32) as f32 * 0.5, 0.0) },
+    });
+}
+
+sys attach_chain_links(stats: &mut CascadeStats) {
+    if stats.leaf_entity.is_some() {
+        return;
+    }
+    let Some(root_init) = stats.root_entity else { return; };
+    let mut prev = root_init;
+    let mut last = prev;
+    query(e: Entity).with<CascadeDynamic>().for_each(|c| {
+        add_relation<ChildOf>(c.e, prev);
+        insert(c.e, { observe(on_node_ui_bubble) });
+        prev = c.e;
+        last = c.e;
+    });
+    if last != root_init {
+        insert(last, { observe(on_cascade_ping) });
+    }
+    stats.leaf_entity = Some(last);
+}
+
+sys fire_cascade_burst(stats: &CascadeStats) {
+    if let Some(stopped_leaf) = single(e: Entity).named("cascade_leaf_stopped") {
+        trigger(stopped_leaf, UiActivate { source: 1_u32 });
+    }
+    if let Some(deep_leaf) = stats.leaf_entity {
+        trigger(deep_leaf, UiActivate { source: 2_u32 });
+        trigger(deep_leaf, CascadePing { hop: 0_u32, max_hops: 12_u32 });
+    }
+    for _i in 0..32 {
+        send(CascadeTelemetryMsg { hits: 1_u32 });
+    }
+}
+
+sys drain_cascade_msgs(stats: &mut CascadeStats) {
+    let sum = messages<CascadeTelemetryMsg>().reduce(0_u64, |acc, m| acc + (m.hits as u64));
+    stats.msg_sum += sum;
+}
+
+schedule Startup { setup_cascade_tree }
+schedule FixedUpdate {
+    once(pre) wire_deep_chain,
+    chain CascadeTick {
+        attach_chain_links,
+        fire_cascade_burst,
+        drain_cascade_msgs,
+    }
+}

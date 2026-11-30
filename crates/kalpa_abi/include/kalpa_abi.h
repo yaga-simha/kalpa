@@ -148,6 +148,12 @@ typedef struct KalpaTransformLayout {
     uint32_t _pad;               /* Explicit zero padding (`24 B`) */
 } KalpaTransformLayout;
 
+/* Fixed 8-byte header placed at offset 0 of every host `KalpaSysCtx` (`8 B`, align `4`). */
+typedef struct KalpaSysCtxHeader {
+    uint32_t obs_flags; /* `KALPA_OBS_CTX_STOP_PROPAGATE` */
+    uint32_t _pad;      /* Explicit zero padding (`8 B`) */
+} KalpaSysCtxHeader;
+
 /* ============================================================================
  * 3. Query, Column, Execution, Registration & Log Bitflags
  * ============================================================================ */
@@ -233,9 +239,10 @@ typedef struct KalpaTransformLayout {
 #define KALPA_SYS_FLAG_ONCE_PRE  (UINT32_C(1) << 2) /* Permanent `OncePre` anchor */
 
 /* Observer trigger flags (`KalpaObserverDesc.flags`). */
-#define KALPA_OBS_FLAG_TEMPLATE  (UINT32_C(1) << 0) /* Reserved for future entity templates */
+#define KALPA_OBS_FLAG_TEMPLATE  (UINT32_C(1) << 0) /* Per-entity observer template (`CmdOpcode::Observe`) */
 #define KALPA_OBS_FLAG_ON_ADD    (UINT32_C(1) << 1) /* Bevy `Add<C>` lifecycle hook */
 #define KALPA_OBS_FLAG_ON_REMOVE (UINT32_C(1) << 2) /* Bevy `Remove<C>` lifecycle hook */
+#define KALPA_OBS_CTX_STOP_PROPAGATE (UINT32_C(1) << 0) /* Written to `KalpaSysCtxHeader.obs_flags` */
 
 /* CmdBuf entity target encodings (`KalpaCmdHeader.flags` or payload `*_kind` bytes). */
 #define KALPA_ENTITY_REF_ROOT     UINT8_C(0) /* No parent / global target */
@@ -607,6 +614,13 @@ typedef struct KalpaCmdCompHeader {
     uint32_t _pad;      /* Explicit zero padding (`16 B`) */
 } KalpaCmdCompHeader;
 
+typedef struct KalpaCmdObservePayload {
+    uint64_t target_ref;   /* `EntityBits` or 1-based `temp_slot` */
+    uint32_t observer_idx; /* Module-local `KalpaObserverDesc` index */
+    uint8_t target_kind;   /* `KALPA_ENTITY_REF_*` */
+    uint8_t _pad[3];       /* Explicit zero padding (`16 B`) */
+} KalpaCmdObservePayload;
+
 enum {
     KALPA_CMD_SPAWN           = 1,  /* [parent_ref:u64, temp_slot:u32, comp_count:u32] + comps */
     KALPA_CMD_SPAWN_BATCH     = 2,  /* [count:u32, comp_count:u32, _pad:u64] + packed columns */
@@ -661,11 +675,13 @@ KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr32) == 36, "KalpaInlineStr32 must be 36
 KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr64) == 68, "KalpaInlineStr64 must be 68 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr128) == 132, "KalpaInlineStr128 must be 132 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaTransformLayout) == 24, "KalpaTransformLayout must be 24 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaSysCtxHeader) == 8, "KalpaSysCtxHeader must be 8 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaQueryTermDesc) == 8, "KalpaQueryTermDesc must be 8 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaRelationTargetQueryEnv) == 16, "KalpaRelationTargetQueryEnv must be 16 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaResourceAccessDesc) == 8, "KalpaResourceAccessDesc must be 8 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaCmdHeader) == 16, "KalpaCmdHeader must be 16 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaCmdCompHeader) == 16, "KalpaCmdCompHeader must be 16 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaCmdObservePayload) == 16, "KalpaCmdObservePayload must be 16 B");
 
 #ifdef __cplusplus
 }

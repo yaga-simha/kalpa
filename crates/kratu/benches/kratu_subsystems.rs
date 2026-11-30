@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 //! Stage-by-stage Criterion benchmarks for every `kratu` compiler subsystem across
-//! small (`cube`), medium (`arena`, `hologram`), and flagship large game scripts
-//! (`coliseum`, `orbital_td`, `dungeon_tactics`).
+//! small (`ecs_queries`), medium (`arena`, `hologram`), and flagship large example scripts
+//! (`physics_ui_sandbox`, `tactical_fsm_hud`, `stress_compiler_mega`).
 
 use std::hint::black_box;
 use std::sync::OnceLock;
@@ -15,18 +15,18 @@ use kratu::mir::{HostFnSig, HostSchema, MirType};
 use kratu::sema::analyze_with_warnings;
 use kratu::transpile::transpile_rust_unformatted;
 use kratu::{
-    compile_jit, compile_wasm, format_kratu, lint_kratu, parse, standard_host_schema,
-    transpile_rust,
+    compile_jit, compile_wasm, format_kratu, lint_kratu, parse, transpile_rust,
 };
 
-const CUBE_SCRIPT: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+const ECS_QUERIES_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 const ARENA_SCRIPT: &str = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
-const COLISEUM_SCRIPT: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
-const ORBITAL_TD_SCRIPT: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/orbital_td.kratu");
-const DUNGEON_TACTICS_SCRIPT: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/dungeon_tactics.kratu");
+const PHYSICS_UI_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/physics_ui_sandbox.kratu");
+const TACTICAL_HUD_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/tactical_fsm_hud.kratu");
+const COMPILER_MEGA_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/stress/stress_compiler_mega.kratu");
 
 const HOLOGRAM_SCRIPT: &str = r##"
 module bench::hologram_field;
@@ -109,7 +109,9 @@ extern "C" fn bench_fbm3(px: f32, py: f32, pz: f32, _octaves: u32) -> f32 {
 fn bench_schema() -> &'static HostSchema {
     static SCHEMA: OnceLock<HostSchema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
-        let mut schema = standard_host_schema();
+        let json = include_str!("../../../.kalpa/schema_manifest.json");
+        let mut schema =
+            HostSchema::from_manifest_json(json).expect("parse .kalpa/schema_manifest.json");
         schema.extern_fns.push(HostFnSig {
             path: "noise::fbm3".into(),
             symbol: "noise_fbm3".into(),
@@ -121,22 +123,31 @@ fn bench_schema() -> &'static HostSchema {
     })
 }
 
-fn leaf_syms() -> [(&'static str, *const u8); 4] {
-    [
+extern "C" fn bench_stub_fn() {}
+
+fn leaf_syms(schema: &'static HostSchema) -> Vec<(&'static str, *const u8)> {
+    let mut syms: Vec<(&'static str, *const u8)> = vec![
         (HOST_SINF_SYM, bench_sinf as *const u8),
         (HOST_COSF_SYM, bench_cosf as *const u8),
         (HOST_QUAT_FROM_EULER_SYM, bench_quat_from_euler as *const u8),
         ("noise_fbm3", bench_fbm3 as *const u8),
-    ]
+    ];
+    for f in &schema.extern_fns {
+        let sym = f.symbol.as_str();
+        if !syms.iter().any(|&(k, _)| k == sym) {
+            syms.push((sym, bench_stub_fn as *const u8));
+        }
+    }
+    syms
 }
 
 const FIXTURES: [(&str, &str); 6] = [
-    ("cube", CUBE_SCRIPT),
+    ("ecs_queries", ECS_QUERIES_SCRIPT),
     ("arena", ARENA_SCRIPT),
     ("hologram", HOLOGRAM_SCRIPT),
-    ("coliseum", COLISEUM_SCRIPT),
-    ("orbital_td", ORBITAL_TD_SCRIPT),
-    ("dungeon_tactics", DUNGEON_TACTICS_SCRIPT),
+    ("physics_ui_sandbox", PHYSICS_UI_SCRIPT),
+    ("tactical_fsm_hud", TACTICAL_HUD_SCRIPT),
+    ("stress_compiler_mega", COMPILER_MEGA_SCRIPT),
 ];
 
 fn stress_50_sys_script() -> String {
@@ -183,7 +194,7 @@ fn stress_50_sys_script() -> String {
 
 fn bench_kratu_subsystems(c: &mut Criterion) {
     let schema = bench_schema();
-    let syms = leaf_syms();
+    let syms = leaf_syms(schema);
     let lint_cfg = LintConfig::default();
     let stress_src = stress_50_sys_script();
 

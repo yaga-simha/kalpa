@@ -58,7 +58,7 @@
 //!
 //! ```rust,ignore
 //! fn setup(asset_server: Res<AssetServer>, mut keep: Local<Option<Handle<KalpaModuleAsset>>>) {
-//!     *keep = Some(asset_server.load::<KalpaModuleAsset>("scripts/cube.kratu"));
+//!     *keep = Some(asset_server.load::<KalpaModuleAsset>("scripts/features/01_ecs_queries.kratu"));
 //! }
 //! ```
 #![forbid(unsafe_code)]
@@ -94,7 +94,7 @@ use crate::types::{KalpaWorldExt, KratuAssetStatus, ModId, ModLifecycleFlush};
 /// Loaded Kratu source module asset (`.kratu`) with resolved `use` dependency handles.
 #[derive(Asset, TypePath, Debug, Clone)]
 pub struct KalpaModuleAsset {
-    /// Canonical Bevy asset path (e.g. `"scripts/cube.kratu"`).
+    /// Canonical Bevy asset path (e.g. `"scripts/features/01_ecs_queries.kratu"`).
     pub path: String,
     /// Raw UTF-8 Kratu source text.
     pub source: String,

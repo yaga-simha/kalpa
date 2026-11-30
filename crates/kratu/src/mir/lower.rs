@@ -276,6 +276,16 @@ fn collect_host_imports(ctx: &SemaCtx<'_>) -> Vec<MirHostImport> {
             );
         }
     }
+    let mut extern_structs: Vec<&String> = ctx.extern_structs.iter().collect();
+    extern_structs.sort();
+    for n in extern_structs {
+        push_type(
+            n,
+            HostItemKind::Struct,
+            &ctx.schema.structs,
+            &std_schema.structs,
+        );
+    }
     for sig in ctx.extern_fns.values() {
         if let Some(rpath) = sig
             .rust_import_path
@@ -812,11 +822,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             SyntaxKind::InsertStmt => {
                 let entity = self.lower_first_expr(stmt, MirConst::Unit, out);
-                let comps = children_of(stmt, SyntaxKind::CompInitEntry)
-                    .iter()
-                    .filter_map(|ce| self.lower_comp_init(ce, out))
-                    .collect();
-                out.push(MirStmt::Insert { entity, comps });
+                let mut comps = Vec::new();
+                let mut observers = Vec::new();
+                for ce in children_of(stmt, SyntaxKind::CompInitEntry) {
+                    if let Some(obs_idx) = self.lower_obs_attr(&ce) {
+                        observers.push(obs_idx);
+                    } else if let Some(sc) = self.lower_comp_init(&ce, out) {
+                        comps.push(sc);
+                    }
+                }
+                out.push(MirStmt::Insert {
+                    entity,
+                    comps,
+                    observers,
+                });
             }
             SyntaxKind::RemoveStmt => {
                 let entity = expr_children_after_lparen(stmt)
@@ -1035,6 +1054,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             if n.kind() == SyntaxKind::ChainExpr {
                 let q = self.lower_chain(n, out);
                 out.push(MirStmt::QueryChain(Box::new(q)));
+                return;
+            }
+            if n.kind() == SyntaxKind::CallExpr
+                && let Some(p) = first_child(n, SyntaxKind::Path)
+                && path_text(&p) == "stop_propagation"
+            {
+                out.push(MirStmt::StopPropagation);
                 return;
             }
             if n.kind() == SyntaxKind::CallExpr
@@ -1384,26 +1410,44 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     // Spawn & Component Initializer Lowering
     // ------------------------------------------------------------------------
 
+    /// Extracts the module-local template observer index from an `observe(handler)` entry.
+    fn lower_obs_attr(&self, ce: &SyntaxNode) -> Option<u32> {
+        let p = first_child(ce, SyntaxKind::Path)?;
+        if path_text(&p) != "observe" {
+            return None;
+        }
+        let al = first_child(ce, SyntaxKind::ArgList)?;
+        let arg = expr_children(&al).into_iter().next()?;
+        let ExprRef::Node(hnode) = arg else {
+            return None;
+        };
+        let hname = path_text(&hnode);
+        self.ctx.obs_templates.get(&hname).map(|(idx, _, _)| *idx)
+    }
+
     /// Recursively lowers a `spawn { ... children [...] }` body into a [`MirSpawn`] tree,
     /// expanding compile-time `..Prefab(args...)` spreads and merging component/field overrides.
     fn lower_spawn_body(&mut self, sb: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirSpawn {
         let mut comps: Vec<MirSpawnComp> = Vec::new();
+        let mut observers: Vec<u32> = Vec::new();
         let mut children: Vec<MirSpawn> = Vec::new();
-        self.lower_spawn_body_into(sb, &mut comps, &mut children, out, false);
+        self.lower_spawn_body_into(sb, &mut comps, &mut observers, &mut children, out, false);
         MirSpawn {
             comps,
+            observers,
             children,
             temp_slot: None,
         }
     }
 
-    /// Lowers a `SpawnBody` directly into `comps` and `children`, enabling sequential sparse-array
-    /// merging across sibling `..Prefab()` spreads and nested compositions when `merge` is `true`
-    /// (or when `sb` contains a spread).
+    /// Lowers a `SpawnBody` directly into `comps`, `observers`, and `children`, enabling sequential
+    /// sparse-array merging across sibling `..Prefab()` spreads and nested compositions when `merge`
+    /// is `true` (or when `sb` contains a spread).
     fn lower_spawn_body_into(
         &mut self,
         sb: &SyntaxNode,
         comps: &mut Vec<MirSpawnComp>,
+        observers: &mut Vec<u32>,
         children: &mut Vec<MirSpawn>,
         out: &mut Vec<MirStmt>,
         merge: bool,
@@ -1412,10 +1456,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         for ch in sb.children() {
             match ch.kind() {
                 SyntaxKind::PrefabSpread => {
-                    self.expand_prefab_spread(&ch, comps, children, out);
+                    self.expand_prefab_spread(&ch, comps, observers, children, out);
                 }
                 SyntaxKind::CompInitEntry => {
-                    if has_spread {
+                    if let Some(obs_idx) = self.lower_obs_attr(&ch) {
+                        observers.push(obs_idx);
+                    } else if has_spread {
                         self.merge_comp_init(&ch, comps, out);
                     } else if let Some(sc) = self.lower_comp_init(&ch, out) {
                         comps.push(sc);
@@ -1431,11 +1477,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
-    /// Expands `..Prefab(args...)` hygienically at compile time into `comps` and `children`.
+    /// Expands `..Prefab(args...)` hygienically at compile time into `comps`, `observers`, and `children`.
     fn expand_prefab_spread(
         &mut self,
         sp: &SyntaxNode,
         comps: &mut Vec<MirSpawnComp>,
+        observers: &mut Vec<u32>,
         children: &mut Vec<MirSpawn>,
         out: &mut Vec<MirStmt>,
     ) {
@@ -1472,7 +1519,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let saved_ev_target = self.event_target.take();
 
         if let Some(ref psb) = pinfo.spawn_body {
-            self.lower_spawn_body_into(psb, comps, children, out, true);
+            self.lower_spawn_body_into(psb, comps, observers, children, out, true);
         }
 
         self.locals = saved_locals;
@@ -3104,7 +3151,18 @@ fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
         })
     };
     let (is_add, is_remove) = (has_hook("add"), has_hook("remove"));
-    let target_name = first_path_text(node);
+    let paths = children_of(node, SyntaxKind::Path);
+    let is_template = !is_add && !is_remove && paths.len() >= 2;
+    let target_name = if is_template {
+        path_text(&paths[1])
+    } else {
+        first_path_text(node)
+    };
+    let template_name = if is_template {
+        Some(path_text(&paths[0]))
+    } else {
+        None
+    };
 
     let (kind, target_is_extern, event_binding, target_binding, event_ty) = if is_add || is_remove {
         let tgt = toks
@@ -3129,7 +3187,7 @@ fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
         )
     } else {
         let ev_info = ctx.events.get(&target_name);
-        let is_ent = ev_info.is_some_and(|e| e.def.is_entity_event);
+        let is_ent = is_template || ev_info.is_some_and(|e| e.def.is_entity_event);
         let ext = ev_info.is_some_and(|e| e.def.is_extern);
         let ev_ty = ev_info.map_or(MirType::Unit, |e| MirType::Struct {
             name: e.def.name.clone(),
@@ -3137,19 +3195,41 @@ fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
             align: e.def.align,
             fields: e.def.fields.clone(),
         });
-        let mut after_lp = toks
-            .iter()
-            .skip_while(|t| t.kind() != SyntaxKind::LParen)
-            .skip(1);
-        let next_ident = |it: &mut core::iter::Skip<_>| {
-            it.find(|t: &&SyntaxToken| t.kind() == SyntaxKind::Ident)
-                .map(|t| t.text().to_owned())
-        };
-        let ev_bind = next_ident(&mut after_lp);
-        let tgt_bind = if is_ent {
-            next_ident(&mut after_lp)
+        let (ev_bind, tgt_bind) = if is_template {
+            let ev_b = toks
+                .iter()
+                .skip_while(|t| t.kind() != SyntaxKind::LParen)
+                .skip(1)
+                .find(|t| t.kind() == SyntaxKind::Ident)
+                .map(|t| t.text().to_owned());
+            let tgt_b = toks
+                .iter()
+                .skip_while(|t| t.kind() != SyntaxKind::Comma)
+                .collect::<Vec<_>>()
+                .windows(3)
+                .find(|w| {
+                    w[0].kind() == SyntaxKind::Ident
+                        && w[1].kind() == SyntaxKind::Colon
+                        && w[2].text() == "Entity"
+                })
+                .map(|w| w[0].text().to_owned());
+            (ev_b, tgt_b)
         } else {
-            None
+            let mut after_lp = toks
+                .iter()
+                .skip_while(|t| t.kind() != SyntaxKind::LParen)
+                .skip(1);
+            let next_ident = |it: &mut core::iter::Skip<_>| {
+                it.find(|t: &&SyntaxToken| t.kind() == SyntaxKind::Ident)
+                    .map(|t| t.text().to_owned())
+            };
+            let ev_b = next_ident(&mut after_lp);
+            let tgt_b = if is_ent {
+                next_ident(&mut after_lp)
+            } else {
+                None
+            };
+            (ev_b, tgt_b)
         };
         (
             if is_ent {
@@ -3187,7 +3267,8 @@ fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
     sync_and_compact_queries(&mut body, &mut queries);
 
     MirObserver {
-        name: format!("__obs_{prefix}_{target_name}"),
+        name: template_name.unwrap_or_else(|| format!("__obs_{prefix}_{target_name}")),
+        is_template,
         kind,
         target_name,
         target_is_extern,
@@ -3602,7 +3683,7 @@ fn scan_hook_stmts(stmts: &[MirStmt], in_loop: bool, any_ret: &mut bool, any_in_
                     scan_hook_expr(end, in_loop, any_ret, any_in_loop);
                 }
             }
-            MirStmt::Insert { entity, comps } => {
+            MirStmt::Insert { entity, comps, .. } => {
                 scan_hook_expr(entity, in_loop, any_ret, any_in_loop);
                 for c in comps {
                     for (_, e) in &c.field_writes {
@@ -3635,7 +3716,10 @@ fn scan_hook_stmts(stmts: &[MirStmt], in_loop: bool, any_ret: &mut bool, any_in_
             }
             MirStmt::Assert { cond, .. } => scan_hook_expr(cond, in_loop, any_ret, any_in_loop),
             MirStmt::QueryChain(q) => scan_hook_query(q, in_loop, any_ret, any_in_loop),
-            MirStmt::SetState { .. } | MirStmt::Break | MirStmt::Continue => {}
+            MirStmt::SetState { .. }
+            | MirStmt::Break
+            | MirStmt::Continue
+            | MirStmt::StopPropagation => {}
         }
     }
 }
@@ -4075,7 +4159,7 @@ fn rewrite_diverging_stmts(
                 let _ = rewrite_diverging_spawn(item, None, false, false, enum_variants);
                 stmts.push(stmt);
             }
-            MirStmt::Insert { entity, comps } => {
+            MirStmt::Insert { entity, comps, .. } => {
                 let (e_ret, e_div) = rewrite_diverging_expr(
                     entity,
                     ret_flag,
@@ -4271,7 +4355,7 @@ fn rewrite_diverging_stmts(
                 }
                 stmts.push(stmt);
             }
-            MirStmt::SetState { .. } => {
+            MirStmt::SetState { .. } | MirStmt::StopPropagation => {
                 stmts.push(stmt);
             }
         }
@@ -5069,7 +5153,7 @@ fn sync_and_compact_queries(body: &mut [MirStmt], queries: &mut Vec<MirQueryChai
                 collect_expr_q(end, seen);
                 collect_spawn_q(item, seen);
             }
-            MirStmt::Insert { entity, comps } => {
+            MirStmt::Insert { entity, comps, .. } => {
                 collect_expr_q(entity, seen);
                 for c in comps {
                     for (_, e) in &c.field_writes {
@@ -5104,6 +5188,7 @@ fn sync_and_compact_queries(body: &mut [MirStmt], queries: &mut Vec<MirQueryChai
             MirStmt::SetState { .. }
             | MirStmt::Break
             | MirStmt::Continue
+            | MirStmt::StopPropagation
             | MirStmt::Return(None) => {}
         }
     }
@@ -5280,7 +5365,7 @@ fn sync_and_compact_queries(body: &mut [MirStmt], queries: &mut Vec<MirQueryChai
                 remap_expr_q(end, remap);
                 remap_spawn_q(item, remap);
             }
-            MirStmt::Insert { entity, comps } => {
+            MirStmt::Insert { entity, comps, .. } => {
                 remap_expr_q(entity, remap);
                 for c in comps {
                     for (_, e) in &mut c.field_writes {
@@ -5315,6 +5400,7 @@ fn sync_and_compact_queries(body: &mut [MirStmt], queries: &mut Vec<MirQueryChai
             MirStmt::SetState { .. }
             | MirStmt::Break
             | MirStmt::Continue
+            | MirStmt::StopPropagation
             | MirStmt::Return(None) => {}
         }
     }
@@ -6022,6 +6108,7 @@ fn placeholder_query(query_idx: u32) -> MirQueryChain {
 fn empty_spawn() -> MirSpawn {
     MirSpawn {
         comps: Vec::new(),
+        observers: Vec::new(),
         children: Vec::new(),
         temp_slot: None,
     }

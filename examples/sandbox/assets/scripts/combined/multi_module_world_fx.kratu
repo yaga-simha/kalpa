@@ -1,0 +1,88 @@
+// ============================================================================
+// Multi-Module World DAG (2/3): Reactive Lighting, PostProcess & .wesl FX
+// ============================================================================
+@meta(title: "Multi-Module World FX", color: "#a855f7")
+module combined::multi_module_world_fx;
+
+use kalpa::prelude;
+use multi_module_world_core;
+
+extern resource AmbientParams;
+extern component PostProcessParams, LinearVelocity;
+
+tag FxKeyLight, FxAccentLight;
+
+resource FxPalette {
+    hue_phase: f32 = 0.0,
+    glow_boost: f32 = 1.4,
+    pulse_freq: f32 = 2.2,
+}
+
+sys fx_setup_lights(amb: &mut AmbientParams) {
+    amb.color = vec4(0.72, 0.85, 1.0, 1.0);
+    amb.brightness = 120.0;
+
+    spawn {
+        EntityName("dag_sun"),
+        FxKeyLight,
+        Transform { translation: vec3(8.0, 15.0, 7.0), rotation: math::quat_from_euler(vec3(-0.92, 0.6, 0.0)) },
+        LightParams { kind: 1_u8, color: vec4(0.96, 0.98, 1.0, 1.0), intensity: 6000.0, shadows_enabled: 1_u8 },
+    };
+
+    spawn {
+        EntityName("dag_rim_point"),
+        FxAccentLight,
+        Transform { translation: vec3(-6.0, 4.5, -6.0) },
+        LightParams { kind: 0_u8, color: vec4(0.82, 0.35, 1.0, 1.0), intensity: 420000.0, range: 35.0, shadows_enabled: 0_u8 },
+    };
+
+    query(pp: &mut PostProcessParams).named("dag_cam").update(|c| {
+        c.pp.bloom_intensity = 0.28;
+        c.pp.bloom_threshold = 0.85;
+        c.pp.bloom_enabled = 1_u8;
+        c.pp.fog_mode = 2_u8;
+        c.pp.fog_density = 0.015;
+    });
+}
+
+@par
+sys fx_drive_shaders(time: &FrameTime, pal: &FxPalette) {
+    let t = time.elapsed as f32;
+    let p = 0.5 + 0.5 * sin(t * pal.pulse_freq + pal.hue_phase);
+    let col_a = vec4(0.18, 0.82, 1.0, 1.0);
+    let col_b = vec4(0.95, 0.36, 0.84, 1.0);
+    let tint = mix(col_a, col_b, p);
+    let boost = pal.glow_boost;
+
+    query(vel: &LinearVelocity, surf: &mut SurfaceParams, uni: &mut ShaderUniforms)
+        .update(|c| {
+            let spd = length(c.vel.value);
+            c.surf.base_color = tint;
+            c.surf.emissive = tint * (0.25 + min(spd * 0.15, 1.2) * boost);
+            c.uni.params[0] = vec4(t, 1.8 + spd * 0.3, boost, 0.0);
+            c.uni.params[1] = tint;
+        });
+}
+
+sys fx_update_backdrop(time: &FrameTime, pal: &mut FxPalette) {
+    let t = time.elapsed as f32;
+    pal.hue_phase = sin(t * 0.25) * 0.5;
+
+    query(uni: &mut ShaderUniforms).named("dag_floor").update(|c| {
+        c.uni.params[0].x = t;
+    });
+
+    query(lp: &mut LightParams, tf: &mut Transform).with<FxAccentLight>().update(|c| {
+        c.tf.translation.x = cos(t * 0.7) * 6.5;
+        c.tf.translation.z = sin(t * 0.7) * 6.5;
+        c.lp.intensity = 380000.0 + sin(t * 2.5) * 80000.0;
+    });
+}
+
+schedule Startup { fx_setup_lights }
+schedule FixedUpdate {
+    chain FxSync after(multi_module_world_core::CorePhysicsSet) {
+        fx_drive_shaders,
+        fx_update_backdrop,
+    }
+}

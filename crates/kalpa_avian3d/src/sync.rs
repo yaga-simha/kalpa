@@ -425,6 +425,7 @@ pub(crate) fn build_collision_hit(
     (
         target,
         CollisionHit {
+            entity: target,
             other: other.to_bits(),
             normal,
             impulse,
@@ -438,6 +439,7 @@ pub(crate) fn build_collision_ended(target: Entity, other: Entity) -> (Entity, C
     (
         target,
         CollisionEnded {
+            entity: target,
             other: other.to_bits(),
             normal: [0.0; 3],
             impulse: 0.0,
@@ -445,7 +447,8 @@ pub(crate) fn build_collision_ended(target: Entity, other: Entity) -> (Entity, C
     )
 }
 
-/// Global observer forwarding Avian `CollisionStart` into Kratu `"CollisionHit"` entity events.
+/// Global observer forwarding Avian `CollisionStart` into Kratu `"CollisionHit"` entity events
+/// and native Bevy `On<CollisionHit>` observers.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn on_collision_start(
     event: On<CollisionStart>,
@@ -464,6 +467,7 @@ pub(crate) fn on_collision_start(
         if let Some(mut sink) = world.get_resource_mut::<TestCollisionSink>() {
             sink.started.push((target, payload));
         }
+        world.trigger(payload);
         kalpa_runtime::KalpaWorldExt::trigger_kalpa_entity_event(
             world,
             "CollisionHit",
@@ -473,7 +477,8 @@ pub(crate) fn on_collision_start(
     });
 }
 
-/// Global observer forwarding Avian `CollisionEnd` into Kratu `"CollisionEnded"` entity events.
+/// Global observer forwarding Avian `CollisionEnd` into Kratu `"CollisionEnded"` entity events
+/// and native Bevy `On<CollisionEnded>` observers.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn on_collision_end(
     event: On<CollisionEnd>,
@@ -491,6 +496,7 @@ pub(crate) fn on_collision_end(
         if let Some(mut sink) = world.get_resource_mut::<TestCollisionSink>() {
             sink.ended.push((target, payload));
         }
+        world.trigger(payload);
         kalpa_runtime::KalpaWorldExt::trigger_kalpa_entity_event(
             world,
             "CollisionEnded",

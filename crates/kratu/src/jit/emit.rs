@@ -109,7 +109,8 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc};
 use kalpa_abi::{
     ABI_VERSION, CHUNK_STOP, ChunkView, CmdBuf, ColView, FOR_EACH_PAR, FOR_EACH_SEQ, KalpaHostApi,
-    KalpaResult, LOG_LEVEL_ERROR, LOG_LEVEL_TRACE, RelationTargetQueryEnv,
+    KalpaResult, LOG_LEVEL_ERROR, LOG_LEVEL_TRACE, OBS_CTX_STOP_PROPAGATE,
+    RelationTargetQueryEnv,
 };
 
 use super::data::{
@@ -1451,7 +1452,11 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 inclusive,
                 item,
             } => self.emit_cmd_spawn_batch(var, start, end, *inclusive, item)?,
-            MirStmt::Insert { entity, comps } => self.emit_cmd_insert(entity, comps)?,
+            MirStmt::Insert {
+                entity,
+                comps,
+                observers,
+            } => self.emit_cmd_insert(entity, comps, observers)?,
             MirStmt::Remove { entity, comps } => self.emit_cmd_remove(entity, comps)?,
             MirStmt::Despawn { entity } => {
                 let ent = self.eval_expr(entity)?;
@@ -1470,6 +1475,22 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 payload,
             } => self.emit_cmd_trigger(target.as_ref(), event, payload)?,
             MirStmt::SendMsg { message, payload } => self.emit_cmd_send_msg(message, payload)?,
+            MirStmt::StopPropagation => {
+                let sys_ctx = self.sys_ctx.ok_or_else(|| {
+                    KratuError::Unsupported("`stop_propagation()` requires active SysCtx".into())
+                })?;
+                let cur = self.builder.ins().load(
+                    clif_types::I32,
+                    MemFlagsData::new(),
+                    sys_ctx,
+                    0,
+                );
+                let next = self
+                    .builder
+                    .ins()
+                    .bor_imm_u(cur, i64::from(OBS_CTX_STOP_PROPAGATE));
+                self.store(next, sys_ctx, 0);
+            }
             MirStmt::QueryChain(q) => {
                 let res = self.emit_query_chain(q, false)?;
                 if let Some(bname) = &q.bind_result {
@@ -5012,7 +5033,7 @@ fn count_direct_ro_res_stmts(stmts: &[MirStmt], counts: &mut [u32]) {
                 count_direct_ro_res_expr(end, counts);
                 count_direct_ro_res_spawn(item, counts);
             }
-            MirStmt::Insert { entity, comps } => {
+            MirStmt::Insert { entity, comps, .. } => {
                 count_direct_ro_res_expr(entity, counts);
                 for c in comps {
                     for (_, e) in &c.field_writes {
@@ -5082,6 +5103,7 @@ fn count_direct_ro_res_stmts(stmts: &[MirStmt], counts: &mut [u32]) {
             MirStmt::SetState { .. }
             | MirStmt::Break
             | MirStmt::Continue
+            | MirStmt::StopPropagation
             | MirStmt::Return(None) => {}
         }
     }
@@ -5403,7 +5425,7 @@ fn stmts_use_fuel(stmts: &[MirStmt]) -> bool {
         MirStmt::Let { expr, .. } => expr_uses_fuel(expr),
         MirStmt::Assign { target, expr, .. } => lvalue_uses_fuel(target) || expr_uses_fuel(expr),
         MirStmt::Spawn(sp) => spawn_uses_fuel(sp),
-        MirStmt::Insert { entity, comps } => {
+        MirStmt::Insert { entity, comps, .. } => {
             expr_uses_fuel(entity)
                 || comps
                     .iter()
@@ -5417,6 +5439,7 @@ fn stmts_use_fuel(stmts: &[MirStmt]) -> bool {
             target, payload, ..
         } => target.as_ref().is_some_and(expr_uses_fuel) || expr_uses_fuel(payload),
         MirStmt::SendMsg { payload, .. } => expr_uses_fuel(payload),
+        MirStmt::StopPropagation => false,
         MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
             args.iter().any(expr_uses_fuel)
         }

@@ -60,6 +60,28 @@ bevy_audio = ["bevy/bevy_audio", "kalpa_sync/bevy_audio", "kalpa_runtime/bevy_au
 bevy_picking = ["bevy/bevy_picking", "kalpa_sync/bevy_picking", "kalpa_runtime/bevy_picking"]
 bevy_camera_controller = ["bevy/bevy_camera_controller", "kalpa_sync/bevy_camera_controller", "kalpa_runtime/bevy_camera_controller"]
 bevy_gilrs = ["bevy/bevy_gilrs", "kalpa_runtime/bevy_gilrs"]
+bevy_ui = [
+    "bevy/bevy_ui",
+    "bevy/bevy_ui_render",
+    "bevy/bevy_ui_widgets",
+    "bevy/bevy_input_focus",
+    "bevy/ui_picking",
+    "bevy/default_font",
+    "bevy_text",
+    "bevy_picking",
+    "kalpa_sync/bevy_ui",
+    "kalpa_runtime/bevy_ui",
+]
+bevy_feathers = [
+    "bevy_ui",
+    "bevy/bevy_feathers",
+    "bevy/bevy_scene",
+    "bevy/custom_cursor",
+    "kalpa_sync/bevy_feathers",
+    "kalpa_runtime/bevy_feathers",
+]
+ui = ["bevy_ui"]
+feathers = ["bevy_feathers"]
 
 [dependencies]
 bevy.workspace = true

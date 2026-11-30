@@ -982,6 +982,7 @@ mod coverage {
                                     MirStmt::Insert {
                                         entity: MirExpr::QueryEntity(1),
                                         comps: vec![spawn_tag("Marker")],
+                                        observers: Vec::new(),
                                     },
                                     MirStmt::Despawn {
                                         entity: MirExpr::QueryEntity(1),
@@ -1562,4 +1563,147 @@ mod abi_framing {
         assert_eq!(*lvl, LOG_LEVEL_ERROR as u8);
         assert_eq!(msg.len(), JIT_STACK_LOG_CAP);
     }
+}
+
+#[test]
+fn track_b_observe_template_stop_propagation_and_extern_struct_parity() {
+    use kratu::mir::MirType;
+    use kratu::{HostItemKind, HostTypeSchema, analyze, parse, transpile_rust};
+
+    let mut schema = kratu::HostSchema::standard();
+    schema.structs.push(HostTypeSchema {
+        name: "TestVal".to_owned(),
+        kind: HostItemKind::Struct,
+        schema_hash: 0,
+        size: 8,
+        align: 4,
+        readonly: false,
+        fields: vec![kratu::HostFieldSchema {
+            name: "v".to_owned(),
+            ty: MirType::F32,
+            offset: 0,
+            size: 4,
+            align: 4,
+            readonly: false,
+        }],
+        default_bytes: vec![0; 8],
+        rust_import_path: "test_ui::TestVal".to_owned(),
+        rust_plugin_path: None,
+        required_feature: None,
+        ..HostTypeSchema::default()
+    });
+
+    // 1. Valid script with `extern struct`, template `on`, `observe(...)` in nested spawn & insert,
+    //    and `stop_propagation()`.
+    let src = r#"
+module track_b_ui;
+extern struct TestVal;
+tag Pane, Btn;
+entity event UiClick { val: TestVal }
+resource Hits { count: u32 = 0 }
+
+on on_btn(ev: UiClick, target: Entity, hits: &mut Hits) {
+    hits.count += 1;
+    let _x: f32 = ev.val.v;
+    let _e: Entity = target;
+    stop_propagation();
+}
+
+on on_pane(ev: UiClick, hits: &mut Hits) {
+    hits.count += 10;
+}
+
+sys build_ui {
+    spawn {
+        Pane,
+        observe(on_pane),
+        children [
+            spawn { Btn, observe(on_btn) },
+        ],
+    };
+}
+
+sys attach_late {
+    query(e: Entity).with<Pane>().for_each(|r| {
+        insert(r.e, { observe(on_pane) });
+    });
+}
+
+schedule Startup { build_ui }
+schedule Update { attach_late }
+"#;
+
+    let parsed = parse(src);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse errors: {:?}",
+        parsed.diagnostics
+    );
+    let mir = analyze(&parsed, &schema).expect("track B sema must succeed");
+
+    // MIR checks: both observers are templates with assigned temp slots on parent & child.
+    assert_eq!(mir.observers.len(), 2);
+    assert!(mir.observers[0].is_template);
+    assert!(mir.observers[1].is_template);
+
+    let (_compiled, clif) =
+        compile_jit_with_clif(&mir, HostSymTable::standard().as_slice()).expect("compile_jit");
+    assert_clif_clean(&clif);
+    let btn_clif = clif_fn_section(&clif, "on_btn");
+    assert!(
+        btn_clif.contains("bor ") && btn_clif.contains("store "),
+        "expected OBS_CTX_STOP_PROPAGATE bit-or store in on_btn CLIF:\n{btn_clif}"
+    );
+    let build_clif = clif_fn_section(&clif, "build_ui");
+    assert!(
+        build_clif.contains("iconst.i8 11"),
+        "expected CmdOpcode::Observe (11) in build_ui CLIF:\n{build_clif}"
+    );
+
+    // Rust transpilation checks.
+    let rust = transpile_rust(&mir).expect("transpile_rust");
+    assert!(
+        !rust.contains("app.add_observer(on_btn)"),
+        "template observer must NOT register globally:\n{rust}"
+    );
+    assert!(
+        rust.contains("fn on_btn(mut "),
+        "template using stop_propagation() must take mut On<...>:\n{rust}"
+    );
+    assert!(
+        rust.contains(".propagate(false);"),
+        "expected ev.propagate(false):\n{rust}"
+    );
+    assert!(
+        rust.contains(".observe(on_btn)") && rust.contains(".observe(on_pane)"),
+        "expected .observe(...) wiring on spawn & insert:\n{rust}"
+    );
+    assert!(
+        rust.contains("use test_ui::TestVal;"),
+        "expected extern struct import without duplicate struct def:\n{rust}"
+    );
+    assert!(!rust.contains("pub struct TestVal"));
+
+    // 2. Reject `stop_propagation()` inside `sys` (`E0204`) and `observe(...)` inside `spawn_batch` (`E0201`).
+    let bad = r#"
+module bad_ui;
+tag Btn;
+entity event UiClick {}
+on on_btn(ev: UiClick) {}
+sys s {
+    stop_propagation();
+    spawn_batch(0_u32..2_u32, |i| { Btn, observe(on_btn) });
+}
+schedule Update { s }
+"#;
+    let errs = analyze(&parse(bad), &schema)
+        .expect_err("must reject invalid stop_propagation & spawn_batch observe");
+    assert!(
+        errs.iter().any(|d| d.code == "E0204"),
+        "expected E0204: {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|d| d.code == "E0201"),
+        "expected E0201: {errs:?}"
+    );
 }

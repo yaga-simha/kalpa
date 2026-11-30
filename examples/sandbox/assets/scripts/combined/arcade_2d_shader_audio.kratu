@@ -1,0 +1,236 @@
+// ============================================================================
+// 2D Arcade: Sprites + .wesl Shaders + States + bevy_ui HUD + Audio + @sparse
+// ============================================================================
+@meta(title: "Arcade 2D Shader Audio", color: "#a855f7")
+module combined::arcade_2d_shader_audio;
+
+use kalpa::prelude;
+
+extern struct UiVal, UiTextHandle;
+extern opaque resource UiPool;
+
+extern component SpriteParams, SpriteAssets, WorldText;
+extern component AudioEmitter, AudioAsset;
+extern component UiLayout, UiBoxSpacing, UiStyle, UiGradient, UiShadow, UiTextParams, UiTextContent, UiShaderParams, UiShaderAsset;
+extern message PlaySound;
+
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui::pct(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+
+state ArcadeState { @default Ready, Playing, GameOver }
+
+tag PlayerShip, ArcadeEnemy, StarBackdrop;
+
+@sparse component Overdrive { ttl: f32 = 2.5 }
+@sparse component HitFlash { ttl: f32 = 0.18 }
+
+component ShipMotion require(Transform) {
+    vel: vec2 = vec2::ZERO,
+    fire_cd: f32 = 0.0,
+}
+
+component EnemyCell require(Transform, SpriteParams) {
+    phase: f32 = 0.0,
+    hp: f32 = 20.0,
+}
+
+resource ArcadeHud {
+    score: u32 = 0,
+    overdrive_active: bool = false,
+    score_text_h: UiTextHandle,
+}
+
+sys setup_arcade_2d(pool: &mut UiPool, hud: &mut ArcadeHud) {
+    let th = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, th, "ARCADE 2D READY");
+    hud.score_text_h = th;
+
+    spawn {
+        EntityName("arcade_cam_2d"),
+        Transform { translation: vec3(0.0, 0.0, 20.0) },
+        CameraParams { clear_color: vec4(0.02, 0.02, 0.05, 1.0), projection_mode: 2_u8, ortho_scale: 1.0 },
+    };
+
+    // Scrolling CRT nebula backdrop using retro_crt_bg.wesl
+    spawn {
+        EntityName("crt_backdrop"),
+        StarBackdrop,
+        Transform { translation: vec3(0.0, 0.0, -5.0) },
+        MeshSource { kind: 6_u8, dims: vec4(1600.0, 960.0, 0.0, 0.0) },
+        SurfaceParams { unlit: 1_u8, alpha_mode: 2_u8 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 0.18, 22.0, 0.0),
+                1: vec4(0.02, 0.03, 0.12, 1.0),
+                2: vec4(0.11, 0.02, 0.18, 1.0),
+                ..
+            ],
+        },
+        SurfaceAssets { frag_shader: "shaders/retro_crt_bg.wesl", tex_paths: [..] },
+    };
+
+    spawn {
+        EntityName("arcade_bgm"),
+        AudioEmitter { volume: 0.35, speed: 1.0, playing: 1_u8, looping: 1_u8 },
+        AudioAsset { path: "audio/arcade_synth.ogg" },
+    };
+
+    spawn {
+        EntityName("arcade_banner"),
+        Transform { translation: vec3(0.0, 240.0, 1.0) },
+        WorldText { text: "PRESS ENTER TO LAUNCH", color: vec4(0.3, 0.92, 1.0, 1.0), font_size: 28.0 },
+    };
+
+    // Native bevy_ui HUD with custom ui_badge.wesl shader
+    spawn {
+        EntityName("arcade_hud"),
+        UiLayout { display: 0_u8, flex_direction: 0_u8, width: ui::pct(100.0), height: ui::px(56.0), justify_content: 7_u8, align_items: 5_u8 },
+        UiBoxSpacing {},
+        UiStyle { bg_color: vec4(0.06, 0.07, 0.12, 0.82), border_color: vec4(0.25, 0.65, 0.95, 0.9), border_radius: vec4(6.0) },
+        UiGradient { kind: 0_u8, angle_rad: 1.57, start_color: vec4(0.08, 0.10, 0.18, 0.9), end_color: vec4(0.04, 0.05, 0.10, 0.9) },
+        UiShadow { color: vec4(0.0, 0.0, 0.0, 0.4), x_offset: ui::px(0.0), y_offset: ui::px(4.0), blur: ui::px(10.0) },
+        children [
+            spawn {
+                EntityName("arcade_score_badge"),
+                UiLayout { width: ui::px(220.0), height: ui::px(36.0) },
+                UiShaderParams { color: vec4(0.14, 0.32, 0.65, 1.0), params: [0: vec4(0.0, 0.0, 0.0, 0.0), 1: vec4(0.25, 0.85, 1.0, 1.0), ..] },
+                UiShaderAsset { frag_shader: "shaders/ui_badge.wesl" },
+                UiTextParams { color: vec4(0.96, 0.98, 1.0, 1.0), font_size: 1.1 },
+                UiTextContent { pool_handle: th },
+            },
+        ],
+    };
+}
+
+sys spawn_arcade_wave {
+    // Fade banner during active play
+    query(wt: &mut WorldText).named("arcade_banner").update(|c| {
+        c.wt.color = vec4(0.3, 0.92, 1.0, 0.0);
+    });
+
+    // Player 2D sprite + sprite_2d.wesl showcase
+    spawn {
+        EntityName("player_ship"),
+        DespawnOnExit(ArcadeState::Playing),
+        PlayerShip,
+        ShipMotion {},
+        Transform { translation: vec3(0.0, -180.0, 2.0) },
+        SpriteParams { color: vec4(0.25, 0.95, 1.0, 1.0), custom_size: vec2(56.0, 56.0) },
+        SpriteAssets { path: "textures/ast_sheet.png", atlas_cols: 4_u16, atlas_rows: 2_u16, tile_size: [64_u32, 64_u32] },
+    };
+
+    // Custom sprite_2d.wesl animated drone card
+    spawn {
+        EntityName("drone_wingman"),
+        DespawnOnExit(ArcadeState::Playing),
+        Transform { translation: vec3(-90.0, -195.0, 1.5) },
+        MeshSource { kind: 6_u8, dims: vec4(42.0, 42.0, 0.0, 0.0) },
+        SurfaceParams { unlit: 1_u8, alpha_mode: 2_u8 },
+        ShaderUniforms { params: [0: vec4(0.0, 0.0, 4.0, 2.0), 1: vec4(0.3, 0.95, 1.0, 1.0), 2: vec4(0.0, 0.4, 0.0, 0.25), ..] },
+        SurfaceAssets { frag_shader: "shaders/sprite_2d.wesl", tex_paths: [0: "textures/ast_sheet.png", ..] },
+    };
+
+    // Batch-spawned 2D enemy formation
+    spawn_batch(0..16, |i| {
+        DespawnOnExit(ArcadeState::Playing),
+        ArcadeEnemy,
+        EnemyCell { phase: (i as f32) * 0.4, hp: 20.0 },
+        Transform { translation: vec3(((i % 8) as f32 - 3.5) * 76.0, 110.0 + (i / 8) as f32 * 64.0, 2.0) },
+        SpriteParams { color: vec4(1.0, 0.35, 0.65, 1.0), custom_size: vec2(44.0, 44.0), atlas_index: (i % 4) as u32 },
+        SpriteAssets { path: "textures/brk_neon.png", atlas_cols: 2_u16, atlas_rows: 2_u16, tile_size: [32_u32, 32_u32] },
+    });
+}
+
+sys step_arcade_input(input: &InputSnapshot, time: &FrameTime, hud: &mut ArcadeHud) {
+    if in_state(ArcadeState::Ready) && input.just_pressed(Key::Enter) {
+        set_state(ArcadeState::Playing);
+        send(PlaySound { path: "audio/start.ogg", volume: 0.8, speed: 1.0, spatial: 0_u8 });
+        return;
+    }
+    if in_state(ArcadeState::GameOver) && input.just_pressed(Key::R) {
+        hud.score = 0_u32;
+        set_state(ArcadeState::Ready);
+        return;
+    }
+
+    let dt = time.fixed_dt;
+    let mut mx = 0.0;
+    if input.is_pressed(Key::A) || input.is_pressed(Key::ArrowLeft) { mx -= 1.0; }
+    if input.is_pressed(Key::D) || input.is_pressed(Key::ArrowRight) { mx += 1.0; }
+
+    query(e: Entity, tf: &mut Transform, sm: &mut ShipMotion, sp: &mut SpriteParams, od: ?&mut Overdrive)
+        .with<PlayerShip>()
+        .update(|c| {
+            c.sm.fire_cd = max(0.0, c.sm.fire_cd - dt);
+            c.sm.vel.x = mx * 320.0;
+            c.tf.translation.x = clamp(c.tf.translation.x + c.sm.vel.x * dt, -420.0, 420.0);
+            c.sp.flip_x = if mx < -0.1 { 1_u8 } else { 0_u8 };
+            if input.just_pressed(Key::Space) && c.sm.fire_cd <= 0.0 {
+                c.sm.fire_cd = 0.2;
+                send(PlaySound { path: "audio/laser.ogg", volume: 0.6, speed: 1.05, spatial: 0_u8 });
+                if c.od.is_none() {
+                    insert(c.e, { Overdrive { ttl: 2.5 } });
+                }
+            }
+            if let Some(ov) = c.od {
+                ov.ttl -= dt;
+                hud.overdrive_active = true;
+                if ov.ttl <= 0.0 {
+                    remove<Overdrive>(c.e);
+                    hud.overdrive_active = false;
+                }
+            }
+        });
+}
+
+sys step_arcade_visuals(time: &FrameTime, hud: &mut ArcadeHud, pool: &mut UiPool) {
+    let t = time.elapsed as f32;
+    let dt = time.fixed_dt;
+
+    query(uni: &mut ShaderUniforms).with<StarBackdrop>().update(|c| {
+        c.uni.params[0].x = t;
+    });
+
+    query(uni: &mut ShaderUniforms).named("drone_wingman").update(|c| {
+        c.uni.params[0].x = (floor_idx(t * 4.0)) as f32;
+        c.uni.params[2].z = t;
+    });
+
+    query(sp: &mut UiShaderParams).named("arcade_score_badge").update(|c| {
+        c.sp.params[0].x = t;
+    });
+
+    query(e: Entity, ec: &mut EnemyCell, tf: &mut Transform, sp: &mut SpriteParams, hf: ?&mut HitFlash)
+        .with<ArcadeEnemy>()
+        .update(|c| {
+            c.tf.translation.x += cos(t * 2.0 + c.ec.phase) * 45.0 * dt;
+            c.sp.atlas_index = ((t * 3.0) as u32) % 4_u32;
+            if let Some(flash) = c.hf {
+                flash.ttl -= dt;
+                c.sp.color = vec4(1.0, 1.0, 1.0, 1.0);
+                if flash.ttl <= 0.0 {
+                    remove<HitFlash>(c.e);
+                }
+            } else if c.ec.hp < 10.0 {
+                insert(c.e, { HitFlash { ttl: 0.15 } });
+            }
+        });
+
+    if in_state(ArcadeState::Playing) {
+        hud.score += 1_u32;
+        if hud.score % 30_u32 == 0_u32 {
+            ui_pool::set_text(pool, hud.score_text_h, "PLAYING WAVE");
+        }
+    }
+}
+
+fn floor_idx(v: f32) -> i32 {
+    (v as i32) % 4
+}
+
+schedule Startup { setup_arcade_2d }
+schedule OnEnter(ArcadeState::Playing) { spawn_arcade_wave }
+schedule Update { step_arcade_input }
+schedule FixedUpdate { step_arcade_visuals }

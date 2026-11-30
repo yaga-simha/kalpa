@@ -1840,6 +1840,26 @@ impl BodyChecker<'_, '_> {
             .map(|al| expr_children(&al))
             .unwrap_or_default();
 
+        if cname == "stop_propagation" {
+            if !self.in_observer {
+                self.ctx.err(
+                    "E0204",
+                    span_of(node),
+                    "`stop_propagation()` may only be called inside `on ...` observer bodies",
+                    "only valid inside an observer",
+                );
+            }
+            if !args.is_empty() {
+                self.ctx.err(
+                    "E0102",
+                    span_of(node),
+                    "`stop_propagation()` takes no arguments",
+                    "expected 0 arguments",
+                );
+            }
+            return SemaTy::unit();
+        }
+
         if let Some(target) = lookup_vec_ctor(&cname) {
             let arg_tys: Vec<SemaTy> = args
                 .iter()

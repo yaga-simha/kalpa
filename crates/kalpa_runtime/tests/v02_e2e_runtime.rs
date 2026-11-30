@@ -2312,8 +2312,50 @@ fn t1_f11_01_v01_cube_kratu_executes_unchanged() {
     let mut app = TestApp::minimal();
     app.update();
 
-    let cube_src = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
-    load_kratu(&mut app, cube_src, "cube.kratu");
+    let cube_src = r#"
+module sandbox::v01_compat;
+extern resource FrameTime;
+extern component Transform, SurfaceParams, SurfaceAssets, MeshSource, LightParams, EntityName;
+extern fn math::quat_from_euler(v: vec3) -> quat;
+
+tag Cube, Pillar;
+component CubeMotion require(Transform) { euler: vec3 = vec3(0.0, 0.0, 0.0), active: bool = true }
+resource SandboxConfig { orbit_speed: f32 = 1.4, pulse_amp: f32 = 0.28 }
+
+sys setup_scene {
+    spawn {
+        EntityName("hero_cube"),
+        Cube,
+        CubeMotion {},
+        Transform { translation: vec3(0.0, 1.35, 0.0) },
+        MeshSource { kind: 0, dims: vec4(1.0, 1.0, 1.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.18, 0.76, 1.0, 1.0), metallic: 0.35, roughness: 0.25 },
+        SurfaceAssets { frag_shader: "shaders/hologram.wesl" },
+        children [
+            spawn {
+                EntityName("orbit_light"),
+                Transform { translation: vec3(1.8, 1.5, 1.8) },
+                LightParams { color: vec4(1.0, 0.96, 0.9, 1.0), intensity: 1200000.0, range: 20.0, shadows_enabled: 1 },
+            },
+        ],
+    };
+}
+sys orbit_cubes(time: &FrameTime, cfg: &SandboxConfig) {
+    let t = time.elapsed as f32;
+    let dt = time.fixed_dt;
+    query(m: &mut CubeMotion, tf: &mut Transform)
+        .with<Cube>()
+        .filter(|c| c.m.active)
+        .update(|c| {
+            c.tf.translation = vec3(cos(t * cfg.orbit_speed) * 0.75, 1.35 + sin(t * 2.6) * cfg.pulse_amp, sin(t * cfg.orbit_speed) * 0.75);
+            c.m.euler += vec3(0.65, 1.35, 0.35) * dt;
+            c.tf.rotation = math::quat_from_euler(c.m.euler);
+        });
+}
+schedule Startup { setup_scene }
+schedule FixedUpdate { orbit_cubes }
+"#;
+    load_kratu(&mut app, cube_src, "v01_compat.kratu");
 
     app.world_mut()
         .insert_resource(Time::<Fixed>::from_hz(60.0));
@@ -3898,7 +3940,96 @@ schedule FixedUpdate {
     once verify_scene,
 }
 "##;
-    let v01_src = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+    let v01_src = r##"
+@meta(title: "Kalpa Live Cube Sandbox", color: "#38bdf8")
+module sandbox::cube;
+
+extern resource FrameTime;
+extern component Transform, SurfaceParams, SurfaceAssets, MeshSource, LightParams, EntityName;
+extern fn math::quat_from_euler(v: vec3) -> quat;
+
+const COLOR_CYAN: vec4 = vec4(0.18, 0.76, 1.0, 1.0);
+const COLOR_MAGENTA: vec4 = vec4(0.96, 0.34, 0.74, 1.0);
+
+tag Cube, Frozen, Pillar;
+
+component CubeMotion require(Transform) {
+    euler: vec3 = vec3(0.0, 0.0, 0.0),
+    active: bool = true,
+}
+
+resource SandboxConfig {
+    orbit_speed: f32 = 1.4,
+    pulse_amp: f32 = 0.28,
+}
+
+fn pulse_01(t: f32, freq: f32) -> f32 {
+    0.5 + 0.5 * sin(t * freq)
+}
+
+sys setup_scene {
+    spawn {
+        EntityName("hero_cube"),
+        Cube,
+        CubeMotion {},
+        Transform { translation: vec3(0.0, 1.35, 0.0) },
+        MeshSource { kind: 0, dims: vec4(1.0, 1.0, 1.0, 0.0) },
+        SurfaceParams { base_color: COLOR_CYAN, metallic: 0.35, roughness: 0.25 },
+        SurfaceAssets { frag_shader: "shaders/hologram.wesl" },
+        children [
+            spawn {
+                EntityName("orbit_light"),
+                Transform { translation: vec3(1.8, 1.5, 1.8) },
+                LightParams { color: vec4(1.0, 0.96, 0.9, 1.0), intensity: 1200000.0, range: 20.0, shadows_enabled: 1 },
+            },
+        ],
+    };
+    spawn_batch(0..12, |i| {
+        Pillar,
+        Transform { translation: vec3((i as f32 - 5.5) * 1.4, 0.5, -4.0) },
+        MeshSource { kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) },
+        SurfaceParams { base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 },
+    });
+}
+
+@par
+sys orbit_cubes(time: &FrameTime, cfg: &SandboxConfig) {
+    let t = time.elapsed as f32;
+    let dt = time.fixed_dt;
+    let speed = cfg.orbit_speed;
+    let amp = cfg.pulse_amp;
+
+    query(m: &mut CubeMotion, tf: &mut Transform, surf: &mut SurfaceParams)
+        .with<Cube>()
+        .without<Frozen>()
+        .filter(|c| c.m.active)
+        .probe("active_cubes")
+        .update(|c| {
+            c.tf.translation = vec3(cos(t * speed) * 0.75, 1.35 + sin(t * 2.6) * amp, sin(t * speed) * 0.75);
+            c.m.euler += vec3(0.65, 1.35, 0.35) * dt;
+            c.tf.rotation = math::quat_from_euler(c.m.euler);
+            c.surf.base_color = mix(COLOR_CYAN, COLOR_MAGENTA, pulse_01(t, 1.8));
+            debug::gizmo_sphere(c.tf.translation, 0.08, COLOR_CYAN);
+        });
+}
+
+sys verify_scene {
+    let clamped = query(e: Entity, tf: &mut Transform)
+        .with<Cube>()
+        .filter(|c| c.tf.translation.y < 0.0)
+        .update(|c| {
+            warn!("Clamping cube {} above floor (y={})", c.e, c.tf.translation.y);
+            c.tf.translation.y = 1.35;
+        });
+    assert!(clamped == 0, "Detected cubes below floor plane!");
+}
+
+schedule Startup { setup_scene }
+schedule FixedUpdate {
+    set Motion { orbit_cubes }
+    once verify_scene,
+}
+"##;
 
     let mut app_v01 = TestApp::minimal();
     load_kratu(&mut app_v01, v01_src, "cube_v01.kratu");

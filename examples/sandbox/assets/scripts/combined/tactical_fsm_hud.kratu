@@ -1,0 +1,281 @@
+// ============================================================================
+// Tactical FSM Squads + Prefab Rigs + ChildOf Bubbling + Message Log + Audio
+// ============================================================================
+@meta(title: "Tactical FSM Squads", color: "#f97316")
+module combined::tactical_fsm_hud;
+
+use kalpa::prelude;
+
+extern struct UiVal, UiTextHandle;
+extern opaque resource UiPool;
+
+extern component AudioEmitter, AudioAsset;
+extern component UiLayout, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiProgressBar, UiBadge;
+extern entity event UiActivate;
+extern message PlaySound;
+
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+
+state TacticalPhase { @default Briefing, Combat, Victory }
+substate SkirmishMode of TacticalPhase::Combat { @default Advance, Clash }
+
+tag SquadUnit, EnemyNode, TurretBarrel;
+@sparse component ShieldTag { points: f32 = 30.0 }
+@sparse component AlertedTag { timer: f32 = 1.5 }
+relation TargetLink;
+
+component UnitStats require(Transform) {
+    hp: f32 = 100.0,
+    max_hp: f32 = 100.0,
+    speed: f32 = 2.6,
+    team: u8 = 0,
+}
+
+component Waypoint { pos: vec3 = vec3::ZERO }
+
+resource TacticalHud {
+    score: i32 = 0,
+    events_seen: u32 = 0,
+    stopped_bubbles: u32 = 0,
+    parent_bubbles: u32 = 0,
+    log_handle: UiTextHandle,
+}
+
+entity event UnitDamaged { amount: f32 }
+message CombatLogEntry { delta: i32, kind: u8 }
+
+prefab TurretRig(offset: vec3, col: vec4) {
+    TurretBarrel,
+    Transform { translation: offset },
+    MeshSource { kind: 3_u8, dims: vec4(0.18, 0.75, 0.0, 0.0) },
+    SurfaceParams { base_color: col, metallic: 0.65, roughness: 0.25 },
+}
+
+prefab TacticalUnit(pos: vec3, team: u8, hp: f32, col: vec4) {
+    DespawnOnExit(TacticalPhase::Combat),
+    SquadUnit,
+    UnitAi::Idle,
+    UnitStats { hp, max_hp: hp, team },
+    Waypoint { pos: vec3(0.0, 0.6, 0.0) },
+    Transform { translation: pos },
+    MeshSource { kind: 0_u8, dims: vec4(0.8, 0.9, 0.8, 0.0) },
+    SurfaceParams { base_color: col, metallic: 0.3, roughness: 0.35 },
+}
+
+prefab TacticalLeaderRig(pos: vec3, team: u8, hp: f32, col: vec4) {
+    ..TacticalUnit(pos, team, hp, col),
+    children [
+        spawn { ..TurretRig(vec3(0.0, 0.55, 0.3), vec4(0.85, 0.9, 0.98, 1.0)) },
+    ],
+}
+
+fsm UnitAi(time: &FrameTime) for entity require(Transform, UnitStats)
+    query(tf: &mut Transform, st: &UnitStats, wp: &Waypoint, rel: ?&TargetLink)
+{
+    @default Idle {
+        on_enter |c| {
+            let _e = c.entity;
+            debug!("Unit entering Idle");
+        }
+    }
+    Advance {
+        tick |(tf, st, wp, _)| {
+            let d = wp.pos - tf.translation;
+            if length(d) > 0.2 {
+                tf.translation += normalize(d) * st.speed * time.fixed_dt;
+            }
+        }
+    }
+    Engage {
+        cooldown: f32 = 0.6,
+    } {
+        tick |c| {
+            let _dt = time.fixed_dt;
+            if let Some(link) = c.rel {
+                trigger(link.target, UnitDamaged { amount: 12.0 });
+            }
+        }
+        on_exit |_| {
+            send(CombatLogEntry { delta: 5, kind: 1_u8 });
+        }
+    }
+
+    transition Idle -> Advance
+        when |(_, st, _, _)| st.hp > 0.0;
+    transition Advance -> Engage
+        when |(tf, _, wp, _)| length(wp.pos - tf.translation) < 2.2;
+    transition Engage -> Advance
+        when |(tf, _, wp, _)| length(wp.pos - tf.translation) >= 3.5;
+}
+
+on on_hud_root_activate(ev: UiActivate, target: Entity, hud: &mut TacticalHud) {
+    let _s = ev.source;
+    let _t = target;
+    hud.parent_bubbles += 1_u32;
+}
+
+on on_deploy_btn(ev: UiActivate, target: Entity, hud: &mut TacticalHud) {
+    let _s = ev.source;
+    let _t = target;
+    hud.stopped_bubbles += 1_u32;
+    set_state(TacticalPhase::Combat);
+    send(PlaySound { path: "audio/deploy.ogg", volume: 0.75, speed: 1.0, spatial: 0_u8 });
+    stop_propagation();
+}
+
+on on_clash_btn(ev: UiActivate, target: Entity, hud: &mut TacticalHud) {
+    let _s = ev.source;
+    let _t = target;
+    hud.events_seen += 1_u32;
+    set_state(SkirmishMode::Clash);
+    stop_propagation();
+}
+
+on UnitDamaged(ev, target: Entity, hud: &mut TacticalHud) {
+    hud.events_seen += 1_u32;
+    query(st: &mut UnitStats, sh: ?&mut ShieldTag, surf: &mut SurfaceParams)
+        .entity(target)
+        .update(|c| {
+            let mut dmg = ev.amount;
+            if let Some(shield) = c.sh {
+                let absorbed = min(shield.points, dmg);
+                shield.points -= absorbed;
+                dmg -= absorbed;
+                if shield.points <= 0.0 {
+                    remove<ShieldTag>(target);
+                }
+            }
+            c.st.hp = max(0.0, c.st.hp - dmg);
+            c.surf.emissive = vec4(0.6, 0.15, 0.05, 1.0);
+            if c.st.hp <= 0.0 {
+                send(CombatLogEntry { delta: 50, kind: 2_u8 });
+                set_state(TacticalPhase::Victory);
+            }
+        });
+}
+
+on add<AlertedTag>(unit: Entity) {
+    info!("Unit {} alerted", unit);
+}
+
+on remove<ShieldTag>(unit: Entity) {
+    send(CombatLogEntry { delta: 15, kind: 3_u8 });
+    send(PlaySound { path: "audio/shield_break.ogg", volume: 0.8, speed: 1.1, spatial: 1_u8 });
+    info!("Shield broken on {}", unit);
+}
+
+sys setup_tactical(pool: &mut UiPool, hud: &mut TacticalHud) {
+    let h = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, h, "Tactical Briefing");
+    hud.log_handle = h;
+
+    spawn {
+        EntityName("tactical_cam"),
+        Transform { translation: vec3(0.0, 10.0, 12.0), rotation: math::quat_from_euler(vec3(-0.68, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.03, 0.04, 0.07, 1.0), fov_deg: 46.0 },
+    };
+    spawn {
+        EntityName("tactical_sun"),
+        Transform { translation: vec3(5.0, 14.0, 5.0), rotation: math::quat_from_euler(vec3(-0.9, 0.4, 0.0)) },
+        LightParams { kind: 1_u8, intensity: 5500.0, shadows_enabled: 1_u8 },
+    };
+    spawn {
+        EntityName("tactical_audio_amb"),
+        AudioEmitter { volume: 0.25, speed: 1.0, playing: 1_u8, looping: 1_u8 },
+        AudioAsset { path: "audio/tactical_bed.ogg" },
+    };
+
+    spawn {
+        EntityName("tactical_hud_root"),
+        UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::px(280.0), row_gap: ui::px(6.0) },
+        UiStyle { bg_color: vec4(0.08, 0.09, 0.12, 0.90), border_radius: vec4(8.0) },
+        children [
+            spawn {
+                EntityName("tactical_pane"),
+                UiPane { bordered: 1_u8, padding: 10.0, gap: 6.0 },
+                observe(on_hud_root_activate),
+                children [
+                    spawn { EntityName("tactical_status"), UiSlot { slot: 1_u8 }, UiLabel { pool_handle: h } },
+                    spawn { EntityName("tactical_badge"), UiSlot { slot: 1_u8 }, UiBadge { text: "SQUAD", variant: 1_u8 } },
+                    spawn { EntityName("btn_deploy"), UiSlot { slot: 3_u8 }, UiButton { label: "Deploy Squad", variant: 1_u8 }, observe(on_deploy_btn) },
+                    spawn { EntityName("btn_clash"), UiSlot { slot: 3_u8 }, UiButton { label: "Force Clash", variant: 0_u8 }, observe(on_clash_btn) },
+                    spawn { EntityName("hp_bar"), UiSlot { slot: 3_u8 }, UiProgressBar { value: 1.0, min: 0.0, max: 1.0 } },
+                ],
+            },
+        ],
+    };
+}
+
+sys spawn_combat_wave {
+    spawn {
+        EntityName("enemy_core"),
+        DespawnOnExit(TacticalPhase::Combat),
+        EnemyNode,
+        ShieldTag { points: 35.0 },
+        UnitStats { hp: 180.0, max_hp: 180.0, speed: 0.0, team: 1_u8 },
+        Transform { translation: vec3(0.0, 0.8, 0.0) },
+        MeshSource { kind: 1_u8, dims: vec4(0.95, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(1.0, 0.32, 0.22, 1.0), roughness: 0.25 },
+    };
+    spawn {
+        EntityName("squad_leader"),
+        ..TacticalLeaderRig(vec3(-3.3, 0.6, 5.0), 0_u8, 120.0, vec4(0.32, 0.92, 1.0, 1.0)),
+        AlertedTag { timer: 1.5 },
+    };
+    spawn_batch(0..3, |i| {
+        ..TacticalUnit(vec3((i as f32 - 0.5) * 2.2, 0.6, 5.0), 0_u8, 100.0, vec4(0.22, 0.82, 1.0, 1.0)),
+        AlertedTag { timer: 1.5 },
+    });
+}
+
+sys bind_unit_targets {
+    let Some(enemy) = single(e: Entity).with<EnemyNode>() else { return; };
+    query(u: Entity).with<SquadUnit>().for_each(|c| {
+        add_relation<TargetLink>(c.u, enemy);
+    });
+}
+
+sys tick_tactical(time: &FrameTime, hud: &mut TacticalHud, pool: &mut UiPool) {
+    let dt = time.fixed_dt;
+    let total_delta = messages<CombatLogEntry>().reduce(0, |acc, m| acc + m.delta + (m.kind as i32));
+    if total_delta != 0 {
+        hud.score += total_delta;
+        ui_pool::set_text(pool, hud.log_handle, "Combat Event Logged");
+    }
+
+    query(e: Entity, al: &mut AlertedTag).update(|c| {
+        c.al.timer -= dt;
+        if c.al.timer <= 0.0 {
+            remove<AlertedTag>(c.e);
+        }
+    });
+
+    if let Some(enemy) = single(e: Entity, st: &UnitStats).with<EnemyNode>() {
+        let (ee, est) = enemy;
+        let ratio = clamp(est.hp / max(est.max_hp, 1.0), 0.0, 1.0);
+        query(bar: &mut UiProgressBar).named("hp_bar").update(|c| { c.bar.value = ratio; });
+        let attackers = query(u: Entity).related_from<TargetLink>(ee).count();
+        if attackers > 0 && in_state(SkirmishMode::Advance) {
+            let _n = attackers;
+        }
+    }
+}
+
+sys input_phase_ctrl(input: &InputSnapshot) {
+    if input.just_pressed(Key::Enter) && in_state(TacticalPhase::Briefing) {
+        set_state(TacticalPhase::Combat);
+    }
+    if input.just_pressed(Key::R) && in_state(TacticalPhase::Victory) {
+        set_state(TacticalPhase::Briefing);
+    }
+}
+
+schedule Startup { setup_tactical }
+schedule OnEnter(TacticalPhase::Combat) { spawn_combat_wave }
+schedule Update { input_phase_ctrl }
+schedule FixedUpdate when in_state(TacticalPhase::Combat) {
+    once(pre) bind_unit_targets,
+    chain CombatLoop { UnitAi, tick_tactical }
+}

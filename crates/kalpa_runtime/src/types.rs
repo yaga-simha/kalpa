@@ -516,6 +516,8 @@ pub trait KalpaWorldExt {
 pub enum KalpaHostItemKind {
     /// Dense or sparse ECS component.
     Component,
+    /// Plain POD value struct (`#[repr(C)]`, not an ECS component).
+    Struct,
     /// Singleton POD resource.
     Resource,
     /// Non-POD opaque host resource borrowed via Slot 4 `res_ptr`.

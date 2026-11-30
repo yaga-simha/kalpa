@@ -2,8 +2,8 @@
 //!
 //! # Intent
 //! Prove that `kratu::transpile_rust` emits valid, warning-free Bevy `0.20.1` Rust across
-//! `hologram_field`, all standalone arcade scripts, `test::{edge, regressions, iter4}`, and
-//! Rust-2024 keyword-collision / transpiler edge-case fixtures.
+//! `hologram_field`, all 28 canonical `features/`/`combined/`/`stress/` examples,
+//! `test::{edge, regressions, iter4}`, and Rust-2024 keyword-collision / transpiler edge-case fixtures.
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -12,13 +12,15 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use kratu::mir::MirType;
-use kratu::{HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, standard_host_schema};
+use kratu::{HostFnSig, HostSchema};
 
 struct DepsPaths {
     deps_dir: PathBuf,
     bevy_rlib: PathBuf,
     kalpa_sync_rlib: PathBuf,
     kalpa_abi_rlib: PathBuf,
+    avian3d_rlib: PathBuf,
+    kalpa_avian3d_rlib: PathBuf,
 }
 
 static DEPS: OnceLock<DepsPaths> = OnceLock::new();
@@ -51,26 +53,40 @@ fn deps_paths() -> &'static DepsPaths {
         let bevy_candidates = all_rlibs(&deps_dir, "libbevy-");
         let sync_candidates = all_rlibs(&deps_dir, "libkalpa_sync-");
         let abi_candidates = all_rlibs(&deps_dir, "libkalpa_abi-");
+        let avian_candidates = all_rlibs(&deps_dir, "libavian3d-");
+        let kalpa_avian_candidates = all_rlibs(&deps_dir, "libkalpa_avian3d-");
         assert!(!bevy_candidates.is_empty(), "missing libbevy-*.rlib");
         assert!(!sync_candidates.is_empty(), "missing libkalpa_sync-*.rlib");
         assert!(!abi_candidates.is_empty(), "missing libkalpa_abi-*.rlib");
+        assert!(!avian_candidates.is_empty(), "missing libavian3d-*.rlib");
+        assert!(
+            !kalpa_avian_candidates.is_empty(),
+            "missing libkalpa_avian3d-*.rlib"
+        );
 
         let probe_dir = std::env::temp_dir().join(format!("kalpa_abi_probe_{}", std::process::id()));
         fs::create_dir_all(&probe_dir).expect("mkdir probe");
         let probe_rs = probe_dir.join("probe.rs");
-        let probe_out = probe_dir.join("libprobe.rlib");
+        let probe_rmeta = probe_dir.join("libprobe.rmeta");
         fs::write(
             &probe_rs,
-            "use bevy::prelude::*;\nuse kalpa_sync::{KalpaSyncPlugin, ShaderUniforms, SurfaceAssets};\nuse kalpa_abi::InlineStr;\npub fn p(mut q: Query<&mut ShaderUniforms>) -> (Vec3, SurfaceAssets) { let _ = &mut q; (Vec3::ZERO, SurfaceAssets { frag_shader: InlineStr::<128>::new(), ..Default::default() }) }\npub fn build_probe(app: &mut App) { app.add_plugins(KalpaSyncPlugin); }\n",
+            "use bevy::prelude::*;\nuse kalpa_sync::{KalpaSyncPlugin, ShaderUniforms, SurfaceAssets, UiButton};\nuse kalpa_abi::InlineStr;\npub fn p(mut q: Query<&mut ShaderUniforms>, _b: UiButton) -> (Vec3, SurfaceAssets) { let _ = &mut q; (Vec3::ZERO, SurfaceAssets { frag_shader: InlineStr::<128>::new(), ..Default::default() }) }\npub fn build_probe(app: &mut App) { app.add_plugins(KalpaSyncPlugin); }\n",
         )
         .expect("write probe");
 
         let mut matched: Option<(PathBuf, PathBuf, PathBuf)> = None;
-        'outer: for sync_rlib in &sync_candidates {
-            for bevy_rlib in &bevy_candidates {
-                for abi_rlib in &abi_candidates {
-                    let ok = Command::new("rustc")
-                        .args(["--crate-type", "lib", "--edition", "2024", "-L"])
+        'outer: for sync_rlib in sync_candidates.iter().take(12) {
+            for bevy_rlib in bevy_candidates.iter().take(12) {
+                for abi_rlib in abi_candidates.iter().take(6) {
+                    let out = Command::new("rustc")
+                        .args([
+                            "--crate-type",
+                            "lib",
+                            "--edition",
+                            "2024",
+                            "--emit=metadata",
+                            "-L",
+                        ])
                         .arg(format!("dependency={}", deps_dir.display()))
                         .arg("--extern")
                         .arg(format!("bevy={}", bevy_rlib.display()))
@@ -80,17 +96,21 @@ fn deps_paths() -> &'static DepsPaths {
                         .arg(format!("kalpa_abi={}", abi_rlib.display()))
                         .arg(&probe_rs)
                         .arg("-o")
-                        .arg(&probe_out)
-                        .output()
-                        .is_ok_and(|o| o.status.success());
-                    if ok {
-                        matched = Some((bevy_rlib.clone(), sync_rlib.clone(), abi_rlib.clone()));
-                        break 'outer;
+                        .arg(&probe_rmeta)
+                        .output();
+                    if let Ok(o) = out {
+                        if o.status.success() {
+                            matched = Some((bevy_rlib.clone(), sync_rlib.clone(), abi_rlib.clone()));
+                            break 'outer;
+                        }
+                        let stderr = String::from_utf8_lossy(&o.stderr);
+                        if stderr.contains("SurfaceAssets") || stderr.contains("UiButton") {
+                            break;
+                        }
                     }
                 }
             }
         }
-        let _ = fs::remove_dir_all(&probe_dir);
 
         let (bevy_rlib, kalpa_sync_rlib, kalpa_abi_rlib) = matched.unwrap_or_else(|| {
             (
@@ -100,68 +120,61 @@ fn deps_paths() -> &'static DepsPaths {
             )
         });
 
+        let avian_probe_rs = probe_dir.join("avian_probe.rs");
+        fs::write(
+            &avian_probe_rs,
+            "use avian3d::prelude::*;\nuse kalpa_avian3d::CollisionHit;\npub fn p(_s: PhysicsSystems, _c: CollisionHit) {}\n",
+        )
+        .expect("write avian probe");
+        let mut matched_avian: Option<(PathBuf, PathBuf)> = None;
+        'avian_outer: for kalpa_avian_rlib in kalpa_avian_candidates.iter().take(12) {
+            for avian_rlib in avian_candidates.iter().take(12) {
+                let ok = Command::new("rustc")
+                    .args([
+                        "--crate-type",
+                        "lib",
+                        "--edition",
+                        "2024",
+                        "--emit=metadata",
+                        "-L",
+                    ])
+                    .arg(format!("dependency={}", deps_dir.display()))
+                    .arg("--extern")
+                    .arg(format!("bevy={}", bevy_rlib.display()))
+                    .arg("--extern")
+                    .arg(format!("avian3d={}", avian_rlib.display()))
+                    .arg("--extern")
+                    .arg(format!("kalpa_avian3d={}", kalpa_avian_rlib.display()))
+                    .arg(&avian_probe_rs)
+                    .arg("-o")
+                    .arg(&probe_rmeta)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if ok {
+                    matched_avian = Some((avian_rlib.clone(), kalpa_avian_rlib.clone()));
+                    break 'avian_outer;
+                }
+            }
+        }
+        let (avian3d_rlib, kalpa_avian3d_rlib) = matched_avian.unwrap_or_else(|| {
+            (avian_candidates[0].clone(), kalpa_avian_candidates[0].clone())
+        });
+        let _ = fs::remove_dir_all(&probe_dir);
+
         DepsPaths {
             deps_dir,
             bevy_rlib,
             kalpa_sync_rlib,
             kalpa_abi_rlib,
+            avian3d_rlib,
+            kalpa_avian3d_rlib,
         }
     })
 }
 
-fn arcade_host_schema() -> HostSchema {
-    let mut schema = standard_host_schema();
-    schema.components.push(HostTypeSchema {
-        name: "CameraParams".into(),
-        schema_hash: 99,
-        size: 32,
-        align: 4,
-        readonly: false,
-        fields: vec![
-            HostFieldSchema {
-                name: "clear_color".into(),
-                ty: MirType::Vec4,
-                offset: 0,
-                size: 16,
-                align: 4,
-                readonly: false,
-            },
-            HostFieldSchema {
-                name: "fov_deg".into(),
-                ty: MirType::F32,
-                offset: 16,
-                size: 4,
-                align: 4,
-                readonly: false,
-            },
-            HostFieldSchema {
-                name: "near".into(),
-                ty: MirType::F32,
-                offset: 20,
-                size: 4,
-                align: 4,
-                readonly: false,
-            },
-            HostFieldSchema {
-                name: "far".into(),
-                ty: MirType::F32,
-                offset: 24,
-                size: 4,
-                align: 4,
-                readonly: false,
-            },
-            HostFieldSchema {
-                name: "active".into(),
-                ty: MirType::U8,
-                offset: 28,
-                size: 1,
-                align: 1,
-                readonly: false,
-            },
-        ],
-        default_bytes: vec![0; 32],
-        ..HostTypeSchema::default()
-    });
+fn manifest_host_schema() -> HostSchema {
+    let json = include_str!("../../../.kalpa/schema_manifest.json");
+    let mut schema = HostSchema::from_manifest_json(json).expect("parse schema_manifest.json");
     schema.extern_fns.push(HostFnSig {
         path: "noise::fbm3".into(),
         symbol: "noise_fbm3".into(),
@@ -173,7 +186,7 @@ fn arcade_host_schema() -> HostSchema {
     schema
 }
 
-fn compile_rust_deny_warnings(label: &str, rust_src: &str) {
+fn compile_rust_deny_warnings_result(label: &str, rust_src: &str) -> Result<(), String> {
     let deps = deps_paths();
     let safe_label: String = label
         .chars()
@@ -202,6 +215,10 @@ fn compile_rust_deny_warnings(label: &str, rust_src: &str) {
         .arg(format!("kalpa_sync={}", deps.kalpa_sync_rlib.display()))
         .arg("--extern")
         .arg(format!("kalpa_abi={}", deps.kalpa_abi_rlib.display()))
+        .arg("--extern")
+        .arg(format!("avian3d={}", deps.avian3d_rlib.display()))
+        .arg("--extern")
+        .arg(format!("kalpa_avian3d={}", deps.kalpa_avian3d_rlib.display()))
         .arg(&rs_path)
         .arg("-o")
         .arg(&rlib_path)
@@ -211,26 +228,31 @@ fn compile_rust_deny_warnings(label: &str, rust_src: &str) {
     let _ = fs::remove_file(&rs_path);
     let _ = fs::remove_file(&rlib_path);
 
-    assert!(
-        out.status.success(),
-        "rustc --crate-type lib --edition 2024 -D warnings failed for `{label}`:\n{}\n--- source ---\n{}",
-        String::from_utf8_lossy(&out.stderr),
-        rust_src
-    );
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "rustc --crate-type lib --edition 2024 -D warnings failed for `{label}`:\n{}\n--- source ---\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            rust_src
+        ))
+    }
 }
 
-fn transpile_and_compile_rustc(label: &str, kratu_src: &str, preamble: &str) {
-    let schema = arcade_host_schema();
+fn transpile_and_compile_rustc_result(
+    label: &str,
+    kratu_src: &str,
+    preamble: &str,
+) -> Result<(), String> {
+    let schema = manifest_host_schema();
     let parsed = kratu::parse(kratu_src);
-    assert!(
-        parsed.diagnostics.is_empty(),
-        "{label} parse errors: {:?}",
-        parsed.diagnostics
-    );
+    if !parsed.diagnostics.is_empty() {
+        return Err(format!("{label} parse errors: {:?}", parsed.diagnostics));
+    }
     let mir = kratu::analyze(&parsed, &schema)
-        .unwrap_or_else(|e| panic!("{label} analyze failed: {e:#?}"));
+        .map_err(|e| format!("{label} analyze failed: {e:#?}"))?;
     let rust = kratu::transpile_rust(&mir)
-        .unwrap_or_else(|e| panic!("{label} transpile_rust failed: {e}"));
+        .map_err(|e| format!("{label} transpile_rust failed: {e}"))?;
     let full = if preamble.is_empty() {
         rust
     } else {
@@ -246,53 +268,66 @@ fn transpile_and_compile_rustc(label: &str, kratu_src: &str, preamble: &str) {
         }
         format!("{inner_attrs}{preamble}\n{}", &rust[rest_idx..])
     };
-    compile_rust_deny_warnings(label, &full);
+    compile_rust_deny_warnings_result(label, &full)
+}
+
+fn transpile_and_compile_rustc(label: &str, kratu_src: &str, preamble: &str) {
+    if let Err(msg) = transpile_and_compile_rustc_result(label, kratu_src, preamble) {
+        panic!("{msg}");
+    }
 }
 
 #[test]
-fn rustc_compiles_hologram_field_and_standalone_arcade_scripts_with_deny_warnings() {
+fn rustc_compiles_hologram_field_and_canonical_examples_with_deny_warnings() {
+    let mut failures = Vec::new();
     let hologram_src = include_str!("fixtures/hologram_field.kratu");
     let noise_mod = "pub mod noise { pub fn fbm3(p: bevy::math::Vec3, octaves: u32) -> f32 { (p.x + p.z) * 0.25 + octaves as f32 * 0.05 } }";
-    transpile_and_compile_rustc("hologram_field", hologram_src, noise_mod);
+    if let Err(err) = transpile_and_compile_rustc_result("hologram_field", hologram_src, noise_mod) {
+        failures.push(err);
+    }
 
-    let arcade_scripts: [(&str, &str); 8] = [
-        (
-            "neon_breaker",
-            include_str!("../assets/scripts/games/neon_breaker.kratu"),
-        ),
-        (
-            "cyber_snake",
-            include_str!("../assets/scripts/games/cyber_snake.kratu"),
-        ),
-        (
-            "astro_vector",
-            include_str!("../assets/scripts/games/astro_vector.kratu"),
-        ),
-        (
-            "dungeon_tactics",
-            include_str!("../assets/scripts/games/dungeon_tactics.kratu"),
-        ),
-        (
-            "sky_hopper",
-            include_str!("../assets/scripts/games/sky_hopper.kratu"),
-        ),
-        (
-            "orbital_td",
-            include_str!("../assets/scripts/games/orbital_td.kratu"),
-        ),
-        (
-            "marble_labyrinth",
-            include_str!("../assets/scripts/games/marble_labyrinth.kratu"),
-        ),
-        (
-            "coliseum_fx",
-            include_str!("../assets/scripts/games/coliseum_fx.kratu"),
-        ),
+    let canonical_scripts: [(&str, &str); 28] = [
+        ("01_ecs_queries", include_str!("../assets/scripts/features/01_ecs_queries.kratu")),
+        ("02_prefabs_hierarchy", include_str!("../assets/scripts/features/02_prefabs_hierarchy.kratu")),
+        ("03_states_fsm", include_str!("../assets/scripts/features/03_states_fsm.kratu")),
+        ("04_events_messages", include_str!("../assets/scripts/features/04_events_messages.kratu")),
+        ("05_parallel_simd", include_str!("../assets/scripts/features/05_parallel_simd.kratu")),
+        ("06_3d_pbr_camera", include_str!("../assets/scripts/features/06_3d_pbr_camera.kratu")),
+        ("07_custom_shaders", include_str!("../assets/scripts/features/07_custom_shaders.kratu")),
+        ("08_2d_sprites_text", include_str!("../assets/scripts/features/08_2d_sprites_text.kratu")),
+        ("09_audio_input_picking", include_str!("../assets/scripts/features/09_audio_input_picking.kratu")),
+        ("10_physics_avian3d", include_str!("../assets/scripts/features/10_physics_avian3d.kratu")),
+        ("11_ui_layout", include_str!("../assets/scripts/features/11_ui_layout.kratu")),
+        ("12_feathers_widgets", include_str!("../assets/scripts/features/12_feathers_widgets.kratu")),
+        ("13_modules_export", include_str!("../assets/scripts/features/13_modules_export.kratu")),
+        ("13_modules_consumer", include_str!("../assets/scripts/features/13_modules_consumer.kratu")),
+        ("14_gltf_animation", include_str!("../assets/scripts/features/14_gltf_animation.kratu")),
+        ("physics_ui_sandbox", include_str!("../assets/scripts/combined/physics_ui_sandbox.kratu")),
+        ("tactical_fsm_hud", include_str!("../assets/scripts/combined/tactical_fsm_hud.kratu")),
+        ("arcade_2d_shader_audio", include_str!("../assets/scripts/combined/arcade_2d_shader_audio.kratu")),
+        ("multi_module_world_core", include_str!("../assets/scripts/combined/multi_module_world_core.kratu")),
+        ("multi_module_world_fx", include_str!("../assets/scripts/combined/multi_module_world_fx.kratu")),
+        ("multi_module_world_ui", include_str!("../assets/scripts/combined/multi_module_world_ui.kratu")),
+        ("stress_par_swarm", include_str!("../assets/scripts/stress/stress_par_swarm.kratu")),
+        ("stress_cmd_churn", include_str!("../assets/scripts/stress/stress_cmd_churn.kratu")),
+        ("stress_observer_cascade", include_str!("../assets/scripts/stress/stress_observer_cascade.kratu")),
+        ("stress_material_sync_cow", include_str!("../assets/scripts/stress/stress_material_sync_cow.kratu")),
+        ("stress_physics_queries", include_str!("../assets/scripts/stress/stress_physics_queries.kratu")),
+        ("stress_compiler_mega", include_str!("../assets/scripts/stress/stress_compiler_mega.kratu")),
+        ("stress_hotreload_lifecycle", include_str!("../assets/scripts/stress/stress_hotreload_lifecycle.kratu")),
     ];
 
-    for (name, src) in arcade_scripts {
-        transpile_and_compile_rustc(name, src, "");
+    for (name, src) in canonical_scripts {
+        if let Err(err) = transpile_and_compile_rustc_result(name, src, "") {
+            failures.push(err);
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "{} script(s) failed rustc -D warnings:\n{}",
+        failures.len(),
+        failures.join("\n====================\n")
+    );
 }
 
 #[test]
@@ -662,7 +697,7 @@ sys check_opt_eq_no_inlinestr() {
 
 schedule Update { check_opt_eq_no_inlinestr }
 "#;
-    let mir_no_istr = kratu::analyze(&kratu::parse(no_inlinestr_src), &standard_host_schema())
+    let mir_no_istr = kratu::analyze(&kratu::parse(no_inlinestr_src), &manifest_host_schema())
         .expect("analyze no_inlinestr");
     let rust_no_istr = kratu::transpile_rust(&mir_no_istr).expect("transpile no_inlinestr");
     assert!(
@@ -845,7 +880,7 @@ sys check_iter6() {
 
 schedule Update { check_iter6 }
 "#;
-    let mir = kratu::analyze(&kratu::parse(iter6_src), &standard_host_schema())
+    let mir = kratu::analyze(&kratu::parse(iter6_src), &manifest_host_schema())
         .expect("analyze iter6_clone_only_locals");
     let rust = kratu::transpile_rust(&mir).expect("transpile iter6_clone_only_locals");
     assert!(rust.contains("cc3.is_some()"), "{rust}");
@@ -941,7 +976,7 @@ sys m2_all(out: &mut Out) {
 
 schedule FixedUpdate { BossFsm, m2_native_single, m2_all }
 "#;
-    let mir = kratu::analyze(&kratu::parse(m2_src), &standard_host_schema())
+    let mir = kratu::analyze(&kratu::parse(m2_src), &manifest_host_schema())
         .expect("analyze m2_rustc_parity");
     let rust = kratu::transpile_rust(&mir).expect("transpile m2_rustc_parity");
     assert!(rust.contains("Option<Single<&Pos, With<Hero>>>"), "{rust}");

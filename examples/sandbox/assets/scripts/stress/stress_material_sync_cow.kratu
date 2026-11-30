@@ -1,0 +1,149 @@
+// ============================================================================
+// Stress 4: kalpa_sync COW Materials, Hot/Cold Transitions, UiPool & UiSlot Churn
+// ============================================================================
+@meta(title: "Stress: Material & UI COW", color: "#ec4899")
+module stress::stress_material_sync_cow;
+
+use kalpa::prelude;
+
+extern struct UiVal, UiTextHandle;
+extern opaque resource UiPool;
+
+extern component UiLayout, UiStyle, UiSlot, UiPane, UiLabel, UiTextContent;
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+extern fn ui_pool::push_str(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+extern fn ui_pool::clear_text(pool: &mut UiPool, h: UiTextHandle);
+extern fn ui_pool::free_text(pool: &mut UiPool, h: UiTextHandle);
+
+tag StaticDedupItem, HotCowItem, ColdTransitionItem, CowLight, SlottedChild;
+
+component CowTag { idx: u32 = 0 }
+
+resource CowStressState {
+    frame: u32 = 0,
+    shader_epoch: u32 = 0,
+    slot_toggle: u8 = 1,
+    active_text_h: UiTextHandle,
+    churned_strings: u32 = 0,
+}
+
+sys setup_cow_stress(pool: &mut UiPool, st: &mut CowStressState) {
+    let h = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, h, "COW Stress Init");
+    st.active_text_h = h;
+
+    spawn {
+        EntityName("cow_cam"),
+        Transform { translation: vec3(0.0, 10.0, 16.0), rotation: math::quat_from_euler(vec3(-0.55, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.02, 0.02, 0.04, 1.0) },
+    };
+
+    spawn {
+        EntityName("cow_light"),
+        CowLight,
+        Transform { translation: vec3(4.0, 10.0, 4.0) },
+        LightParams { kind: 0_u8, color: vec4(1.0, 0.9, 0.85, 1.0), intensity: 600000.0, range: 40.0 },
+    };
+
+    // 1. Static shared key deduplication batch (32 meshes sharing 1 SurfaceMaterialKey)
+    spawn_batch(0..32, |i| {
+        StaticDedupItem,
+        Transform { translation: vec3(((i % 8) as f32 - 3.5) * 1.3, 0.5, ((i / 8) as f32 - 1.5) * 1.3 - 4.0) },
+        MeshSource { kind: 0_u8, dims: vec4(0.6, 0.6, 0.6, 0.0) },
+        SurfaceParams { base_color: vec4(0.25, 0.65, 0.95, 1.0), metallic: 0.4, roughness: 0.3 },
+    });
+
+    // 2. Hot SurfaceParams + ShaderUniforms COW mutation targets
+    spawn_batch(0..24, |i| {
+        HotCowItem,
+        CowTag { idx: i },
+        Transform { translation: vec3(((i % 6) as f32 - 2.5) * 1.4, 1.6, ((i / 6) as f32 - 1.5) * 1.4) },
+        MeshSource { kind: 1_u8, dims: vec4(0.42, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.2, 0.85, 1.0, 1.0), metallic: 0.25, roughness: 0.2 },
+        ShaderUniforms { params: [0: vec4(0.0, 24.0, 1.4, 0.0), 1: vec4(0.2, 0.85, 1.0, 1.0), ..] },
+        SurfaceAssets { frag_shader: "shaders/hologram.wesl", tex_paths: [..] },
+    });
+
+    // 3. Cold SurfaceAssets transition targets
+    spawn_batch(0..8, |i| {
+        ColdTransitionItem,
+        CowTag { idx: i },
+        Transform { translation: vec3((i as f32 - 3.5) * 1.5, 3.0, 3.5) },
+        MeshSource { kind: 0_u8, dims: vec4(0.7, 0.7, 0.7, 0.0) },
+        SurfaceParams { base_color: vec4(0.95, 0.4, 0.8, 1.0), roughness: 0.3 },
+        ShaderUniforms {},
+        SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: [0: "textures/clm_aether.png", ..] },
+    });
+
+    // 4. Feathers UiPane + slotted children for dynamic UiSlot reparenting & UiPool churn
+    spawn {
+        EntityName("cow_ui_root"),
+        UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::px(280.0), row_gap: ui::px(6.0) },
+        UiStyle { bg_color: vec4(0.06, 0.07, 0.11, 0.9) },
+        children [
+            spawn {
+                EntityName("cow_pane"),
+                UiPane { bordered: 1_u8, padding: 8.0, gap: 4.0 },
+                children [
+                    spawn { EntityName("cow_lbl_hdr"), SlottedChild, UiSlot { slot: 1_u8 }, UiLabel { pool_handle: h } },
+                    spawn { EntityName("cow_txt_body"), SlottedChild, UiSlot { slot: 3_u8 }, UiTextContent { pool_handle: h } },
+                ],
+            },
+        ],
+    };
+}
+
+sys churn_hot_and_cold_sync(time: &FrameTime, st: &mut CowStressState, pool: &mut UiPool) {
+    st.frame += 1_u32;
+    let t = time.elapsed as f32;
+
+    // Hot SurfaceParams + ShaderUniforms updates (zero SurfaceAssets writes)
+    query(ct: &CowTag, surf: &mut SurfaceParams, uni: &mut ShaderUniforms)
+        .with<HotCowItem>()
+        .update(|c| {
+            let phase = (c.ct.idx as f32) * 0.25 + t * 2.0;
+            c.surf.base_color = vec4(0.5 + 0.5 * sin(phase), 0.7, 0.5 + 0.5 * cos(phase), 1.0);
+            c.surf.roughness = clamp(0.2 + 0.3 * sin(phase), 0.08, 0.85);
+            c.uni.params[0].x = t;
+        });
+
+    // LightParams churn
+    query(lp: &mut LightParams).with<CowLight>().update(|c| {
+        c.lp.intensity = 500000.0 + sin(t * 4.0) * 180000.0;
+        c.lp.color = mix(vec4(0.3, 0.85, 1.0, 1.0), vec4(1.0, 0.45, 0.75, 1.0), 0.5 + 0.5 * sin(t));
+    });
+
+    // Periodic cold SurfaceAssets transition (triggers AbstractMaterial pipeline key change)
+    if st.frame % 15_u32 == 0_u32 {
+        st.shader_epoch += 1_u32;
+        let use_alt = (st.shader_epoch % 2_u32) == 1_u32;
+        query(sa: &mut SurfaceAssets).with<ColdTransitionItem>().update(|c| {
+            c.sa.frag_shader = if use_alt { "shaders/plasma_core.wesl" } else { "shaders/toon_rim.wesl" };
+            c.sa.tex_paths[0] = if use_alt { "textures/clm_solar.png" } else { "textures/clm_aether.png" };
+        });
+
+        // Dynamic UiSlot reparenting between HEADER (1) and FOOTER (2) + UiPane padding update
+        st.slot_toggle = if st.slot_toggle == 1_u8 { 2_u8 } else { 1_u8 };
+        let next_slot = st.slot_toggle;
+        query(sl: &mut UiSlot).with<SlottedChild>().update(|c| {
+            c.sl.slot = next_slot;
+        });
+        query(pn: &mut UiPane).named("cow_pane").update(|c| {
+            c.pn.padding = if next_slot == 1_u8 { 8.0 } else { 12.0 };
+        });
+    }
+
+    // Generational UiPool string alloc/push/clear/free churn
+    let tmp = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, tmp, "churn_");
+    ui_pool::push_str(pool, tmp, "tail");
+    ui_pool::clear_text(pool, tmp);
+    ui_pool::free_text(pool, tmp);
+    ui_pool::set_text(pool, st.active_text_h, "COW Sync Active");
+    st.churned_strings += 1_u32;
+}
+
+schedule Startup { setup_cow_stress }
+schedule FixedUpdate { churn_hot_and_cold_sync }

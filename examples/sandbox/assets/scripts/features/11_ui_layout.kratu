@@ -1,0 +1,205 @@
+// ============================================================================
+// Feature 11: Bevy UI Layout, Focus, Gradients, Shadows, Pool & ui_badge.wesl
+// ============================================================================
+// Demonstrates `bevy_ui`, `bevy_input_focus`, and `bevy_ui_render`:
+// `UiLayout` (flex + grid), `UiBoxSpacing`, `UiGridTemplate`, `UiGridPlacement`,
+// `UiScroll`, `UiZIndex`, `UiStyle`, `UiBorderPerSide`, `UiGradient`, `UiShadow`,
+// `UiImageParams`, `UiImageAsset`, `UiTextParams`, `UiTextContent`, `UiTextSpan`,
+// `UiShaderParams`, `UiShaderAsset` (`shaders/ui_badge.wesl`), `UiComputed`,
+// `UiCursorRel`, `UiHovered`, `UiPressed`, `UiTabStop`, `UiFocusState`,
+// `UiScaleConfig`, and generational `UiPool` text/gradient/shadow handles.
+
+@meta(title: "11 - UI Layout, Styling & Focus", color: "#60a5fa")
+module features::ui_layout;
+
+use kalpa::prelude;
+
+extern struct UiVal, UiRectVal, UiTextHandle, UiSliceHandle, UiGradientStop, UiShadowSpec;
+extern opaque resource UiPool;
+extern resource UiFocusState, UiScaleConfig;
+
+extern component UiLayout, UiBoxSpacing, UiGridPlacement, UiGridTemplate, UiScroll, UiZIndex;
+extern component UiStyle, UiBorderPerSide, UiShadow, UiGradient, UiImageParams, UiImageAsset;
+extern component UiTextParams, UiTextContent, UiTextSpan, UiShaderParams, UiShaderAsset;
+extern component UiComputed, UiCursorRel, UiHovered, UiPressed, UiTabStop;
+
+extern fn ui::auto() -> UiVal;
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui::pct(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+extern fn ui_pool::push_str(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+extern fn ui_pool::clear_text(pool: &mut UiPool, h: UiTextHandle);
+extern fn ui_pool::free_text(pool: &mut UiPool, h: UiTextHandle);
+extern fn ui_pool::alloc_gradient_stops(pool: &mut UiPool) -> UiSliceHandle;
+extern fn ui_pool::push_gradient_stop(pool: &mut UiPool, h: UiSliceHandle, stop: UiGradientStop);
+extern fn ui_pool::alloc_shadows(pool: &mut UiPool) -> UiSliceHandle;
+extern fn ui_pool::push_shadow(pool: &mut UiPool, h: UiSliceHandle, spec: UiShadowSpec);
+
+tag UiCardBadge, UiScrollPane, UiFocusableCard;
+
+resource UiLayoutState {
+    status_text: UiTextHandle,
+    grad_stops: UiSliceHandle,
+    shadow_layers: UiSliceHandle,
+    hovered_cards: u32 = 0,
+    pressed_cards: u32 = 0,
+    last_width: f32 = 0.0,
+}
+
+sys build_ui_layout(pool: &mut UiPool, scale: &mut UiScaleConfig, st: &mut UiLayoutState) {
+    scale.scale = 1.0;
+
+    let txt_h = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, txt_h, "Kalpa ");
+    ui_pool::push_str(pool, txt_h, "UI Layout");
+    let scratch_h = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, scratch_h, "tmp");
+    ui_pool::clear_text(pool, scratch_h);
+    ui_pool::free_text(pool, scratch_h);
+
+    let stops_h = ui_pool::alloc_gradient_stops(pool);
+    ui_pool::push_gradient_stop(pool, stops_h, UiGradientStop { color: vec4(0.10, 0.22, 0.45, 1.0), point: 0.0, hint: 0.5 });
+    ui_pool::push_gradient_stop(pool, stops_h, UiGradientStop { color: vec4(0.22, 0.12, 0.36, 1.0), point: 1.0, hint: 0.5 });
+
+    let sh_h = ui_pool::alloc_shadows(pool);
+    ui_pool::push_shadow(
+        pool,
+        sh_h,
+        UiShadowSpec {
+            color: vec4(0.15, 0.55, 1.0, 0.28),
+            x_offset: ui::px(0.0),
+            y_offset: ui::px(2.0),
+            spread_radius: ui::px(2.0),
+            blur_radius: ui::px(12.0),
+        },
+    );
+
+    st.status_text = txt_h;
+    st.grad_stops = stops_h;
+    st.shadow_layers = sh_h;
+
+    let pad_12 = UiRectVal { left: ui::px(12.0), right: ui::px(12.0), top: ui::px(12.0), bottom: ui::px(12.0) };
+    let border_2 = UiRectVal { left: ui::px(2.0), right: ui::px(2.0), top: ui::px(2.0), bottom: ui::px(2.0) };
+
+    spawn {
+        EntityName("ui_layout_root"),
+        UiLayout {
+            display: 1_u8,
+            width: ui::pct(92.0),
+            height: ui::px(360.0),
+            row_gap: ui::px(10.0),
+            column_gap: ui::px(10.0),
+        },
+        UiBoxSpacing { padding: pad_12, border: border_2 },
+        UiGridTemplate { cols: "220px 1fr", rows: "auto 1fr" },
+        UiStyle {
+            bg_color: vec4(0.07, 0.09, 0.13, 0.94),
+            border_color: vec4(0.24, 0.32, 0.46, 1.0),
+            border_radius: vec4(10.0, 10.0, 10.0, 10.0),
+            outline_color: vec4(0.35, 0.72, 1.0, 0.4),
+            outline_width: 1.0,
+            outline_offset: 2.0,
+        },
+        UiGradient { kind: 0_u8, angle_rad: 0.8, stops_handle: stops_h, stop_count: 2_u8 },
+        UiShadow {
+            color: vec4(0.0, 0.0, 0.0, 0.45),
+            x_offset: ui::px(0.0),
+            y_offset: ui::px(6.0),
+            blur: ui::px(16.0),
+            extra_layers: sh_h,
+        },
+        UiZIndex { value: 10, global: 0_u8 },
+        children [
+            spawn {
+                EntityName("ui_shader_badge"),
+                UiCardBadge,
+                UiLayout { width: ui::px(200.0), height: ui::px(48.0), justify_content: 5_u8, align_items: 5_u8 },
+                UiGridPlacement { col_start: 1_i16, col_span: 2_u16, row_start: 1_i16, row_span: 1_u16 },
+                UiShaderParams {
+                    color: vec4(0.14, 0.36, 0.72, 1.0),
+                    params: [0: vec4(0.0, 0.0, 0.0, 0.0), 1: vec4(0.28, 0.85, 1.0, 1.0), ..],
+                },
+                UiShaderAsset { frag_shader: "shaders/ui_badge.wesl" },
+                UiTextParams { color: vec4(0.96, 0.98, 1.0, 1.0), font_size: 16.0, is_px: 1_u8, justify: 1_u8 },
+                UiTextContent { pool_handle: txt_h },
+            },
+            spawn {
+                EntityName("ui_focus_card"),
+                UiFocusableCard,
+                UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::auto(), height: ui::px(180.0), row_gap: ui::px(6.0) },
+                UiStyle { bg_color: vec4(0.11, 0.14, 0.20, 0.95), border_radius: vec4(8.0, 8.0, 8.0, 8.0) },
+                UiBorderPerSide {
+                    top: vec4(0.28, 0.78, 1.0, 1.0),
+                    right: vec4(0.20, 0.26, 0.36, 1.0),
+                    bottom: vec4(0.20, 0.26, 0.36, 1.0),
+                    left: vec4(0.28, 0.78, 1.0, 1.0),
+                },
+                UiTabStop { index: 0, group: 1_u8, modal: 0_u8 },
+                UiImageParams { tint: vec4(1.0, 1.0, 1.0, 0.85), mode: 0_u8 },
+                UiImageAsset { path: "textures/clm_aether.png", atlas_index: 0_u32 },
+                children [
+                    spawn {
+                        EntityName("ui_rich_span"),
+                        UiTextParams { color: vec4(0.88, 0.94, 1.0, 1.0), font_size: 13.0, is_px: 1_u8 },
+                        UiTextContent { text: "Tab-focusable card: " },
+                        children [
+                            spawn {
+                                UiTextParams { color: vec4(0.35, 0.92, 0.75, 1.0), font_size: 13.0, is_px: 1_u8 },
+                                UiTextSpan { text: "hover/press tracked" },
+                            },
+                        ],
+                    },
+                ],
+            },
+            spawn {
+                EntityName("ui_scroll_pane"),
+                UiScrollPane,
+                UiLayout { display: 0_u8, flex_direction: 1_u8, overflow_y: 3_u8, height: ui::px(180.0) },
+                UiScroll { x: 0.0, y: 0.0 },
+                UiStyle { bg_color: vec4(0.09, 0.11, 0.16, 0.9), border_radius: vec4(6.0, 6.0, 6.0, 6.0) },
+            },
+        ],
+    };
+}
+
+sys update_ui_layout(time: &FrameTime, input: &InputSnapshot, focus: &UiFocusState, st: &mut UiLayoutState) {
+    let t = time.elapsed as f32;
+    let _focused_e = focus.focused;
+
+    query(sh: &mut UiShaderParams)
+        .with<UiCardBadge>()
+        .update(|(sh)| {
+            sh.params[0].x = t;
+        });
+
+    let hovered = query(comp: &UiComputed, rel: &UiCursorRel, _h: ?&UiHovered)
+        .with<UiFocusableCard>()
+        .filter(|(_, _, h)| h.is_some())
+        .count();
+
+    let pressed = query(_p: &UiPressed)
+        .with<UiFocusableCard>()
+        .count();
+
+    query(comp: &UiComputed, rel: &UiCursorRel, style: &mut UiStyle, h: ?&UiHovered)
+        .with<UiFocusableCard>()
+        .update(|(comp, rel, style, h)| {
+            st.last_width = comp.size.x;
+            let _norm = rel.normalized;
+            style.outline_width = if h.is_some() { 2.5 } else { 0.5 };
+        });
+
+    if abs(input.scroll_delta.y) > 0.01 {
+        let dy = input.scroll_delta.y * 16.0;
+        query(sc: &mut UiScroll).with<UiScrollPane>().update(|(sc)| {
+                sc.y = max(0.0, sc.y - dy);
+            });
+    }
+
+    st.hovered_cards = hovered as u32;
+    st.pressed_cards = pressed as u32;
+}
+
+schedule Startup { build_ui_layout }
+schedule Update { update_ui_layout }

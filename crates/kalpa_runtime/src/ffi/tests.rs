@@ -3831,3 +3831,253 @@ fn single_table_intra_table_for_each_par_visits_all_rows_once_and_stamps_summary
     }
     assert!(found_summary, "dense table column should have summary_tick");
 }
+
+#[test]
+fn track_a_template_observer_bubbling_stop_propagation_fifo_and_unload() {
+    use bevy::prelude::{ChildOf, Entity, With};
+    use super::cmd_replay::trigger_kalpa_entity_event_bytes_impl;
+    use super::lifecycle_ffi::unload_mod_impl;
+
+    static CHILD_HITS: AtomicUsize = AtomicUsize::new(0);
+    static PARENT_HITS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOAD_HITS: AtomicUsize = AtomicUsize::new(0);
+    CHILD_HITS.store(0, Ordering::SeqCst);
+    PARENT_HITS.store(0, Ordering::SeqCst);
+    UNLOAD_HITS.store(0, Ordering::SeqCst);
+
+    unsafe extern "C" fn child_obs(
+        sys_ctx: *mut SysCtx,
+        _target: EntityBits,
+        ev_ptr: *const u8,
+        ev_len: usize,
+    ) {
+        assert_eq!(ev_len, 4);
+        // SAFETY: `ev_ptr` points to 4 readable bytes (`u32` flag: non-zero stops propagation).
+        let stop = unsafe { ptr::read_unaligned(ev_ptr.cast::<u32>()) };
+        CHILD_HITS.fetch_add(1, Ordering::SeqCst);
+        if stop != 0 {
+            // SAFETY: `sys_ctx` points to `#[repr(C)] WorkerSysCtx` whose field 0 is `SysCtxHeader`.
+            unsafe {
+                let flags_ptr = sys_ctx.cast::<u32>();
+                *flags_ptr |= kalpa_abi::OBS_CTX_STOP_PROPAGATE;
+            }
+            // Grow `cmd_buf` via Slot 6 and queue a nested FIFO `Spawn` command.
+            // SAFETY: `sys_ctx` is a valid worker context pointer.
+            unsafe {
+                let mut cmd_buf = (*sys_ctx.cast::<crate::ffi::chunk_push::WorkerSysCtx<'_, '_>>()).cmd_buf;
+                let rc = (HOST_API.cmd_flush_or_grow.unwrap())(sys_ctx, &mut cmd_buf, 64);
+                assert_eq!(rc, KalpaResult::OK);
+                let mut cw = CmdWriter::from_cmd_buf(&mut cmd_buf).unwrap();
+                cw.write(KalpaCmd::Spawn {
+                    parent: EntityTarget::Root,
+                    temp_slot: 1,
+                    comps: &[],
+                })
+                .unwrap();
+                drop(cw);
+                let w = &mut *sys_ctx.cast::<crate::ffi::chunk_push::WorkerSysCtx<'_, '_>>();
+                w.sync_cmd_cursor(&cmd_buf);
+            }
+        }
+    }
+
+    unsafe extern "C" fn parent_obs(
+        _sys_ctx: *mut SysCtx,
+        _target: EntityBits,
+        _ev_ptr: *const u8,
+        _ev_len: usize,
+    ) {
+        PARENT_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn unload_obs(
+        _sys_ctx: *mut SysCtx,
+        _target: EntityBits,
+        _ev_ptr: *const u8,
+        _ev_len: usize,
+    ) {
+        UNLOAD_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let mut app = test_app();
+    let world = app.world_mut();
+    let ev_descs = [comp_desc(
+        "UiPing",
+        0xCAFE_0001,
+        4,
+        4,
+        kalpa_abi::COMP_FLAG_ENTITY_EVENT,
+    )];
+    assert_eq!(
+        register_test_module(world, "track_a_ev", &ev_descs, &[]),
+        KalpaResult::OK
+    );
+    let ev_h = world
+        .resource::<KalpaHostRegistry>()
+        .resolve(HandleKind::Event, "UiPing", 0)
+        .unwrap();
+
+    // Verify `compile_observer` keeps `OBS_FLAG_TEMPLATE` observers inactive (`active == false`).
+    let obs_descs = [
+        kalpa_abi::ObserverDesc {
+            name: StrView::from_static("on_child"),
+            event_handle: ev_h,
+            query_count: 0,
+            target_entity: EntityBits::INVALID,
+            entry_fn: Some(child_obs),
+            queries: ptr::null(),
+            resources: ptr::null(),
+            res_count: 0,
+            flags: kalpa_abi::OBS_FLAG_TEMPLATE,
+        },
+        kalpa_abi::ObserverDesc {
+            name: StrView::from_static("on_parent"),
+            event_handle: ev_h,
+            query_count: 0,
+            target_entity: EntityBits::INVALID,
+            entry_fn: Some(parent_obs),
+            queries: ptr::null(),
+            resources: ptr::null(),
+            res_count: 0,
+            flags: kalpa_abi::OBS_FLAG_TEMPLATE,
+        },
+        kalpa_abi::ObserverDesc {
+            name: StrView::from_static("on_unload"),
+            event_handle: ev_h,
+            query_count: 0,
+            target_entity: EntityBits::INVALID,
+            entry_fn: Some(unload_obs),
+            queries: ptr::null(),
+            resources: ptr::null(),
+            res_count: 0,
+            flags: kalpa_abi::OBS_FLAG_TEMPLATE,
+        },
+    ];
+    let md = ModuleDesc {
+        struct_size: size_of::<ModuleDesc>() as u32,
+        abi_version: kalpa_abi::ABI_VERSION,
+        name: StrView::from_static("track_a_tpl"),
+        components: ptr::null(),
+        component_count: 0,
+        state_count: 0,
+        states: ptr::null(),
+        systems: ptr::null(),
+        system_count: 0,
+        observers: obs_descs.as_ptr(),
+        observer_count: obs_descs.len() as u32,
+        exports: ptr::null(),
+        export_count: 0,
+        _pad: 0,
+    };
+    let reg_ptr = AtomicPtr::new(
+        world
+            .get_resource::<KalpaHostRegistry>()
+            .map_or(ptr::null_mut(), |r| ptr::from_ref(r).cast_mut()),
+    );
+    let mut load_ctx = LoadCtxData {
+        world,
+        registry_during_init: &reg_ptr,
+        staged: None,
+        last_error: None,
+    };
+    // SAFETY: `load_ctx` and `md` are valid stack descriptors.
+    let rc = unsafe {
+        (HOST_API.register_module.unwrap())((&mut load_ctx as *mut LoadCtxData<'_, '_>).cast(), &md)
+    };
+    assert_eq!(rc, KalpaResult::OK);
+    let staged = load_ctx.staged.unwrap();
+    let mod_id = commit_dummy_module(world, staged);
+
+    // 1. Before CmdOpcode::Observe, template observers MUST NOT fire globally!
+    let dummy = world.spawn_empty().id();
+    let stopped_before =
+        trigger_kalpa_entity_event_bytes_impl(world, "UiPing", dummy, &0u32.to_ne_bytes(), true);
+    assert!(!stopped_before);
+    assert_eq!(CHILD_HITS.load(Ordering::SeqCst), 0);
+    assert_eq!(PARENT_HITS.load(Ordering::SeqCst), 0);
+
+    // 2. Spawn parent (temp_slot = 1) + child (temp_slot = 2, ChildOf(Temp(1))) and bind
+    //    `on_parent` via `Temp(1)`, `on_child` via `Temp(2)`, plus `on_unload` via Existing!
+    let mut slab = OwnedCmdSlab::empty();
+    slab.issuer_mod_id = Some(mod_id);
+    slab.grow(1024).unwrap();
+    let mut cmd_buf = slab.as_cmd_buf();
+    // SAFETY: valid 16B-aligned slab buffer.
+    let mut w = unsafe { CmdWriter::from_cmd_buf(&mut cmd_buf).unwrap() };
+    w.write(KalpaCmd::Spawn {
+        parent: EntityTarget::Root,
+        temp_slot: 1,
+        comps: &[],
+    })
+    .unwrap();
+    w.write(KalpaCmd::Observe {
+        target: EntityTarget::Temp(1),
+        observer_idx: 1,
+    })
+    .unwrap();
+    w.write(KalpaCmd::Spawn {
+        parent: EntityTarget::Temp(1),
+        temp_slot: 2,
+        comps: &[],
+    })
+    .unwrap();
+    w.write(KalpaCmd::Observe {
+        target: EntityTarget::Temp(2),
+        observer_idx: 0,
+    })
+    .unwrap();
+    w.write(KalpaCmd::Observe {
+        target: EntityTarget::Existing(EntityBits(dummy.to_bits())),
+        observer_idx: 2,
+    })
+    .unwrap();
+    drop(w);
+    slab.cursor = cmd_buf.cursor;
+    replay_cmd_slabs(world, vec![slab], 0);
+
+    let child_ent = world
+        .query_filtered::<Entity, With<ChildOf>>()
+        .iter(world)
+        .next()
+        .expect("spawned child entity with ChildOf");
+    let ent_count_before = world.query::<Entity>().iter(world).count();
+
+    // 3. Fire with stop = 0 on child -> bubbles to parent!
+    let stopped0 = trigger_kalpa_entity_event_bytes_impl(
+        world,
+        "UiPing",
+        child_ent,
+        &0u32.to_ne_bytes(),
+        true,
+    );
+    assert!(!stopped0);
+    assert_eq!(CHILD_HITS.load(Ordering::SeqCst), 1);
+    assert_eq!(PARENT_HITS.load(Ordering::SeqCst), 1);
+
+    // 4. Fire with stop = 1 on child -> OBS_CTX_STOP_PROPAGATE halts bubbling AND nested FIFO spawn runs!
+    let stopped1 = trigger_kalpa_entity_event_bytes_impl(
+        world,
+        "UiPing",
+        child_ent,
+        &1u32.to_ne_bytes(),
+        true,
+    );
+    assert!(stopped1);
+    assert_eq!(CHILD_HITS.load(Ordering::SeqCst), 2);
+    assert_eq!(PARENT_HITS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        world.query::<Entity>().iter(world).count(),
+        ent_count_before + 1,
+        "FIFO observer wave must spawn 1 entity"
+    );
+
+    // 5. Existing target fires before unload, and unload_mod_impl cleans up all dynamic entity observers.
+    trigger_kalpa_entity_event_bytes_impl(world, "UiPing", dummy, &0u32.to_ne_bytes(), false);
+    assert_eq!(UNLOAD_HITS.load(Ordering::SeqCst), 1);
+    unload_mod_impl(world, mod_id).unwrap();
+    trigger_kalpa_entity_event_bytes_impl(world, "UiPing", child_ent, &0u32.to_ne_bytes(), true);
+    trigger_kalpa_entity_event_bytes_impl(world, "UiPing", dummy, &0u32.to_ne_bytes(), false);
+    assert_eq!(CHILD_HITS.load(Ordering::SeqCst), 2);
+    assert_eq!(PARENT_HITS.load(Ordering::SeqCst), 1);
+    assert_eq!(UNLOAD_HITS.load(Ordering::SeqCst), 1);
+}

@@ -1,0 +1,206 @@
+// ============================================================================
+// Stress 6: Compiler, JIT & Transpiler Torture Script (<=300 lines, 0 warnings)
+// ============================================================================
+@meta(title: "Stress: Compiler Mega Torture", color: "#eab308")
+module stress::stress_compiler_mega;
+
+use kalpa::prelude;
+
+const ARR_SEED: [vec4; 4] = [0: vec4(1.0, 0.5, 0.25, 1.0), 2: vec4(0.2, 0.8, 1.0, 1.0), ..];
+
+state MegaMode { @default Boot, Active, Cooldown }
+substate MegaSub of MegaMode::Active { @default Alpha, Beta }
+
+enum ModeTag { Zero = 0, Boost = 2, Over = 5 }
+
+enum PacketKind {
+    Empty,
+    Pulse { power: f32, tag_code: u8 },
+}
+
+struct Self {
+    gen: f32 = 1.5,
+    do: i32 = 7,
+    pub: u32 = 4,
+    unsafe: bool = false,
+}
+
+component MegaType {
+    val: f32 = 1.0,
+    type: f32 = 2.0,
+}
+
+component MegaLanes {
+    lanes: [vec4; 4] = [0: vec4(0.2, 0.4, 0.6, 1.0), ..],
+}
+
+component MegaCell require(MegaType, Transform, MegaLanes) {
+    mode: Option<ModeTag> = Some(ModeTag::Boost),
+    flag: Option<bool> = Some(true),
+    owner: Option<Entity> = None,
+    offset: Option<vec3> = Some(vec3(0.5, 1.0, 0.0)),
+    label: InlineStr<16> = "mega_node",
+}
+
+resource MegaLedger {
+    param_sum: f32 = 0.0,
+    match_score: i32 = 0,
+    fuel_sum: u32 = 0,
+    async: Self,
+    pub_count: u32 = 0,
+}
+
+fsm MegaBrain(time: &FrameTime) for entity require(Transform, MegaCell, MegaLanes)
+    query(tf: &mut Transform, cell: &mut MegaCell, ln: &mut MegaLanes)
+{
+    @default Dormant {
+        on_enter |(_, cell, _)| { cell.label = "dormant"; }
+    }
+    Surging { charge: f32 = 1.0 } {
+        on_enter |(_, cell, _)| { cell.label = "surging"; }
+        tick |(tf, _, ln)| {
+            tf.translation.y += time.fixed_dt * 0.5;
+            ln.lanes[1] = vec4(tf.translation, 1.0);
+        }
+        on_exit |(_, _, ln)| { ln.lanes[3] = vec4::ZERO; }
+    }
+    transition Dormant -> Surging
+        when |(_, cell, _)| cell.flag.unwrap_or(false)
+        do |(_, _, ln)| { ln.lanes[2] = ARR_SEED[2]; };
+    transition Surging -> Dormant
+        when |(tf, _, _)| tf.translation.y > 5.0;
+}
+
+fn eval_packet(pkt: PacketKind, pair: (i32, f32), s: Self) -> f32 {
+    let (k, scale) = pair;
+    let base = match pkt {
+        PacketKind::Empty => 0.0,
+        PacketKind::Pulse { power, tag_code } => power + (tag_code as f32) * 0.25,
+    };
+    let k_mul = match k {
+        0 => 1.0,
+        1 => 1.5,
+        _ => 2.0,
+    };
+    if s.unsafe { base * k_mul } else { (base + s.gen) * scale }
+}
+
+sys mega_setup(ledger: &mut MegaLedger) {
+    ledger.async = Self { gen: 2.0, do: 3, pub: 5_u32, unsafe: false };
+    spawn {
+        EntityName("mega_root"),
+        DespawnOnExit(MegaMode::Active),
+        Transform { translation: vec3::ZERO },
+        MegaType { val: 3.0, type: 1.5 },
+        MegaCell {},
+        MegaBrain::Dormant,
+    };
+    spawn_batch(0..8, |i| {
+        Transform { translation: vec3(i as f32, 0.5, 0.0) },
+        MegaType { val: (i + 1) as f32, type: 2.0 },
+        MegaCell { owner: None, label: "batch_cell" },
+        MegaBrain::Dormant,
+    });
+}
+
+// ParamSet conflict system: 3 sequential overlapping `&mut` queries on MegaCell, MegaLanes & MegaType
+sys mega_paramset_passes(ledger: &mut MegaLedger) {
+    let mut acc: f32 = 0.0;
+    query(ln: &mut MegaLanes, ty: &mut MegaType).update(|(ln, ty)| {
+        ty.val += 0.1;
+        ln.lanes[0].x = ty.val + ty.type;
+        acc += ty.val;
+    });
+    query(c: &MegaCell, ln: &mut MegaLanes).filter(|(c, _)| !c.label.is_empty()).update(|(_, ln)| {
+        ln.lanes[1] = mix(ARR_SEED[0], ARR_SEED[2], 0.5);
+    });
+    let total = query(ty: &MegaType).reduce(0.0, |s, (ty,)| s + ty.val);
+    ledger.param_sum = acc + total;
+}
+
+// Complex control flow: match over Option/tuple/bool/enum, let...else, arrays, bounded fuel
+@fuel(256)
+sys mega_control_flow(ledger: &mut MegaLedger, inp: &InputSnapshot) {
+    let Some(root_tpl) = single(e: Entity, mc: &MegaCell).named("mega_root") else { return; };
+    let (root_e, root_mc) = root_tpl;
+
+    let m_pts = match (root_mc.mode, root_mc.flag) {
+        (Some(ModeTag::Zero), _) => 1,
+        (Some(ModeTag::Boost), Some(true)) => 5,
+        (Some(ModeTag::Over), _) => 9,
+        (None, Some(false)) => 0,
+        _ => 2,
+    };
+
+    let mut inner_sum: u32 = 0_u32;
+    for i in 0..8 {
+        for j in 0..4 {
+            if j == 2 { continue; }
+            inner_sum += (i * 4 + j) as u32;
+            if inner_sum > 200_u32 { break; }
+        }
+    }
+
+    let pkt = if root_mc.owner.is_some() || (root_mc.owner != Some(root_e) && inp.is_pressed(Key::Space)) {
+        PacketKind::Pulse { power: 4.0, tag_code: 2_u8 }
+    } else {
+        PacketKind::Empty
+    };
+    let s_eval = eval_packet(pkt, (m_pts, 1.25), ledger.async);
+    let _len_ok = root_mc.label.len() > 0_u32 && root_mc.label != "missing";
+    let _offset_x = if let Some(off) = root_mc.offset { off.x } else { 0.0 };
+
+    ledger.match_score += m_pts + (s_eval as i32);
+    ledger.fuel_sum = inner_sum;
+    ledger.pub_count += 1_u32;
+}
+
+sys mega_enter_active {
+    info!("MegaMode::Active entered");
+}
+
+sys mega_exit_active {
+    info!("MegaMode::Active exited");
+}
+
+sys mega_state_driver(ledger: &MegaLedger) {
+    if in_state(MegaMode::Boot) {
+        set_state(MegaMode::Active);
+    } else if in_state(MegaSub::Alpha) && ledger.pub_count > 2_u32 {
+        set_state(MegaSub::Beta);
+    } else if in_state(MegaMode::Active) && ledger.pub_count > 5_u32 {
+        set_state(MegaMode::Cooldown);
+    }
+}
+
+sys mega_post_audit(ledger: &MegaLedger) {
+    assert!(ledger.fuel_sum <= 256_u32, "fuel_sum exceeded bounded loop ceiling");
+}
+
+sys mega_last_log(ledger: &MegaLedger) {
+    debug!("MegaLedger param_sum={} score={}", ledger.param_sum, ledger.match_score);
+}
+
+sys mega_once_pre {
+    trace!("OncePre mega warmup");
+}
+
+sys mega_once_post(ledger: &MegaLedger) {
+    let _p = ledger.param_sum;
+}
+
+schedule Startup { mega_setup }
+schedule OnEnter(MegaMode::Active) { mega_enter_active }
+schedule OnExit(MegaMode::Active) { mega_exit_active }
+schedule Update { mega_state_driver }
+schedule FixedUpdate when in_state(MegaMode::Active) && (!in_state(MegaSub::Beta) || in_state(MegaMode::Active)) {
+    once(pre) mega_once_pre,
+    chain MegaChain {
+        mega_paramset_passes,
+        MegaBrain,
+        mega_control_flow,
+    }
+    once mega_once_post,
+}
+schedule PostUpdate { mega_post_audit }
+schedule Last { mega_last_log }

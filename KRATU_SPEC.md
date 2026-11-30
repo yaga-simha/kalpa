@@ -926,7 +926,7 @@ SysDecl         ::= 'sys' IdentOrCtx SysParamList? Block
 SysParamList    ::= '(' (SysParam (',' SysParam)* ','?)? ')'
 SysParam        ::= IdentOrCtx ':' '&' 'mut'? Path
 ObsDecl         ::= 'on' ( ('add' | 'remove') '<' Path '>' '(' IdentOrCtx ':' 'Entity' (',' SysParam)* ','? ')'
-                         | Path '(' IdentOrCtx (',' IdentOrCtx ':' 'Entity')? (',' SysParam)* ','? ')' ) Block
+                         | Path '(' IdentOrCtx (':' Path)? (',' IdentOrCtx ':' 'Entity')? (',' SysParam)* ','? ')' ) Block
 FnDecl          ::= 'fn' IdentOrCtx ParamList ('->' Type)? Block
 ParamList       ::= '(' (Param (',' Param)* ','?)? ')'
 Param           ::= IdentOrCtx ':' Type
@@ -935,7 +935,7 @@ Param           ::= IdentOrCtx ':' Type
 Block           ::= '{' Stmt* Expr? '}'
 Stmt            ::= LetStmt | SpawnStmt | SpawnBatchStmt | InsertStmt | RemoveStmt
                   | DespawnStmt | SetStateStmt | RelStmt
-                  | TriggerStmt | SendStmt | IfStmt | MatchStmt | ForStmt
+                  | TriggerStmt | SendStmt | StopPropStmt | IfStmt | MatchStmt | ForStmt
                   | BreakStmt | ContinueStmt | ReturnStmt | LogStmt | AssertStmt
                   | AssignOrExprStmt
 
@@ -943,7 +943,8 @@ LetStmt         ::= 'let' ( 'mut'? IdentOrCtx | Pattern ) (':' Type)? '=' Expr (
 SpawnStmt       ::= 'spawn' SpawnBody ';'
 SpawnBody       ::= '{' ( (CompInitEntry | PrefabSpread) (',' (CompInitEntry | PrefabSpread))* ','? )? ChildrenBlock? '}'
 PrefabSpread    ::= '..' Path '(' ArgList ')'
-CompInitEntry   ::= Path '{' FieldInitList '}'
+CompInitEntry   ::= 'observe' '(' Path ')'
+                  | Path '{' FieldInitList '}'
                   | Path '(' ArgList ')'
                   | Path
 ChildrenBlock   ::= 'children' '[' ('spawn' SpawnBody (',' 'spawn' SpawnBody)* ','?)? ']' ','?
@@ -955,6 +956,7 @@ SetStateStmt    ::= 'set_state' '(' Path ')' ';'
 RelStmt         ::= ('add_relation' | 'remove_relation') '<' Path '>' '(' Expr ',' Expr ')' ';'
 TriggerStmt     ::= 'trigger' '(' Expr (',' Expr)? ')' ';'
 SendStmt        ::= 'send' '(' Expr ')' ';'
+StopPropStmt    ::= 'stop_propagation' '(' ')' ';'
 
 IfStmt          ::= IfExpr
 MatchStmt       ::= MatchExpr

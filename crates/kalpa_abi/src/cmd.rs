@@ -129,6 +129,20 @@ pub struct CmdCompHeader {
     pub _pad: u32,
 }
 
+/// Explicit 16-byte payload for [`CmdOpcode::Observe`] (`16 B`, align `8`, zero padding).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CmdObservePayload {
+    /// Target `EntityBits` (`ENTITY_REF_EXISTING`) or 1-based `temp_slot` (`ENTITY_REF_TEMP`).
+    pub target_ref: u64,
+    /// Module-local index into `ModuleDesc.observers` (`OBS_FLAG_TEMPLATE`).
+    pub observer_idx: u32,
+    /// `ENTITY_REF_*` encoding of `target_ref`.
+    pub target_kind: u8,
+    /// Explicit zero padding (`16 B`).
+    pub _pad: [u8; 3],
+}
+
 /// Command buffer opcode discriminants (`1..=14`).
 ///
 /// # Intent
@@ -962,6 +976,7 @@ impl Drop for CmdWriter<'_> {
 // ============================================================================
 
 assert_abi_layouts!(
-    CmdHeader     : (16, 8) [opcode = 0, flags = 1, reserved = 2, payload_len = 4, aux = 8],
-    CmdCompHeader : (16, 4) [comp = 0, byte_len = 4, align = 8, _pad = 12],
+    CmdHeader         : (16, 8) [opcode = 0, flags = 1, reserved = 2, payload_len = 4, aux = 8],
+    CmdCompHeader     : (16, 4) [comp = 0, byte_len = 4, align = 8, _pad = 12],
+    CmdObservePayload : (16, 8) [target_ref = 0, observer_idx = 8, target_kind = 12, _pad = 13],
 );

@@ -353,7 +353,8 @@ impl FnEmitCtx<'_, '_> {
         self.emit_spawn_node(&scope, spawn, ENTITY_REF_ROOT, 0, &mut next_slot)
     }
 
-    /// Recursively emits one `CmdOpcode::Spawn` node and its `ENTITY_REF_TEMP` children in pre-order.
+    /// Recursively emits one `CmdOpcode::Spawn` node, any per-entity `CmdOpcode::Observe`
+    /// records, and its `ENTITY_REF_TEMP` children in pre-order.
     fn emit_spawn_node(
         &mut self,
         scope: &CmdScope,
@@ -362,7 +363,8 @@ impl FnEmitCtx<'_, '_> {
         parent_ref: u64,
         next_slot: &mut u32,
     ) -> Result<(), KratuError> {
-        let temp_slot = if !node.children.is_empty() {
+        let needs_slot = !node.children.is_empty() || !node.observers.is_empty();
+        let temp_slot = if needs_slot {
             let slot = node.temp_slot.unwrap_or_else(|| {
                 let s = *next_slot;
                 *next_slot = s + 1;
@@ -388,6 +390,17 @@ impl FnEmitCtx<'_, '_> {
                 ctx.emit_comp_entries(rec, 32, &node.comps)
             },
         )?;
+        for &obs_idx in &node.observers {
+            self.emit_static_cmd_record_exact(scope, CmdOpcode::Observe, 0, 16, |ctx, rec| {
+                rec.u64(ctx, 16, u64::from(temp_slot));
+                rec.u32(ctx, 24, obs_idx);
+                rec.u8(ctx, 28, ENTITY_REF_TEMP);
+                rec.u8(ctx, 29, 0);
+                rec.u8(ctx, 30, 0);
+                rec.u8(ctx, 31, 0);
+                Ok(())
+            })?;
+        }
         for ch in &node.children {
             self.emit_spawn_node(scope, ch, ENTITY_REF_TEMP, u64::from(temp_slot), next_slot)?;
         }
@@ -561,27 +574,42 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
-    /// Emits `CmdOpcode::Insert` (`ENTITY_REF_EXISTING`) to attach/overwrite components on `entity`.
+    /// Emits `CmdOpcode::Insert` (`ENTITY_REF_EXISTING`) and/or `CmdOpcode::Observe` records.
     pub(crate) fn emit_cmd_insert(
         &mut self,
         entity: &MirExpr,
         comps: &[MirSpawnComp],
+        observers: &[u32],
     ) -> Result<(), KratuError> {
         let ent = self.eval_expr(entity)?;
-        let plen = comps_payload_len(comps);
         self.with_cmd_scope(|ctx, scope| {
-            ctx.emit_static_cmd_record_exact(
-                scope,
-                CmdOpcode::Insert,
-                ENTITY_REF_EXISTING,
-                plen,
-                |c, r| {
+            if !comps.is_empty() {
+                let plen = comps_payload_len(comps);
+                ctx.emit_static_cmd_record_exact(
+                    scope,
+                    CmdOpcode::Insert,
+                    ENTITY_REF_EXISTING,
+                    plen,
+                    |c, r| {
+                        r.store(c, 16, ent);
+                        r.u32(c, 24, comps.len() as u32);
+                        r.u32(c, 28, 0);
+                        c.emit_comp_entries(r, 32, comps)
+                    },
+                )?;
+            }
+            for &obs_idx in observers {
+                ctx.emit_static_cmd_record_exact(scope, CmdOpcode::Observe, 0, 16, |c, r| {
                     r.store(c, 16, ent);
-                    r.u32(c, 24, comps.len() as u32);
-                    r.u32(c, 28, 0);
-                    c.emit_comp_entries(r, 32, comps)
-                },
-            )
+                    r.u32(c, 24, obs_idx);
+                    r.u8(c, 28, ENTITY_REF_EXISTING);
+                    r.u8(c, 29, 0);
+                    r.u8(c, 30, 0);
+                    r.u8(c, 31, 0);
+                    Ok(())
+                })?;
+            }
+            Ok(())
         })
     }
 

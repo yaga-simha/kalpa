@@ -249,3 +249,14 @@ pub(crate) fn dispatch_state_transition_systems(
 ) {
     lifecycle_ffi::dispatch_state_transition_systems_impl(world, exited, entered);
 }
+
+/// Triggers Kratu `entity event` observers for `(event_name, target)` with optional bubbling.
+pub(crate) fn trigger_kalpa_entity_event_bytes(
+    world: &mut World,
+    event_name: &str,
+    target: Entity,
+    payload: &[u8],
+    bubble: bool,
+) -> bool {
+    cmd_replay::trigger_kalpa_entity_event_bytes_impl(world, event_name, target, payload, bubble)
+}

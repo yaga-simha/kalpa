@@ -24,6 +24,8 @@ bevy_text = ["kalpa_sync/bevy_text"]
 bevy_audio = ["kalpa_sync/bevy_audio"]
 bevy_picking = ["kalpa_sync/bevy_picking"]
 bevy_camera_controller = ["kalpa_sync/bevy_camera_controller"]
+bevy_ui = ["kalpa_sync/bevy_ui"]
+bevy_feathers = ["bevy_ui", "kalpa_sync/bevy_feathers"]
 # Optional Ed25519 signature verification for TrustMode::Signed.
 signed-mods = ["dep:ed25519-dalek", "dep:sha2"]
 # Opt-in hotpath profiling (ZERO compile cost in normal builds).

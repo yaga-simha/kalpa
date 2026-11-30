@@ -1,0 +1,134 @@
+// ============================================================================
+// Feature 04: Messages, Global/Entity Events, Lifecycle & Scoped Observe
+// ============================================================================
+// Demonstrates buffered `message` (`send`, `.send`, `messages<M>()`), global
+// `event` + `on`, targeted `entity event` + `on`, lifecycle `on add<C>` /
+// `on remove<C>`, and per-entity `observe(...)` + `stop_propagation()`.
+
+@meta(title: "04 - Events, Messages & Observers", color: "#34d399")
+module features::events_messages;
+
+use kalpa::prelude;
+
+tag RelayRoot, RelayNode;
+
+@sparse
+component RelayArm {
+    active: bool = true,
+}
+
+component RelayCounter {
+    hits: u32 = 0,
+}
+
+resource EventStats {
+    global_pings: u32 = 0,
+    parent_bubbles: u32 = 0,
+    stopped_child_hits: u32 = 0,
+    added_arms: u32 = 0,
+    removed_arms: u32 = 0,
+    message_sum: i32 = 0,
+}
+
+message TelemetryTick {
+    points: i32,
+}
+
+event WavePing {
+    seq: u32,
+}
+
+entity event NodePulse {
+    boost: u32,
+}
+
+on WavePing(ev, stats: &mut EventStats) {
+    stats.global_pings += ev.seq;
+}
+
+on on_root_pulse(ev: NodePulse, target: Entity, stats: &mut EventStats) {
+    stats.parent_bubbles += ev.boost;
+    query(c: &mut RelayCounter).entity(target).update(|(c)| {
+            c.hits += ev.boost;
+        });
+}
+
+on on_child_stop_pulse(ev: NodePulse, target: Entity, stats: &mut EventStats) {
+    stats.stopped_child_hits += ev.boost;
+    query(c: &mut RelayCounter).entity(target).update(|(c)| {
+            c.hits += ev.boost;
+        });
+    stop_propagation();
+}
+
+on on_child_bubble_pulse(ev: NodePulse, target: Entity, stats: &mut EventStats) {
+    query(c: &mut RelayCounter).entity(target).update(|(c)| {
+            c.hits += ev.boost;
+        });
+}
+
+on add<RelayArm>(_e: Entity, stats: &mut EventStats) {
+    stats.added_arms += 1_u32;
+}
+
+on remove<RelayArm>(_e: Entity, stats: &mut EventStats) {
+    stats.removed_arms += 1_u32;
+}
+
+sys spawn_event_tree {
+    spawn {
+        EntityName("relay_root"),
+        RelayRoot,
+        RelayCounter { hits: 0 },
+        Transform { translation: vec3(0.0, 1.0, 0.0) },
+        observe(on_root_pulse),
+        children [
+            spawn {
+                EntityName("relay_child_stopped"),
+                RelayNode,
+                RelayArm { active: true },
+                RelayCounter { hits: 0 },
+                Transform { translation: vec3(-1.0, 0.0, 0.0) },
+                observe(on_child_stop_pulse),
+            },
+            spawn {
+                EntityName("relay_child_bubbling"),
+                RelayNode,
+                RelayCounter { hits: 0 },
+                Transform { translation: vec3(1.0, 0.0, 0.0) },
+                observe(on_child_bubble_pulse),
+            },
+        ],
+    };
+}
+
+sys emit_events_and_messages(time: &FrameTime) {
+    if time.frame % 30_u64 == 0_u64 {
+        trigger(WavePing { seq: 1_u32 });
+    }
+
+    query(e: Entity, arm: ?&RelayArm)
+        .with<RelayNode>()
+        .for_each(|(e, arm)| {
+            trigger(e, NodePulse { boost: 1_u32 });
+            if arm.is_some() && time.frame % 20_u64 == 10_u64 {
+                remove<RelayArm>(e);
+            }
+        });
+
+    query(c: &RelayCounter)
+        .with<RelayRoot>()
+        .send(|(c)| TelemetryTick { points: (c.hits as i32) + 1 });
+
+    send(TelemetryTick { points: 2 });
+}
+
+sys consume_messages(stats: &mut EventStats) {
+    let total = messages<TelemetryTick>().reduce(0_i32, |acc, m| acc + m.points);
+    stats.message_sum += total;
+}
+
+schedule Startup { spawn_event_tree }
+schedule FixedUpdate {
+    chain EventFlow { emit_events_and_messages, consume_messages }
+}

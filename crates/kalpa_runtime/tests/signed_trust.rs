@@ -97,8 +97,8 @@ fn trust_mode_defaults_to_normal_and_wires_plugin_resource() {
     assert!(split_kratu_envelope(raw).is_none());
     assert!(split_binary_envelope(bin).is_none());
     assert_eq!(
-        sidecar_sig_path(Path::new("mods/cube.kratu")),
-        PathBuf::from("mods/cube.kratu.sig")
+        sidecar_sig_path(Path::new("mods/example.kratu")),
+        PathBuf::from("mods/example.kratu.sig")
     );
 }
 

@@ -555,6 +555,7 @@ pub(crate) struct SemaCtx<'a> {
     pub(crate) opaque_resources: HashSet<String>,
     pub(crate) structs: HashMap<String, MirType>,
     pub(crate) struct_defaults: HashMap<String, Vec<u8>>,
+    pub(crate) extern_structs: HashSet<String>,
     pub(crate) enums: HashMap<String, MirType>,
     pub(crate) tagged_enums: HashMap<String, MirType>,
     pub(crate) tagged_variant_defaults: HashMap<(String, u8), Vec<u8>>,
@@ -572,6 +573,8 @@ pub(crate) struct SemaCtx<'a> {
     pub(crate) extern_systems: HashSet<String>,
     pub(crate) extern_sets: HashSet<String>,
     pub(crate) local_systems: HashMap<String, Range<usize>>,
+    /// Named template observers (`on handler(ev: EvType, ...)`): `handler -> (obs_idx, ev_type, span)`.
+    pub(crate) obs_templates: HashMap<String, (u32, String, Range<usize>)>,
     pub(crate) fsms: HashMap<String, FsmInfo>,
     pub(crate) prefabs: HashMap<String, PrefabInfo>,
     pub(crate) used_items: HashSet<String>,
@@ -600,6 +603,8 @@ pub(crate) struct SemaCtx<'a> {
 /// Category of a `HostTypeSchema` imported via `extern` or pre-seeded as built-in (`ChildOf`).
 #[derive(Copy, Clone)]
 enum SemaHostItemKind {
+    /// `extern struct ...`
+    Struct,
     /// `extern component ...`
     Component,
     /// `extern resource ...`
@@ -616,6 +621,7 @@ impl SemaHostItemKind {
     /// Maps an `extern` keyword token pair to its [`SemaHostItemKind`].
     fn from_kw(kw: &str, is_entity_ev: bool, is_opaque_res: bool) -> Option<Self> {
         Some(match kw {
+            "struct" => Self::Struct,
             "component" => Self::Component,
             "resource" if is_opaque_res => Self::OpaqueResource,
             "resource" => Self::Resource,
@@ -629,6 +635,7 @@ impl SemaHostItemKind {
 
     fn to_mir_kind(self) -> MirHostItemKind {
         match self {
+            Self::Struct => MirHostItemKind::Struct,
             Self::Component => MirHostItemKind::Component,
             Self::Resource => MirHostItemKind::Resource,
             Self::OpaqueResource => MirHostItemKind::OpaqueResource,
@@ -641,6 +648,7 @@ impl SemaHostItemKind {
     /// Returns `(kratu_keyword, host_schema_field)` for clear `E0101` error messages.
     fn label_and_schema(self) -> (&'static str, &'static str) {
         match self {
+            Self::Struct => ("struct", "HostSchema::structs"),
             Self::Component => ("component", "HostSchema::components"),
             Self::Resource => ("resource", "HostSchema::resources"),
             Self::OpaqueResource => ("opaque resource", "HostSchema::resources"),
@@ -652,6 +660,7 @@ impl SemaHostItemKind {
     /// Projects the matching slice from [`HostSchema`].
     fn schema_slice(self, schema: &HostSchema) -> &[HostTypeSchema] {
         match self {
+            Self::Struct => &schema.structs,
             Self::Component => &schema.components,
             Self::Resource | Self::OpaqueResource => &schema.resources,
             Self::Event { .. } => &schema.events,
@@ -698,6 +707,7 @@ impl<'a> SemaCtx<'a> {
             res_order: Vec::with_capacity(12),
             structs: HashMap::new(),
             struct_defaults: HashMap::new(),
+            extern_structs: HashSet::new(),
             enums: HashMap::new(),
             states: HashMap::new(),
             state_order: Vec::new(),
@@ -713,6 +723,7 @@ impl<'a> SemaCtx<'a> {
             extern_systems: HashSet::new(),
             extern_sets: HashSet::new(),
             local_systems: HashMap::with_capacity(16),
+            obs_templates: HashMap::new(),
             fsms: HashMap::new(),
             prefabs: HashMap::new(),
             used_items: HashSet::with_capacity(32),
@@ -1091,6 +1102,7 @@ impl<'a> SemaCtx<'a> {
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn collect_pass_1(&mut self, root: &SyntaxNode) {
         let mut substates = Vec::new();
+        let mut obs_idx = 0u32;
         for child in root.children() {
             match child.kind() {
                 SyntaxKind::UseDecl => self.collect_use(&child),
@@ -1107,6 +1119,26 @@ impl<'a> SemaCtx<'a> {
                     {
                         self.local_systems.insert(name, sp);
                     }
+                }
+                SyntaxKind::ObsDecl => {
+                    let toks = tokens_non_trivia(&child);
+                    let is_lifecycle = toks.get(1).is_some_and(|t| {
+                        matches!(t.text(), "add" | "remove")
+                            && toks.get(2).is_some_and(|g| g.kind() == SyntaxKind::Lt)
+                    });
+                    if !is_lifecycle {
+                        let paths = children_of(&child, SyntaxKind::Path);
+                        if paths.len() >= 2 {
+                            let hname = path_text(&paths[0]);
+                            let hsp = span_of(&paths[0]);
+                            let ev_name = path_text(&paths[1]);
+                            if self.register_top_name(&hname, hsp.clone()) {
+                                self.obs_templates
+                                    .insert(hname, (obs_idx, ev_name, hsp));
+                            }
+                        }
+                    }
+                    obs_idx += 1;
                 }
                 _ => {}
             }
@@ -1238,6 +1270,7 @@ impl<'a> SemaCtx<'a> {
     ) {
         if self.top_names.contains_key(&ht.name) {
             let already_extern = match kind {
+                SemaHostItemKind::Struct => self.extern_structs.contains(&ht.name),
                 SemaHostItemKind::Component => {
                     self.components.get(&ht.name).is_some_and(|i| i.is_extern)
                 }
@@ -1518,7 +1551,50 @@ impl<'a> SemaCtx<'a> {
             resolved_sig.param_modes = param_modes;
             resolved_sig.ret = ret;
             self.record_fn_host_import(&resolved_sig);
+            for pt in &resolved_sig.params {
+                self.seed_referenced_host_structs(pt);
+            }
+            self.seed_referenced_host_structs(&resolved_sig.ret);
             self.extern_fns.insert(path, resolved_sig);
+        }
+    }
+
+    /// Auto-seeds any [`HostSchema::structs`] entries referenced recursively by imported fields or signatures.
+    fn seed_referenced_host_structs(&mut self, ty: &MirType) {
+        match ty {
+            MirType::Struct { name, fields, .. } => {
+                if !self.structs.contains_key(name)
+                    && let Some(ht) = self.schema.structs.iter().find(|s| &s.name == name).cloned()
+                {
+                    if self.register_top_name(&ht.name, 0..0) {
+                        self.insert_host_type(&ht, SemaHostItemKind::Struct, 0..0, false);
+                    }
+                } else {
+                    for f in fields {
+                        if !f.is_padding {
+                            self.seed_referenced_host_structs(&f.ty);
+                        }
+                    }
+                }
+            }
+            MirType::Array(inner, _) | MirType::Option(inner) => {
+                self.seed_referenced_host_structs(inner);
+            }
+            MirType::Tuple(ts) => {
+                for t in ts {
+                    self.seed_referenced_host_structs(t);
+                }
+            }
+            MirType::TaggedEnum { variants, .. } => {
+                for v in variants {
+                    for f in &v.fields {
+                        if !f.is_padding {
+                            self.seed_referenced_host_structs(&f.ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1561,11 +1637,13 @@ impl<'a> SemaCtx<'a> {
             return;
         }
         let is_child_of = matches!(kind, SemaHostItemKind::Component) && name == "ChildOf";
+        let already_auto_struct =
+            matches!(kind, SemaHostItemKind::Struct) && self.extern_structs.contains(name);
         if is_child_of {
             self.prelude_items.remove(name);
             self.insert_host_type(&ht, kind, sp, false);
-        } else if self.prelude_items.remove(name) {
-            // Already registered idempotently via `use kalpa::prelude;`.
+        } else if already_auto_struct || self.prelude_items.remove(name) {
+            // Already registered idempotently via `use kalpa::prelude;` or auto-seeded host struct.
         } else if self.register_top_name(name, sp.clone()) {
             self.insert_host_type(&ht, kind, sp, true);
         }
@@ -1593,6 +1671,11 @@ impl<'a> SemaCtx<'a> {
                 is_padding: false,
             })
             .collect();
+        for f in &fields {
+            if !f.is_padding {
+                self.seed_referenced_host_structs(&f.ty);
+            }
+        }
         let default_bytes = if ht.default_bytes.len() == ht.size as usize {
             ht.default_bytes.clone()
         } else {
@@ -1649,6 +1732,20 @@ impl<'a> SemaCtx<'a> {
         }
 
         let (order, name) = match effective_kind {
+            SemaHostItemKind::Struct => {
+                self.extern_structs.insert(ht.name.clone());
+                self.structs.insert(
+                    ht.name.clone(),
+                    MirType::Struct {
+                        name: ht.name.clone(),
+                        size: ht.size,
+                        align: ht.align,
+                        fields,
+                    },
+                );
+                self.struct_defaults.insert(ht.name.clone(), default_bytes);
+                return;
+            }
             SemaHostItemKind::Resource => {
                 self.resources
                     .insert(ht.name.clone(), make_info(COMP_FLAG_RESOURCE, ht.readonly));

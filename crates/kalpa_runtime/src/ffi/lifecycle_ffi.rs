@@ -235,8 +235,9 @@ fn compile_observer(
         queries: Arc::from(obs.queries),
         resources: Arc::from(obs.resources),
         flags: obs.flags,
-        active: obs.target_entity == EntityBits::INVALID
-            || (obs.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) != 0,
+        active: (obs.flags & kalpa_abi::OBS_FLAG_TEMPLATE) == 0
+            && (obs.target_entity == EntityBits::INVALID
+                || (obs.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) != 0),
         faulted: Arc::clone(faulted),
     })
 }
@@ -497,6 +498,39 @@ impl KalpaRuntimeState {
         }
     }
 
+    /// Appends ONLY active entity-targeted event observers whose `target_entity == target_bits`
+    /// into `out` (used on ancestor bubbling hops so global observers do not double-fire).
+    #[inline]
+    pub(crate) fn matching_entity_observers_into(
+        &self,
+        event_handle: HandleId,
+        target_bits: EntityBits,
+        out: &mut Vec<Arc<CompiledObserver>>,
+    ) {
+        out.clear();
+        if target_bits == EntityBits::INVALID {
+            return;
+        }
+        let idx = event_handle.0 as usize;
+        let candidates: &[Arc<CompiledObserver>] = if idx < DENSE_OBSERVER_EVENT_CAP {
+            match self.observers_by_event.get(idx) {
+                Some(bucket) => bucket.as_slice(),
+                None => return,
+            }
+        } else {
+            self.overflow_observers.as_slice()
+        };
+        for o in candidates {
+            if (idx < DENSE_OBSERVER_EVENT_CAP || o.event_handle == event_handle)
+                && (o.flags & (OBS_FLAG_ON_ADD | OBS_FLAG_ON_REMOVE)) == 0
+                && o.target_entity == target_bits
+                && !o.faulted.load(Ordering::Relaxed)
+            {
+                out.push(Arc::clone(o));
+            }
+        }
+    }
+
     /// Binds a module-local observer template (`CmdOpcode::Observe`) to `target` without
     /// corrupting other modules' indices or detaching previously observed entities.
     pub(crate) fn attach_observer_index(
@@ -525,21 +559,24 @@ impl KalpaRuntimeState {
         if target == EntityBits::INVALID {
             let obs = Arc::make_mut(&mut self.observers[pos]);
             obs.target_entity = EntityBits::INVALID;
+            obs.flags &= !kalpa_abi::OBS_FLAG_TEMPLATE;
             obs.active = true;
         } else {
             let template = (*self.observers[pos]).clone();
+            let bound_flags = template.flags & !kalpa_abi::OBS_FLAG_TEMPLATE;
             let already_bound = self.observers.iter().any(|o| {
                 o.active
                     && o.mod_id == template.mod_id
                     && o.target_entity == target
                     && o.event_handle == template.event_handle
-                    && o.flags == template.flags
+                    && o.flags == bound_flags
                     && o.name == template.name
             });
             if !already_bound {
                 let mut bound = template;
                 bound.module_observer_idx = None;
                 bound.target_entity = target;
+                bound.flags = bound_flags;
                 bound.active = true;
                 self.observers.push(Arc::new(bound));
             }

@@ -1,0 +1,172 @@
+// ============================================================================
+// Feature 10: Avian3D Physics (`kalpa_avian3d`)
+// ============================================================================
+// Demonstrates `BodyCollider`, `LinearVelocity`, `AngularVelocity`, `ConstantForce`,
+// `GravityScale`, `Dominance`, `ExternalForce`, `ExternalImpulse`, `RayProbe`,
+// `RayProbeHit`, `CollisionHit`/`CollisionEnded`, `SpatialWorld`,
+// `avian::raycast`, `avian::shapecast`, and `extern set avian::PhysicsSystems`.
+
+@meta(title: "10 - Avian3D Physics", color: "#06b6d4")
+module features::physics_avian3d;
+
+use kalpa::prelude;
+
+extern component BodyCollider, LinearVelocity, AngularVelocity, ConstantForce;
+extern component GravityScale, Dominance, ExternalForce, ExternalImpulse;
+extern component RayProbe, RayProbeHit;
+extern opaque resource SpatialWorld;
+extern entity event CollisionHit, CollisionEnded;
+extern set avian::PhysicsSystems;
+
+extern fn avian::raycast(
+    world: &SpatialWorld,
+    origin: vec3,
+    dir: vec3,
+    max_toi: f32,
+    exclude: Option<Entity>,
+) -> RayProbeHit;
+
+extern fn avian::shapecast(
+    world: &SpatialWorld,
+    shape_kind: u8,
+    dims: vec4,
+    origin: vec3,
+    rot: quat,
+    dir: vec3,
+    max_toi: f32,
+    exclude: Option<Entity>,
+) -> RayProbeHit;
+
+tag PhysicsActor, SensorGate;
+
+resource PhysicsCounters {
+    hits_started: u32 = 0,
+    hits_ended: u32 = 0,
+    ray_detected: bool = false,
+    shape_detected: bool = false,
+    last_probe_toi: f32 = 0.0,
+}
+
+on on_actor_collision_start(ev: CollisionHit, target: Entity, counters: &mut PhysicsCounters) {
+    counters.hits_started += 1_u32;
+    if ev.impulse > 0.25 {
+        query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
+                surf.emissive = vec4(0.95, 0.35, 0.15, 1.0);
+            });
+    }
+}
+
+on on_actor_collision_end(_ev: CollisionEnded, target: Entity, counters: &mut PhysicsCounters) {
+    counters.hits_ended += 1_u32;
+    query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
+            surf.emissive = vec4::ZERO;
+        });
+}
+
+sys spawn_avian_playground {
+    // Static floor collider.
+    spawn {
+        EntityName("avian_floor"),
+        Transform { translation: vec3(0.0, -0.5, 0.0) },
+        MeshSource { kind: 0_u8, dims: vec4(20.0, 1.0, 20.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.18, 0.22, 0.28, 1.0), roughness: 0.7 },
+        BodyCollider {
+            body_kind: 1_u8,
+            shape_kind: 0_u8,
+            friction: 0.7,
+            restitution: 0.25,
+            dims: vec4(20.0, 1.0, 20.0, 0.0),
+        },
+    };
+
+    // Static sensor gate.
+    spawn {
+        EntityName("avian_sensor_gate"),
+        SensorGate,
+        Transform { translation: vec3(0.0, 1.2, 0.0) },
+        BodyCollider {
+            body_kind: 1_u8,
+            shape_kind: 0_u8,
+            sensor: 1_u8,
+            dims: vec4(2.5, 2.0, 0.4, 0.0),
+        },
+    };
+
+    // Dynamic rigid body with full velocity, force, impulse, gravity, dominance, and ray probe.
+    spawn {
+        EntityName("avian_actor"),
+        PhysicsActor,
+        Transform { translation: vec3(0.0, 3.5, 0.0) },
+        MeshSource { kind: 1_u8, dims: vec4(0.5, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.20, 0.82, 1.0, 1.0), metallic: 0.3, roughness: 0.25 },
+        BodyCollider {
+            body_kind: 0_u8,
+            shape_kind: 1_u8,
+            friction: 0.4,
+            restitution: 0.65,
+            dims: vec4(0.5, 0.0, 0.0, 0.0),
+        },
+        LinearVelocity { value: vec3(0.4, 0.0, 0.0) },
+        AngularVelocity { value: vec3(0.0, 1.2, 0.0) },
+        ConstantForce { value: vec3(0.0, 0.5, 0.0) },
+        GravityScale { value: 1.0 },
+        Dominance { value: 4_i8 },
+        ExternalForce { force: vec3(0.0, 0.0, 0.0), persistent: 0_u8 },
+        ExternalImpulse { impulse: vec3(0.0, 0.0, 0.0) },
+        RayProbe { origin_offset: vec3::ZERO, dir: vec3(0.0, -1.0, 0.0), max_toi: 12.0, solid: 1_u8 },
+        RayProbeHit {},
+        observe(on_actor_collision_start),
+        observe(on_actor_collision_end),
+    };
+}
+
+sys drive_physics_and_queries(world: &SpatialWorld, input: &InputSnapshot, counters: &mut PhysicsCounters) {
+    let mut jump = false;
+    if input.just_pressed(Key::Space) {
+        jump = true;
+    }
+
+    query(
+        e: Entity,
+        tf: &Transform,
+        ext_f: &mut ExternalForce,
+        ext_imp: &mut ExternalImpulse,
+        grav: &mut GravityScale,
+        probe_hit: &RayProbeHit,
+    )
+        .with<PhysicsActor>()
+        .update(|(e, tf, ext_f, ext_imp, grav, probe_hit)| {
+            if jump || tf.translation.y < 0.8 {
+                ext_imp.impulse = vec3(0.0, 4.5, 0.0);
+            }
+            if input.is_pressed(Key::Right) {
+                ext_f.force = vec3(12.0, 0.0, 0.0);
+                ext_f.persistent = 0_u8;
+            }
+            grav.value = if input.is_pressed(Key::ShiftLeft) { 0.35 } else { 1.0 };
+
+            if probe_hit.entity != 0_u64 {
+                counters.last_probe_toi = probe_hit.toi;
+            }
+
+            let ray = avian::raycast(world, tf.translation, vec3(0.0, -1.0, 0.0), 15.0, Some(e));
+            counters.ray_detected = ray.entity != 0_u64;
+
+            let sweep = avian::shapecast(
+            world,
+            1_u8,
+            vec4(0.45, 0.0, 0.0, 0.0),
+            tf.translation,
+            quat::IDENTITY,
+            vec3(0.0, -1.0, 0.0),
+            15.0,
+            Some(e),
+            );
+            counters.shape_detected = sweep.entity != 0_u64;
+        });
+}
+
+schedule Startup { spawn_avian_playground }
+schedule FixedUpdate {
+    drive_physics_and_queries before(avian::PhysicsSystems),
+}

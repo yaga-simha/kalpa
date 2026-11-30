@@ -9,8 +9,8 @@
 //!
 //! # How It Delivers
 //!
-//! Feeds real `.kratu` source (`examples/sandbox/assets/scripts/cube.kratu`, the combat arena
-//! script, the hologram field script, and targeted regression scripts) through
+//! Feeds real `.kratu` source (`common::CUBE_SANDBOX_SCRIPT`, the combat arena
+//! script, the hologram field script, `features/01_ecs_queries.kratu`, and regression scripts) through
 //! `parse -> analyze -> transpile_rust` via `transpile_src`, then checks generated attributes,
 //! imports (`kalpa_sync` only when rendering sync components are used), query types (`ParamSet`,
 //! `par_iter_mut`, hoisted `if let Some(ref [mut] ...)`), and Bevy `0.20.1` API mappings.
@@ -39,7 +39,9 @@
 
 mod common;
 
-use common::{COMBAT_ARENA_SCRIPT, HOLOGRAM_FIELD_SCRIPT, standard_host_schema};
+use common::{
+    COMBAT_ARENA_SCRIPT, CUBE_SANDBOX_SCRIPT, HOLOGRAM_FIELD_SCRIPT, standard_host_schema,
+};
 use kratu::mir::{
     kratu_key_bit, kratu_key_bit_to_bevy, kratu_mouse_button_bit, kratu_mouse_button_bit_to_bevy,
 };
@@ -97,19 +99,13 @@ fn transpile_src(src: &str) -> String {
     rust
 }
 
-/// **What:** Transpiles the live sandbox script (`cube.kratu`) and checks
+/// **What:** Transpiles the blueprint cube script and `features/01_ecs_queries.kratu` and checks
 /// `kalpa_sync`, `InlineStr`, `SandboxCubePlugin`, `summary_tick`, `#[require(Transform)]`,
 /// `par_iter_mut()`, `children![`, `spawn_batch(`, `Local<bool>`, `Quat::from_euler`,
 /// `Name::new`, `bevy::log::warn!`/`error!`, selective `mut`, author-named bindings, and `DynFixedUpdate`.
-///
-/// **Why:** Proves the flagship sandbox script graduates cleanly to idiomatic Bevy `0.20.1`
-/// Rust without any `kalpa_runtime`, `CmdBuf`, `.probe(`, `gizmo_`, or synthetic `__kratu_` artifacts.
-///
-/// **How:** Runs `transpile_src` on `include_str!("../../../examples/sandbox/assets/scripts/cube.kratu")`.
 #[test]
 fn transpiles_cube_sandbox() {
-    let src = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
-    let rust = transpile_src(src);
+    let rust = transpile_src(CUBE_SANDBOX_SCRIPT);
     assert!(rust.contains("use kalpa_sync::{KalpaSyncPlugin,"));
     assert!(rust.contains("use kalpa_abi::InlineStr;"));
     assert!(rust.contains("pub struct SandboxCubePlugin;"));

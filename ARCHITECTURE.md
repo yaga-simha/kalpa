@@ -322,3 +322,28 @@ Bevy `0.20.1` `States`, `SubStates`, `OnEnter<S>`, `OnExit<S>`, and `DespawnOnEx
 4. Dispatches registered dynamic `OnExit` and `OnEnter` guest systems via `dispatch_state_transition_systems`.
 
 When graduated with `kratu::transpile_rust`, these lower 1-to-1 to native Bevy `States`, `SubStates`, `NextState::set_if_different`, `OnEnter`/`OnExit`, and `DespawnOnExit<S>`.
+
+---
+
+## 9. Opt-In `bevy_ui` & `bevy_feathers` Sync, `KalpaPendingHostEvents`, and Scoped `observe(...)`
+
+### Intent
+
+Expose full Bevy `0.20.1` `bevy_ui`, `bevy_ui_widgets`, `bevy_input_focus`, `bevy_ui_render`, and `bevy_feathers` authoring inside `.kratu` scripts while keeping `crates/kratu`, `crates/kratu_lsp`, `crates/kalpa_runtime`, and non-UI builds of `crates/kalpa` 100% free of UI crate dependencies and keeping the 13-slot `KalpaHostApi` frozen.
+
+### How It Delivers
+
+1. **Strict Cargo Feature Isolation (`crates/kalpa_sync` + `crates/kalpa`):**
+   - `bevy_ui` and `bevy_feathers` are purely opt-in features on `kalpa_sync` and `kalpa`. Headless and 3D-only builds (`kalpa --no-default-features --features 3d`) never link `bevy_ui` or `bevy_feathers` and emit feature-hint entries into `disabled_catalog`.
+   - `crates/kalpa_runtime` remains UI-free: UI sync schemas, Bevy world registration callbacks (`SyncTypeMeta::register_in_world`), and direct-linked pure leaves (`ui::*`, `ui_pool::*`, `feathers_theme::*`) are supplied dynamically from `kalpa_sync`.
+2. **POD Sync + Generational Host Pools (`UiPool`, `UiTheme`, `UiSlot`):**
+   - Layout, spacing, grid tracks, borders, gradients, shadows, custom `.wesl` UI shaders (`AbstractUiMaterial` / `UiShaderParams` + `UiShaderAsset`), and Feathers containers/widgets are represented as pure `#[repr(C)]` POD components (`Drop::drop` is a no-op).
+   - Dynamic strings (`EditableText`), select options, color swatches, gradient stops, and multi-layer shadows use generational handles (`UiTextHandle`, `UiSliceHandle`) stored inside the `extern opaque resource UiPool`.
+   - Container chrome (`UiPane`, `UiDialog`, `UiSplitter`, etc.) uses `UiSlot` (`HEADER`, `BODY`, `FOOTER`, `LABEL`, `LEFT`, `RIGHT`, ...) with snapshot/detach/reattach helpers so widget structural rebuilds never destroy user child entities.
+   - Bidirectional widgets (`UiSlider`, `UiCheckbox`, `UiToggleSwitch`, `UiRadioGroup`, `UiTextInput`, `UiNumberInput`, `UiFocusState`, `UiScroll`) use `UiLastSynced*` / `Local` guards to eliminate `Changed<T>` sync ping-pong, and `propagate_inherited_theme_text_colors` propagates `InheritableThemeTextColor` -> `ThemedText` descendants cleanly across runtime theme switches.
+3. **UI-Agnostic Event Forwarding (`KalpaPendingHostEvents`):**
+   - `bevy_ui_widgets` observers in `kalpa_sync` write POD state back into widget components and push raw `#[repr(C)]` bytes into the unconditional `KalpaPendingHostEvents` resource (`crate::kalpa_sync`). `kalpa_runtime`'s `forward_host_entity_events` drains this queue in `PostUpdate` and dispatches dynamic `EntityEvent` triggers into Kratu observers.
+4. **Scoped Entity Observers & `stop_propagation()`:**
+   - Scripts attach template `on` handlers directly in `spawn { ..., observe(handler) }` or `insert(e, { observe(handler) })`. Both `compile_jit` (via `CmdOpcode::Observe` + `OBS_FLAG_TEMPLATE`) and `transpile_rust` (`commands.spawn(...).observe(handler)`) behave identically.
+   - Calling `stop_propagation()` inside an `on` observer sets `OBS_CTX_STOP_PROPAGATE` in the JIT observer header (or emits `ev.propagate(false)` in graduated Rust), halting `ChildOf` ancestor bubbling immediately.
+

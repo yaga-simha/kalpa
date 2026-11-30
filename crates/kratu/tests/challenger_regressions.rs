@@ -1331,7 +1331,7 @@ schedule FixedUpdate {
 
     let rust = transpile_rust(&mir).expect("transpile");
     assert!(
-        rust.contains(".after(avian::PhysicsSystems)"),
+        rust.contains(".after(avian3d::prelude::PhysicsSystems::StepSimulation)"),
         "transpiled plugin must order against imported host SystemSet path:\n{rust}"
     );
     assert!(

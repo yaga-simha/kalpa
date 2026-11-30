@@ -601,12 +601,30 @@ pub const SYS_FLAG_ONCE_POST: u32 = 1 << 1;
 /// Queue a one-shot system on the permanent `OncePre` anchor (before `KalpaDynamicSet`).
 pub const SYS_FLAG_ONCE_PRE: u32 = 1 << 2;
 
-/// Reserved observer template flag ([`ObserverDesc::flags`]).
+/// Per-entity observer template flag ([`ObserverDesc::flags`]).
+///
+/// Template observers stay inactive until bound to an entity via `CmdOpcode::Observe`.
 pub const OBS_FLAG_TEMPLATE: u32 = 1 << 0;
 /// Lifecycle observer triggered on Bevy `Add<C>` ([`ObserverDesc::event_handle`] = component handle).
 pub const OBS_FLAG_ON_ADD: u32 = 1 << 1;
 /// Lifecycle observer triggered on Bevy `Remove<C>` ([`ObserverDesc::event_handle`] = component handle).
 pub const OBS_FLAG_ON_REMOVE: u32 = 1 << 2;
+/// Observer context flag written into [`SysCtxHeader::obs_flags`] by `stop_propagation();` to halt
+/// further `EntityEvent` bubbling (`8 B` header at offset `0` of host `SysCtx`).
+pub const OBS_CTX_STOP_PROPAGATE: u32 = 1 << 0;
+
+/// Fixed 8-byte header placed at offset `0` of every host `SysCtx` (`8 B`, align `4`, zero padding).
+///
+/// Guests running inside [`ObserverEntryFn`] may atomically/directly OR [`OBS_CTX_STOP_PROPAGATE`]
+/// into `obs_flags` (`*(sys_ctx as *mut u32) |= OBS_CTX_STOP_PROPAGATE`) without an FFI call.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SysCtxHeader {
+    /// Observer control flags (`OBS_CTX_STOP_PROPAGATE`).
+    pub obs_flags: u32,
+    /// Explicit zero padding (`8 B`).
+    pub _pad: u32,
+}
 
 // ============================================================================
 // 4. Hot-Path Chunk & Command Buffer Views (Cache-Line Aligned)
@@ -1166,6 +1184,7 @@ assert_abi_layouts!(
     InlineStr<128>     : (132, 4),
     HandleId           : (4,   4),
     EntityBits         : (8,   8),
+    SysCtxHeader       : (8,   4) [obs_flags = 0, _pad = 4],
     TransformLayout    : (24,  4) [size = 0, align = 4, translation_offset = 8, rotation_offset = 12, scale_offset = 16, _pad = 20],
     ColView            : (32,  8) [ptr = 0, added_ticks = 8, changed_ticks = 16, stride = 24, flags = 28],
     CmdBuf             : (24,  8) [ptr = 0, cursor = 8, cap = 16],
@@ -1192,6 +1211,7 @@ assert_abi_layouts!(
     InlineStr<128>     : (132, 4),
     HandleId           : (4,   4),
     EntityBits         : (8,   8),
+    SysCtxHeader       : (8,   4) [obs_flags = 0, _pad = 4],
     TransformLayout    : (24,  4) [size = 0, align = 4, translation_offset = 8, rotation_offset = 12, scale_offset = 16, _pad = 20],
     ColView            : (20,  4) [ptr = 0, added_ticks = 4, changed_ticks = 8, stride = 12, flags = 16],
     CmdBuf             : (12,  4) [ptr = 0, cursor = 4, cap = 8],

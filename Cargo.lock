@@ -4278,8 +4278,10 @@ dependencies = [
  "bevy_color",
  "bevy_core_pipeline",
  "bevy_ecs",
+ "bevy_feathers",
  "bevy_gltf",
  "bevy_image",
+ "bevy_input_focus",
  "bevy_light",
  "bevy_material",
  "bevy_math",
@@ -4289,14 +4291,19 @@ dependencies = [
  "bevy_post_process",
  "bevy_reflect",
  "bevy_render",
+ "bevy_scene",
  "bevy_shader",
  "bevy_sprite",
  "bevy_text",
  "bevy_transform",
+ "bevy_ui",
+ "bevy_ui_render",
+ "bevy_ui_widgets",
  "bevy_world_serialization",
  "criterion 0.8.2",
  "hotpath",
  "kalpa_abi",
+ "smol_str",
 ]
 
 [[package]]
@@ -6242,7 +6249,6 @@ dependencies = [
  "kalpa_avian3d",
  "kalpa_sync",
  "kratu",
- "ved",
 ]
 
 [[package]]
@@ -7105,18 +7111,6 @@ name = "vec_map"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
-
-[[package]]
-name = "ved"
-version = "0.1.0"
-dependencies = [
- "bevy",
- "criterion 0.8.2",
- "hotpath",
- "kalpa_abi",
- "kalpa_runtime",
- "kalpa_sync",
-]
 
 [[package]]
 name = "version_check"

@@ -77,11 +77,11 @@ fi
 ALL_CRATES=(
     kalpa_abi
     kalpa_sync
+    kalpa_avian3d
     kalpa_runtime
     kratu
     kratu_lsp
     kalpa_cli
-    ved
     sandbox
 )
 
@@ -126,6 +126,9 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 crate_test_cmd() {
     case "$1" in
+        kalpa_sync)
+            echo "cargo test -p kalpa_sync --all-features"
+            ;;
         kalpa_runtime)
             echo "cargo test -p kalpa_runtime --features kratu-jit,signed-mods"
             ;;
@@ -144,7 +147,10 @@ crate_bench_cmds() {
             echo "cargo bench -p kalpa_abi --bench abi_wire"
             ;;
         kalpa_sync)
-            echo "cargo bench -p kalpa_sync --bench sync_pipeline"
+            echo "cargo bench -p kalpa_sync --all-features --bench sync_pipeline"
+            ;;
+        kalpa_avian3d)
+            echo "cargo bench -p kalpa_avian3d --bench physics_sync"
             ;;
         kalpa_runtime)
             echo "cargo bench -p kalpa_runtime --bench mod_heap"
@@ -162,9 +168,6 @@ crate_bench_cmds() {
         kalpa_cli)
             echo "cargo bench -p kalpa_cli --bench cli_ops"
             ;;
-        ved)
-            echo "cargo bench -p ved --bench ved_overhead"
-            ;;
         sandbox)
             echo "cargo bench -p sandbox --features kratu-jit --bench sandbox_games"
             ;;
@@ -173,6 +176,9 @@ crate_bench_cmds() {
 
 crate_cov_cmd() {
     case "$1" in
+        kalpa_sync)
+            echo "cargo llvm-cov -p kalpa_sync --all-features --no-clean --summary-only"
+            ;;
         kalpa_runtime)
             echo "cargo llvm-cov -p kalpa_runtime --features kratu-jit,signed-mods --no-clean --summary-only"
             ;;

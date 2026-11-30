@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
-//! Kalpa Arcade Studio Host (`kalpa-arcade`) — 8 live-scripted `.kratu` games + Live Lab HUD.
+//! Kalpa Examples Studio Host (`kalpa-arcade`) — Interactive launcher for all `features/`,
+//! `combined/`, and `stress/` `.kratu` scripts + Live Lab HUD.
 //!
 //! # Intent
-//! Showcase Kalpa + Kratu as a zero-restart live game arcade and hot-reload laboratory:
-//! switch cleanly between 8 distinct 2D and 3D `.kratu` cartridges (`F1`–`F8`), inspect and
-//! mutate live constants and `resource` schemas (`F10` Hot-Patch + POD Migration), cycle live
-//! GPU textures and `.wesl` shaders on disk (`F11` Disk Assets), demonstrate non-crashing
-//! Last-Known-Good (LKG) error rollback, and drive simulation transport (`F9`, `.`, `O`, `R`)
-//! from a collapsible native `bevy_feathers` Studio HUD (`Tab`).
+//! Showcase Kalpa + Kratu as a zero-restart live scripting studio:
+//! switch cleanly across all 25 runnable catalog entries (covering all 28 `.kratu` scripts in
+//! `features/`, `combined/`, and `stress/`), toggle live hot-patches (`F10`), cycle GPU textures
+//! and `.wesl` shaders on disk (`F11`), demonstrate non-crashing Last-Known-Good (LKG) error
+//! rollback, and drive simulation transport (`F9`, `.`, `O`, `R`) from a collapsible native
+//! `bevy_feathers` Studio HUD (`Tab`).
 //!
 //! # Constraints
 //! - Strictly `#![forbid(unsafe_code)]`.
@@ -35,17 +36,19 @@ use bevy::log::{BoxedLayer, LogPlugin};
 use bevy::prelude::*;
 use bevy::ui_widgets::Activate;
 use kalpa::KalpaDefaultPlugins;
-use kalpa::abi::{LOG_LEVEL_ERROR, LOG_LEVEL_WARN};
+use kalpa::abi::{InlineStr, LOG_LEVEL_ERROR, LOG_LEVEL_WARN};
 use kalpa::runtime::{
     CameraParams, EntityName, KalpaDespawnOnExit, KalpaLogLayer, LightParams, LogRingBuffer,
     MeshSource, SimTransport, SurfaceParams,
 };
 #[cfg(feature = "kratu-jit")]
 use kalpa::runtime::{KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry};
-use ved::{VedEditorCamera, VedInputFocus, VedPlugin, VedState};
 
-/// Default cartridge on startup (`F8`: Flagship 3D Aether Coliseum).
-const DEFAULT_CARTRIDGE_INDEX: usize = 7;
+/// Default catalog entry on startup (`combined/physics_ui_sandbox.kratu`).
+const DEFAULT_CARTRIDGE_INDEX: usize = 14;
+
+/// Number of quick-select slot buttons visible per page in the left Studio drawer.
+const SLOTS_PER_PAGE: usize = 8;
 
 /// Maximum log tail lines shown in the bottom status bar.
 const STATUS_LOG_TAIL_LINES: usize = 3;
@@ -53,7 +56,7 @@ const STATUS_LOG_TAIL_LINES: usize = 3;
 /// Maximum characters displayed per log line in the compact HUD bar.
 const MAX_LOG_LINE_CHARS: usize = 132;
 
-/// Relative asset path for the live-replaced Coliseum texture (`F11`).
+/// Relative asset path for the live-replaced texture (`F11`).
 const LIVE_TEX_REL: &str = "textures/clm_aether.png";
 
 /// Relative asset path for the live-replaced shader (`F11`).
@@ -70,12 +73,6 @@ const SKIN_VOID_REL: &str = "textures/skins/clm_void_skin.png";
 
 /// Broken Kratu snippet appended during the LKG error rollback demonstration.
 const LKG_BROKEN_SNIPPET: &str = "\nsys __lkg_broken { let x = ; }\n";
-
-/// Coliseum `resource ClmConfig` closing anchor for live POD field migration (`F10`).
-const CLM_CFG_ANCHOR_CLOSE: &str = "} // @hotpatch-anchor-cfg";
-
-/// Coliseum `resource ClmConfig` injected POD field (`F10`).
-const CLM_CFG_INJECTED_FIELD: &str = "    overdrive_mult: f32 = 2.2,\n";
 
 /// Preset 0 `.wesl` shader source: Electric Aether Weave (Cyan).
 const LIVE_FX_PRESET_AETHER: &str = r#"import bevy_pbr::render::forward_io::VertexOutput;
@@ -198,108 +195,344 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Static metadata and hot-patch anchor definition for a single `.kratu` game cartridge.
+/// Catalog grouping matching `assets/scripts/{features,combined,stress}/`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum ExampleCategory {
+    #[default]
+    Features,
+    Combined,
+    Stress,
+}
+
+impl ExampleCategory {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Features => "Features (14)",
+            Self::Combined => "Combined (4)",
+            Self::Stress => "Stress (7)",
+        }
+    }
+}
+
+/// Static metadata and optional live hot-patch pair for a catalog `.kratu` example.
 struct CartridgeSpec {
-    hotkey_label: &'static str,
+    category: ExampleCategory,
     title: &'static str,
     module_name: &'static str,
     script_path: &'static str,
+    preload_paths: &'static [&'static str],
     controls_hint: &'static str,
     hotpatch_label: &'static str,
     hotpatch_from: &'static str,
     hotpatch_to: &'static str,
-    has_cfg_migration: bool,
+    needs_host_3d_cam: bool,
 }
 
-/// All 8 playable Kratu arcade cartridges (`F1`–`F8`).
-const CARTRIDGES: [CartridgeSpec; 8] = [
+/// Complete 25-entry runnable catalog covering all 28 `.kratu` scripts under
+/// `assets/scripts/{features,combined,stress}/`.
+const CARTRIDGES: [CartridgeSpec; 25] = [
+    // --- Features (14 runnable entries covering 15 files) ---
     CartridgeSpec {
-        hotkey_label: "F1",
-        title: "2D Neon Breaker",
-        module_name: "games::neon_breaker",
-        script_path: "scripts/games/neon_breaker.kratu",
-        controls_hint: "A/D/Arrows: Paddle | Space/Enter: Launch/Restart | T: Skin",
-        hotpatch_label: "Ball Speed 10.5 -> 17.5",
-        hotpatch_from: "const BRK_BALL_SPEED: f32 = 10.5; // @hotpatch-anchor",
-        hotpatch_to: "const BRK_BALL_SPEED: f32 = 17.5; // @hotpatch-anchor",
-        has_cfg_migration: false,
+        category: ExampleCategory::Features,
+        title: "01 ECS Queries",
+        module_name: "features::ecs_queries",
+        script_path: "scripts/features/01_ecs_queries.kratu",
+        preload_paths: &[],
+        controls_hint: "Orbit/Bounce queries, With/Without/Changed, @sparse BoostTag",
+        hotpatch_label: "BASE_SPEED 1.6 -> 3.2",
+        hotpatch_from: "const BASE_SPEED: f32 = 1.6;",
+        hotpatch_to: "const BASE_SPEED: f32 = 3.2;",
+        needs_host_3d_cam: true,
     },
     CartridgeSpec {
-        hotkey_label: "F2",
-        title: "2D Cyber Snake",
-        module_name: "games::cyber_snake",
-        script_path: "scripts/games/cyber_snake.kratu",
-        controls_hint: "WASD/Arrows: Steer | Enter: Restart | T: Skin",
-        hotpatch_label: "Wrap Walls false -> true",
-        hotpatch_from: "const SNK_WRAP_WALLS: bool = false; // @hotpatch-anchor",
-        hotpatch_to: "const SNK_WRAP_WALLS: bool = true; // @hotpatch-anchor",
-        has_cfg_migration: false,
+        category: ExampleCategory::Features,
+        title: "02 Prefabs & Hierarchy",
+        module_name: "features::prefabs_hierarchy",
+        script_path: "scripts/features/02_prefabs_hierarchy.kratu",
+        preload_paths: &[],
+        controls_hint: "@prefab rigs, children [...], ChildOf, spawn_batch",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
     },
     CartridgeSpec {
-        hotkey_label: "F3",
-        title: "2D Astro Vector",
-        module_name: "games::astro_vector",
-        script_path: "scripts/games/astro_vector.kratu",
-        controls_hint: "A/D: Rotate | W: Thrust | Space/J: Fire | Shift/K: Shield | T: Skin",
-        hotpatch_label: "Triple Shot false -> true",
-        hotpatch_from: "const AST_TRIPLE_SHOT: bool = false; // @hotpatch-anchor",
-        hotpatch_to: "const AST_TRIPLE_SHOT: bool = true; // @hotpatch-anchor",
-        has_cfg_migration: false,
+        category: ExampleCategory::Features,
+        title: "03 States & FSM",
+        module_name: "features::states_fsm",
+        script_path: "scripts/features/03_states_fsm.kratu",
+        preload_paths: &[],
+        controls_hint: "Space: Advance MatchFlow | DespawnOnExit + BeaconFsm",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
     },
     CartridgeSpec {
-        hotkey_label: "F4",
-        title: "2D Dungeon Tactics",
-        module_name: "games::dungeon_tactics",
-        script_path: "scripts/games/dungeon_tactics.kratu",
-        controls_hint: "WASD/Arrows: Move/Melee | J/Space: Firebolt | Enter: Stairs | T: Tileset",
-        hotpatch_label: "Bolt Damage 15 -> 45",
-        hotpatch_from: "const DNG_BOLT_DAMAGE: i32 = 15; // @hotpatch-anchor",
-        hotpatch_to: "const DNG_BOLT_DAMAGE: i32 = 45; // @hotpatch-anchor",
-        has_cfg_migration: false,
+        category: ExampleCategory::Features,
+        title: "04 Events & Messages",
+        module_name: "features::events_messages",
+        script_path: "scripts/features/04_events_messages.kratu",
+        preload_paths: &[],
+        controls_hint: "Global/entity events, observe + stop_propagation, messages<M>()",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
     },
     CartridgeSpec {
-        hotkey_label: "F5",
-        title: "3D Sky Hopper",
-        module_name: "games::sky_hopper",
-        script_path: "scripts/games/sky_hopper.kratu",
-        controls_hint: "A/D/Arrows: Lane | W/Up/Space: Jump | Enter: Retry | T: Hull Skin",
-        hotpatch_label: "Gravity 26.0 -> 13.0",
-        hotpatch_from: "const HOP_GRAVITY: f32 = 26.0; // @hotpatch-anchor",
-        hotpatch_to: "const HOP_GRAVITY: f32 = 13.0; // @hotpatch-anchor",
-        has_cfg_migration: false,
+        category: ExampleCategory::Features,
+        title: "05 Parallel & SIMD",
+        module_name: "features::parallel_simd",
+        script_path: "scripts/features/05_parallel_simd.kratu",
+        preload_paths: &[],
+        controls_hint: "@par chunks, vec/quat/mat4 math, deterministic reduce",
+        hotpatch_label: "COLOR_HI Pink -> Gold",
+        hotpatch_from: "const COLOR_HI: vec4 = vec4(0.98, 0.36, 0.68, 1.0);",
+        hotpatch_to: "const COLOR_HI: vec4 = vec4(1.0, 0.85, 0.22, 1.0);",
+        needs_host_3d_cam: true,
     },
     CartridgeSpec {
-        hotkey_label: "F6",
-        title: "3D Orbital TD",
-        module_name: "games::orbital_td",
-        script_path: "scripts/games/orbital_td.kratu",
-        controls_hint: "WASD/Arrows: Cursor | 1/Enter: Spire | 2: Mortar | U: Upgrade | Space: Wave | T: Skin",
-        hotpatch_label: "Fire Mult 1.0 -> 2.5",
-        hotpatch_from: "const TWD_FIRE_MULT: f32 = 1.0; // @hotpatch-anchor",
-        hotpatch_to: "const TWD_FIRE_MULT: f32 = 2.5; // @hotpatch-anchor",
-        has_cfg_migration: false,
+        category: ExampleCategory::Features,
+        title: "06 3D PBR & Camera",
+        module_name: "features::pbr_camera_3d",
+        script_path: "scripts/features/06_3d_pbr_camera.kratu",
+        preload_paths: &[],
+        controls_hint: "V: Toggle Aux Ortho Camera | PBR, Bloom, AgX, Fog, Lights",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
     },
     CartridgeSpec {
-        hotkey_label: "F7",
-        title: "3D Marble Labyrinth",
-        module_name: "games::marble_labyrinth",
-        script_path: "scripts/games/marble_labyrinth.kratu",
-        controls_hint: "WASD/Arrows: Tilt | Space: Hop | Enter: Restart | T: Skin/Shader",
-        hotpatch_label: "Bounce 0.45 -> 1.15",
-        hotpatch_from: "const MRB_BOUNCE: f32 = 0.45; // @hotpatch-anchor",
-        hotpatch_to: "const MRB_BOUNCE: f32 = 1.15; // @hotpatch-anchor",
-        has_cfg_migration: false,
+        category: ExampleCategory::Features,
+        title: "07 Custom Shaders",
+        module_name: "features::custom_shaders",
+        script_path: "scripts/features/07_custom_shaders.kratu",
+        preload_paths: &[],
+        controls_hint: "neon_grid + hologram + plasma_core + toon_rim + live_fx (.wesl)",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
     },
     CartridgeSpec {
-        hotkey_label: "F8",
-        title: "3D Aether Coliseum",
-        module_name: "games::coliseum",
-        script_path: "scripts/games/coliseum.kratu",
-        controls_hint: "WASD: Move | Arrows/J: Fire | Space/Shift: Dash | 1:Nova 2:Homing 3:Siphon | T: Theme",
-        hotpatch_label: "Overdrive 2.2 + ClmConfig POD Migration",
-        hotpatch_from: "const CLM_OVERDRIVE: f32 = 1.0; // @hotpatch-anchor",
-        hotpatch_to: "const CLM_OVERDRIVE: f32 = 2.2; // @hotpatch-anchor",
-        has_cfg_migration: true,
+        category: ExampleCategory::Features,
+        title: "08 2D Sprites & Text",
+        module_name: "features::sprites_text_2d",
+        script_path: "scripts/features/08_2d_sprites_text.kratu",
+        preload_paths: &[],
+        controls_hint: "2D Camera, SpriteParams/SpriteAssets, WorldText, sprite_2d.wesl",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Features,
+        title: "09 Audio Input Pick",
+        module_name: "features::audio_input_picking",
+        script_path: "scripts/features/09_audio_input_picking.kratu",
+        preload_paths: &[],
+        controls_hint: "Space/Click: Audio + Picking observers (pointer_click/over/out)",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Features,
+        title: "10 Physics Avian3D",
+        module_name: "features::physics_avian3d",
+        script_path: "scripts/features/10_physics_avian3d.kratu",
+        preload_paths: &[],
+        controls_hint: "BodyCollider, Impulses, CollisionHit, avian::raycast & shapecast",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Features,
+        title: "11 UI Layout & Style",
+        module_name: "features::ui_layout",
+        script_path: "scripts/features/11_ui_layout.kratu",
+        preload_paths: &[],
+        controls_hint: "UiLayout flex/grid, UiPool, gradients, shadows, ui_badge.wesl",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Features,
+        title: "12 Feathers Widgets",
+        module_name: "features::feathers_widgets",
+        script_path: "scripts/features/12_feathers_widgets.kratu",
+        preload_paths: &[],
+        controls_hint: "Buttons, sliders, toggles, tabs, dialog, swatches, theme tokens",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Features,
+        title: "13 Module DAG (2-file)",
+        module_name: "features::modules_consumer",
+        script_path: "scripts/features/13_modules_consumer.kratu",
+        preload_paths: &["scripts/features/13_modules_export.kratu"],
+        controls_hint: "2-file DAG: 13_modules_export -> 13_modules_consumer after(...)",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Features,
+        title: "14 glTF & Animation",
+        module_name: "features::gltf_animation",
+        script_path: "scripts/features/14_gltf_animation.kratu",
+        preload_paths: &[],
+        controls_hint: "SceneSource, AnimPlayback, InputSnapshot gamepad/gilrs",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
+    },
+    // --- Combined Projects (4 projects spanning 6 files) ---
+    CartridgeSpec {
+        category: ExampleCategory::Combined,
+        title: "Physics + UI Sandbox",
+        module_name: "combined::physics_ui_sandbox",
+        script_path: "scripts/combined/physics_ui_sandbox.kratu",
+        preload_paths: &[],
+        controls_hint: "Click crates to impulse | Live Feathers HUD controls physics & PBR",
+        hotpatch_label: "ACCENT_CYAN -> Emerald",
+        hotpatch_from: "const ACCENT_CYAN: vec4 = vec4(0.18, 0.84, 1.0, 1.0);",
+        hotpatch_to: "const ACCENT_CYAN: vec4 = vec4(0.18, 0.96, 0.62, 1.0);",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Combined,
+        title: "Tactical FSM + HUD",
+        module_name: "combined::tactical_fsm_hud",
+        script_path: "scripts/combined/tactical_fsm_hud.kratu",
+        preload_paths: &[],
+        controls_hint: "States/SubStates, FSM squads, @prefab rigs, Feathers HUD, audio",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Combined,
+        title: "2D Arcade Shader+Audio",
+        module_name: "combined::arcade_2d_shader_audio",
+        script_path: "scripts/combined/arcade_2d_shader_audio.kratu",
+        preload_paths: &[],
+        controls_hint: "WASD/Arrows + Space: 2D sprites, retro_crt_bg.wesl, HUD, audio",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Combined,
+        title: "Multi-Module World (3-file)",
+        module_name: "combined::multi_module_world_ui",
+        script_path: "scripts/combined/multi_module_world_ui.kratu",
+        preload_paths: &[],
+        controls_hint: "3-file use DAG: core (Avian3D) -> fx (.wesl/post) -> ui (Feathers)",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
+    },
+    // --- Stress Tests (7 scripts) ---
+    CartridgeSpec {
+        category: ExampleCategory::Stress,
+        title: "Stress: @par Swarm",
+        module_name: "stress::stress_par_swarm",
+        script_path: "scripts/stress/stress_par_swarm.kratu",
+        preload_paths: &[],
+        controls_hint: "256/512-entity @par swarm, trig/quat/vec math, 0%/10%/100% dirty",
+        hotpatch_label: "SWARM_COUNT 256 -> 512",
+        hotpatch_from: "const SWARM_COUNT: u32 = 256;",
+        hotpatch_to: "const SWARM_COUNT: u32 = 512;",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Stress,
+        title: "Stress: CmdBuf Churn",
+        module_name: "stress::stress_cmd_churn",
+        script_path: "scripts/stress/stress_cmd_churn.kratu",
+        preload_paths: &[],
+        controls_hint: "Per-frame spawn_batch, @sparse insert/remove, recursive despawn",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Stress,
+        title: "Stress: Observer Cascade",
+        module_name: "stress::stress_observer_cascade",
+        script_path: "scripts/stress/stress_observer_cascade.kratu",
+        preload_paths: &[],
+        controls_hint: "Deep ChildOf bubbling, stop_propagation, FIFO re-entrant triggers",
+        hotpatch_label: "CHAIN_DEPTH 12 -> 18",
+        hotpatch_from: "const TARGET_CHAIN_DEPTH: u32 = 12;",
+        hotpatch_to: "const TARGET_CHAIN_DEPTH: u32 = 18;",
+        needs_host_3d_cam: true,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Stress,
+        title: "Stress: Material/UI COW",
+        module_name: "stress::stress_material_sync_cow",
+        script_path: "scripts/stress/stress_material_sync_cow.kratu",
+        preload_paths: &[],
+        controls_hint: "Static key dedup vs hot SurfaceParams vs cold COW + UiPool churn",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Stress,
+        title: "Stress: Physics Queries",
+        module_name: "stress::stress_physics_queries",
+        script_path: "scripts/stress/stress_physics_queries.kratu",
+        preload_paths: &[],
+        controls_hint: "Dense Avian3D grid + continuous raycast/shapecast + impulses",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Stress,
+        title: "Stress: Compiler Mega",
+        module_name: "stress::stress_compiler_mega",
+        script_path: "scripts/stress/stress_compiler_mega.kratu",
+        preload_paths: &[],
+        controls_hint: "ParamSet, fsm hooks, match, let..else, @fuel, Rust-2024 idents",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: true,
+    },
+    CartridgeSpec {
+        category: ExampleCategory::Stress,
+        title: "Stress: HotReload Life",
+        module_name: "stress::stress_hotreload_lifecycle",
+        script_path: "scripts/stress/stress_hotreload_lifecycle.kratu",
+        preload_paths: &[],
+        controls_hint: "States/SubStates DespawnOnExit cycling + OncePre/OncePost",
+        hotpatch_label: "",
+        hotpatch_from: "",
+        hotpatch_to: "",
+        needs_host_3d_cam: false,
     },
 ];
 
@@ -328,8 +561,7 @@ const DISK_PRESETS: [DiskPreset; 3] = [
     },
 ];
 
-/// Marker component protecting host-owned entities (UI overlay camera and Feathers HUD) from
-/// cartridge-switch despawning.
+/// Marker protecting host-owned entities (UI overlay camera and Studio HUD) from example-switch despawn.
 #[derive(Component, Copy, Clone, Default)]
 struct ArcadeHostEntity;
 
@@ -337,9 +569,17 @@ struct ArcadeHostEntity;
 #[derive(Component, Copy, Clone, Default)]
 struct ArcadeHudRoot;
 
-/// Identifies a cartridge selector button in the left drawer.
+/// Identifies a category filter tab button in the left drawer.
 #[derive(Component, Copy, Clone, Default)]
-struct CartridgeButton(usize);
+struct CategoryButton(ExampleCategory);
+
+/// Identifies a page navigation button (`-1` prev, `+1` next) in the left drawer.
+#[derive(Component, Copy, Clone, Default)]
+struct PageButton(i32);
+
+/// Identifies one of the 8 reusable example slot buttons in the left drawer (`0..SLOTS_PER_PAGE`).
+#[derive(Component, Copy, Clone, Default)]
+struct SlotButton(usize);
 
 /// Role of a dynamically updated HUD status text entity.
 #[derive(Component, Copy, Clone, Default, PartialEq, Eq)]
@@ -348,6 +588,7 @@ enum StatusTextRole {
     Lab,
     Header,
     Log,
+    PageInfo,
 }
 
 /// Resource holding the cloned [`KalpaLogLayer`] drain handle registered on Bevy's `LogPlugin`.
@@ -360,35 +601,30 @@ struct ArcadePaths {
     assets_dir: Option<PathBuf>,
 }
 
-/// Resource tracking the currently active cartridge index and strong `KalpaModuleAsset` handle.
+/// Resource tracking the currently active catalog entry, browser category/page, and strong handles.
 #[derive(Resource)]
 struct ActiveCartridge {
     index: usize,
+    browse_category: ExampleCategory,
+    page: usize,
     #[cfg(feature = "kratu-jit")]
-    handle: Option<Handle<KalpaModuleAsset>>,
+    handles: Vec<Handle<KalpaModuleAsset>>,
 }
 
-/// Resource tracking whether the Studio HUD is currently visible (`Tab` toggle) and auto-hide state
-/// while VEd (`F12`) is expanded.
+/// Resource tracking whether the Studio HUD is currently visible (`Tab` toggle).
 #[derive(Resource)]
 struct HudVisibility {
     visible: bool,
-    was_open_before_ved: bool,
-    ved_was_open: bool,
 }
 
 impl Default for HudVisibility {
     fn default() -> Self {
-        Self {
-            visible: true,
-            was_open_before_ved: false,
-            ved_was_open: false,
-        }
+        Self { visible: true }
     }
 }
 
 /// Snapshot guard restoring any disk mutations (`.kratu` hot-patches, LKG tests, `F11` assets)
-/// automatically on cartridge switch, manual restore, or application exit (`Drop`).
+/// automatically on example switch, manual restore, or application exit (`Drop`).
 #[derive(Resource, Default)]
 struct DiskMutationGuard {
     originals: HashMap<PathBuf, Vec<u8>>,
@@ -399,7 +635,6 @@ struct DiskMutationGuard {
 }
 
 impl DiskMutationGuard {
-    /// Captures original file bytes on disk if `path` has not been snapshotted yet.
     fn snapshot_if_needed(&mut self, path: &Path) -> Result<(), String> {
         if self.originals.contains_key(path) {
             return Ok(());
@@ -410,7 +645,6 @@ impl DiskMutationGuard {
         Ok(())
     }
 
-    /// Restores only snapshotted `.kratu` script files (used before switching cartridges).
     fn restore_kratu_files(&mut self) -> usize {
         let kratu_paths: Vec<PathBuf> = self
             .originals
@@ -431,7 +665,6 @@ impl DiskMutationGuard {
         restored
     }
 
-    /// Restores every snapshotted file on disk back to its exact pre-mutation bytes.
     fn restore_all(&mut self) -> usize {
         let mut restored = 0usize;
         for (path, bytes) in self.originals.drain() {
@@ -453,6 +686,25 @@ impl Drop for DiskMutationGuard {
             let _ = fs::write(&path, &bytes);
         }
     }
+}
+
+/// Returns global `CARTRIDGES` indices matching `category`.
+fn category_indices(category: ExampleCategory) -> Vec<usize> {
+    CARTRIDGES
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, spec)| (spec.category == category).then_some(idx))
+        .collect()
+}
+
+/// Computes the slice of global `CARTRIDGES` indices visible on `(category, page)`.
+fn visible_page_indices(category: ExampleCategory, page: usize) -> (Vec<usize>, usize, usize) {
+    let all = category_indices(category);
+    let page_count = all.len().div_ceil(SLOTS_PER_PAGE).max(1);
+    let clamped_page = page.min(page_count - 1);
+    let start = clamped_page * SLOTS_PER_PAGE;
+    let end = (start + SLOTS_PER_PAGE).min(all.len());
+    (all[start..end].to_vec(), clamped_page, page_count)
 }
 
 /// Attaches [`KalpaLogLayer`] to Bevy's `LogPlugin` subscriber so host + guest logs stream into
@@ -490,29 +742,81 @@ fn resolve_assets_dir() -> Option<PathBuf> {
     None
 }
 
-/// Parses an optional `--cartridge <0..7>` CLI argument, falling back to [`DEFAULT_CARTRIDGE_INDEX`].
-fn parse_initial_cartridge_index() -> usize {
-    let mut args = env::args().skip(1);
+/// Resolves `--example <name|idx>` or `--cartridge <idx>`, plus `--list` mode.
+fn parse_cli_selection<I>(iter: I) -> (usize, bool)
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = iter.into_iter();
+    let mut selected = DEFAULT_CARTRIDGE_INDEX;
+    let mut list_only = false;
+
     while let Some(arg) = args.next() {
-        if let Some(val) = arg.strip_prefix("--cartridge=")
-            && let Ok(idx) = val.parse::<usize>()
-        {
-            return idx.min(CARTRIDGES.len() - 1);
+        if arg == "--list" {
+            list_only = true;
+            continue;
         }
-        if arg == "--cartridge"
-            && let Some(val) = args.next()
-            && let Ok(idx) = val.parse::<usize>()
+        let query = if let Some(val) = arg.strip_prefix("--example=") {
+            Some(val.to_owned())
+        } else if arg == "--example" {
+            args.next()
+        } else if let Some(val) = arg.strip_prefix("--cartridge=") {
+            Some(val.to_owned())
+        } else if arg == "--cartridge" {
+            args.next()
+        } else {
+            None
+        };
+
+        if let Some(q) = query
+            && !q.is_empty()
         {
-            return idx.min(CARTRIDGES.len() - 1);
+            if let Ok(idx) = q.parse::<usize>() {
+                selected = idx.min(CARTRIDGES.len() - 1);
+            } else {
+                let ql = q.to_ascii_lowercase();
+                if let Some((idx, _)) = CARTRIDGES.iter().enumerate().find(|(_, spec)| {
+                    spec.script_path.to_ascii_lowercase().contains(&ql)
+                        || spec.module_name.to_ascii_lowercase().contains(&ql)
+                        || spec.title.to_ascii_lowercase().contains(&ql)
+                }) {
+                    selected = idx;
+                }
+            }
         }
     }
-    DEFAULT_CARTRIDGE_INDEX
+    (selected, list_only)
 }
 
-/// Entry point configuring `AssetPlugin`, `WindowPlugin`, `KalpaLogLayer`, `KalpaPlugin`,
-/// `VedPlugin`, and the Arcade Studio host systems.
+fn print_catalog() {
+    println!("Kalpa Examples Studio Catalog ({} runnable entries):", CARTRIDGES.len());
+    for (idx, spec) in CARTRIDGES.iter().enumerate() {
+        println!(
+            "  [{idx:02}] {:<14} | {:<28} | {:<32} | {}",
+            spec.category.label(),
+            spec.title,
+            spec.module_name,
+            spec.script_path
+        );
+        for pre in spec.preload_paths {
+            println!("       preload: {pre}");
+        }
+    }
+}
+
 fn main() {
-    let initial_cartridge = parse_initial_cartridge_index();
+    let (initial_cartridge, list_only) = parse_cli_selection(env::args().skip(1));
+    if list_only {
+        print_catalog();
+        return;
+    }
+
+    let initial_spec = &CARTRIDGES[initial_cartridge.min(CARTRIDGES.len() - 1)];
+    let initial_cat_idx = category_indices(initial_spec.category)
+        .iter()
+        .position(|&i| i == initial_cartridge)
+        .unwrap_or(0);
+
     let assets_dir = resolve_assets_dir();
     let asset_plugin = match &assets_dir {
         Some(dir) => AssetPlugin {
@@ -529,7 +833,7 @@ fn main() {
     };
 
     let mut app = App::new();
-    app.add_plugins((
+    app.add_plugins(
         KalpaDefaultPlugins
             .set(LogPlugin {
                 filter: format!("{}cranelift_jit=warn", bevy::log::DEFAULT_FILTER),
@@ -538,7 +842,7 @@ fn main() {
             })
             .set(WindowPlugin {
                 primary_window: Some(Window {
-                    title: "Kalpa Arcade — Live Kratu Studio".to_owned(),
+                    title: "Kalpa Examples Studio — Live Kratu".to_owned(),
                     resolution: bevy::window::WindowResolution::new(1440, 860),
                     #[cfg(target_arch = "wasm32")]
                     fit_canvas_to_parent: true,
@@ -547,16 +851,14 @@ fn main() {
                 ..default()
             })
             .set(asset_plugin),
-        VedPlugin {
-            assets_root: assets_dir.clone(),
-            ..Default::default()
-        },
-    ))
+    )
     .insert_resource(ArcadePaths { assets_dir })
     .insert_resource(ActiveCartridge {
         index: initial_cartridge,
+        browse_category: initial_spec.category,
+        page: initial_cat_idx / SLOTS_PER_PAGE,
         #[cfg(feature = "kratu-jit")]
-        handle: None,
+        handles: Vec::new(),
     })
     .init_resource::<HudVisibility>()
     .init_resource::<DiskMutationGuard>()
@@ -570,7 +872,7 @@ fn main() {
             drain_kalpa_logs,
             handle_arcade_hotkeys,
             sync_hud_visibility.after(handle_arcade_hotkeys),
-            sync_cartridge_button_variants,
+            sync_browser_buttons,
             refresh_hud_status_text,
         ),
     )
@@ -578,12 +880,9 @@ fn main() {
 }
 
 // ============================================================================
-// 1. Persistent Overlay Camera & Startup Cartridge Load
+// 1. Persistent Overlay Camera, Fallback 3D Stage & Startup Load
 // ============================================================================
 
-/// Spawns the persistent UI overlay camera (`order: 100`, `ClearColorConfig::None`,
-/// `IsDefaultUiCamera`) marked [`ArcadeHostEntity`] so Feathers UI stays visible across all
-/// cartridge switches.
 fn setup_host_camera(mut commands: Commands) {
     commands.spawn((
         ArcadeHostEntity,
@@ -597,30 +896,60 @@ fn setup_host_camera(mut commands: Commands) {
     ));
 }
 
-/// Loads the initial default cartridge (or CLI `--cartridge <0..7>`) on startup.
+fn spawn_fallback_3d_stage(world: &mut World) {
+    world.spawn((
+        EntityName(InlineStr::from_str_trunc("StudioFallbackCam")),
+        CameraParams::default(),
+        Transform::from_xyz(0.0, 4.2, 8.5).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    world.spawn((
+        EntityName(InlineStr::from_str_trunc("StudioFallbackSun")),
+        LightParams {
+            kind: 1,
+            color: [1.0, 0.98, 0.94, 1.0],
+            intensity: 4800.0,
+            ..Default::default()
+        },
+        Transform::from_xyz(5.0, 9.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+}
+
 fn load_default_cartridge(
+    mut commands: Commands,
     #[cfg(feature = "kratu-jit")] asset_server: Res<AssetServer>,
     #[cfg(feature = "kratu-jit")] mut active: ResMut<ActiveCartridge>,
+    #[cfg(not(feature = "kratu-jit"))] active: Res<ActiveCartridge>,
     mut ring: ResMut<LogRingBuffer>,
 ) {
     let idx = active.index.min(CARTRIDGES.len() - 1);
     let spec = &CARTRIDGES[idx];
+    if spec.needs_host_3d_cam {
+        commands.queue(spawn_fallback_3d_stage);
+    }
     #[cfg(feature = "kratu-jit")]
     {
         active.index = idx;
-        active.handle = Some(asset_server.load::<KalpaModuleAsset>(spec.script_path));
+        active.handles.clear();
+        for pre in spec.preload_paths {
+            active
+                .handles
+                .push(asset_server.load::<KalpaModuleAsset>(*pre));
+        }
+        active
+            .handles
+            .push(asset_server.load::<KalpaModuleAsset>(spec.script_path));
         bevy::log::info!(
             target: "kalpa::arcade",
-            cartridge = spec.module_name,
+            example = spec.module_name,
             path = spec.script_path,
-            "Loaded default arcade cartridge"
+            "Loaded initial Kratu example"
         );
     }
     #[cfg(not(feature = "kratu-jit"))]
     {
         let msg = format!(
-            "Built without `kratu-jit` (selected {} `{}`). Run with `--features kratu-jit` to play live cartridges.",
-            spec.hotkey_label, spec.title
+            "Built without `kratu-jit` (selected `{}`). Run with `--features kratu-jit` to run live examples.",
+            spec.title
         );
         bevy::log::warn!(target: "kalpa::arcade", "{msg}");
         ring.push(kalpa::runtime::LogEntry {
@@ -636,8 +965,6 @@ fn load_default_cartridge(
 // 2. Native `bevy_feathers` Studio HUD (`Tab` Collapsible)
 // ============================================================================
 
-/// Spawns the collapsible Studio HUD with Left Cartridge Drawer, Right Live Lab Drawer, and
-/// Bottom compact status & log bar.
 fn setup_arcade_hud(mut commands: Commands) {
     commands.queue_spawn_scene(bsn! {
         Node {
@@ -651,87 +978,142 @@ fn setup_arcade_hud(mut commands: Commands) {
         ArcadeHostEntity
         ArcadeHudRoot
         Children [
-            // Left Drawer: 8 Game Cartridges (F1 - F8)
+            // Left Drawer: Category Tabs + Paged Catalog Selector
             Node {
                 position_type: PositionType::Absolute,
                 left: px(12),
                 top: px(12),
-                width: px(214),
+                width: px(244),
                 padding: UiRect::all(px(10)),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(6),
+                row_gap: px(5),
                 border_radius: BorderRadius::all(px(6)),
             }
             ThemeBackgroundColor(tokens::WINDOW_BG)
             ArcadeHostEntity
             Children [
-                @label("KALPA ARCADE [Tab|F12:VEd]")
+                @label("KALPA EXAMPLES [Tab:HUD]")
                 --
-                @label_small("Select Cartridge (F1-F8):")
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(4),
+                }
+                ArcadeHostEntity
+                Children [
+                    @FeathersButton {
+                        @variant: ButtonVariant::Normal,
+                        @caption: bsn! { @caption("Feat") },
+                        @corners: RoundedCorners::All,
+                    }
+                    CategoryButton(ExampleCategory::Features)
+                    on(on_select_category_btn)
+                    --
+                    @FeathersButton {
+                        @variant: ButtonVariant::Primary,
+                        @caption: bsn! { @caption("Comb") },
+                        @corners: RoundedCorners::All,
+                    }
+                    CategoryButton(ExampleCategory::Combined)
+                    on(on_select_category_btn)
+                    --
+                    @FeathersButton {
+                        @variant: ButtonVariant::Normal,
+                        @caption: bsn! { @caption("Stress") },
+                        @corners: RoundedCorners::All,
+                    }
+                    CategoryButton(ExampleCategory::Stress)
+                    on(on_select_category_btn)
+                ]
+                --
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                ArcadeHostEntity
+                Children [
+                    @FeathersButton {
+                        @caption: bsn! { @caption("<") },
+                        @corners: RoundedCorners::All,
+                    }
+                    PageButton(-1)
+                    on(on_page_btn)
+                    --
+                    @label_small("Page 1/1 | [/]:Cycle")
+                    StatusTextRole::PageInfo
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption(">") },
+                        @corners: RoundedCorners::All,
+                    }
+                    PageButton(1)
+                    on(on_page_btn)
+                ]
                 --
                 @FeathersButton {
                     @variant: ButtonVariant::Normal,
-                    @caption: bsn! { @caption("F1  Neon Breaker (2D)") },
+                    @caption: bsn! { @caption("F1  Slot 1") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(0)
-                on(on_select_cartridge_btn)
+                SlotButton(0)
+                on(on_select_slot_btn)
                 --
                 @FeathersButton {
                     @variant: ButtonVariant::Normal,
-                    @caption: bsn! { @caption("F2  Cyber Snake (2D)") },
+                    @caption: bsn! { @caption("F2  Slot 2") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(1)
-                on(on_select_cartridge_btn)
+                SlotButton(1)
+                on(on_select_slot_btn)
                 --
                 @FeathersButton {
                     @variant: ButtonVariant::Normal,
-                    @caption: bsn! { @caption("F3  Astro Vector (2D)") },
+                    @caption: bsn! { @caption("F3  Slot 3") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(2)
-                on(on_select_cartridge_btn)
+                SlotButton(2)
+                on(on_select_slot_btn)
                 --
                 @FeathersButton {
                     @variant: ButtonVariant::Normal,
-                    @caption: bsn! { @caption("F4  Dungeon Tactics (2D)") },
+                    @caption: bsn! { @caption("F4  Slot 4") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(3)
-                on(on_select_cartridge_btn)
+                SlotButton(3)
+                on(on_select_slot_btn)
                 --
                 @FeathersButton {
                     @variant: ButtonVariant::Normal,
-                    @caption: bsn! { @caption("F5  Sky Hopper (3D)") },
+                    @caption: bsn! { @caption("F5  Slot 5") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(4)
-                on(on_select_cartridge_btn)
+                SlotButton(4)
+                on(on_select_slot_btn)
                 --
                 @FeathersButton {
                     @variant: ButtonVariant::Normal,
-                    @caption: bsn! { @caption("F6  Orbital TD (3D)") },
+                    @caption: bsn! { @caption("F6  Slot 6") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(5)
-                on(on_select_cartridge_btn)
+                SlotButton(5)
+                on(on_select_slot_btn)
                 --
                 @FeathersButton {
                     @variant: ButtonVariant::Normal,
-                    @caption: bsn! { @caption("F7  Marble Lab (3D)") },
+                    @caption: bsn! { @caption("F7  Slot 7") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(6)
-                on(on_select_cartridge_btn)
+                SlotButton(6)
+                on(on_select_slot_btn)
                 --
                 @FeathersButton {
-                    @variant: ButtonVariant::Primary,
-                    @caption: bsn! { @caption("F8  Aether Coliseum (3D)") },
+                    @variant: ButtonVariant::Normal,
+                    @caption: bsn! { @caption("F8  Slot 8") },
                     @corners: RoundedCorners::All,
                 }
-                CartridgeButton(7)
-                on(on_select_cartridge_btn)
+                SlotButton(7)
+                on(on_select_slot_btn)
             ]
             --
             // Right Drawer: Live Lab Controls
@@ -817,7 +1199,7 @@ fn setup_arcade_hud(mut commands: Commands) {
             ThemeBackgroundColor(tokens::WINDOW_BG)
             ArcadeHostEntity
             Children [
-                @label("F8: 3D Aether Coliseum | Mods: 0")
+                @label("Combined: Physics + UI Sandbox | Mods: 0")
                 StatusTextRole::Header
                 --
                 @label_small("Logs ready...")
@@ -827,28 +1209,64 @@ fn setup_arcade_hud(mut commands: Commands) {
     });
 }
 
-/// Clears Bevy UI keyboard focus after button clicks so `Space`/`Enter` stay routed to games.
+/// Clears Bevy UI keyboard focus after button clicks so `Space`/`Enter` stay routed to scripts.
 fn clear_ui_focus(focus: Option<ResMut<InputFocus>>) {
     if let Some(mut f) = focus {
         f.clear();
     }
 }
 
-/// Button observer for Left Drawer cartridge selectors (`F1`–`F8`).
-fn on_select_cartridge_btn(
+fn on_select_category_btn(
     ev: On<Activate>,
-    buttons: Query<&CartridgeButton>,
-    mut commands: Commands,
+    buttons: Query<&CategoryButton>,
+    mut active: ResMut<ActiveCartridge>,
     focus: Option<ResMut<InputFocus>>,
 ) {
     clear_ui_focus(focus);
     if let Ok(btn) = buttons.get(ev.entity) {
-        let index = btn.0;
-        commands.queue(move |world: &mut World| switch_cartridge(world, index));
+        active.browse_category = btn.0;
+        active.page = 0;
     }
 }
 
-/// Button observer: toggles [`SimTransport::paused`] (`F9`).
+fn on_page_btn(
+    ev: On<Activate>,
+    buttons: Query<&PageButton>,
+    mut active: ResMut<ActiveCartridge>,
+    focus: Option<ResMut<InputFocus>>,
+) {
+    clear_ui_focus(focus);
+    if let Ok(btn) = buttons.get(ev.entity) {
+        let (_, current_page, page_count) = visible_page_indices(active.browse_category, active.page);
+        let next = if btn.0 < 0 {
+            if current_page == 0 {
+                page_count - 1
+            } else {
+                current_page - 1
+            }
+        } else {
+            (current_page + 1) % page_count
+        };
+        active.page = next;
+    }
+}
+
+fn on_select_slot_btn(
+    ev: On<Activate>,
+    buttons: Query<&SlotButton>,
+    active: Res<ActiveCartridge>,
+    mut commands: Commands,
+    focus: Option<ResMut<InputFocus>>,
+) {
+    clear_ui_focus(focus);
+    if let Ok(slot) = buttons.get(ev.entity) {
+        let (visible, _, _) = visible_page_indices(active.browse_category, active.page);
+        if let Some(&global_idx) = visible.get(slot.0) {
+            commands.queue(move |world: &mut World| switch_cartridge(world, global_idx));
+        }
+    }
+}
+
 fn on_play_pause_btn(
     _ev: On<Activate>,
     mut transport: ResMut<SimTransport>,
@@ -858,7 +1276,6 @@ fn on_play_pause_btn(
     toggle_pause(&mut transport);
 }
 
-/// Button observer: pauses and steps `+1` fixed tick (`.`).
 fn on_step_once_btn(
     _ev: On<Activate>,
     mut transport: ResMut<SimTransport>,
@@ -868,25 +1285,21 @@ fn on_step_once_btn(
     trigger_step(&mut transport);
 }
 
-/// Button observer: re-triggers all loaded Kratu `once` verification systems (`O`).
 fn on_run_once_btn(_ev: On<Activate>, mut commands: Commands, focus: Option<ResMut<InputFocus>>) {
     clear_ui_focus(focus);
     trigger_once_command(&mut commands);
 }
 
-/// Button observer: resets the active cartridge cleanly (`R`).
 fn on_reset_btn(_ev: On<Activate>, mut commands: Commands, focus: Option<ResMut<InputFocus>>) {
     clear_ui_focus(focus);
     commands.queue(reset_active_cartridge);
 }
 
-/// Button observer: toggles the active cartridge's disk hot-patch (`F10`).
 fn on_hotpatch_btn(_ev: On<Activate>, mut commands: Commands, focus: Option<ResMut<InputFocus>>) {
     clear_ui_focus(focus);
     commands.queue(toggle_active_hotpatch);
 }
 
-/// Button observer: cycles disk texture & `.wesl` shader presets (`F11`).
 fn on_disk_assets_btn(
     _ev: On<Activate>,
     mut commands: Commands,
@@ -896,13 +1309,11 @@ fn on_disk_assets_btn(
     commands.queue(cycle_disk_assets);
 }
 
-/// Button observer: appends broken syntax to test LKG error rollback.
 fn on_lkg_error_btn(_ev: On<Activate>, mut commands: Commands, focus: Option<ResMut<InputFocus>>) {
     clear_ui_focus(focus);
     commands.queue(trigger_lkg_error_demo);
 }
 
-/// Button observer: restores all snapshotted disk files to their exact originals.
 fn on_restore_files_btn(
     _ev: On<Activate>,
     mut commands: Commands,
@@ -916,36 +1327,24 @@ fn on_restore_files_btn(
 // 3. Keyboard Shortcuts & HUD Sync Systems
 // ============================================================================
 
-/// Handles `F1`–`F8` cartridge switching, `Tab` HUD collapse, `F9`/`.`/`O`/`R` transport,
-/// `F10` hot-patch toggle, and `F11` live disk asset cycling.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn handle_arcade_hotkeys(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    ved_focus: Res<VedInputFocus>,
-    mut ved_state: ResMut<VedState>,
+    active: Res<ActiveCartridge>,
     mut transport: ResMut<SimTransport>,
     mut hud_vis: ResMut<HudVisibility>,
     mut focus: Option<ResMut<InputFocus>>,
 ) {
-    if *ved_focus == VedInputFocus::VedTextInput {
-        return;
-    }
-
     if keys.just_pressed(KeyCode::Tab) {
         hud_vis.visible = !hud_vis.visible;
-        if hud_vis.visible && ved_state.open {
-            ved_state.open = false;
-            hud_vis.was_open_before_ved = false;
-            hud_vis.ved_was_open = false;
-        }
         if let Some(ref mut f) = focus {
             f.clear();
         }
     }
 
-    let cartridge_keys = [
+    let slot_keys = [
         KeyCode::F1,
         KeyCode::F2,
         KeyCode::F3,
@@ -955,25 +1354,39 @@ fn handle_arcade_hotkeys(
         KeyCode::F7,
         KeyCode::F8,
     ];
-    for (idx, code) in cartridge_keys.iter().enumerate() {
-        if keys.just_pressed(*code) {
-            commands.queue(move |world: &mut World| switch_cartridge(world, idx));
+    let (visible, _, _) = visible_page_indices(active.browse_category, active.page);
+    for (slot_idx, code) in slot_keys.iter().enumerate() {
+        if keys.just_pressed(*code)
+            && let Some(&global_idx) = visible.get(slot_idx)
+        {
+            commands.queue(move |world: &mut World| switch_cartridge(world, global_idx));
         }
+    }
+
+    if keys.just_pressed(KeyCode::BracketLeft) {
+        let prev = if active.index == 0 {
+            CARTRIDGES.len() - 1
+        } else {
+            active.index - 1
+        };
+        commands.queue(move |world: &mut World| switch_cartridge(world, prev));
+    }
+    if keys.just_pressed(KeyCode::BracketRight) {
+        let next = (active.index + 1) % CARTRIDGES.len();
+        commands.queue(move |world: &mut World| switch_cartridge(world, next));
     }
 
     if keys.just_pressed(KeyCode::F9) {
         toggle_pause(&mut transport);
     }
-    if !ved_state.open {
-        if keys.just_pressed(KeyCode::Period) {
-            trigger_step(&mut transport);
-        }
-        if keys.just_pressed(KeyCode::KeyO) {
-            trigger_once_command(&mut commands);
-        }
-        if keys.just_pressed(KeyCode::KeyR) {
-            commands.queue(reset_active_cartridge);
-        }
+    if keys.just_pressed(KeyCode::Period) {
+        trigger_step(&mut transport);
+    }
+    if keys.just_pressed(KeyCode::KeyO) {
+        trigger_once_command(&mut commands);
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        commands.queue(reset_active_cartridge);
     }
     if keys.just_pressed(KeyCode::F10) {
         commands.queue(toggle_active_hotpatch);
@@ -983,26 +1396,11 @@ fn handle_arcade_hotkeys(
     }
 }
 
-/// Auto-hides the Arcade Studio HUD whenever VEd (`F12`) opens, restores it when VEd closes
-/// (if it was previously open), and syncs [`HudVisibility`] into the root HUD node's `Node::display`.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn sync_hud_visibility(
-    ved_state: Res<VedState>,
-    mut hud_vis: ResMut<HudVisibility>,
+    hud_vis: Res<HudVisibility>,
     mut query: Query<&mut Node, With<ArcadeHudRoot>>,
 ) {
-    if ved_state.open && !hud_vis.ved_was_open {
-        hud_vis.was_open_before_ved = hud_vis.visible;
-        hud_vis.visible = false;
-        hud_vis.ved_was_open = true;
-    } else if !ved_state.open && hud_vis.ved_was_open {
-        if hud_vis.was_open_before_ved {
-            hud_vis.visible = true;
-        }
-        hud_vis.was_open_before_ved = false;
-        hud_vis.ved_was_open = false;
-    }
-
     if !hud_vis.is_changed() {
         return;
     }
@@ -1018,22 +1416,48 @@ fn sync_hud_visibility(
     }
 }
 
-/// Highlights the currently active cartridge button using [`ButtonVariant::Primary`].
+/// Updates category tab highlights, slot button labels/visibility, and active selection state.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
-fn sync_cartridge_button_variants(
+fn sync_browser_buttons(
     active: Res<ActiveCartridge>,
-    mut query: Query<(&CartridgeButton, &mut ButtonVariant)>,
+    added_slots: Query<(), Added<SlotButton>>,
+    mut q_cats: Query<(&CategoryButton, &mut ButtonVariant), Without<SlotButton>>,
+    mut q_slots: Query<(
+        &SlotButton,
+        &mut ButtonVariant,
+        &mut Node,
+        Option<&Children>,
+    )>,
+    mut q_texts: Query<&mut Text>,
 ) {
-    if !active.is_changed() {
+    if !active.is_changed() && added_slots.is_empty() {
         return;
     }
-    for (btn, mut variant) in &mut query {
-        *variant = ButtonVariant::selected(btn.0 == active.index);
+    for (cat, mut variant) in &mut q_cats {
+        *variant = ButtonVariant::selected(cat.0 == active.browse_category);
+    }
+    let (visible, _, _) = visible_page_indices(active.browse_category, active.page);
+    for (slot, mut variant, mut node, children) in &mut q_slots {
+        if let Some(&global_idx) = visible.get(slot.0) {
+            let spec = &CARTRIDGES[global_idx];
+            node.display = Display::Flex;
+            *variant = ButtonVariant::selected(global_idx == active.index);
+            if let Some(children) = children {
+                for child in children.iter() {
+                    if let Ok(mut text) = q_texts.get_mut(child) {
+                        let next_caption = format!("F{}  {}", slot.0 + 1, spec.title);
+                        if text.0 != next_caption {
+                            text.0 = next_caption;
+                        }
+                    }
+                }
+            }
+        } else {
+            node.display = Display::None;
+        }
     }
 }
 
-/// Drains captured `tracing` events from [`KalpaLogLayer`] into [`LogRingBuffer`],
-/// avoiding spurious `ResMut<LogRingBuffer>` change-detection triggers on quiet frames.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn drain_kalpa_logs(drain: Option<Res<ArcadeLogDrain>>, mut ring: ResMut<LogRingBuffer>) {
     if let Some(drain) = drain
@@ -1049,9 +1473,9 @@ struct HudStatusScratch {
     lab: String,
     header: String,
     log: String,
+    page: String,
 }
 
-/// Updates Live Lab status and bottom status/log bar text each frame when changed.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn refresh_hud_status_text(
@@ -1084,6 +1508,7 @@ fn refresh_hud_status_text(
     scratch.initialized = true;
 
     let spec = &CARTRIDGES[active.index.min(CARTRIDGES.len() - 1)];
+    let (_, cur_page, page_count) = visible_page_indices(active.browse_category, active.page);
 
     let sim_label = if transport.paused {
         "Paused"
@@ -1120,8 +1545,22 @@ fn refresh_hud_status_text(
     scratch.header.clear();
     let _ = write!(
         &mut scratch.header,
-        "{}: {} ({}) | Mods: {} [{}] | {}",
-        spec.hotkey_label, spec.title, spec.module_name, mod_count, jit_tag, spec.controls_hint
+        "[{:02}/{}] {} ({}) | Mods: {} [{}] | {}",
+        active.index + 1,
+        CARTRIDGES.len(),
+        spec.title,
+        spec.module_name,
+        mod_count,
+        jit_tag,
+        spec.controls_hint
+    );
+
+    scratch.page.clear();
+    let _ = write!(
+        &mut scratch.page,
+        "Pg {}/{} | [/]",
+        cur_page + 1,
+        page_count
     );
 
     format_recent_logs(&ring, &mut scratch.log);
@@ -1131,6 +1570,7 @@ fn refresh_hud_status_text(
             StatusTextRole::Lab => &scratch.lab,
             StatusTextRole::Header => &scratch.header,
             StatusTextRole::Log => &scratch.log,
+            StatusTextRole::PageInfo => &scratch.page,
         };
         if text.0 != *next {
             text.0.clone_from(next);
@@ -1138,7 +1578,6 @@ fn refresh_hud_status_text(
     }
 }
 
-/// Formats the last 3 [`LogRingBuffer`] entries cleanly for the compact bottom bar into `out`.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn format_recent_logs(ring: &LogRingBuffer, out: &mut String) {
     use std::fmt::Write as _;
@@ -1163,7 +1602,6 @@ fn format_recent_logs(ring: &LogRingBuffer, out: &mut String) {
         let mut count = 0usize;
         for ch in entry.message.chars() {
             if count >= MAX_LOG_LINE_CHARS {
-                // Trim last 3 chars and replace with "..."
                 for _ in 0..3 {
                     out.pop();
                 }
@@ -1182,10 +1620,9 @@ fn format_recent_logs(ring: &LogRingBuffer, out: &mut String) {
 }
 
 // ============================================================================
-// 4. Simulation Transport & Cartridge Switching
+// 4. Simulation Transport & Example Switching
 // ============================================================================
 
-/// Toggles [`SimTransport::paused`].
 fn toggle_pause(transport: &mut SimTransport) {
     transport.paused = !transport.paused;
     bevy::log::info!(
@@ -1195,14 +1632,12 @@ fn toggle_pause(transport: &mut SimTransport) {
     );
 }
 
-/// Pauses simulation and arms [`SimTransport::step_once`] for one `FixedUpdate` tick.
 fn trigger_step(transport: &mut SimTransport) {
     transport.paused = true;
     transport.step_once = true;
     bevy::log::info!(target: "kalpa::arcade", "Stepped +1 fixed tick");
 }
 
-/// Enqueues a world command to re-run all loaded Kratu `once` systems (`O`).
 fn trigger_once_command(commands: &mut Commands) {
     #[cfg(feature = "kratu-jit")]
     commands.queue(|world: &mut World| {
@@ -1223,7 +1658,6 @@ fn trigger_once_command(commands: &mut Commands) {
     }
 }
 
-/// Collects the active cartridge `AssetId` and all transitive `dependencies` IDs in `Assets`.
 #[cfg(feature = "kratu-jit")]
 fn collect_transitive_asset_ids(
     root: AssetId<KalpaModuleAsset>,
@@ -1250,16 +1684,12 @@ fn collect_transitive_asset_ids(
     ordered
 }
 
-/// Despawns every game-owned entity while preserving [`ArcadeHostEntity`] cameras, HUD nodes,
-/// [`VedEditorCamera`], and non-game internal Bevy entities.
+/// Despawns every script-owned entity (including script-spawned UI `Node`s) while preserving
+/// [`ArcadeHostEntity`] cameras and the Studio HUD tree.
 fn despawn_game_entities(world: &mut World) {
     let mut host_protected: HashSet<Entity> = HashSet::new();
     {
-        let mut q_host = world.query_filtered::<Entity, Or<(
-            With<ArcadeHostEntity>,
-            With<Node>,
-            With<VedEditorCamera>,
-        )>>();
+        let mut q_host = world.query_filtered::<Entity, With<ArcadeHostEntity>>();
         for entity in q_host.iter(world) {
             host_protected.insert(entity);
         }
@@ -1268,8 +1698,6 @@ fn despawn_game_entities(world: &mut World) {
     let candidates: Vec<(Entity, Option<Entity>)> = {
         let mut q_game = world.query_filtered::<(Entity, Option<&ChildOf>), (
             Without<ArcadeHostEntity>,
-            Without<Node>,
-            Without<VedEditorCamera>,
             Or<(
                 With<Transform>,
                 With<MeshSource>,
@@ -1278,6 +1706,7 @@ fn despawn_game_entities(world: &mut World) {
                 With<CameraParams>,
                 With<EntityName>,
                 With<Name>,
+                With<Node>,
                 With<KalpaDespawnOnExit>,
             )>,
         )>();
@@ -1313,11 +1742,6 @@ fn despawn_game_entities(world: &mut World) {
     }
 }
 
-/// Switches cleanly to cartridge `index`:
-/// 1. Restores any active `.kratu` disk hot-patch or LKG test file.
-/// 2. Unloads active module(s) + transitive dependencies and removes them from `Assets`.
-/// 3. Despawns all non-host game entities.
-/// 4. Resets `SimTransport` and loads the new cartridge via `AssetServer`.
 fn switch_cartridge(world: &mut World, index: usize) {
     let clamped_index = index.min(CARTRIDGES.len() - 1);
     let current_index = world
@@ -1326,7 +1750,7 @@ fn switch_cartridge(world: &mut World, index: usize) {
     if clamped_index == current_index
         && world
             .get_resource::<ActiveCartridge>()
-            .is_some_and(|a| a.handle.is_some())
+            .is_some_and(|a| !a.handles.is_empty())
     {
         reset_active_cartridge(world);
         return;
@@ -1340,20 +1764,21 @@ fn switch_cartridge(world: &mut World, index: usize) {
             bevy::log::info!(
                 target: "kalpa::arcade",
                 restored,
-                "Restored dirty `.kratu` files prior to cartridge switch"
+                "Restored dirty `.kratu` files prior to example switch"
             );
         }
     }
 
     #[cfg(feature = "kratu-jit")]
     {
-        let prev_handle = world
+        let prev_handles = world
             .get_resource_mut::<ActiveCartridge>()
-            .and_then(|mut active| active.handle.take());
+            .map(|mut active| std::mem::take(&mut active.handles))
+            .unwrap_or_default();
 
         kalpa::runtime::unload_kratu_assets(world);
 
-        if let Some(root_handle) = prev_handle {
+        for root_handle in prev_handles {
             let asset_ids = world
                 .get_resource::<Assets<KalpaModuleAsset>>()
                 .map(|assets| collect_transitive_asset_ids(root_handle.id(), assets))
@@ -1371,9 +1796,8 @@ fn switch_cartridge(world: &mut World, index: usize) {
 
     despawn_game_entities(world);
 
-    if let Some(mut ved_state) = world.get_resource_mut::<VedState>() {
-        ved_state.selected = None;
-        ved_state.detach_cam = false;
+    if spec.needs_host_3d_cam {
+        spawn_fallback_3d_stage(world);
     }
 
     if let Some(mut transport) = world.get_resource_mut::<SimTransport>() {
@@ -1381,20 +1805,31 @@ fn switch_cartridge(world: &mut World, index: usize) {
         transport.step_once = false;
     }
 
+    let cat_pos = category_indices(spec.category)
+        .iter()
+        .position(|&i| i == clamped_index)
+        .unwrap_or(0);
+
     #[cfg(feature = "kratu-jit")]
     {
-        let next_handle = world
-            .get_resource::<AssetServer>()
-            .map(|srv| srv.load::<KalpaModuleAsset>(spec.script_path));
+        let mut next_handles = Vec::new();
+        if let Some(srv) = world.get_resource::<AssetServer>() {
+            for pre in spec.preload_paths {
+                next_handles.push(srv.load::<KalpaModuleAsset>(*pre));
+            }
+            next_handles.push(srv.load::<KalpaModuleAsset>(spec.script_path));
+        }
         if let Some(mut active) = world.get_resource_mut::<ActiveCartridge>() {
             active.index = clamped_index;
-            active.handle = next_handle;
+            active.browse_category = spec.category;
+            active.page = cat_pos / SLOTS_PER_PAGE;
+            active.handles = next_handles;
         }
         bevy::log::info!(
             target: "kalpa::arcade",
-            cartridge = spec.module_name,
+            example = spec.module_name,
             path = spec.script_path,
-            "Switched cartridge"
+            "Switched example"
         );
     }
 
@@ -1402,24 +1837,25 @@ fn switch_cartridge(world: &mut World, index: usize) {
     {
         if let Some(mut active) = world.get_resource_mut::<ActiveCartridge>() {
             active.index = clamped_index;
+            active.browse_category = spec.category;
+            active.page = cat_pos / SLOTS_PER_PAGE;
         }
         bevy::log::warn!(
             target: "kalpa::arcade",
-            cartridge = spec.module_name,
-            "Selected cartridge, but binary was built without `--features kratu-jit`"
+            example = spec.module_name,
+            "Selected example, but binary was built without `--features kratu-jit`"
         );
     }
 }
 
-/// Resets the currently active cartridge cleanly (`R`).
 fn reset_active_cartridge(world: &mut World) {
     let active_idx = world
         .get_resource::<ActiveCartridge>()
         .map_or(DEFAULT_CARTRIDGE_INDEX, |a| a.index);
+    let spec = &CARTRIDGES[active_idx.min(CARTRIDGES.len() - 1)];
     despawn_game_entities(world);
-    if let Some(mut ved_state) = world.get_resource_mut::<VedState>() {
-        ved_state.selected = None;
-        ved_state.detach_cam = false;
+    if spec.needs_host_3d_cam {
+        spawn_fallback_3d_stage(world);
     }
     if let Some(mut transport) = world.get_resource_mut::<SimTransport>() {
         transport.paused = false;
@@ -1429,11 +1865,10 @@ fn reset_active_cartridge(world: &mut World) {
     {
         kalpa::runtime::reload_kratu_assets(world);
     }
-    let spec = &CARTRIDGES[active_idx.min(CARTRIDGES.len() - 1)];
     bevy::log::info!(
         target: "kalpa::arcade",
-        cartridge = spec.module_name,
-        "Reset active cartridge"
+        example = spec.module_name,
+        "Reset active example"
     );
 }
 
@@ -1441,14 +1876,11 @@ fn reset_active_cartridge(world: &mut World) {
 // 5. Live Hot-Patch (F10), Disk Assets (F11), & LKG Rollback Demos
 // ============================================================================
 
-/// Resolves an asset-relative path under `examples/sandbox/assets` safely.
 fn resolve_asset_path(world: &World, rel_path: &str) -> Option<PathBuf> {
     let assets_dir = world.get_resource::<ArcadePaths>()?.assets_dir.as_ref()?;
     Some(assets_dir.join(rel_path))
 }
 
-/// Toggles the active cartridge's `@hotpatch-anchor` on disk (`F10`), including `ClmConfig`
-/// resource field-wise POD migration for Coliseum (`F8`).
 fn toggle_active_hotpatch(world: &mut World) {
     let active_idx = world
         .get_resource::<ActiveCartridge>()
@@ -1456,6 +1888,14 @@ fn toggle_active_hotpatch(world: &mut World) {
             a.index.min(CARTRIDGES.len() - 1)
         });
     let spec = &CARTRIDGES[active_idx];
+    if spec.hotpatch_from.is_empty() {
+        bevy::log::info!(
+            target: "kalpa::arcade",
+            example = spec.module_name,
+            "No F10 preset on this script — edit the .kratu file directly or test LKG rollback"
+        );
+        return;
+    }
 
     let Some(script_path) = resolve_asset_path(world, spec.script_path) else {
         bevy::log::error!(
@@ -1475,14 +1915,13 @@ fn toggle_active_hotpatch(world: &mut World) {
             .map_or(0, |mut g| g.restore_kratu_files());
         bevy::log::info!(
             target: "kalpa::arcade",
-            cartridge = spec.module_name,
+            example = spec.module_name,
             restored,
-            "Restored original cartridge script (Hot-Patch OFF)"
+            "Restored original example script (Hot-Patch OFF)"
         );
         return;
     }
 
-    // Clear any leftover `.kratu` edits before applying this cartridge's hot-patch.
     if let Some(mut guard) = world.get_resource_mut::<DiskMutationGuard>() {
         let _ = guard.restore_kratu_files();
         if let Err(err) = guard.snapshot_if_needed(&script_path) {
@@ -1495,7 +1934,7 @@ fn toggle_active_hotpatch(world: &mut World) {
         bevy::log::error!(
             target: "kalpa::arcade",
             path = %script_path.display(),
-            "Failed to read cartridge script for F10 hot-patch"
+            "Failed to read example script for F10 hot-patch"
         );
         return;
     };
@@ -1505,24 +1944,12 @@ fn toggle_active_hotpatch(world: &mut World) {
             target: "kalpa::arcade",
             path = %script_path.display(),
             anchor = spec.hotpatch_from,
-            "Hot-patch anchor line not found in script"
+            "Hot-patch target line not found in script"
         );
         return;
     }
 
-    let mut patched = source.replacen(spec.hotpatch_from, spec.hotpatch_to, 1);
-    if spec.has_cfg_migration {
-        if patched.contains(CLM_CFG_ANCHOR_CLOSE) && !patched.contains("overdrive_mult:") {
-            let replacement = format!("{CLM_CFG_INJECTED_FIELD}{CLM_CFG_ANCHOR_CLOSE}");
-            patched = patched.replacen(CLM_CFG_ANCHOR_CLOSE, &replacement, 1);
-        } else {
-            bevy::log::warn!(
-                target: "kalpa::arcade",
-                "Coliseum `@hotpatch-anchor-cfg` marker missing or already migrated"
-            );
-        }
-    }
-
+    let patched = source.replacen(spec.hotpatch_from, spec.hotpatch_to, 1);
     if let Err(err) = fs::write(&script_path, patched.as_bytes()) {
         bevy::log::error!(
             target: "kalpa::arcade",
@@ -1539,14 +1966,12 @@ fn toggle_active_hotpatch(world: &mut World) {
 
     bevy::log::info!(
         target: "kalpa::arcade",
-        cartridge = spec.module_name,
+        example = spec.module_name,
         patch = spec.hotpatch_label,
         "Applied F10 live hot-patch on disk"
     );
 }
 
-/// Cycles `textures/clm_aether.png` and `shaders/live_fx.wesl` across 3 presets on disk (`F11`)
-/// so Bevy's `file_watcher` hot-reloads the live GPU texture and shader.
 fn cycle_disk_assets(world: &mut World) {
     let (Some(tex_dst), Some(shader_dst)) = (
         resolve_asset_path(world, LIVE_TEX_REL),
@@ -1612,8 +2037,6 @@ fn cycle_disk_assets(world: &mut World) {
     );
 }
 
-/// Appends broken Kratu syntax to the active cartridge so the compiler logs a diagnostic while
-/// Kalpa keeps the running game alive on its Last-Known-Good (LKG) module.
 fn trigger_lkg_error_demo(world: &mut World) {
     let active_idx = world
         .get_resource::<ActiveCartridge>()
@@ -1679,12 +2102,11 @@ fn trigger_lkg_error_demo(world: &mut World) {
 
     bevy::log::warn!(
         target: "kalpa::arcade",
-        cartridge = spec.module_name,
+        example = spec.module_name,
         "Injected syntax error on disk — watch diagnostic log while LKG keeps running!"
     );
 }
 
-/// Restores every disk file snapshotted by [`DiskMutationGuard`] (`Restore Files` button).
 fn restore_all_disk_files(world: &mut World) {
     let restored = world
         .get_resource_mut::<DiskMutationGuard>()
@@ -1700,6 +2122,48 @@ fn restore_all_disk_files(world: &mut World) {
 #[global_allocator]
 static HOTPATH_ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_paths_exist_and_cli_selection_works() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for spec in &CARTRIDGES {
+            assert!(
+                assets.join(spec.script_path).is_file(),
+                "missing script {}",
+                spec.script_path
+            );
+            for pre in spec.preload_paths {
+                assert!(assets.join(pre).is_file(), "missing preload {pre}");
+            }
+            if !spec.hotpatch_from.is_empty() {
+                let src = fs::read_to_string(assets.join(spec.script_path)).expect("read script");
+                assert!(
+                    src.contains(spec.hotpatch_from),
+                    "{} missing hotpatch anchor {}",
+                    spec.script_path,
+                    spec.hotpatch_from
+                );
+            }
+        }
+
+        assert_eq!(
+            parse_cli_selection(["--example".to_owned(), "stress_par_swarm".to_owned()]),
+            (18, false)
+        );
+        assert_eq!(
+            parse_cli_selection(["--example=12_feathers".to_owned()]),
+            (11, false)
+        );
+        assert_eq!(
+            parse_cli_selection(["--list".to_owned()]),
+            (DEFAULT_CARTRIDGE_INDEX, true)
+        );
+    }
+}
+
 #[cfg(all(test, feature = "profiling"))]
 mod profiling_tests {
     use super::*;
@@ -1710,14 +2174,14 @@ mod profiling_tests {
             .functions_limit(20)
             .build();
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, KalpaPlugin::default()));
+        app.add_plugins((MinimalPlugins, kalpa::runtime::KalpaPlugin::default()));
         app.init_resource::<ButtonInput<KeyCode>>();
-        app.init_resource::<VedInputFocus>();
-        app.init_resource::<VedState>();
         app.insert_resource(ActiveCartridge {
             index: DEFAULT_CARTRIDGE_INDEX,
+            browse_category: ExampleCategory::Combined,
+            page: 0,
             #[cfg(feature = "kratu-jit")]
-            handle: None,
+            handles: Vec::new(),
         });
         app.init_resource::<HudVisibility>();
         app.init_resource::<DiskMutationGuard>();
@@ -1727,7 +2191,7 @@ mod profiling_tests {
                 drain_kalpa_logs,
                 handle_arcade_hotkeys,
                 sync_hud_visibility.after(handle_arcade_hotkeys),
-                sync_cartridge_button_variants,
+                sync_browser_buttons,
                 refresh_hud_status_text,
             ),
         );
@@ -1736,11 +2200,13 @@ mod profiling_tests {
             .spawn((Text::new(""), StatusTextRole::Header));
         app.world_mut().spawn((Text::new(""), StatusTextRole::Log));
         app.world_mut()
+            .spawn((Text::new(""), StatusTextRole::PageInfo));
+        app.world_mut()
             .resource_mut::<LogRingBuffer>()
             .push(kalpa::runtime::LogEntry {
                 level: kalpa::abi::LOG_LEVEL_INFO,
                 target: "kalpa::arcade".to_owned(),
-                message: "Loaded default arcade cartridge\nReady".to_owned(),
+                message: "Loaded default example\nReady".to_owned(),
             });
         for _ in 0..120 {
             app.update();

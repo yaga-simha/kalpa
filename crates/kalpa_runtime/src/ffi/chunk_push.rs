@@ -394,6 +394,19 @@ impl SharedSysData<'_> {
         out_slabs: &mut Vec<OwnedCmdSlab>,
         call: impl FnOnce(*mut SysCtx),
     ) {
+        let _ = self.exec_with_reused_worker_flags(reusable_slab, scratch, out_slabs, call);
+    }
+
+    /// Runs `call` using caller-supplied pre-allocated [`OwnedCmdSlab`] and [`WorkerScratch`]
+    /// buffers and returns the guest-written [`kalpa_abi::SysCtxHeader::obs_flags`] bitmask.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    pub(crate) fn exec_with_reused_worker_flags(
+        self,
+        reusable_slab: &mut OwnedCmdSlab,
+        scratch: &mut WorkerScratch,
+        out_slabs: &mut Vec<OwnedCmdSlab>,
+        call: impl FnOnce(*mut SysCtx),
+    ) -> u32 {
         let mut initial_slab = core::mem::take(reusable_slab);
         initial_slab.clear_keep_cap();
         let taken_scratch = core::mem::take(scratch);
@@ -404,6 +417,7 @@ impl SharedSysData<'_> {
         );
         let sys_ctx_ptr = ptr::from_mut(&mut worker).cast::<SysCtx>();
         call(sys_ctx_ptr);
+        let obs_flags = worker.header.obs_flags;
         let (recycled_slab, returned_scratch) = worker.finish_recycle(out_slabs);
         *scratch = returned_scratch;
         if let Some(slab) = recycled_slab {
@@ -413,6 +427,7 @@ impl SharedSysData<'_> {
         if !extra.is_empty() {
             out_slabs.extend(extra);
         }
+        obs_flags
     }
 }
 
@@ -427,7 +442,11 @@ impl<'w> SharedSysData<'w> {
 ///
 /// Each thread running guest callbacks owns its own `WorkerSysCtx` (avoiding lock contention on
 /// `CmdBuf` writes and reusing scratch vectors for sparse gathers and `ColView` slices).
+/// `header` MUST remain the first field (`#[repr(C)]`) so guest observers can toggle
+/// `OBS_CTX_STOP_PROPAGATE` directly at offset `0` without an FFI trampoline.
+#[repr(C)]
 pub(crate) struct WorkerSysCtx<'a, 'w> {
+    pub(crate) header: kalpa_abi::SysCtxHeader,
     pub(crate) shared: &'a SharedSysData<'w>,
     pub(crate) cmd_slab: OwnedCmdSlab,
     pub(crate) cmd_buf: CmdBuf,
@@ -452,6 +471,7 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
     ) -> Self {
         let cmd_buf = cmd_slab.as_cmd_buf();
         Self {
+            header: kalpa_abi::SysCtxHeader::default(),
             shared,
             cmd_slab,
             cmd_buf,

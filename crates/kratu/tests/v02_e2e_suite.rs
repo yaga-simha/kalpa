@@ -1942,18 +1942,19 @@ fn t1_f11_01_v01_canonical_scripts_unchanged() {
         common::standard_host_schema(),
         true,
     );
-    let coliseum_src =
-        include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
-    let (coliseum_mir, coliseum_warnings) = common::analyze_ok_with_warnings(coliseum_src);
-    assert!(
-        coliseum_warnings.iter().all(|w| w.code == "W0105"),
-        "[t1_f11_01_coliseum] unexpected non-W0105 warnings:\n{coliseum_warnings:#?}"
+    let mega_src = include_str!(
+        "../../../examples/sandbox/assets/scripts/stress/stress_compiler_mega.kratu"
     );
-    let (_, coliseum_clif) = compile_jit_with_clif(&coliseum_mir, syms.as_slice()).unwrap();
-    common::assert_clif_clean(&coliseum_clif);
-    let coliseum_wasm = compile_wasm(&coliseum_mir).unwrap();
-    assert_wasm_valid("t1_f11_01_coliseum", &coliseum_wasm.wasm_bytes);
-    let _coliseum_rust = transpile_rust(&coliseum_mir).unwrap();
+    let (mega_mir, mega_warnings) = common::analyze_ok_with_warnings(mega_src);
+    assert!(
+        mega_warnings.is_empty(),
+        "[t1_f11_01_stress_compiler_mega] unexpected warnings:\n{mega_warnings:#?}"
+    );
+    let (_, mega_clif) = compile_jit_with_clif(&mega_mir, syms.as_slice()).unwrap();
+    common::assert_clif_clean(&mega_clif);
+    let mega_wasm = compile_wasm(&mega_mir).unwrap();
+    assert_wasm_valid("t1_f11_01_stress_compiler_mega", &mega_wasm.wasm_bytes);
+    let _mega_rust = transpile_rust(&mega_mir).unwrap();
 }
 
 #[test]

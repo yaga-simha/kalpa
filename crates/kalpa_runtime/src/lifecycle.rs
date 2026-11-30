@@ -108,6 +108,23 @@ fn forward_picking_events(world: &mut World) {
     }
 }
 
+/// Drains UI-agnostic [`kalpa_sync::KalpaPendingHostEvents`] into Kratu entity observers with
+/// `ChildOf` propagation support.
+fn forward_host_entity_events(world: &mut World) {
+    let drained: Vec<kalpa_sync::QueuedHostEntityEvent> = world
+        .get_resource_mut::<kalpa_sync::KalpaPendingHostEvents>()
+        .map_or_else(Vec::new, |mut pending| pending.drain().collect());
+    for ev in drained {
+        let _ = crate::ffi::trigger_kalpa_entity_event_bytes(
+            world,
+            ev.event_name,
+            ev.target,
+            &ev.payload,
+            ev.bubble,
+        );
+    }
+}
+
 /// Saved `Time<Virtual>` snapshot captured in `First` and restored in `FixedLast`.
 #[derive(Resource, Default, Copy, Clone)]
 struct VirtualFrameTimeSnapshot(FrameTime);
@@ -277,6 +294,15 @@ impl Plugin for KalpaPlugin {
             PostUpdate,
             forward_picking_events.run_if(
                 |pending: Option<Res<kalpa_sync::PendingPointerEvents>>| {
+                    pending.is_some_and(|p| !p.events.is_empty())
+                },
+            ),
+        );
+
+        app.add_systems(
+            PostUpdate,
+            forward_host_entity_events.run_if(
+                |pending: Option<Res<kalpa_sync::KalpaPendingHostEvents>>| {
                     pending.is_some_and(|p| !p.events.is_empty())
                 },
             ),

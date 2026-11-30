@@ -391,6 +391,7 @@ fn build_default_host_schema() -> HostSchema {
             host_type!("TransformLayout", 24, 4, true, 2, [size: U32 => 0, align: U32 => 4, translation_offset: U32 => 8, rotation_offset: U32 => 12, scale_offset: U32 => 16], |b| for (d, v) in b.as_chunks_mut::<4>().0.iter_mut().zip([48u32, 16, 0, 16, 32]) { d.copy_from_slice(&v.to_le_bytes()); }),
         ],
         events: vec![],
+        structs: vec![],
         messages: vec![host_type!("AppExit", 1, 1, false, 8, [code: U8 => 0], |_| {})],
         extern_fns: vec![ef],
         extern_systems: vec![],

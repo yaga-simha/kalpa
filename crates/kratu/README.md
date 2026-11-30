@@ -32,7 +32,7 @@ It ships both:
 ### Run Directly from the Workspace
 
 ```bash
-cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/cube.kratu
+cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/features/01_ecs_queries.kratu
 ```
 
 ### Build a Standalone Release Binary
@@ -90,7 +90,7 @@ EXIT CODES:
 
 ```bash
 # Run directly from the workspace
-cargo run -p kratu --bin kratu-fmt -- examples/sandbox/assets/scripts/cube.kratu
+cargo run -p kratu --bin kratu-fmt -- examples/sandbox/assets/scripts/features/01_ecs_queries.kratu
 cargo run -p kratu --bin kratu-fmt -- --check examples/sandbox/assets/scripts/
 
 # Build / install
@@ -124,7 +124,7 @@ EXIT CODES:
 
 ```bash
 # Run directly from the workspace
-cargo run -p kratu --bin kratu-lint -- examples/sandbox/assets/scripts/cube.kratu
+cargo run -p kratu --bin kratu-lint -- examples/sandbox/assets/scripts/features/01_ecs_queries.kratu
 cargo run -p kratu --bin kratu-lint -- --deny-warnings examples/sandbox/assets/scripts/
 cargo run -p kratu --bin kratu-lint -- --list-lints
 
@@ -264,8 +264,8 @@ Notice that pure-ECS scripts emit **zero** `kalpa_sync`, `kalpa_abi`, or `kalpa_
 ### 2. Real Workspace Scripts, Batch Mode, Stdin, and CI Checks
 
 ```bash
-# Transpile the live 3D cube script (emits `use kalpa_sync::{KalpaSyncPlugin, ...};` + `kalpa_abi::InlineStr`)
-cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/cube.kratu -o generated/cube.rs
+# Transpile an ECS feature script (emits `use kalpa_sync::{KalpaSyncPlugin, ...};` + `kalpa_abi::InlineStr`)
+cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/features/01_ecs_queries.kratu -o generated/ecs_queries.rs
 
 # Transpile the pure-ECS combat arena fixture to stdout
 cargo run -p kratu --bin kratu-transpile -- examples/sandbox/tests/fixtures/arena.kratu
@@ -300,7 +300,7 @@ fn main() {
 ```
 
 - **Pure-ECS scripts** (like `spinner.kratu` and `examples/sandbox/tests/fixtures/arena.kratu`) require **only** `bevy = "0.20.1"` in your crate's `Cargo.toml`.
-- **Rendering / named-entity scripts** (like `examples/sandbox/assets/scripts/cube.kratu`) that use `SurfaceParams`, `ShaderUniforms`, `SurfaceAssets`, `MeshSource`, `LightParams`, `CameraParams`, or `InlineStr` also require `kalpa_sync` and/or `kalpa_abi` in your `Cargo.toml`.
+- **Rendering / named-entity scripts** (like `examples/sandbox/assets/scripts/features/01_ecs_queries.kratu`) that use `SurfaceParams`, `ShaderUniforms`, `SurfaceAssets`, `MeshSource`, `LightParams`, `CameraParams`, or `InlineStr` also require `kalpa_sync` and/or `kalpa_abi` in your `Cargo.toml`.
 
 For automated compile-time graduation inside `build.rs` using the `kratu` library API, see [`examples/sandbox/build.rs`](../../examples/sandbox/build.rs).
 

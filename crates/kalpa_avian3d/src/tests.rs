@@ -75,10 +75,18 @@ fn pod_layouts_and_schema_specs_match_abi() {
     assert_eq!(align_of::<RayProbe>(), 4);
     assert_eq!(size_of::<RayProbeHit>(), 24);
     assert_eq!(align_of::<RayProbeHit>(), 8);
-    assert_eq!(size_of::<CollisionHit>(), 24);
+    assert_eq!(size_of::<CollisionHit>(), 32);
     assert_eq!(align_of::<CollisionHit>(), 8);
-    assert_eq!(size_of::<CollisionEnded>(), 24);
+    assert_eq!(offset_of!(CollisionHit, entity), 0);
+    assert_eq!(offset_of!(CollisionHit, other), 8);
+    assert_eq!(offset_of!(CollisionHit, normal), 16);
+    assert_eq!(offset_of!(CollisionHit, impulse), 28);
+    assert_eq!(size_of::<CollisionEnded>(), 32);
     assert_eq!(align_of::<CollisionEnded>(), 8);
+    assert_eq!(offset_of!(CollisionEnded, entity), 0);
+    assert_eq!(offset_of!(CollisionEnded, other), 8);
+    assert_eq!(offset_of!(CollisionEnded, normal), 16);
+    assert_eq!(offset_of!(CollisionEnded, impulse), 28);
 
     assert_eq!(AVIAN_POD_COMPONENT_SPECS.len(), 10);
     assert_eq!(AVIAN_OPAQUE_RESOURCE_SPECS.len(), 1);
@@ -677,6 +685,7 @@ fn collision_start_and_end_forward_to_collision_hit_and_ended() {
     assert_eq!(
         ended,
         Some(CollisionEnded {
+            entity: ball,
             other: floor.to_bits(),
             normal: [0.0; 3],
             impulse: 0.0,
@@ -1074,4 +1083,101 @@ fn scene_hierarchy_propagates_and_toggles_sensor_stopping_at_nested_body_collide
     assert!(app.world().get::<Sensor>(nested_body).is_none());
     assert!(app.world().get::<Sensor>(nested_leaf).is_none());
     let _ = hull_root;
+}
+
+#[test]
+fn distinct_bevy_collision_hit_and_ended_entity_observers_fire_independently() {
+    #[derive(Resource, Default)]
+    struct ObserverLog {
+        hits: Vec<(Entity, u64, f32)>,
+        ended: Vec<(Entity, u64)>,
+    }
+
+    fn on_hit(ev: On<CollisionHit>, mut log: ResMut<ObserverLog>) {
+        log.hits.push((ev.event_target(), ev.other, ev.impulse));
+    }
+
+    fn on_ended(ev: On<CollisionEnded>, mut log: ResMut<ObserverLog>) {
+        log.ended.push((ev.event_target(), ev.other));
+    }
+
+    let mut app = headless_avian_app();
+    app.init_resource::<ObserverLog>();
+
+    let floor = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 1,
+                shape_kind: 0,
+                dims: [20.0, 1.0, 20.0, 0.0],
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, -0.5, 0.0),
+        ))
+        .id();
+
+    let ball = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 0,
+                shape_kind: 1,
+                dims: [0.5, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ))
+        .observe(on_hit)
+        .observe(on_ended)
+        .id();
+
+    for _ in 0..45 {
+        app.update();
+        if !app.world().resource::<ObserverLog>().hits.is_empty() {
+            break;
+        }
+    }
+
+    {
+        let log = app.world().resource::<ObserverLog>();
+        assert!(
+            log.hits
+                .iter()
+                .any(|(target, other, _)| *target == ball && *other == floor.to_bits()),
+            "expected On<CollisionHit> entity observer to fire for ball hitting floor, got {:?}",
+            log.hits
+        );
+        assert!(
+            log.ended.is_empty(),
+            "On<CollisionEnded> must not fire on CollisionHit, got {:?}",
+            log.ended
+        );
+    }
+
+    if let Some(mut pos) = app.world_mut().get_mut::<Position>(ball) {
+        pos.0 = Vec3::new(0.0, 20.0, 0.0);
+    }
+    if let Some(mut tf) = app.world_mut().get_mut::<Transform>(ball) {
+        tf.translation = Vec3::new(0.0, 20.0, 0.0);
+    }
+    if let Some(mut vel) = app.world_mut().get_mut::<LinearVelocity>(ball) {
+        vel.0 = Vec3::ZERO;
+    }
+
+    for _ in 0..10 {
+        app.update();
+        if !app.world().resource::<ObserverLog>().ended.is_empty() {
+            break;
+        }
+    }
+
+    let log = app.world().resource::<ObserverLog>();
+    assert!(
+        log.ended
+            .iter()
+            .any(|(target, other)| *target == ball && *other == floor.to_bits()),
+        "expected On<CollisionEnded> entity observer to fire for ball leaving floor, got {:?}",
+        log.ended
+    );
 }

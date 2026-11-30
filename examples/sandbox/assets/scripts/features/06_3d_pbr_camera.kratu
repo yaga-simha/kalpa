@@ -1,0 +1,166 @@
+// ============================================================================
+// Feature 06: 3D PBR, Cameras, Lights & Post-Processing
+// ============================================================================
+// Demonstrates `bevy_pbr` (`SurfaceParams`, `SurfaceAssets`, `MeshSource`),
+// `bevy_light` (`LightParams`, `KalpaNotShadowCaster`, `AmbientParams`),
+// `bevy_camera` (`CameraParams`, `KalpaHidden`), and `bevy_post_process`
+// (`PostProcessParams`: Bloom, Tonemapping, DistanceFog).
+//
+// Note: `bevy_camera_controller` (`FlyCamParams`, `PanOrbitParams`) is an
+// opt-in `kalpa/bevy_camera_controller` feature currently listed in
+// `.kalpa/schema_manifest.json`'s `disabled_catalog` under default sandbox features.
+
+@meta(title: "06 - 3D PBR, Lights & Camera", color: "#f59e0b")
+module features::pbr_camera_3d;
+
+use kalpa::prelude;
+
+extern component KalpaNotShadowCaster, KalpaHidden, PostProcessParams;
+extern resource AmbientParams;
+
+tag HeroMesh, AuxCamera;
+
+component OrbitSpin require(Transform) {
+    speed: f32 = 0.85,
+}
+
+sys setup_3d_pbr_stage(ambient: &mut AmbientParams) {
+    ambient.color = vec4(0.18, 0.22, 0.34, 1.0);
+    ambient.brightness = 280.0;
+
+    // Primary HDR perspective camera with Bloom, AgX tonemapping, and exponential fog.
+    spawn {
+        EntityName("main_3d_camera"),
+        Transform {
+            translation: vec3(0.0, 4.0, 9.0),
+            rotation: math::quat_from_euler(vec3(-0.36, 0.0, 0.0)),
+        },
+        CameraParams {
+            clear_color: vec4(0.03, 0.04, 0.08, 1.0),
+            fov_deg: 48.0,
+            near: 0.1,
+            far: 400.0,
+            active: 1_u8,
+            projection_mode: 0_u8,
+            hdr: 1_u8,
+            order: 0_i8,
+        },
+        PostProcessParams {
+            bloom_intensity: 0.24,
+            bloom_threshold: 0.95,
+            fog_color: vec4(0.04, 0.06, 0.12, 1.0),
+            fog_start: 12.0,
+            fog_end: 64.0,
+            fog_density: 0.015,
+            tonemapping: 5_u8,
+            bloom_enabled: 1_u8,
+            fog_mode: 2_u8,
+        },
+    };
+
+    // Secondary camera initially hidden via `KalpaHidden` (toggled with `V`).
+    spawn {
+        EntityName("aux_ortho_camera"),
+        AuxCamera,
+        KalpaHidden,
+        Transform {
+            translation: vec3(0.0, 10.0, 0.0),
+            rotation: math::quat_from_euler(vec3(-1.5708, 0.0, 0.0)),
+        },
+        CameraParams {
+            clear_color: vec4(0.02, 0.02, 0.05, 1.0),
+            active: 0_u8,
+            projection_mode: 1_u8,
+            ortho_scale: 0.02,
+            order: 1_i8,
+        },
+    };
+
+    // Directional sun + dynamic spotlight.
+    spawn {
+        EntityName("sun_directional"),
+        Transform {
+            translation: vec3(6.0, 12.0, 6.0),
+            rotation: math::quat_from_euler(vec3(-0.85, 0.65, 0.0)),
+        },
+        LightParams {
+            kind: 1_u8,
+            color: vec4(1.0, 0.95, 0.88, 1.0),
+            intensity: 6500.0,
+            shadows_enabled: 1_u8,
+        },
+    };
+
+    spawn {
+        EntityName("accent_spot"),
+        Transform {
+            translation: vec3(-3.5, 4.5, 3.0),
+            rotation: math::quat_from_euler(vec3(-0.75, -0.65, 0.0)),
+        },
+        LightParams {
+            kind: 2_u8,
+            color: vec4(0.25, 0.82, 1.0, 1.0),
+            intensity: 420000.0,
+            range: 24.0,
+            shadows_enabled: 1_u8,
+            inner_angle: 0.25,
+            outer_angle: 0.55,
+        },
+    };
+
+    // Metallic textured PBR hero sphere + non-shadow-casting unlit floor plane.
+    spawn {
+        EntityName("pbr_hero_sphere"),
+        HeroMesh,
+        OrbitSpin { speed: 1.1 },
+        Transform { translation: vec3(0.0, 1.4, 0.0) },
+        MeshSource { kind: 1_u8, dims: vec4(0.85, 0.0, 0.0, 0.0) },
+        SurfaceParams {
+            base_color: vec4(0.92, 0.96, 1.0, 1.0),
+            emissive: vec4(0.04, 0.14, 0.24, 1.0),
+            metallic: 0.85,
+            roughness: 0.18,
+            uv_scale: vec2(2.0, 2.0),
+        },
+        SurfaceAssets { tex_paths: [0: "textures/mrb_chrome.png", ..] },
+    };
+
+    spawn {
+        EntityName("pbr_ground"),
+        KalpaNotShadowCaster,
+        Transform { translation: vec3::ZERO },
+        MeshSource { kind: 2_u8, dims: vec4(18.0, 0.0, 18.0, 0.0) },
+        SurfaceParams {
+            base_color: vec4(0.16, 0.19, 0.25, 1.0),
+            metallic: 0.1,
+            roughness: 0.72,
+            cull_mode: 2_u8,
+        },
+    };
+}
+
+sys animate_3d_pbr(time: &FrameTime, input: &InputSnapshot) {
+    let dt = time.fixed_dt;
+    let t = time.elapsed as f32;
+
+    query(spin: &OrbitSpin, tf: &mut Transform, surf: &mut SurfaceParams)
+        .with<HeroMesh>()
+        .update(|(spin, tf, surf)| {
+            tf.rotation = math::quat_from_euler(vec3(0.25 * t, spin.speed * t, 0.0));
+            surf.uv_offset = vec2(t * 0.08, 0.0);
+            surf.roughness = 0.15 + 0.15 * (0.5 + 0.5 * sin(t * 1.4));
+        });
+
+    if input.just_pressed(Key::V) {
+        query(cam: &mut CameraParams)
+            .with<AuxCamera>()
+            .update(|(cam)| {
+                cam.active = if cam.active == 0_u8 { 1_u8 } else { 0_u8 };
+            });
+    }
+
+    let _keep_dt = dt;
+}
+
+schedule Startup { setup_3d_pbr_stage }
+schedule FixedUpdate { animate_3d_pbr }

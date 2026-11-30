@@ -13,46 +13,71 @@ mod prof {
     use bevy::prelude::*;
     use bevy::state::app::StatesPlugin;
     use bevy::time::{Fixed, TimeUpdateStrategy};
+    use kalpa::avian3d::KalpaAvianPlugin;
     use kalpa::runtime::{
-        DEFAULT_MOD_HEAP_LIMIT, KalpaPlugin, KalpaWorldExt, build_host_schema, host_api_syms,
+        DEFAULT_MOD_HEAP_LIMIT, KalpaPlugin, KalpaWorldExt, build_host_schema,
+        host_api_syms_for_world,
     };
 
     #[cfg(feature = "profiling-alloc")]
     #[global_allocator]
     static ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
-    const CUBE_SRC: &str = include_str!("../assets/scripts/cube.kratu");
+    const ECS_QUERIES_SRC: &str =
+        include_str!("../assets/scripts/features/01_ecs_queries.kratu");
     const ARENA_SRC: &str = include_str!("fixtures/arena.kratu");
-    const NEON_BREAKER_SRC: &str = include_str!("../assets/scripts/games/neon_breaker.kratu");
-    const CYBER_SNAKE_SRC: &str = include_str!("../assets/scripts/games/cyber_snake.kratu");
-    const ORBITAL_TD_SRC: &str = include_str!("../assets/scripts/games/orbital_td.kratu");
-    const COLISEUM_FX_SRC: &str = include_str!("../assets/scripts/games/coliseum_fx.kratu");
-    const COLISEUM_SRC: &str = include_str!("../assets/scripts/games/coliseum.kratu");
+    const PHYSICS_UI_SRC: &str =
+        include_str!("../assets/scripts/combined/physics_ui_sandbox.kratu");
+    const TACTICAL_HUD_SRC: &str =
+        include_str!("../assets/scripts/combined/tactical_fsm_hud.kratu");
+    const ARCADE_2D_SRC: &str =
+        include_str!("../assets/scripts/combined/arcade_2d_shader_audio.kratu");
+    const PAR_SWARM_SRC: &str =
+        include_str!("../assets/scripts/stress/stress_par_swarm.kratu");
 
-    fn new_headless_app() -> App {
+    fn new_headless_app(with_physics: bool) -> App {
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, StatesPlugin, KalpaPlugin::default()));
+        if with_physics {
+            app.add_plugins((
+                MinimalPlugins,
+                StatesPlugin,
+                TransformPlugin,
+                bevy::asset::AssetPlugin::default(),
+                bevy::world_serialization::WorldSerializationPlugin,
+                bevy::mesh::MeshPlugin,
+                KalpaPlugin::default(),
+                KalpaAvianPlugin,
+            ));
+            app.init_asset::<Shader>();
+            app.init_asset::<Image>();
+            app.init_asset::<Font>();
+        } else {
+            app.add_plugins((MinimalPlugins, StatesPlugin, KalpaPlugin::default()));
+        }
         app.init_resource::<ButtonInput<KeyCode>>();
         app.init_resource::<ButtonInput<MouseButton>>();
         app.insert_resource(Time::<Fixed>::from_hz(60.0));
         app.insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+        app.finish();
+        app.cleanup();
         app
     }
 
     #[hotpath::measure]
     fn compile_and_mount(app: &mut App, src: &str) {
         let schema = build_host_schema(app.world());
+        let syms = host_api_syms_for_world(app.world());
         let parsed = kratu::parse(src);
         assert!(parsed.diagnostics.is_empty());
         let (mir, _) = kratu::sema::analyze_with_warnings(&parsed, &schema).expect("sema");
-        let compiled = kratu::compile_jit(&mir, &host_api_syms()).expect("compile_jit");
+        let compiled = kratu::compile_jit(&mir, &syms).expect("compile_jit");
         app.world_mut()
             .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
             .expect("load_compiled_kratu");
     }
 
     #[hotpath::measure]
-    fn tick_orbit_cube_10(app: &mut App) {
+    fn tick_ecs_queries_10(app: &mut App) {
         for _ in 0..10 {
             app.update();
         }
@@ -66,41 +91,39 @@ mod prof {
     }
 
     #[hotpath::measure]
-    fn tick_neon_breaker_frame(app: &mut App) {
+    fn tick_physics_ui_frame(app: &mut App) {
         app.update();
     }
 
     #[hotpath::measure]
-    fn tick_cyber_snake_frame(app: &mut App) {
+    fn tick_tactical_hud_frame(app: &mut App) {
         app.update();
     }
 
     #[hotpath::measure]
-    fn tick_orbital_td_frame(app: &mut App) {
+    fn tick_arcade_2d_frame(app: &mut App) {
         app.update();
     }
 
     #[hotpath::measure]
-    fn tick_coliseum_frame(app: &mut App) {
+    fn tick_par_swarm_frame(app: &mut App) {
         app.update();
     }
 
     #[test]
-    fn hotpath_profile_sandbox_games() {
-        let _guard = hotpath::HotpathGuardBuilder::new("sandbox_games")
+    fn hotpath_profile_sandbox_examples() {
+        let _guard = hotpath::HotpathGuardBuilder::new("sandbox_examples")
             .functions_limit(30)
             .build();
 
-        // 1. Orbit cube (JIT 10-tick batches)
-        let mut cube = new_headless_app();
-        compile_and_mount(&mut cube, CUBE_SRC);
-        cube.update();
+        let mut ecs = new_headless_app(false);
+        compile_and_mount(&mut ecs, ECS_QUERIES_SRC);
+        ecs.update();
         for _ in 0..20 {
-            tick_orbit_cube_10(&mut cube);
+            tick_ecs_queries_10(&mut ecs);
         }
 
-        // 2. Combat arena (JIT 10-tick batches in Active/Fighting state)
-        let mut arena = new_headless_app();
+        let mut arena = new_headless_app(false);
         compile_and_mount(&mut arena, ARENA_SRC);
         arena.update();
         arena
@@ -118,42 +141,40 @@ mod prof {
             tick_combat_arena_10(&mut arena);
         }
 
-        // 3. Arcade 60 Hz frame ticks across 2D + 3D flagship games
-        let mut neon = new_headless_app();
-        compile_and_mount(&mut neon, NEON_BREAKER_SRC);
+        let mut phys_ui = new_headless_app(true);
+        compile_and_mount(&mut phys_ui, PHYSICS_UI_SRC);
         for _ in 0..3 {
-            neon.update();
+            phys_ui.update();
         }
         for _ in 0..40 {
-            tick_neon_breaker_frame(&mut neon);
+            tick_physics_ui_frame(&mut phys_ui);
         }
 
-        let mut snake = new_headless_app();
-        compile_and_mount(&mut snake, CYBER_SNAKE_SRC);
+        let mut tact = new_headless_app(false);
+        compile_and_mount(&mut tact, TACTICAL_HUD_SRC);
         for _ in 0..3 {
-            snake.update();
+            tact.update();
         }
         for _ in 0..40 {
-            tick_cyber_snake_frame(&mut snake);
+            tick_tactical_hud_frame(&mut tact);
         }
 
-        let mut td = new_headless_app();
-        compile_and_mount(&mut td, ORBITAL_TD_SRC);
+        let mut arc2d = new_headless_app(false);
+        compile_and_mount(&mut arc2d, ARCADE_2D_SRC);
         for _ in 0..3 {
-            td.update();
+            arc2d.update();
         }
         for _ in 0..40 {
-            tick_orbital_td_frame(&mut td);
+            tick_arcade_2d_frame(&mut arc2d);
         }
 
-        let mut coliseum = new_headless_app();
-        compile_and_mount(&mut coliseum, COLISEUM_FX_SRC);
-        compile_and_mount(&mut coliseum, COLISEUM_SRC);
+        let mut swarm = new_headless_app(false);
+        compile_and_mount(&mut swarm, PAR_SWARM_SRC);
         for _ in 0..3 {
-            coliseum.update();
+            swarm.update();
         }
         for _ in 0..40 {
-            tick_coliseum_frame(&mut coliseum);
+            tick_par_swarm_frame(&mut swarm);
         }
     }
 }

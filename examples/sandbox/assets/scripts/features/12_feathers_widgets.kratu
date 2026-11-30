@@ -1,0 +1,200 @@
+// ============================================================================
+// Feature 12: Bevy Feathers & UI Widgets (`bevy_feathers` + `bevy_ui_widgets`)
+// ============================================================================
+// Demonstrates `UiPane`/`UiPaneHeader`/`UiPaneBody`, `UiScrollArea`, `UiDockGroup`/
+// `UiDockTab`, `UiSplitter`, `UiDialog`, `UiFlexRow`/`UiFlexColumn`, `UiSlot`,
+// `UiLabel`, `UiBadge`, `UiDivider`, `UiProgressBar`, `UiSpinner`, `UiButton`,
+// `UiCheckbox`, `UiToggleSwitch`, `UiRadioGroup`/`UiRadioButton`, `UiSlider`,
+// `UiColorSlider`/`UiColorPlane`/`UiColorSwatch`/`UiColorSwatchGrid`,
+// `UiTextInput`, `UiNumberInput`, `UiSelect`, `UiMenuButton`/`UiMenuPopup`/
+// `UiMenuItem`, `UiThemeToken` + `UiTheme`/`FeathersTheme`, and `observe(...)`
+// + `stop_propagation()`.
+
+@meta(title: "12 - Feathers Widgets & Theme", color: "#38bdf8")
+module features::feathers_widgets;
+
+use kalpa::prelude;
+
+extern struct UiVal, UiTextHandle, UiSliceHandle;
+extern opaque resource UiPool, UiTheme;
+extern resource FeathersTheme;
+
+extern component UiLayout, UiSlot, UiPane, UiPaneHeader, UiPaneHeaderDivider, UiPaneBody;
+extern component UiScrollArea, UiDockGroup, UiDockTab, UiSplitter, UiDialog;
+extern component UiFlexRow, UiFlexColumn, UiLabel, UiBadge, UiDivider, UiProgressBar, UiSpinner;
+extern component UiButton, UiCheckbox, UiToggleSwitch, UiRadioGroup, UiRadioButton;
+extern component UiSlider, UiColorSlider, UiColorPlane, UiColorSwatch, UiColorSwatchGrid;
+extern component UiTextInput, UiNumberInput, UiSelect, UiMenuButton, UiMenuPopup, UiMenuItem;
+extern component UiThemeToken;
+
+extern entity event UiActivate, UiValueChange, UiValueCommit, UiCheckedChange;
+extern entity event UiTextChange, UiTextSubmit, UiMenuSelect, UiDialogClose;
+
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+extern fn ui_pool::alloc_options(pool: &mut UiPool) -> UiSliceHandle;
+extern fn ui_pool::push_option(pool: &mut UiPool, h: UiSliceHandle, label: InlineStr<64>);
+extern fn ui_pool::alloc_swatches(pool: &mut UiPool) -> UiSliceHandle;
+extern fn ui_pool::push_swatch(pool: &mut UiPool, h: UiSliceHandle, color: vec4);
+extern fn feathers_theme::set_token(theme: &mut UiTheme, token: InlineStr<48>, color: vec4);
+extern fn feathers_theme::reset_token(theme: &mut UiTheme, token: InlineStr<48>);
+
+tag LiveProgressBar;
+
+resource FeathersGalleryState {
+    pane_bubbles: u32 = 0,
+    button_clicks: u32 = 0,
+    slider_val: f32 = 0.45,
+    number_val: f64 = 440.0,
+    checked: bool = true,
+    menu_id: u32 = 0,
+    text_len: u32 = 0,
+    dialog_open: bool = false,
+}
+
+on on_pane_activate(_ev: UiActivate, _target: Entity, st: &mut FeathersGalleryState) {
+    st.pane_bubbles += 1_u32;
+}
+
+on on_btn_stop_activate(_ev: UiActivate, _target: Entity, st: &mut FeathersGalleryState) {
+    st.button_clicks += 1_u32;
+    stop_propagation();
+}
+
+on on_theme_btn_activate(_ev: UiActivate, _target: Entity, ftheme: &mut FeathersTheme, ui_theme: &mut UiTheme) {
+    if ftheme.preset == 0_u8 {
+        ftheme.preset = 1_u8;
+        feathers_theme::set_token(ui_theme, "feathers.text.main", vec4(0.15, 0.72, 0.96, 1.0));
+    } else {
+        ftheme.preset = 0_u8;
+        feathers_theme::reset_token(ui_theme, "feathers.text.main");
+    }
+    stop_propagation();
+}
+
+on on_slider_change(ev: UiValueChange, _target: Entity, st: &mut FeathersGalleryState) {
+    st.slider_val = ev.value;
+    query(bar: &mut UiProgressBar).with<LiveProgressBar>().update(|(bar)| {
+            bar.value = ev.value;
+        });
+}
+
+on on_number_commit(ev: UiValueCommit, _target: Entity, st: &mut FeathersGalleryState) {
+    st.number_val = ev.value_f64;
+}
+
+on on_check_change(ev: UiCheckedChange, _target: Entity, st: &mut FeathersGalleryState) {
+    st.checked = ev.checked != 0_u8;
+}
+
+on on_text_change(ev: UiTextChange, _target: Entity, st: &mut FeathersGalleryState) {
+    st.text_len = ev.len;
+}
+
+on on_text_submit(ev: UiTextSubmit, _target: Entity, st: &mut FeathersGalleryState) {
+    st.text_len = ev.len;
+}
+
+on on_menu_select(ev: UiMenuSelect, _target: Entity, st: &mut FeathersGalleryState) {
+    st.menu_id = ev.item_id;
+}
+
+on on_dialog_close(_ev: UiDialogClose, _target: Entity, st: &mut FeathersGalleryState) {
+    st.dialog_open = false;
+}
+
+sys spawn_feathers_showcase(pool: &mut UiPool) {
+    let title_h = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, title_h, "Feathers Control Deck");
+
+    let opts_h = ui_pool::alloc_options(pool);
+    ui_pool::push_option(pool, opts_h, "Low");
+    ui_pool::push_option(pool, opts_h, "Medium");
+    ui_pool::push_option(pool, opts_h, "Ultra");
+
+    let sw_h = ui_pool::alloc_swatches(pool);
+    ui_pool::push_swatch(pool, sw_h, vec4(0.95, 0.30, 0.35, 1.0));
+    ui_pool::push_swatch(pool, sw_h, vec4(0.25, 0.85, 0.55, 1.0));
+    ui_pool::push_swatch(pool, sw_h, vec4(0.25, 0.60, 1.0, 1.0));
+
+    spawn {
+        EntityName("feathers_showcase_root"),
+        UiLayout { width: ui::px(420.0), height: ui::px(560.0), flex_direction: 1_u8 },
+        UiThemeToken { token_name: "feathers.surface.pane", color: vec4(0.09, 0.11, 0.15, 0.96), override_active: 1_u8 },
+        UiPane { bordered: 1_u8, collapsible: 1_u8, padding: 10.0, gap: 8.0 },
+        observe(on_pane_activate),
+        children [
+            spawn {
+                UiSlot { slot: 1_u8 },
+                UiPaneHeader { compact: 0_u8 },
+                children [
+                    spawn { UiLabel { pool_handle: title_h, variant: 1_u8, themed: 1_u8 } },
+                    spawn { UiBadge { text: "v0.2", variant: 1_u8 } },
+                ],
+            },
+            spawn { UiPaneHeaderDivider },
+            spawn {
+                UiSlot { slot: 3_u8 },
+                UiPaneBody {},
+                UiScrollArea { vertical: 1_u8, auto_hide_scrollbars: 1_u8 },
+                children [
+                    spawn {
+                        UiFlexRow { gap: 8.0, wrap: 1_u8 },
+                        children [
+                            spawn { UiButton { label: "Action", variant: 1_u8 }, observe(on_btn_stop_activate) },
+                            spawn { UiButton { label: "Theme", variant: 2_u8 }, observe(on_theme_btn_activate) },
+                            spawn { UiSpinner { size: 18.0, speed: 1.5, active: 1_u8 } },
+                        ],
+                    },
+                    spawn { UiDivider { orientation: 0_u8, thickness: 1.0 } },
+                    spawn {
+                        UiFlexColumn { gap: 6.0 },
+                        children [
+                            spawn { UiSlider { value: 0.45, min: 0.0, max: 1.0, step: 0.05, precision: 2 }, observe(on_slider_change) },
+                            spawn { LiveProgressBar, UiProgressBar { value: 0.45, min: 0.0, max: 1.0 } },
+                            spawn { UiCheckbox { label: "Enabled", checked: 1_u8 }, observe(on_check_change) },
+                            spawn { UiToggleSwitch { checked: 1_u8 } },
+                            spawn { UiNumberInput { value: 440.0, min: 20.0, max: 20000.0, step: 10.0, precision: 1_i8 }, observe(on_number_commit) },
+                            spawn { UiTextInput { text: "Kalpa", max_len: 64_u32 }, observe(on_text_change), observe(on_text_submit) },
+                            spawn { UiSelect { options_handle: opts_h, selected_index: 1 } },
+                            spawn {
+                                UiRadioGroup { selected_index: 0 },
+                                children [
+                                    spawn { UiRadioButton { label: "Alpha", value_index: 0, checked: 1_u8 } },
+                                    spawn { UiRadioButton { label: "Beta", value_index: 1, checked: 0_u8 } },
+                                ],
+                            },
+                            spawn { UiColorSlider { base_color: vec4(0.2, 0.8, 1.0, 1.0), value: 0.6, channel: 0_u8 } },
+                            spawn { UiColorPlane { x: 0.7, y: 0.8, z: 0.5, alpha: 1.0 } },
+                            spawn { UiColorSwatch { color: vec4(0.2, 0.8, 1.0, 1.0), selected: 1_u8 } },
+                            spawn { UiColorSwatchGrid { colors_handle: sw_h, selected_index: 0, columns: 3_u32 } },
+                            spawn {
+                                UiMenuButton { label: "Presets" },
+                                children [
+                                    spawn {
+                                        UiMenuPopup { open: 0_u8, max_visible: 4_u32 },
+                                        children [
+                                            spawn { UiMenuItem { label: "Default", item_id: 1_u32 }, observe(on_menu_select) },
+                                        ],
+                                    },
+                                ],
+                            },
+                            spawn {
+                                UiDockGroup { active_tab: 0 },
+                                children [spawn { UiDockTab { title: "Inspector", active: 1_u8 } }],
+                            },
+                            spawn { UiSplitter { orientation: 0_u8, ratio: 0.5, min_ratio: 0.2, max_ratio: 0.8 } },
+                        ],
+                    },
+                ],
+            },
+            spawn {
+                UiDialog { title: "Preferences", open: 0_u8, modal: 1_u8, width: 300.0 },
+                observe(on_dialog_close),
+            },
+        ],
+    };
+}
+
+schedule Startup { spawn_feathers_showcase }

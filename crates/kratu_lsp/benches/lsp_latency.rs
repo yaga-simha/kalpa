@@ -3,10 +3,10 @@
 //! Criterion latency benchmarks for `kratu_lsp`.
 //!
 //! Covers:
-//! - `didOpen` and `didChange` diagnostic latency on `cube.kratu`, `arena.kratu`, and
-//!   `coliseum.kratu` (verifying the `< 1 ms` live-editing KPI).
-//! - `hover`, `completion`, `definition`, and `documentSymbol` latency on `cube.kratu` and
-//!   `coliseum.kratu`.
+//! - `didOpen` and `didChange` diagnostic latency on `01_ecs_queries.kratu`, `arena.kratu`, and
+//!   `05_parallel_simd.kratu` (verifying the `< 1 ms` live-editing KPI).
+//! - `hover`, `completion`, `definition`, and `documentSymbol` latency on `01_ecs_queries.kratu` and
+//!   `05_parallel_simd.kratu`.
 
 use std::hint::black_box;
 
@@ -14,10 +14,11 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use kratu_lsp::LspState;
 use serde_json::{Value, json};
 
-const CUBE_SCRIPT: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+const ECS_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 const ARENA_SCRIPT: &str = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
-const COLISEUM_SCRIPT: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
+const SIMD_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/05_parallel_simd.kratu");
 
 fn cursor_pos(src: &str, needle: &str) -> Value {
     let offset = src
@@ -52,9 +53,9 @@ fn large_50kb_script() -> String {
 fn bench_diagnostics(c: &mut Criterion) {
     let large_src = large_50kb_script();
     let scripts: [(&str, &str, &str); 4] = [
-        ("cube", "file:///cube.kratu", CUBE_SCRIPT),
+        ("ecs_queries", "file:///01_ecs_queries.kratu", ECS_SCRIPT),
         ("arena", "file:///arena.kratu", ARENA_SCRIPT),
-        ("coliseum", "file:///coliseum.kratu", COLISEUM_SCRIPT),
+        ("parallel_simd", "file:///05_parallel_simd.kratu", SIMD_SCRIPT),
         ("large_50kb", "file:///large_50kb.kratu", &large_src),
     ];
 
@@ -103,19 +104,19 @@ fn bench_diagnostics(c: &mut Criterion) {
     }
 
     // Broken-syntax mid-edit LKG fallback didChange benchmark
-    let broken_cube = format!("{CUBE_SCRIPT}\nsys __mid_edit {{ let x = c.tf.; }}\n");
+    let broken_ecs = format!("{ECS_SCRIPT}\nsys __mid_edit {{ let x = c.tf.; }}\n");
     let mut lkg_state = LspState::new();
-    lkg_state.upsert("file:///lkg.kratu".into(), CUBE_SCRIPT.into());
+    lkg_state.upsert("file:///lkg.kratu".into(), ECS_SCRIPT.into());
     let lkg_change_a = json!({
         "textDocument": { "uri": "file:///lkg.kratu", "version": 2 },
-        "contentChanges": [{ "text": broken_cube }],
+        "contentChanges": [{ "text": broken_ecs }],
     });
     let lkg_change_b = json!({
         "textDocument": { "uri": "file:///lkg.kratu", "version": 3 },
-        "contentChanges": [{ "text": format!("{broken_cube}\n// broken v2\n") }],
+        "contentChanges": [{ "text": format!("{broken_ecs}\n// broken v2\n") }],
     });
     let mut lkg_toggle = false;
-    group.bench_function("didChange_broken_syntax_lkg_cube", |b| {
+    group.bench_function("didChange_broken_syntax_lkg_ecs", |b| {
         b.iter(|| {
             lkg_toggle = !lkg_toggle;
             let params = if lkg_toggle {
@@ -133,28 +134,28 @@ fn bench_diagnostics(c: &mut Criterion) {
 
 fn bench_queries(c: &mut Criterion) {
     let large_src = large_50kb_script();
-    let broken_cube = format!("{CUBE_SCRIPT}\nsys __mid_edit {{\n    let x = c.\n}}\n");
+    let broken_ecs = format!("{ECS_SCRIPT}\nsys __mid_edit {{\n    let x = c.\n}}\n");
     let mut state = LspState::new();
     for (uri, src) in [
-        ("file:///cube.kratu", CUBE_SCRIPT),
+        ("file:///01_ecs_queries.kratu", ECS_SCRIPT),
         ("file:///arena.kratu", ARENA_SCRIPT),
-        ("file:///coliseum.kratu", COLISEUM_SCRIPT),
+        ("file:///05_parallel_simd.kratu", SIMD_SCRIPT),
         ("file:///large_50kb.kratu", large_src.as_str()),
     ] {
         state.upsert(uri.into(), src.into());
     }
-    // Prime LKG MIR before introducing a mid-edit syntax error on `lkg_cube`.
-    state.upsert("file:///lkg_cube.kratu".into(), CUBE_SCRIPT.into());
-    state.upsert("file:///lkg_cube.kratu".into(), broken_cube.clone());
+    // Prime LKG MIR before introducing a mid-edit syntax error on `lkg_ecs`.
+    state.upsert("file:///lkg_ecs.kratu".into(), ECS_SCRIPT.into());
+    state.upsert("file:///lkg_ecs.kratu".into(), broken_ecs.clone());
 
     let targets = [
         (
-            "cube",
-            "file:///cube.kratu",
-            CUBE_SCRIPT,
-            "surf.base_color",
-            "with<Cube>()",
-            "pulse_01(t, 1.8)",
+            "ecs_queries",
+            "file:///01_ecs_queries.kratu",
+            ECS_SCRIPT,
+            "surf.emissive",
+            "with<Mover>()",
+            "clamp_lane_speed(st.speed, mult)",
         ),
         (
             "arena",
@@ -165,12 +166,12 @@ fn bench_queries(c: &mut Criterion) {
             "spawn_wave }",
         ),
         (
-            "coliseum",
-            "file:///coliseum.kratu",
-            COLISEUM_SCRIPT,
+            "parallel_simd",
+            "file:///05_parallel_simd.kratu",
+            SIMD_SCRIPT,
             "tf.translation",
-            "with<ClmPlayer>()",
-            "clm_aim_yaw(c.ctrl.aim_x",
+            "with<SimdParticle>()",
+            "integrate_simd_ring,",
         ),
         (
             "large_50kb",
@@ -253,17 +254,17 @@ fn bench_queries(c: &mut Criterion) {
 
     // Broken-syntax LKG hover & completion
     let lkg_hover = json!({
-        "textDocument": { "uri": "file:///lkg_cube.kratu" },
-        "position": cursor_pos(&broken_cube, "surf.base_color"),
+        "textDocument": { "uri": "file:///lkg_ecs.kratu" },
+        "position": cursor_pos(&broken_ecs, "surf.emissive"),
     });
     let lkg_comp = json!({
-        "textDocument": { "uri": "file:///lkg_cube.kratu" },
-        "position": cursor_pos(&broken_cube, "let x = c."),
+        "textDocument": { "uri": "file:///lkg_ecs.kratu" },
+        "position": cursor_pos(&broken_ecs, "let x = c."),
     });
-    group.bench_function("hover_broken_lkg_cube", |b| {
+    group.bench_function("hover_broken_lkg_ecs", |b| {
         b.iter(|| black_box(state.handle_request("textDocument/hover", black_box(&lkg_hover))));
     });
-    group.bench_function("completion_broken_lkg_cube", |b| {
+    group.bench_function("completion_broken_lkg_ecs", |b| {
         b.iter(|| black_box(state.handle_request("textDocument/completion", black_box(&lkg_comp))));
     });
 

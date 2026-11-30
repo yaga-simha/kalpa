@@ -116,6 +116,8 @@ pub(super) struct BodyChecker<'a, 'b> {
     pub(super) ctx: &'a mut SemaCtx<'b>,
     /// `true` inside pure helper `fn` bodies where ECS queries/commands are forbidden (`E0204`).
     pub(super) in_pure_fn: bool,
+    /// `true` inside `on ...` observer bodies where `stop_propagation();` is permitted.
+    pub(super) in_observer: bool,
     /// `true` when the enclosing `sys` carries `@par`.
     pub(super) has_par_attr: bool,
     /// Explicit header resource parameters: `(binding_name, resource_name, is_mut, decl_span)`.
@@ -296,10 +298,21 @@ fn check_obs(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
         matches!(t.text(), "add" | "remove")
             && toks.get(2).is_some_and(|g| g.kind() == SyntaxKind::Lt)
     });
-    let Some(p) = first_child(node, SyntaxKind::Path) else {
+    let paths = children_of(node, SyntaxKind::Path);
+    let Some(first_p) = paths.first() else {
         return;
     };
-    let target_name = path_text(&p);
+    let is_template = !is_lifecycle && paths.len() >= 2;
+    let target_name = if is_template {
+        path_text(&paths[1])
+    } else {
+        path_text(first_p)
+    };
+    let target_span = if is_template {
+        span_of(&paths[1])
+    } else {
+        span_of(first_p)
+    };
     let (mut ev_bind, mut tgt_bind) = (None, None);
 
     if is_lifecycle {
@@ -308,7 +321,7 @@ fn check_obs(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
         } else {
             ctx.err(
                 "E0101",
-                span_of(&p),
+                target_span,
                 format!("unknown component `{target_name}` in lifecycle observer"),
                 "undeclared component/tag",
             );
@@ -322,43 +335,82 @@ fn check_obs(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             .map(|t| t.text().to_owned());
     } else if let Some(ev) = ctx.events.get(&target_name).cloned() {
         ctx.used_items.insert(target_name.clone());
-        let idents: Vec<String> = toks
-            .iter()
-            .skip_while(|t| t.kind() != SyntaxKind::LParen)
-            .skip(1)
-            .take_while(|t| t.kind() != SyntaxKind::Colon)
-            .filter(|t| t.kind() == SyntaxKind::Ident)
-            .map(|t| t.text().to_owned())
-            .collect();
-        let has_target = has_token(node, SyntaxKind::Colon)
-            && toks.windows(3).any(|w| {
-                w[0].kind() == SyntaxKind::Ident
-                    && w[1].kind() == SyntaxKind::Colon
-                    && w[2].text() == "Entity"
-            });
-        if ev.def.is_entity_event != has_target {
-            let msg = if ev.def.is_entity_event {
-                format!("`entity event {target_name}` observer must declare `(ev, target: Entity)`")
-            } else {
-                format!("global `event {target_name}` observer cannot declare `target: Entity`")
-            };
-            ctx.err(
-                "E0403",
-                span_of(node),
-                msg,
-                "observer/event target mismatch",
-            );
-        }
-        if let Some(ev_name) = idents.first() {
-            ev_bind = Some((ev_name.clone(), ev.to_struct_type()));
-        }
-        if has_target && idents.len() >= 2 {
-            tgt_bind = Some(idents[1].clone());
+        if is_template {
+            if !ev.def.is_entity_event {
+                ctx.err(
+                    "E0403",
+                    target_span,
+                    format!(
+                        "template observer `{}` must target an `entity event`, found global event `{target_name}`",
+                        path_text(first_p)
+                    ),
+                    "expected `entity event`",
+                );
+            }
+            if let Some(ev_tok) = toks
+                .iter()
+                .skip_while(|t| t.kind() != SyntaxKind::LParen)
+                .skip(1)
+                .find(|t| t.kind() == SyntaxKind::Ident)
+            {
+                ev_bind = Some((ev_tok.text().to_owned(), ev.to_struct_type()));
+            }
+            if let Some(w) = toks
+                .iter()
+                .skip_while(|t| t.kind() != SyntaxKind::Comma)
+                .collect::<Vec<_>>()
+                .windows(3)
+                .find(|w| {
+                    w[0].kind() == SyntaxKind::Ident
+                        && w[1].kind() == SyntaxKind::Colon
+                        && w[2].text() == "Entity"
+                })
+            {
+                tgt_bind = Some(w[0].text().to_owned());
+            }
+        } else {
+            let idents: Vec<String> = toks
+                .iter()
+                .skip_while(|t| t.kind() != SyntaxKind::LParen)
+                .skip(1)
+                .take_while(|t| t.kind() != SyntaxKind::Colon)
+                .filter(|t| t.kind() == SyntaxKind::Ident)
+                .map(|t| t.text().to_owned())
+                .collect();
+            let has_target = has_token(node, SyntaxKind::Colon)
+                && toks.windows(3).any(|w| {
+                    w[0].kind() == SyntaxKind::Ident
+                        && w[1].kind() == SyntaxKind::Colon
+                        && w[2].text() == "Entity"
+                });
+            if ev.def.is_entity_event != has_target {
+                let msg = if ev.def.is_entity_event {
+                    format!(
+                        "`entity event {target_name}` observer must declare `(ev, target: Entity)`"
+                    )
+                } else {
+                    format!(
+                        "global `event {target_name}` observer cannot declare `target: Entity`"
+                    )
+                };
+                ctx.err(
+                    "E0403",
+                    span_of(node),
+                    msg,
+                    "observer/event target mismatch",
+                );
+            }
+            if let Some(ev_name) = idents.first() {
+                ev_bind = Some((ev_name.clone(), ev.to_struct_type()));
+            }
+            if has_target && idents.len() >= 2 {
+                tgt_bind = Some(idents[1].clone());
+            }
         }
     } else {
         ctx.err(
             "E0101",
-            span_of(&p),
+            target_span,
             format!("unknown event `{target_name}` in `on` observer"),
             "undeclared event",
         );
@@ -398,6 +450,7 @@ fn check_obs(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
         .copied()
         .unwrap_or(65_536);
     let mut bc = BodyChecker::new(ctx, false, false, res_params, MirType::Unit);
+    bc.in_observer = true;
     bc.fuel_limit = fuel_limit;
     bc.event_payload = ev_bind;
     bc.event_target = tgt_bind;
@@ -743,6 +796,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         Self {
             ctx,
             in_pure_fn,
+            in_observer: false,
             has_par_attr,
             res_params,
             vars: Vec::with_capacity(16),
@@ -771,6 +825,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             && !cinfo.is_relation
             && !cinfo.readonly
             && !cinfo.immutable
+            && !self.ctx.fsms.contains_key(comp_name)
         {
             self.ctx.warn(
                 "W0105",
@@ -1410,14 +1465,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 for ce in children_of(stmt, SyntaxKind::CompInitEntry) {
                     if let Some(p) = first_child(&ce, SyntaxKind::Path) {
                         let path = path_text(&p);
-                        let comp_key = if let Some((fsm_name, _)) = path.split_once("::")
-                            && self.ctx.fsms.contains_key(fsm_name)
-                        {
-                            fsm_name.to_owned()
-                        } else {
-                            path
-                        };
-                        self.warn_dense_churn(&comp_key, span_of(&p), "inserting");
+                        if path != "observe" {
+                            let comp_key = if let Some((fsm_name, _)) = path.split_once("::")
+                                && self.ctx.fsms.contains_key(fsm_name)
+                            {
+                                fsm_name.to_owned()
+                            } else {
+                                path
+                            };
+                            self.warn_dense_churn(&comp_key, span_of(&p), "inserting");
+                        }
                     }
                     self.check_comp_init(&ce);
                 }
@@ -2164,6 +2221,18 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         for ce in children_of(sb, SyntaxKind::CompInitEntry) {
             if let Some(p) = first_child(&ce, SyntaxKind::Path) {
                 let path = path_text(&p);
+                if path == "observe" {
+                    if !allow_children {
+                        self.ctx.err(
+                            "E0201",
+                            span_of(&ce),
+                            "`observe(...)` is not supported inside `spawn_batch`",
+                            "`observe(...)` forbidden in `spawn_batch`",
+                        );
+                    }
+                    self.check_comp_init(&ce);
+                    continue;
+                }
                 let comp_key = if path == "EntityName" || path == "DespawnOnExit" {
                     path
                 } else if let Some((fsm_name, _)) = path.split_once("::")
@@ -2238,11 +2307,42 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         );
                     }
                 }
+                "observe" => {
+                    if args.len() != 1 {
+                        self.ctx.err(
+                            "E0102",
+                            span_of(ce),
+                            "`observe(handler)` expects 1 template observer handler argument",
+                            "expected 1 handler argument",
+                        );
+                    } else if let ExprRef::Node(hnode) = &args[0]
+                        && hnode.kind() == SyntaxKind::Path
+                    {
+                        let hname = path_text(hnode);
+                        if self.ctx.obs_templates.contains_key(&hname) {
+                            self.ctx.used_items.insert(hname);
+                        } else {
+                            self.ctx.err(
+                                "E0101",
+                                span_of(hnode),
+                                format!("unknown observer template `{hname}` in `observe(...)`"),
+                                "expected `on Name(ev: EntityEvent, ...)` template",
+                            );
+                        }
+                    } else {
+                        self.ctx.err(
+                            "E0102",
+                            args[0].span(),
+                            "`observe(...)` argument must be a named template observer path",
+                            "expected template observer name",
+                        );
+                    }
+                }
                 _ => self.ctx.err(
                     "E0101",
                     span_of(&p),
                     format!("unknown tuple component initializer `{path}(...)`"),
-                    "only `EntityName(...)` and `DespawnOnExit(...)` take tuple arguments",
+                    "only `EntityName(...)`, `DespawnOnExit(...)`, and `observe(...)` take arguments",
                 ),
             }
             return;

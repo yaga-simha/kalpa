@@ -1,0 +1,187 @@
+// ============================================================================
+// Feature 01: Core ECS Queries, Commands & Control Flow
+// ============================================================================
+// Demonstrates POD structs/enums/components/tags/resources, @immutable & @no_pad,
+// With/Without/Changed/Added filters, single(...), .entity(id), .reduce/.count/.any,
+// and deferred spawn/insert/remove/despawn commands across Update & FixedUpdate.
+
+@meta(title: "01 - ECS Queries & Commands", color: "#38bdf8")
+module features::ecs_queries;
+
+use kalpa::prelude;
+
+const BASE_SPEED: f32 = 1.6;
+const BOUND_LIMIT: f32 = 4.0;
+
+enum MoverKind {
+    Orbit = 0,
+    Bounce = 1,
+}
+
+@no_pad
+struct MotionBounds {
+    min_y: f32 = 0.4,
+    max_y: f32 = 2.6,
+}
+
+tag Mover, Paused;
+
+@immutable
+component MoverIdentity {
+    kind: MoverKind = MoverKind::Orbit,
+    lane: u32 = 0,
+}
+
+component MoverState require(Transform) {
+    phase: f32 = 0.0,
+    speed: f32 = BASE_SPEED,
+    bounds: MotionBounds = MotionBounds { min_y: 0.4, max_y: 2.6 },
+}
+
+@sparse
+component BoostTag {
+    multiplier: f32 = 1.5,
+}
+
+resource QueryMetrics {
+    active_count: u32 = 0,
+    boosted_count: u32 = 0,
+    avg_y: f32 = 0.0,
+    changed_rows: u32 = 0,
+    any_high: bool = false,
+}
+
+fn clamp_lane_speed(raw: f32, mult: f32) -> f32 {
+    clamp(raw * mult, 0.25, 6.0)
+}
+
+sys spawn_ecs_demo {
+    spawn {
+        EntityName("ecs_anchor"),
+        Transform { translation: vec3(0.0, 1.2, 0.0) },
+        MeshSource { kind: 1, dims: vec4(0.35, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.95, 0.78, 0.22, 1.0), metallic: 0.4, roughness: 0.25 },
+    };
+
+    spawn_batch(0_u32..4_u32, |i| {
+            EntityName("ecs_mover"),
+            Mover,
+            MoverIdentity {
+                kind: if i % 2_u32 == 0_u32 { MoverKind::Orbit } else { MoverKind::Bounce },
+                lane: i,
+            },
+            MoverState {
+                phase: (i as f32) * 1.1,
+                speed: BASE_SPEED + (i as f32) * 0.25,
+            },
+            Transform { translation: vec3((i as f32 - 1.5) * 1.4, 1.0, 0.0) },
+            MeshSource { kind: 0, dims: vec4(0.55, 0.55, 0.55, 0.0) },
+            SurfaceParams { base_color: vec4(0.22, 0.78, 1.0, 1.0), roughness: 0.3 },
+        });
+}
+
+sys step_movers(time: &FrameTime) {
+    let dt = time.fixed_dt;
+    let t = time.elapsed as f32;
+
+    query(id: &MoverIdentity, st: &mut MoverState, boost: ?&BoostTag, tf: &mut Transform)
+        .with<Mover>()
+        .without<Paused>()
+        .probe("ecs_step_movers")
+        .update(|(id, st, boost, tf)| {
+            let mult = if let Some(b) = boost { b.multiplier } else { 1.0 };
+            let eff_speed = clamp_lane_speed(st.speed, mult);
+            st.phase += dt * eff_speed;
+
+            match id.kind {
+                MoverKind::Orbit => {
+                    tf.translation.x = cos(st.phase) * 1.8;
+                    tf.translation.z = sin(st.phase) * 1.8;
+                },
+                MoverKind::Bounce => {
+                    let span = st.bounds.max_y - st.bounds.min_y;
+                    tf.translation.y = st.bounds.min_y + (0.5 + 0.5 * sin(st.phase + t * 0.25)) * span;
+                },
+            }
+
+            if abs(tf.translation.x) > BOUND_LIMIT {
+                tf.translation.x = clamp(tf.translation.x, -BOUND_LIMIT, BOUND_LIMIT);
+            }
+        });
+}
+
+sys toggle_boost_and_anchor(time: &FrameTime) {
+    let pulse_on = sin(time.elapsed as f32 * 1.5) > 0.0;
+
+    query(e: Entity, id: &MoverIdentity, boost: ?&BoostTag)
+        .with<Mover>()
+        .for_each(|(e, id, boost)| {
+            if id.lane == 0_u32 {
+                if pulse_on && boost.is_none() {
+                    insert(e, { BoostTag { multiplier: 1.75 } });
+                } else if !pulse_on && boost.is_some() {
+                    remove<BoostTag>(e);
+                }
+            }
+        });
+
+    let Some(anchor_e) = single(e: Entity).named("ecs_anchor") else {
+        return;
+    };
+    query(tf: &mut Transform, surf: &mut SurfaceParams)
+        .entity(anchor_e)
+        .update(|(tf, surf)| {
+            tf.translation.y = if pulse_on { 1.45 } else { 1.15 };
+            surf.emissive = if pulse_on { vec4(0.35, 0.25, 0.05, 1.0) } else { vec4::ZERO };
+        });
+}
+
+sys collect_metrics(metrics: &mut QueryMetrics) {
+    let active = query(tf: &Transform)
+        .with<Mover>()
+        .without<Paused>()
+        .count();
+
+    let boosted = query(e: Entity)
+        .with<Mover>()
+        .with<BoostTag>()
+        .count();
+
+    let sum_y = query(tf: &Transform)
+        .with<Mover>()
+        .reduce(0.0_f32, |acc, (tf)| acc + tf.translation.y);
+
+    let changed = query(tf: &Transform)
+        .with<Mover>()
+        .changed<Transform>()
+        .count();
+
+    let any_high = query(tf: &Transform)
+        .with<Mover>()
+        .any(|(tf)| tf.translation.y > 2.2);
+
+    metrics.active_count = active as u32;
+    metrics.boosted_count = boosted as u32;
+    metrics.avg_y = if active > 0 { sum_y / (active as f32) } else { 0.0 };
+    metrics.changed_rows = changed as u32;
+    metrics.any_high = any_high;
+}
+
+sys cleanup_out_of_bounds {
+    query(e: Entity, tf: &Transform)
+        .with<Mover>()
+        .added<MoverState>()
+        .for_each(|(e, tf)| {
+            if tf.translation.y < -10.0 {
+                despawn(e);
+            }
+        });
+}
+
+schedule Startup { spawn_ecs_demo }
+schedule FixedUpdate {
+    chain EcsStep { step_movers, toggle_boost_and_anchor }
+}
+schedule Update {
+    chain EcsMetrics { collect_metrics, cleanup_out_of_bounds }
+}

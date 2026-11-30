@@ -316,9 +316,30 @@ pub struct SystemDesc {
     pub flags: u32,                      // SYS_FLAG_*
 }
 
-pub const OBS_FLAG_TEMPLATE: u32 = 1 << 0;  // Reserved on wire for future per-entity observer templates
+pub const OBS_FLAG_TEMPLATE: u32 = 1 << 0;  // Inactive observer template attached per-entity by CmdOpcode::Observe
 pub const OBS_FLAG_ON_ADD: u32 = 1 << 1;    // Bevy `Add<C>` lifecycle observer (`event_handle` = Component HandleId)
 pub const OBS_FLAG_ON_REMOVE: u32 = 1 << 2; // Bevy `Remove<C>` lifecycle observer (`event_handle` = Component HandleId)
+
+pub const OBS_CTX_STOP_PROPAGATE: u32 = 1 << 0; // Written by guest observer at offset 0 of SysCtx to halt EntityEvent bubbling
+
+/// Exact size: 8 bytes, align 4, zero implicit padding.
+/// Placed at offset 0 of host `WorkerSysCtx` (`#[repr(C)]`) behind `*mut SysCtx`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SysCtxHeader {
+    pub obs_flags: u32,
+    pub _pad: u32,
+}
+
+/// Exact size: 16 bytes, align 8. Payload of `CmdOpcode::Observe`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CmdObservePayload {
+    pub target_ref: u64,   // EntityBits (ENTITY_REF_EXISTING) or 1-based TempSlot (ENTITY_REF_TEMP)
+    pub observer_idx: u32, // Module-local ObserverDesc index (OBS_FLAG_TEMPLATE)
+    pub target_kind: u8,   // ENTITY_REF_EXISTING | ENTITY_REF_TEMP
+    pub _pad: [u8; 3],
+}
 
 /// Exact size: 64 bytes (1 cache line), align 8, zero implicit padding.
 #[repr(C)]

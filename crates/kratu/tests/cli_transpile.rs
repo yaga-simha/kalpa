@@ -68,14 +68,14 @@ fn help_and_version_exit_zero() {
 }
 
 #[test]
-fn transpile_cube_to_stdout_and_output_file() {
-    let cube = workspace_root().join("examples/sandbox/assets/scripts/cube.kratu");
+fn transpile_ecs_queries_to_stdout_and_output_file() {
+    let ecs = workspace_root().join("examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 
     // 1. Stdout mode (also passes `rustfmt --edition 2024 --check`)
     let out = Command::new(BIN)
-        .arg(&cube)
+        .arg(&ecs)
         .output()
-        .expect("transpile cube.kratu to stdout");
+        .expect("transpile 01_ecs_queries.kratu to stdout");
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -84,7 +84,7 @@ fn transpile_cube_to_stdout_and_output_file() {
     );
     let rust_stdout = String::from_utf8(out.stdout).expect("valid utf-8 stdout");
     assert!(rust_stdout.contains("#![forbid(unsafe_code)]"));
-    assert!(rust_stdout.contains("SandboxCubePlugin"));
+    assert!(rust_stdout.contains("FeaturesEcsQueriesPlugin"));
     assert!(rust_stdout.contains("kalpa_sync"));
     assert!(!rust_stdout.contains("kalpa_runtime"));
     assert!(!rust_stdout.contains("CmdBuf"));
@@ -101,7 +101,7 @@ fn transpile_cube_to_stdout_and_output_file() {
         let fmt_out = fmt_child.wait_with_output().expect("wait rustfmt");
         assert!(
             fmt_out.status.success(),
-            "cube CLI output failed rustfmt --check:\n{}",
+            "CLI output failed rustfmt --check:\n{}",
             String::from_utf8_lossy(&fmt_out.stdout)
         );
     }
@@ -109,22 +109,22 @@ fn transpile_cube_to_stdout_and_output_file() {
     // 1b. `--no-fmt` mode succeeds cleanly without invoking rustfmt
     let no_fmt_out = Command::new(BIN)
         .arg("--no-fmt")
-        .arg(&cube)
+        .arg(&ecs)
         .output()
-        .expect("transpile cube.kratu with --no-fmt");
+        .expect("transpile 01_ecs_queries.kratu with --no-fmt");
     assert_eq!(no_fmt_out.status.code(), Some(0));
     let no_fmt_rust = String::from_utf8(no_fmt_out.stdout).expect("valid utf-8");
-    assert!(no_fmt_rust.contains("SandboxCubePlugin"));
+    assert!(no_fmt_rust.contains("FeaturesEcsQueriesPlugin"));
 
     // 2. `-o <nested/path.rs>` mode (creates parent directories)
-    let tmp = make_temp_dir("cube_output");
-    let out_file = tmp.join("nested/generated/cube.rs");
+    let tmp = make_temp_dir("ecs_output");
+    let out_file = tmp.join("nested/generated/ecs_queries.rs");
     let out = Command::new(BIN)
-        .arg(&cube)
+        .arg(&ecs)
         .arg("-o")
         .arg(&out_file)
         .output()
-        .expect("transpile cube.kratu with -o");
+        .expect("transpile 01_ecs_queries.kratu with -o");
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -132,7 +132,7 @@ fn transpile_cube_to_stdout_and_output_file() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stdout.is_empty());
-    let file_contents = fs::read_to_string(&out_file).expect("read generated cube.rs");
+    let file_contents = fs::read_to_string(&out_file).expect("read generated ecs_queries.rs");
     assert_eq!(file_contents, rust_stdout);
 
     let _ = fs::remove_dir_all(&tmp);
@@ -202,7 +202,7 @@ schedule Update { tick }
 #[test]
 fn transpile_out_dir_multiple_files_and_directory() {
     let root = workspace_root();
-    let cube = root.join("examples/sandbox/assets/scripts/cube.kratu");
+    let ecs = root.join("examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
     let arena = root.join("examples/sandbox/tests/fixtures/arena.kratu");
 
     // Multiple explicit files with --out-dir
@@ -211,7 +211,7 @@ fn transpile_out_dir_multiple_files_and_directory() {
     let out = Command::new(BIN)
         .arg("--out-dir")
         .arg(&out_dir)
-        .arg(&cube)
+        .arg(&ecs)
         .arg(&arena)
         .output()
         .expect("run --out-dir with multiple files");
@@ -221,9 +221,9 @@ fn transpile_out_dir_multiple_files_and_directory() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let cube_rs = fs::read_to_string(out_dir.join("cube.rs")).expect("cube.rs generated");
+    let ecs_rs = fs::read_to_string(out_dir.join("01_ecs_queries.rs")).expect("01_ecs_queries.rs generated");
     let arena_rs = fs::read_to_string(out_dir.join("arena.rs")).expect("arena.rs generated");
-    assert!(cube_rs.contains("SandboxCubePlugin"));
+    assert!(ecs_rs.contains("FeaturesEcsQueriesPlugin"));
     assert!(arena_rs.contains("DemoArenaPlugin"));
     let _ = fs::remove_dir_all(&tmp_multi);
 
@@ -269,7 +269,7 @@ fn transpile_out_dir_multiple_files_and_directory() {
 
 #[test]
 fn check_mode_writes_no_output() {
-    let cube = workspace_root().join("examples/sandbox/assets/scripts/cube.kratu");
+    let ecs = workspace_root().join("examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
     let tmp = make_temp_dir("check_mode");
     let out_file = tmp.join("should_not_exist.rs");
 
@@ -277,7 +277,7 @@ fn check_mode_writes_no_output() {
         .arg("--check")
         .arg("-o")
         .arg(&out_file)
-        .arg(&cube)
+        .arg(&ecs)
         .output()
         .expect("run --check");
     assert_eq!(
@@ -294,14 +294,14 @@ fn check_mode_writes_no_output() {
 
 #[test]
 fn no_std_schema_rejects_host_externs() {
-    let cube = workspace_root().join("examples/sandbox/assets/scripts/cube.kratu");
+    let physics = workspace_root().join("examples/sandbox/assets/scripts/features/10_physics_avian3d.kratu");
 
     let out = Command::new(BIN)
         .arg("--no-std-schema")
         .arg("--check")
-        .arg(&cube)
+        .arg(&physics)
         .output()
-        .expect("run --no-std-schema on cube.kratu");
+        .expect("run --no-std-schema on 10_physics_avian3d.kratu");
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("error["));

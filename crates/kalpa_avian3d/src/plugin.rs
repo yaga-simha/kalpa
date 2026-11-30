@@ -10,7 +10,8 @@ use bevy_app::{App, FixedPostUpdate, Plugin, PostUpdate, PreUpdate};
 use bevy_ecs::prelude::{IntoScheduleConfigs, Resource};
 use bevy_transform::TransformSystems;
 use kalpa_abi::{
-    FIELD_TYPE_F32, FIELD_TYPE_I8, FIELD_TYPE_U8, FIELD_TYPE_U64, FIELD_TYPE_VEC3, FIELD_TYPE_VEC4,
+    FIELD_TYPE_ENTITY, FIELD_TYPE_F32, FIELD_TYPE_I8, FIELD_TYPE_U8, FIELD_TYPE_U64,
+    FIELD_TYPE_VEC3, FIELD_TYPE_VEC4,
 };
 use kalpa_runtime::{KalpaAppExt, KalpaLeafParam, KalpaSchemaFieldInput};
 
@@ -286,6 +287,13 @@ const RAY_PROBE_HIT_FIELDS: &[AvianFieldSpec] = &[
 
 const COLLISION_HIT_FIELDS: &[AvianFieldSpec] = &[
     AvianFieldSpec {
+        name: "entity",
+        type_tag: FIELD_TYPE_ENTITY,
+        offset: offset_of!(CollisionHit, entity) as u32,
+        size: 8,
+        align: 8,
+    },
+    AvianFieldSpec {
         name: "other",
         type_tag: FIELD_TYPE_U64,
         offset: offset_of!(CollisionHit, other) as u32,
@@ -303,6 +311,37 @@ const COLLISION_HIT_FIELDS: &[AvianFieldSpec] = &[
         name: "impulse",
         type_tag: FIELD_TYPE_F32,
         offset: offset_of!(CollisionHit, impulse) as u32,
+        size: 4,
+        align: 4,
+    },
+];
+
+const COLLISION_ENDED_FIELDS: &[AvianFieldSpec] = &[
+    AvianFieldSpec {
+        name: "entity",
+        type_tag: FIELD_TYPE_ENTITY,
+        offset: offset_of!(CollisionEnded, entity) as u32,
+        size: 8,
+        align: 8,
+    },
+    AvianFieldSpec {
+        name: "other",
+        type_tag: FIELD_TYPE_U64,
+        offset: offset_of!(CollisionEnded, other) as u32,
+        size: 8,
+        align: 8,
+    },
+    AvianFieldSpec {
+        name: "normal",
+        type_tag: FIELD_TYPE_VEC3,
+        offset: offset_of!(CollisionEnded, normal) as u32,
+        size: 12,
+        align: 4,
+    },
+    AvianFieldSpec {
+        name: "impulse",
+        type_tag: FIELD_TYPE_F32,
+        offset: offset_of!(CollisionEnded, impulse) as u32,
         size: 4,
         align: 4,
     },
@@ -413,7 +452,7 @@ pub const AVIAN_ENTITY_EVENT_SPECS: &[AvianEntityEventSpec] = &[
         name: "CollisionEnded",
         size: size_of::<CollisionEnded>(),
         align: align_of::<CollisionEnded>(),
-        fields: COLLISION_HIT_FIELDS,
+        fields: COLLISION_ENDED_FIELDS,
         rust_import_path: "kalpa_avian3d::CollisionEnded",
         rust_plugin_path: AVIAN_PLUGIN_PATH,
     },
@@ -507,6 +546,7 @@ pub const AVIAN_LEAF_FN_SPECS: &[AvianLeafFnSpec] = &[
 
 fn field_type_name(tag: u32) -> &'static str {
     match tag {
+        FIELD_TYPE_ENTITY => "Entity",
         FIELD_TYPE_F32 => "f32",
         FIELD_TYPE_I8 => "i8",
         FIELD_TYPE_U8 => "u8",

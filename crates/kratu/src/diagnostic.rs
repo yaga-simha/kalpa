@@ -398,9 +398,9 @@ mod tests {
         );
         diag.help = Some("use a bounded `for i in 0..N` loop".into());
 
-        let rendered = diag.render("assets/scripts/cube.kratu", src);
+        let rendered = diag.render("assets/scripts/features/01_ecs_queries.kratu", src);
         assert!(rendered.contains("error[E0205]: unbounded `while` loop is forbidden in Kratu"));
-        assert!(rendered.contains("--> assets/scripts/cube.kratu:3:5"));
+        assert!(rendered.contains("--> assets/scripts/features/01_ecs_queries.kratu:3:5"));
         assert!(rendered.contains("3 |     while x < 10.0 {"));
         assert!(rendered.contains("^^^^^ unbounded loops can freeze a live Bevy frame"));
         assert!(rendered.contains("= help: use a bounded `for i in 0..N` loop"));

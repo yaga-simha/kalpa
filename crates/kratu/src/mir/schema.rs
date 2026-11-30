@@ -33,7 +33,7 @@ use crate::mir::{
     ExternParamMode, HostFieldSchema, HostFnSig, HostItemKind, HostSchema, HostTypeSchema,
     MirField, MirType, compute_schema_hash,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// ABI flag for dense host components (`COMP_FLAG_DENSE`).
 const HOST_FLAG_COMPONENT: u32 = 0;
@@ -315,6 +315,7 @@ pub fn standard_host_schema() -> HostSchema {
                 |_| {}
             ),
         ],
+        structs: Vec::new(),
         resources: vec![
             host_type!(
                 "FrameTime",
@@ -408,7 +409,10 @@ impl HostSchema {
 
     /// Parses a `.kalpa/schema_manifest.json` string into a [`HostSchema`].
     pub fn from_manifest_json(json: &str) -> Result<Self, String> {
-        serde_json::from_str(json).map_err(|e| format!("failed to parse HostSchema manifest: {e}"))
+        let mut schema: Self = serde_json::from_str(json)
+            .map_err(|e| format!("failed to parse HostSchema manifest: {e}"))?;
+        normalize_host_schema_types(&mut schema);
+        Ok(schema)
     }
 
     /// Loads a [`HostSchema`] manifest file from disk.
@@ -416,6 +420,98 @@ impl HostSchema {
         let json = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
         Self::from_manifest_json(&json)
+    }
+
+    /// Discovers `.kalpa/schema_manifest.json` by walking upward from `start`.
+    pub fn discover_manifest_from(start: &Path) -> Option<PathBuf> {
+        let canonical = std::fs::canonicalize(start).ok();
+        let resolved = canonical.as_deref().unwrap_or(start);
+        let base = if resolved.is_dir() {
+            resolved
+        } else {
+            resolved.parent().unwrap_or(resolved)
+        };
+        for ancestor in base.ancestors().take(32) {
+            let candidate = ancestor.join(".kalpa/schema_manifest.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Walks upward from each candidate `path` (then `current_dir`) for `.kalpa/schema_manifest.json`,
+    /// falling back to [`HostSchema::standard`] if none is found.
+    pub fn load_discovered_or_standard(paths: &[&Path]) -> Result<Self, String> {
+        let cwd = std::env::current_dir().ok();
+        for start in paths {
+            let abs = if start.is_absolute() {
+                start.to_path_buf()
+            } else if let Some(ref cwd) = cwd {
+                cwd.join(start)
+            } else {
+                start.to_path_buf()
+            };
+            if let Some(manifest) = Self::discover_manifest_from(&abs) {
+                return Self::load_manifest(&manifest);
+            }
+        }
+        if let Some(ref cwd) = cwd
+            && let Some(manifest) = Self::discover_manifest_from(cwd)
+        {
+            return Self::load_manifest(&manifest);
+        }
+        Ok(Self::standard())
+    }
+}
+
+fn normalize_mir_type(ty: &mut MirType) {
+    match ty {
+        MirType::Array(inner, _) | MirType::Option(inner) => normalize_mir_type(inner),
+        MirType::Tuple(elems) => {
+            for e in elems {
+                normalize_mir_type(e);
+            }
+        }
+        MirType::Struct { fields, .. } => {
+            for f in fields {
+                normalize_mir_type(&mut f.ty);
+                f.type_hash = f.ty.type_hash();
+                f.type_tag = f.ty.abi_field_tag().unwrap_or(0);
+            }
+        }
+        MirType::TaggedEnum { variants, .. } => {
+            for v in variants {
+                for f in &mut v.fields {
+                    normalize_mir_type(&mut f.ty);
+                    f.type_hash = f.ty.type_hash();
+                    f.type_tag = f.ty.abi_field_tag().unwrap_or(0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_host_schema_types(schema: &mut HostSchema) {
+    for group in [
+        &mut schema.components,
+        &mut schema.structs,
+        &mut schema.resources,
+        &mut schema.events,
+        &mut schema.messages,
+    ] {
+        for ty_schema in group.iter_mut() {
+            for f in &mut ty_schema.fields {
+                normalize_mir_type(&mut f.ty);
+            }
+        }
+    }
+    for f in &mut schema.extern_fns {
+        for p in &mut f.params {
+            normalize_mir_type(p);
+        }
+        normalize_mir_type(&mut f.ret);
     }
 }
 
@@ -523,11 +619,11 @@ mod tests {
     }
 
     #[test]
-    fn cube_sandbox_script_analyzes_cleanly_with_standard_schema() {
-        const CUBE_SCRIPT: &str =
-            include_str!("../../../../examples/sandbox/assets/scripts/cube.kratu");
+    fn ecs_queries_example_analyzes_cleanly_with_manifest_and_standard_schema() {
+        const ECS_SCRIPT: &str =
+            include_str!("../../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 
-        let parsed = crate::parse(CUBE_SCRIPT);
+        let parsed = crate::parse(ECS_SCRIPT);
         assert!(
             parsed.diagnostics.is_empty(),
             "unexpected parse diagnostics: {:#?}",
@@ -535,11 +631,19 @@ mod tests {
         );
 
         let (mir, warnings) = crate::sema::analyze_with_warnings(&parsed, &HostSchema::standard())
-            .expect("cube.kratu should analyze cleanly against HostSchema::standard()");
+            .expect("01_ecs_queries.kratu should analyze cleanly against HostSchema::standard()");
         assert!(
             warnings.is_empty(),
             "unexpected sema warnings: {warnings:#?}"
         );
-        assert_eq!(mir.name, "sandbox::cube");
+        assert_eq!(mir.name, "features::ecs_queries");
+
+        let manifest_json = include_str!("../../../../.kalpa/schema_manifest.json");
+        let manifest_schema =
+            HostSchema::from_manifest_json(manifest_json).expect("valid schema_manifest.json");
+        let (mir_m, warnings_m) = crate::sema::analyze_with_warnings(&parsed, &manifest_schema)
+            .expect("01_ecs_queries.kratu should analyze cleanly against manifest");
+        assert!(warnings_m.is_empty());
+        assert_eq!(mir_m.name, "features::ecs_queries");
     }
 }

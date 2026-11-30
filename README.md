@@ -12,7 +12,7 @@ If you are opening this repository for the first time, follow this reading order
 
 1. **[`docs/LEARNING_PATH.md`](docs/LEARNING_PATH.md)** — **Start here.** A step-by-step curriculum walking through concepts and exact source files in dependency order (`kalpa_abi` → `kalpa_sync` → `kalpa_runtime` → `kratu` → `examples/sandbox` → `kratu_lsp` & `editors/`).
 2. **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — Holistic system design: the frozen 13-slot ABI, `ChunkView` push, 16-byte `CmdBuf` replay, `ModLifecycleFlush`, `TalcLock` `ModHeap`, and hot/cold `AbstractMaterial` copy-on-write sync.
-3. **[`docs/TRANSPILER_AND_JIT.md`](docs/TRANSPILER_AND_JIT.md)** — End-to-end walkthrough of the Kratu compiler (`logos` lexer → lossless `rowan` CST → semantic analysis → 4 zero-magic ECS MIR passes → `cranelift-jit` vs. standalone Bevy Rust transpiler) tracing [`examples/sandbox/assets/scripts/cube.kratu`](examples/sandbox/assets/scripts/cube.kratu) through every step.
+3. **[`docs/TRANSPILER_AND_JIT.md`](docs/TRANSPILER_AND_JIT.md)** — End-to-end walkthrough of the Kratu compiler (`logos` lexer → lossless `rowan` CST → semantic analysis → 4 zero-magic ECS MIR passes → `cranelift-jit` vs. standalone Bevy Rust transpiler) and [`examples/sandbox/EXAMPLES_GUIDE.md`](examples/sandbox/EXAMPLES_GUIDE.md) for the full example catalog.
 4. **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Builder's guide: workspace invariants, crate isolation rules, verification commands, and the Rust-`std`-style documentation guide.
 5. **Reference Specifications (for deep contract lookups):**
    - [`SPEC.md`](SPEC.md) — Master outcomes, quantitative KPIs, reused runtime lessons, and scope boundaries.
@@ -55,13 +55,16 @@ cargo run -p sandbox
 
 *(Add `--features dev-dylib` for faster incremental relinking during local iteration.)*
 
-### 3. Run the 3D Sandbox Driven Live by Kratu JIT (`cube.kratu`)
+### 3. Run the 3D Sandbox & Examples Studio (`features/`, `combined/`, `stress/`)
 
-Enable `kratu-jit` to load [`examples/sandbox/assets/scripts/cube.kratu`](examples/sandbox/assets/scripts/cube.kratu) through Bevy's `AssetServer`, compile it in-memory with `cranelift-jit`, and hot-swap systems in place whenever you save the `.kratu` file:
+Enable `kratu-jit` to load [`examples/sandbox/assets/scripts/features/01_ecs_queries.kratu`](examples/sandbox/assets/scripts/features/01_ecs_queries.kratu) (or pass `--script <asset-rel-path>`) through Bevy's `AssetServer`, compile it in-memory with `cranelift-jit`, and hot-swap systems in place whenever you save the `.kratu` file:
 
 ```bash
 cargo run -p sandbox --features kratu-jit
+cargo run -p sandbox --bin kalpa-arcade --features kratu-jit
 ```
+
+See [`examples/sandbox/EXAMPLES_GUIDE.md`](examples/sandbox/EXAMPLES_GUIDE.md) for the full 28-script catalog across `features/`, `combined/`, and `stress/`.
 
 **Sandbox Controls:**
 
@@ -79,7 +82,7 @@ Compile any `.kratu` script into standalone Bevy `0.20.1` Rust without building 
 
 ```bash
 # Transpile a single script to a Rust file (omit -o to print to stdout, or pass `-` for stdin)
-cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/cube.kratu -o generated/cube.rs
+cargo run -p kratu --bin kratu-transpile -- examples/sandbox/assets/scripts/features/01_ecs_queries.kratu -o generated/ecs_queries.rs
 
 # Build a standalone release binary
 cargo build --release -p kratu --bin kratu-transpile
@@ -147,7 +150,7 @@ cargo test -p kratu_lsp
 | [`crates/kalpa_runtime`](crates/kalpa_runtime) | UI-free Bevy `0.20.1` `KalpaPlugin`; `unsafe` quarantined strictly to `src/ffi/`. | [`src/lib.rs`](crates/kalpa_runtime/src/lib.rs), [`src/lifecycle.rs`](crates/kalpa_runtime/src/lifecycle.rs), [`src/ffi/mod.rs`](crates/kalpa_runtime/src/ffi/mod.rs) |
 | [`crates/kratu`](crates/kratu) | `#![forbid(unsafe_code)]`, **0 `bevy*` deps**. CST, sema, MIR, 4 ECS passes, JIT & Rust transpiler. | [`src/lib.rs`](crates/kratu/src/lib.rs), [`src/mir/passes.rs`](crates/kratu/src/mir/passes.rs), [`src/jit/mod.rs`](crates/kratu/src/jit/mod.rs), [`src/transpile/mod.rs`](crates/kratu/src/transpile/mod.rs), [`src/bin/kratu-transpile.rs`](crates/kratu/src/bin/kratu-transpile.rs) |
 | [`crates/kratu_lsp`](crates/kratu_lsp) | `#![forbid(unsafe_code)]`, **0 `bevy*`/`tokio`/`salsa`**. Thin synchronous stdio LSP for Zed. | [`src/main.rs`](crates/kratu_lsp/src/main.rs), [`src/schema.rs`](crates/kratu_lsp/src/schema.rs) |
-| [`examples/sandbox`](examples/sandbox) | `#![forbid(unsafe_code)]`. Starter 3D app with native `bevy_feathers` HUD + `KalpaPlugin`. | [`src/main.rs`](examples/sandbox/src/main.rs), [`assets/scripts/cube.kratu`](examples/sandbox/assets/scripts/cube.kratu), [`assets/shaders/hologram.wesl`](examples/sandbox/assets/shaders/hologram.wesl) |
+| [`examples/sandbox`](examples/sandbox) | `#![forbid(unsafe_code)]`. Starter 3D app + `kalpa-arcade` Examples Studio (`features/`, `combined/`, `stress/`) with native `bevy_feathers` HUD + `KalpaPlugin`. | [`src/main.rs`](examples/sandbox/src/main.rs), [`src/bin/arcade.rs`](examples/sandbox/src/bin/arcade.rs), [`EXAMPLES_GUIDE.md`](examples/sandbox/EXAMPLES_GUIDE.md), [`assets/shaders/hologram.wesl`](examples/sandbox/assets/shaders/hologram.wesl) |
 | [`editors/`](editors) | Excluded from root Cargo workspace for WASI/Tree-sitter toolchains: Tree-sitter grammar + Zed extension. | [`editors/tree-sitter-kratu/grammar.js`](editors/tree-sitter-kratu/grammar.js), [`editors/zed/src/lib.rs`](editors/zed/src/lib.rs) |
 
 ---

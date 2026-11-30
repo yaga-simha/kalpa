@@ -1,0 +1,133 @@
+// ============================================================================
+// Feature 03: World States, SubStates & Per-Entity FSM
+// ============================================================================
+// Demonstrates world `state` + `substate`, `OnEnter`/`OnExit`, `DespawnOnExit`,
+// `set_state(...)`, composable `when (...)` guards, and per-entity `fsm` with
+// `on_enter`/`tick`/`on_exit` hooks, payload variants, and `transition ... when ... do`.
+
+@meta(title: "03 - States & Entity FSM", color: "#fb923c")
+module features::states_fsm;
+
+use kalpa::prelude;
+
+state MatchFlow {
+    @default Staging,
+    Active,
+    Cooldown,
+}
+
+substate CombatSubPhase of MatchFlow::Active {
+    @default Skirmish,
+    Overdrive,
+}
+
+tag Beacon;
+
+component BeaconEnergy require(Transform) {
+    charge: f32 = 0.0,
+}
+
+resource StateLedger {
+    transitions: u32 = 0,
+    phase_timer: f32 = 0.0,
+    overdrive_ticks: u32 = 0,
+}
+
+fsm BeaconFsm(time: &FrameTime, ledger: &mut StateLedger) for entity require(Transform, BeaconEnergy)
+    query(tf: &mut Transform, energy: &mut BeaconEnergy, surf: &mut SurfaceParams)
+{
+    @default Charging {
+        on_enter |(_, _, surf)| {
+            surf.base_color = vec4(0.20, 0.78, 1.0, 1.0);
+        },
+        tick |(tf, energy, _)| {
+            energy.charge += time.fixed_dt * 1.5;
+            tf.translation.y = 0.8 + energy.charge * 0.2;
+        },
+    },
+    Discharging {
+        burst_timer: f32 = 1.0,
+    } {
+        on_enter |(_, _, surf)| {
+            surf.base_color = vec4(1.0, 0.35, 0.25, 1.0);
+        },
+        tick |(tf, _, _)| {
+            tf.translation.y = 1.4 + sin(time.elapsed as f32 * 8.0) * 0.15;
+        },
+        on_exit |(_, energy, _)| {
+            energy.charge = 0.0;
+        },
+    },
+
+    transition Charging -> Discharging
+        when |(_, energy, _)| energy.charge >= 2.5
+        do |_| {
+        ledger.transitions += 1_u32;
+    };
+
+    transition Discharging -> Charging
+        when |(_, energy, _)| energy.charge > 4.0;
+}
+
+sys on_enter_staging(ledger: &mut StateLedger) {
+    ledger.phase_timer = 0.0;
+    info!("Entered MatchFlow::Staging");
+}
+
+sys on_enter_active(ledger: &mut StateLedger) {
+    ledger.phase_timer = 0.0;
+    spawn {
+        EntityName("state_scoped_beacon"),
+        Beacon,
+        DespawnOnExit(MatchFlow::Active),
+        BeaconFsm::Charging,
+        BeaconEnergy { charge: 0.0 },
+        Transform { translation: vec3(0.0, 0.8, 0.0) },
+        MeshSource { kind: 1, dims: vec4(0.45, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.20, 0.78, 1.0, 1.0), roughness: 0.25 },
+    };
+}
+
+sys on_exit_active {
+    info!("Exited MatchFlow::Active; DespawnOnExit entities cleaned up");
+}
+
+sys drive_world_states(time: &FrameTime, input: &InputSnapshot, ledger: &mut StateLedger) {
+    ledger.phase_timer += time.dt;
+
+    if input.just_pressed(Key::Space) {
+        if in_state(MatchFlow::Staging) {
+            set_state(MatchFlow::Active);
+        } else if in_state(MatchFlow::Active) {
+            set_state(MatchFlow::Cooldown);
+        } else {
+            set_state(MatchFlow::Staging);
+        }
+        return;
+    }
+
+    if in_state(MatchFlow::Staging) && ledger.phase_timer >= 0.4 {
+        set_state(MatchFlow::Active);
+    } else if in_state(CombatSubPhase::Skirmish) && ledger.phase_timer >= 1.5 {
+        set_state(CombatSubPhase::Overdrive);
+    } else if in_state(MatchFlow::Cooldown) && ledger.phase_timer >= 0.8 {
+        set_state(MatchFlow::Staging);
+    }
+}
+
+sys count_overdrive_ticks(ledger: &mut StateLedger) {
+    ledger.overdrive_ticks += 1_u32;
+    query(b: &mut BeaconEnergy).with<Beacon>().update(|(b)| {
+            b.charge += 0.05;
+        });
+}
+
+schedule OnEnter(MatchFlow::Staging) { on_enter_staging }
+schedule OnEnter(MatchFlow::Active) { on_enter_active }
+schedule OnExit(MatchFlow::Active) { on_exit_active }
+
+schedule Update { drive_world_states }
+schedule FixedUpdate when in_state(MatchFlow::Active) && !in_state(MatchFlow::Cooldown) {
+    BeaconFsm,
+    count_overdrive_ticks when in_state(CombatSubPhase::Overdrive),
+}

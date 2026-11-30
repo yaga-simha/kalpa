@@ -12,7 +12,8 @@ use kratu::mir::{HostFnSig, HostSchema, MirType};
 use kratu::sema::analyze_with_warnings;
 use kratu::{compile_jit, parse, standard_host_schema, transpile_rust};
 
-const CUBE_SCRIPT: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+const ECS_QUERIES_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 const ARENA_SCRIPT: &str = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
 
 const HOLOGRAM_SCRIPT: &str = r##"
@@ -121,7 +122,7 @@ fn bench_kratu_pipeline(c: &mut Criterion) {
     let schema = bench_schema();
     let syms = leaf_syms();
     let scripts = [
-        ("cube", CUBE_SCRIPT),
+        ("ecs_queries", ECS_QUERIES_SCRIPT),
         ("arena", ARENA_SCRIPT),
         ("hologram", HOLOGRAM_SCRIPT),
     ];

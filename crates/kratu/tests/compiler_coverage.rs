@@ -14,26 +14,27 @@ use kratu::{
     format_kratu, lint_kratu, parse, standard_host_schema, transpile_rust,
 };
 
-const CUBE_FILE: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+const ECS_QUERIES_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 const ARENA_FILE: &str = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
-const COLISEUM_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
-const COLISEUM_FX_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/coliseum_fx.kratu");
-const ORBITAL_TD_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/orbital_td.kratu");
-const DUNGEON_TACTICS_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/dungeon_tactics.kratu");
-const ASTRO_VECTOR_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/astro_vector.kratu");
-const CYBER_SNAKE_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/cyber_snake.kratu");
-const MARBLE_LABYRINTH_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/marble_labyrinth.kratu");
-const NEON_BREAKER_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/neon_breaker.kratu");
-const SKY_HOPPER_FILE: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/sky_hopper.kratu");
+const STATES_FSM_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/03_states_fsm.kratu");
+const PARALLEL_SIMD_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/05_parallel_simd.kratu");
+const PHYSICS_AVIAN3D_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/10_physics_avian3d.kratu");
+const FEATHERS_WIDGETS_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/12_feathers_widgets.kratu");
+const PHYSICS_UI_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/physics_ui_sandbox.kratu");
+const TACTICAL_HUD_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/tactical_fsm_hud.kratu");
+const ARCADE_2D_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/arcade_2d_shader_audio.kratu");
+const STRESS_PAR_SWARM_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/stress/stress_par_swarm.kratu");
+const STRESS_COMPILER_MEGA_FILE: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/stress/stress_compiler_mega.kratu");
 
 // ============================================================================
 // 1. `kratu::fmt` Coverage
@@ -42,17 +43,17 @@ const SKY_HOPPER_FILE: &str =
 #[test]
 fn fmt_idempotency_and_meta_comment_preservation_across_all_fixtures() {
     let fixtures = [
-        ("cube.kratu", CUBE_FILE),
+        ("01_ecs_queries.kratu", ECS_QUERIES_FILE),
         ("arena.kratu", ARENA_FILE),
-        ("coliseum.kratu", COLISEUM_FILE),
-        ("coliseum_fx.kratu", COLISEUM_FX_FILE),
-        ("orbital_td.kratu", ORBITAL_TD_FILE),
-        ("dungeon_tactics.kratu", DUNGEON_TACTICS_FILE),
-        ("astro_vector.kratu", ASTRO_VECTOR_FILE),
-        ("cyber_snake.kratu", CYBER_SNAKE_FILE),
-        ("marble_labyrinth.kratu", MARBLE_LABYRINTH_FILE),
-        ("neon_breaker.kratu", NEON_BREAKER_FILE),
-        ("sky_hopper.kratu", SKY_HOPPER_FILE),
+        ("03_states_fsm.kratu", STATES_FSM_FILE),
+        ("05_parallel_simd.kratu", PARALLEL_SIMD_FILE),
+        ("10_physics_avian3d.kratu", PHYSICS_AVIAN3D_FILE),
+        ("12_feathers_widgets.kratu", FEATHERS_WIDGETS_FILE),
+        ("physics_ui_sandbox.kratu", PHYSICS_UI_FILE),
+        ("tactical_fsm_hud.kratu", TACTICAL_HUD_FILE),
+        ("arcade_2d_shader_audio.kratu", ARCADE_2D_FILE),
+        ("stress_par_swarm.kratu", STRESS_PAR_SWARM_FILE),
+        ("stress_compiler_mega.kratu", STRESS_COMPILER_MEGA_FILE),
     ];
 
     for (name, src) in fixtures {
@@ -874,25 +875,30 @@ fn all_constructs_fmt_idempotency_and_mir_equivalence() {
     assert_mir_equivalent("all_constructs", &mir_orig, &mir_fmt);
 
     // Verify MIR equivalence before/after `format_kratu` across all standalone canonical fixtures.
+    let manifest_schema = HostSchema::from_manifest_json(include_str!(
+        "../../../.kalpa/schema_manifest.json"
+    ))
+    .expect("manifest schema");
     let fixtures = [
-        ("cube.kratu", CUBE_FILE),
+        ("01_ecs_queries.kratu", ECS_QUERIES_FILE),
         ("arena.kratu", ARENA_FILE),
-        ("coliseum_fx.kratu", COLISEUM_FX_FILE),
-        ("orbital_td.kratu", ORBITAL_TD_FILE),
-        ("dungeon_tactics.kratu", DUNGEON_TACTICS_FILE),
-        ("astro_vector.kratu", ASTRO_VECTOR_FILE),
-        ("cyber_snake.kratu", CYBER_SNAKE_FILE),
-        ("marble_labyrinth.kratu", MARBLE_LABYRINTH_FILE),
-        ("neon_breaker.kratu", NEON_BREAKER_FILE),
-        ("sky_hopper.kratu", SKY_HOPPER_FILE),
+        ("03_states_fsm.kratu", STATES_FSM_FILE),
+        ("05_parallel_simd.kratu", PARALLEL_SIMD_FILE),
+        ("10_physics_avian3d.kratu", PHYSICS_AVIAN3D_FILE),
+        ("12_feathers_widgets.kratu", FEATHERS_WIDGETS_FILE),
+        ("physics_ui_sandbox.kratu", PHYSICS_UI_FILE),
+        ("tactical_fsm_hud.kratu", TACTICAL_HUD_FILE),
+        ("arcade_2d_shader_audio.kratu", ARCADE_2D_FILE),
+        ("stress_par_swarm.kratu", STRESS_PAR_SWARM_FILE),
+        ("stress_compiler_mega.kratu", STRESS_COMPILER_MEGA_FILE),
     ];
     for (name, src) in fixtures {
         let p_orig = parse(src);
         assert_eq!(p_orig.source, src, "{name} lossless ParseOutput::source");
         let fmt = format_kratu(src).unwrap_or_else(|e| panic!("{name} format failed: {e:?}"));
         let p_fmt = parse(&fmt);
-        let m_orig = analyze(&p_orig, &schema).unwrap_or_else(|e| panic!("{name} orig: {e:?}"));
-        let m_fmt = analyze(&p_fmt, &schema).unwrap_or_else(|e| panic!("{name} fmt: {e:?}"));
+        let m_orig = analyze(&p_orig, &manifest_schema).unwrap_or_else(|e| panic!("{name} orig: {e:?}"));
+        let m_fmt = analyze(&p_fmt, &manifest_schema).unwrap_or_else(|e| panic!("{name} fmt: {e:?}"));
         assert_mir_equivalent(name, &m_orig, &m_fmt);
     }
 }
@@ -921,19 +927,22 @@ impl SplitMix64 {
 #[test]
 fn lossless_cst_and_splitmix64_fuzz_crash_resistance() {
     let fixtures = [
-        CUBE_FILE,
+        ECS_QUERIES_FILE,
         ARENA_FILE,
-        COLISEUM_FILE,
-        COLISEUM_FX_FILE,
-        ORBITAL_TD_FILE,
-        DUNGEON_TACTICS_FILE,
-        ASTRO_VECTOR_FILE,
-        CYBER_SNAKE_FILE,
-        MARBLE_LABYRINTH_FILE,
-        NEON_BREAKER_FILE,
-        SKY_HOPPER_FILE,
+        STATES_FSM_FILE,
+        PARALLEL_SIMD_FILE,
+        PHYSICS_AVIAN3D_FILE,
+        FEATHERS_WIDGETS_FILE,
+        PHYSICS_UI_FILE,
+        TACTICAL_HUD_FILE,
+        ARCADE_2D_FILE,
+        STRESS_PAR_SWARM_FILE,
+        STRESS_COMPILER_MEGA_FILE,
     ];
-    let schema = standard_host_schema();
+    let schema = HostSchema::from_manifest_json(include_str!(
+        "../../../.kalpa/schema_manifest.json"
+    ))
+    .expect("manifest schema");
     let syms = common::HostSymTable::standard();
     let lint_cfg = LintConfig::default();
 

@@ -17,11 +17,12 @@
 //!   and `FixedUpdate` complete.
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "bevy_pbr", feature = "bevy_sprite"))]
+#[cfg(any(feature = "bevy_pbr", feature = "bevy_sprite", feature = "bevy_ui"))]
 mod cache;
 #[cfg(feature = "bevy_pbr")]
 pub mod material;
 pub mod schema;
+mod schema_ui;
 #[cfg(any(feature = "bevy_pbr", feature = "bevy_light", feature = "bevy_camera"))]
 mod sync;
 mod sync_util;
@@ -32,6 +33,8 @@ pub mod animation;
 pub mod audio;
 #[cfg(feature = "bevy_camera_controller")]
 pub mod camera_controller;
+#[cfg(feature = "bevy_feathers")]
+pub mod feathers;
 #[cfg(feature = "bevy_gltf")]
 pub mod gltf;
 #[cfg(feature = "bevy_picking")]
@@ -42,6 +45,8 @@ pub mod post_process;
 pub mod sprite;
 #[cfg(feature = "bevy_text")]
 pub mod text;
+#[cfg(feature = "bevy_ui")]
+pub mod ui;
 
 #[cfg(feature = "bevy_animation")]
 pub use animation::AnimPlayback;
@@ -64,6 +69,10 @@ pub use post_process::PostProcessParams;
 pub use sprite::{AtlasLayoutCache, AtlasLayoutKey, SpriteAssets, SpriteParams};
 #[cfg(feature = "bevy_text")]
 pub use text::{FontAsset, WorldText};
+#[cfg(feature = "bevy_ui")]
+pub use ui::*;
+#[cfg(feature = "bevy_feathers")]
+pub use feathers::*;
 
 #[allow(unused_imports)]
 use bevy_app::{App, Last, Plugin, PostUpdate};
@@ -697,6 +706,57 @@ fn sync_kalpa_scene(mut params: KalpaSceneSyncParams) {
     params.camera_controller.sync(&mut params.commands);
 }
 
+/// Unconditional UI-agnostic entity event queued by host sync plugins (`bevy_ui`/`bevy_feathers`
+/// or custom host modules) for `kalpa_runtime` to dispatch to Kratu entity-scoped observers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedHostEntityEvent {
+    /// Canonical Kratu `entity event` name (e.g. `"UiActivate"`, `"UiValueChange"`).
+    pub event_name: &'static str,
+    /// Target entity on which the event originated.
+    pub target: Entity,
+    /// Exact `#[repr(C)]` POD event payload bytes.
+    pub payload: Vec<u8>,
+    /// Whether dispatch should bubble up `ChildOf` ancestors unless `stop_propagation()` halts it.
+    pub bubble: bool,
+}
+
+/// UI-agnostic resource buffering [`QueuedHostEntityEvent`] records across `kalpa_sync` and
+/// `kalpa_runtime` so `kalpa_runtime` needs zero `bevy_ui`/`bevy_feathers` dependencies.
+#[derive(Resource, Default, Debug)]
+pub struct KalpaPendingHostEvents {
+    /// Queued host entity events awaiting forwarding.
+    pub events: Vec<QueuedHostEntityEvent>,
+}
+
+impl KalpaPendingHostEvents {
+    /// Appends an entity event payload for host observer forwarding.
+    #[inline]
+    pub fn push_bytes(
+        &mut self,
+        event_name: &'static str,
+        target: Entity,
+        payload: Vec<u8>,
+        bubble: bool,
+    ) {
+        self.events.push(QueuedHostEntityEvent {
+            event_name,
+            target,
+            payload,
+            bubble,
+        });
+    }
+
+    /// Drains all queued host entity events in FIFO order.
+    #[inline]
+    pub fn drain(&mut self) -> std::vec::Drain<'_, QueuedHostEntityEvent> {
+        self.events.drain(..)
+    }
+}
+
+fn clear_pending_host_events(mut pending: ResMut<KalpaPendingHostEvents>) {
+    pending.events.clear();
+}
+
 /// Bevy plugin registering enabled `kalpa_sync` resources, messages, observers, and `PostUpdate`
 /// `Changed<T>` sync systems.
 #[derive(Default, Debug, Clone, Copy)]
@@ -732,6 +792,15 @@ impl Plugin for KalpaSyncPlugin {
                 Last,
                 picking::clear_pending_pointer_events.run_if(picking::has_pending_pointer_events),
             );
+
+        #[cfg(feature = "bevy_ui")]
+        app.add_plugins(ui::KalpaUiSyncPlugin);
+
+        #[cfg(feature = "bevy_feathers")]
+        app.add_plugins(feathers::KalpaFeathersSyncPlugin);
+
+        app.init_resource::<KalpaPendingHostEvents>()
+            .add_systems(Last, clear_pending_host_events);
 
         #[cfg(any(
             feature = "bevy_pbr",

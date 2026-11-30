@@ -58,6 +58,8 @@ const CONTEXTUAL_KEYWORDS = [
   'opaque',
   'trigger',
   'send',
+  'observe',
+  'stop_propagation',
   'Entity',
   'Some',
   'None',
@@ -341,6 +343,7 @@ module.exports = grammar({
         'extern',
         field('kind', choice(
           'component',
+          'struct',
           seq(optional('opaque'), 'resource'),
           seq(optional('entity'), 'event'),
           'message',
@@ -685,6 +688,7 @@ module.exports = grammar({
       $.relation_statement,
       $.trigger_statement,
       $.send_statement,
+      $.stop_propagation_statement,
       $.for_statement,
       $.while_statement,
       $.loop_statement,
@@ -766,6 +770,7 @@ module.exports = grammar({
     ),
 
     component_init_entry: $ => choice(
+      seq('observe', '(', field('handler', alias($._spawn_path, $.path)), ')'),
       seq(field('component', alias($._spawn_path, $.path)), '{', optional($.field_initializer_list), '}'),
       seq(field('component', alias($._spawn_path, $.path)), '(', optional($.argument_list), ')'),
       field('component', alias($._spawn_path, $.path)),
@@ -822,6 +827,13 @@ module.exports = grammar({
       'despawn',
       '(',
       field('entity', $._expr),
+      ')',
+      ';',
+    )),
+
+    stop_propagation_statement: $ => prec(2, seq(
+      'stop_propagation',
+      '(',
       ')',
       ';',
     )),

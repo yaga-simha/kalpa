@@ -1,4 +1,4 @@
-//! `hotpath` CPU and allocation profiling harness for flagship Kratu fixtures (`cube`, `arena`, `orbital_td`, `coliseum`).
+//! `hotpath` CPU and allocation profiling harness for flagship Kratu fixtures.
 
 #![cfg(feature = "profiling")]
 #![forbid(unsafe_code)]
@@ -8,34 +8,37 @@ mod common;
 #[global_allocator]
 static ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
-const CUBE_SCRIPT: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+const ECS_QUERIES_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
 const ARENA_SCRIPT: &str = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
-const ORBITAL_TD_SCRIPT: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/orbital_td.kratu");
-const COLISEUM_SCRIPT: &str =
-    include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
+const PHYSICS_UI_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/combined/physics_ui_sandbox.kratu");
+const COMPILER_MEGA_SCRIPT: &str =
+    include_str!("../../../examples/sandbox/assets/scripts/stress/stress_compiler_mega.kratu");
+
+extern "C" fn stub_leaf() {}
 
 #[test]
 fn profile_flagship_fixtures() {
-    let mut schema = common::standard_host_schema().clone();
-    schema.components.push(
-        common::HostTypeBuilder::new("CameraParams", 0xCA3E_AA01, 32, 16)
-            .field("clear_color", kratu::mir::MirType::Vec4, 0)
-            .field("fov_deg", kratu::mir::MirType::F32, 16)
-            .field("near", kratu::mir::MirType::F32, 20)
-            .field("far", kratu::mir::MirType::F32, 24)
-            .field("active", kratu::mir::MirType::U8, 28)
-            .build(),
-    );
-    let schema = &schema;
-    let syms = common::HostSymTable::standard();
+    let manifest_schema = kratu::HostSchema::from_manifest_json(include_str!(
+        "../../../.kalpa/schema_manifest.json"
+    ))
+    .expect("parse schema_manifest.json");
+    let schema = &manifest_schema;
+    let base_syms = common::HostSymTable::standard();
+    let mut syms: Vec<(&str, *const u8)> = base_syms.as_slice().to_vec();
+    for fn_sig in &manifest_schema.extern_fns {
+        if !fn_sig.symbol.is_empty() && syms.iter().all(|(name, _)| *name != fn_sig.symbol) {
+            syms.push((fn_sig.symbol.as_str(), stub_leaf as *const u8));
+        }
+    }
     let lint_cfg = kratu::lint::LintConfig::default();
 
     let fixtures = [
-        ("cube", CUBE_SCRIPT),
+        ("ecs_queries", ECS_QUERIES_SCRIPT),
         ("arena", ARENA_SCRIPT),
-        ("orbital_td", ORBITAL_TD_SCRIPT),
-        ("coliseum", COLISEUM_SCRIPT),
+        ("physics_ui_sandbox", PHYSICS_UI_SCRIPT),
+        ("stress_compiler_mega", COMPILER_MEGA_SCRIPT),
     ];
 
     // Warm up one-time initialization if any? No — measure cold-to-steady flagship iterations directly.

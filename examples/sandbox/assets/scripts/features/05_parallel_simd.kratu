@@ -1,0 +1,94 @@
+// ============================================================================
+// Feature 05: Parallel @par Chunks, Vec/Quat/Mat4 Math & Deterministic Reduction
+// ============================================================================
+// Demonstrates `@par` chunk execution, `vec2`/`vec3`/`vec4`/`quat`/`mat4`,
+// `sin`/`cos`/`mix`/`clamp`/`dot`/`cross`/`length`/`normalize`,
+// `math::quat_from_euler`, selective `Changed<T>` writes, and `.reduce` / `.count`.
+
+@meta(title: "05 - Parallel & SIMD Math", color: "#22d3ee")
+module features::parallel_simd;
+
+use kalpa::prelude;
+
+const COLOR_LO: vec4 = vec4(0.16, 0.68, 0.98, 1.0);
+const COLOR_HI: vec4 = vec4(0.98, 0.36, 0.68, 1.0);
+
+tag SimdParticle;
+
+component SimdBody require(Transform, SurfaceParams) {
+    phase: f32 = 0.0,
+    orbit_radius: f32 = 2.0,
+    uv_vel: vec2 = vec2(0.15, 0.25),
+    active: bool = true,
+}
+
+resource SimdSummary {
+    energy_sum: f32 = 0.0,
+    active_count: u32 = 0,
+    changed_count: u32 = 0,
+}
+
+sys spawn_simd_ring {
+    spawn_batch(0_u32..32_u32, |i| {
+            SimdParticle,
+            SimdBody {
+                phase: (i as f32) * 0.19635,
+                orbit_radius: 1.8 + ((i % 4_u32) as f32) * 0.45,
+                active: i % 8_u32 != 7_u32,
+            },
+            Transform { translation: vec3(cos((i as f32) * 0.19635) * 2.0, 1.0, sin((i as f32) * 0.19635) * 2.0) },
+            MeshSource { kind: 0, dims: vec4(0.24, 0.24, 0.24, 0.0) },
+            SurfaceParams { base_color: COLOR_LO, metallic: 0.3, roughness: 0.25 },
+        });
+}
+
+@par
+sys integrate_simd_ring(time: &FrameTime) {
+    let dt = time.fixed_dt;
+    let t = time.elapsed as f32;
+    let basis = mat4::IDENTITY;
+
+    query(b: &mut SimdBody, tf: &mut Transform, surf: &mut SurfaceParams)
+        .with<SimdParticle>()
+        .filter(|(b, _, _)| b.active)
+        .update(|(b, tf, surf)| {
+            b.phase += dt * 1.35;
+            let p = vec3(cos(b.phase) * b.orbit_radius, 1.0 + sin(b.phase * 2.0 + t) * 0.35, sin(b.phase) * b.orbit_radius);
+            let transformed = basis * vec4(p, 1.0);
+            tf.translation = transformed.xyz;
+
+            let tangent = normalize(cross(vec3::UP, p));
+            let alignment = clamp(0.5 + 0.5 * dot(tangent, vec3::X), 0.0, 1.0);
+            let rot = math::quat_from_euler(vec3(0.0, b.phase, alignment * 0.5));
+            tf.rotation = rot * quat::IDENTITY;
+
+            let speed_mag = length(b.uv_vel);
+            surf.uv_offset += b.uv_vel * dt * clamp(speed_mag, 0.1, 1.0);
+            surf.base_color = mix(COLOR_LO, COLOR_HI, alignment);
+        });
+}
+
+sys reduce_simd_summary(summary: &mut SimdSummary) {
+    let energy = query(tf: &Transform)
+        .with<SimdParticle>()
+        .reduce(0.0_f32, |acc, (tf)| acc + length(tf.translation));
+
+    let active = query(b: &SimdBody)
+        .with<SimdParticle>()
+        .filter(|(b)| b.active)
+        .count();
+
+    let changed = query(tf: &Transform)
+        .with<SimdParticle>()
+        .changed<Transform>()
+        .count();
+
+    summary.energy_sum = energy;
+    summary.active_count = active as u32;
+    summary.changed_count = changed as u32;
+}
+
+schedule Startup { spawn_simd_ring }
+schedule FixedUpdate {
+    chain SimdStep { integrate_simd_ring, reduce_simd_summary }
+}

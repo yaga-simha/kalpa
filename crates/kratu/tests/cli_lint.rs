@@ -99,20 +99,20 @@ fn help_version_and_list_lints_exit_zero() {
 }
 
 #[test]
-fn lints_cube_and_arena_fixtures() {
+fn lints_ecs_and_arena_fixtures() {
     let root = workspace_root();
-    let cube = root.join("examples/sandbox/assets/scripts/cube.kratu");
+    let ecs = root.join("examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
     let arena = root.join("examples/sandbox/tests/fixtures/arena.kratu");
 
-    let cube_out = Command::new(BIN)
-        .arg(&cube)
+    let ecs_out = Command::new(BIN)
+        .arg(&ecs)
         .output()
-        .expect("lint cube.kratu");
+        .expect("lint 01_ecs_queries.kratu");
     assert_eq!(
-        cube_out.status.code(),
+        ecs_out.status.code(),
         Some(0),
         "stderr: {}",
-        String::from_utf8_lossy(&cube_out.stderr)
+        String::from_utf8_lossy(&ecs_out.stderr)
     );
 
     let arena_out = Command::new(BIN)

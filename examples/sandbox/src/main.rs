@@ -1,59 +1,38 @@
 #![forbid(unsafe_code)]
-//! Kalpa + Kratu 3D starter sandbox (`KalpaPlugin` + `VedPlugin` + live `.kratu`/`.wesl`).
+//! Kalpa + Kratu 3D starter sandbox (`KalpaPlugin` + native `bevy_feathers` / live `.kratu`/`.wesl`).
 //!
 //! # Intent
 //! Demonstrate the canonical Kalpa developer workflow: start from an idiomatic native Bevy
-//! `0.20.1` 3D scene, attach [`KalpaPlugin`] and [`VedPlugin`], and let live `.kratu` scripts and
-//! `.wesl` shaders drive and augment the 3D scene with sub-15 ms hot-reloads while VEd handles
-//! runtime inspection and transport controls (`F12`).
+//! `0.20.1` 3D scene, attach [`KalpaPlugin`], and let live `.kratu` scripts and `.wesl` shaders
+//! drive and augment the 3D scene with sub-15 ms hot-reloads.
 //!
 //! # How It Delivers
-//!
-//! ```text
-//!  ┌──────────────────────────┐        ┌────────────────────────────────────────────┐
-//!  │ VEd Overlay (F12)        │───────►│ SimTransport / POD Components / Resources  │
-//!  │ (VedPlugin::default())   │        │ (live tweaking + Detach Cam + Mute/Once)   │
-//!  └──────────────────────────┘        └─────────────────────┬──────────────────────┘
-//!                                                            │
-//!  ┌──────────────────────────┐                              ▼
-//!  │ assets/scripts/cube.kratu│───► KalpaPlugin ───► ECS World (POD components)
-//!  │ (--features kratu-jit)   │     (hot-reload)             │
-//!  └──────────────────────────┘                              ▼ PostUpdate (`kalpa_sync`)
-//!                                                ┌───────────────────────────────┐
-//!  ┌──────────────────────────┐                  │ AbstractMaterial (COW cache)  │
-//!  │ assets/shaders/          │───AssetServer───►│ + Mesh3d + Lights + Camera3d  │
-//!  │ hologram.wesl            │   (hot-reload)   └───────────────────────────────┘
-//!  └──────────────────────────┘
-//! ```
-//!
 //! - **Default (`cargo run -p sandbox`):** Spawns a pure-Rust `OrbitCube` fallback so you can
 //!   exercise [`KalpaPlugin`], `kalpa_sync` (`SurfaceParams` / `SurfaceAssets` / `ShaderUniforms`),
-//!   [`VedPlugin`], and live `hologram.wesl` hot-reload without `cranelift-jit`.
+//!   and live `hologram.wesl` hot-reload without `cranelift-jit`.
 //! - **Live Kratu JIT (`cargo run -p sandbox --features kratu-jit`):** Loads
-//!   `assets/scripts/cube.kratu` via `KalpaModuleAsset`. Editing `cube.kratu` or `hologram.wesl`
-//!   hot-reloads the running scene in place at `ModLifecycleFlush`.
+//!   `assets/scripts/features/01_ecs_queries.kratu` (or any `--script <asset-rel-path>`) via
+//!   `KalpaModuleAsset`. Editing the `.kratu` script or `hologram.wesl` hot-reloads the running
+//!   scene in place at `ModLifecycleFlush`.
 //! - **Fast Dev Relink:** Combine with `--features dev-dylib` for fast local Bevy relinking.
 //!
-//! # Constraints & Order of Operations
-//! - **Strict safety & UI isolation:** Enforces `#![forbid(unsafe_code)]`; `bevy_feathers` lives
-//!   strictly in `ved` / the app crate (never inside `kalpa_sync` or `kalpa_runtime`).
-//! - **Hot/cold material split:** `update_shader_uniforms` advances `ShaderUniforms::params[0][0]`,
-//!   keeping `792 B` [`SurfaceAssets`] untouched except when toggling `hologram.wesl` (`H`).
-//! - **Deterministic simulation gating:** All `FixedUpdate` systems use `.run_if(sim_should_run)`
-//!   so [`SimTransport`](kalpa_runtime::SimTransport) pause (`Space`) and single-tick stepping
-//!   (`.`) in VEd govern both Rust and JIT.
-//!
 //! # Outcomes
-//! A self-contained interactive 3D sandbox showcasing:
-//! - `F12` / `` ` `` — Toggle VEd runtime overlay (`Space` pause, `.` step, `O` once, `R` reload, `C` detach cam)
-//! - `H` — Toggle custom `hologram.wesl` fragment shader on the hero cube
-//! - `R` (while VEd is collapsed) — Reset cube material/shader state (or reload `.kratu` assets if `"hero_cube"` is missing)
+//! - `H` — Toggle custom `hologram.wesl` fragment shader on the target mesh
+//! - `R` — Reset target material/shader state (or reload `.kratu` assets)
+//! - `--script <path>` — Launch any script under `assets/` (e.g. `scripts/combined/physics_ui_sandbox.kratu`)
+//! - `--bare` — Skip spawning the starter floor/lights/camera (useful for scripts that spawn their own)
+//! - `--list` — Print all available `.kratu` examples under `assets/scripts/{features,combined,stress}`
 //!
 //! # Examples
 //!
 //! ```text
 //! cargo run -p sandbox --features kratu-jit
+//! cargo run -p sandbox --features kratu-jit -- --script scripts/combined/physics_ui_sandbox.kratu --bare
 //! ```
+
+use std::env;
+use std::fs;
+use std::path::Path;
 
 use bevy::prelude::*;
 use kalpa::KalpaDefaultPlugins;
@@ -64,10 +43,11 @@ use kalpa::runtime::{
     CameraParams, EntityName, LightParams, MeshSource, ShaderUniforms, SurfaceAssets,
     SurfaceParams, sim_should_run,
 };
-use ved::{VedInputFocus, VedPlugin, VedState};
 
 /// Asset-relative path to the live-reloaded custom fragment shader.
 const HOLOGRAM_SHADER: &str = "shaders/hologram.wesl";
+/// Default live Kratu script loaded when `--features kratu-jit` is enabled.
+const DEFAULT_SCRIPT_PATH: &str = "scripts/features/01_ecs_queries.kratu";
 /// Default roughness for the pure-Rust fallback cube and soft resets.
 const INITIAL_ROUGHNESS: f32 = 0.25;
 /// Default orbital radius (meters) for the pure-Rust fallback cube (`not(feature = "kratu-jit")`).
@@ -77,21 +57,95 @@ const CUBE_RADIUS: f32 = 1.6;
 #[cfg(not(feature = "kratu-jit"))]
 const CUBE_HEIGHT: f32 = 1.0;
 
+/// Parsed CLI options for the `sandbox` binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SandboxCli {
+    script_path: String,
+    bare_world: bool,
+    list_only: bool,
+}
+
+impl Default for SandboxCli {
+    fn default() -> Self {
+        Self {
+            script_path: DEFAULT_SCRIPT_PATH.to_owned(),
+            bare_world: false,
+            list_only: false,
+        }
+    }
+}
+
+fn parse_cli_args<I>(iter: I) -> SandboxCli
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut out = SandboxCli::default();
+    let mut args = iter.into_iter();
+    while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--script=") {
+            if !val.is_empty() {
+                out.script_path = val.to_owned();
+            }
+        } else if arg == "--script" {
+            if let Some(val) = args.next()
+                && !val.is_empty()
+            {
+                out.script_path = val;
+            }
+        } else if arg == "--bare" {
+            out.bare_world = true;
+        } else if arg == "--list" {
+            out.list_only = true;
+        }
+    }
+    out
+}
+
+fn collect_kratu_rel_paths(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_kratu_rel_paths(root, &path, out);
+        } else if path.extension().is_some_and(|ext| ext == "kratu")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn print_script_catalog() {
+    let assets_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let scripts_dir = assets_root.join("scripts");
+    let mut paths = Vec::new();
+    collect_kratu_rel_paths(&assets_root, &scripts_dir, &mut paths);
+    paths.sort();
+    println!("Available Kratu examples under {}:", scripts_dir.display());
+    for p in paths {
+        println!("  {p}");
+    }
+}
+
 /// Marker & orbit phase (radians) used by the non-JIT Rust fallback cube.
 ///
 /// Kept compiled under `kratu-jit` so shortcut queries share one code path via [`for_each_target_cube`].
 #[derive(Component, Default)]
 struct OrbitCube(#[cfg_attr(feature = "kratu-jit", allow(dead_code))] f32);
 
-/// Holds the strong [`Handle<KalpaModuleAsset>`] alive so Bevy's `AssetServer` watches
-/// `assets/scripts/cube.kratu` for live file-system hot-reloads.
-#[cfg(feature = "kratu-jit")]
+/// Holds the active script asset path, starter-scene flag, and strong [`Handle<KalpaModuleAsset>`]
+/// alive so Bevy's `AssetServer` watches the script for live file-system hot-reloads.
 #[derive(Resource)]
 struct ActiveKratuScript {
+    script_path: String,
+    bare_world: bool,
+    #[cfg(feature = "kratu-jit")]
     _handle: Handle<KalpaModuleAsset>,
 }
 
-/// Generic query alias selecting arbitrary cube data `D` alongside its mode-agnostic target tags.
+/// Generic query alias selecting arbitrary target data `D` alongside its mode-agnostic target tags.
 type CubeQuery<'w, 's, D> = Query<
     'w,
     's,
@@ -106,30 +160,15 @@ type CubeSurfaceRow = (
     &'static mut SurfaceAssets,
 );
 
-/// Resolves `examples/sandbox/assets` safely for `VedPlugin::assets_root`.
-fn resolve_assets_dir() -> Option<std::path::PathBuf> {
-    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
-        let candidate = std::path::Path::new(manifest).join("assets");
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let sandbox_assets = cwd.join("examples/sandbox/assets");
-        if sandbox_assets.is_dir() {
-            return Some(sandbox_assets);
-        }
-        let direct_assets = cwd.join("assets");
-        if direct_assets.is_dir() {
-            return Some(direct_assets);
-        }
-    }
-    None
-}
-
-/// Builds and runs the Bevy `App` with [`DefaultPlugins`], [`KalpaPlugin`], [`VedPlugin`],
+/// Builds and runs the Bevy `App` with [`KalpaDefaultPlugins`],
 /// `Startup` scene setup, and transport-gated `FixedUpdate` loops.
 fn main() {
+    let cli = parse_cli_args(env::args().skip(1));
+    if cli.list_only {
+        print_script_catalog();
+        return;
+    }
+
     let mut app = App::new();
     let log_plugin = bevy::log::LogPlugin {
         filter: format!("{}cranelift_jit=warn", bevy::log::DEFAULT_FILTER),
@@ -152,15 +191,15 @@ fn main() {
         });
     #[cfg(not(target_arch = "wasm32"))]
     let plugins = KalpaDefaultPlugins.set(log_plugin);
-    app.add_plugins((
-        plugins,
-        VedPlugin {
-            assets_root: resolve_assets_dir(),
-            ..Default::default()
-        },
-    ))
-    .add_systems(Startup, setup_scene)
-    .add_systems(Update, keyboard_shortcuts);
+    app.add_plugins(plugins)
+        .insert_resource(ActiveKratuScript {
+            script_path: cli.script_path,
+            bare_world: cli.bare_world,
+            #[cfg(feature = "kratu-jit")]
+            _handle: Handle::default(),
+        })
+        .add_systems(Startup, setup_scene)
+        .add_systems(Update, keyboard_shortcuts);
 
     #[cfg(not(feature = "kratu-jit"))]
     app.add_systems(
@@ -183,8 +222,15 @@ fn name(s: &str) -> EntityName {
     EntityName(InlineStr::from_str_trunc(s))
 }
 
-/// Runs `f` for every hero cube (`OrbitCube` in default mode, `"hero_cube"` in `kratu-jit` mode),
-/// returning `true` if at least one matching entity existed.
+fn is_target_name(n: &str) -> bool {
+    matches!(
+        n,
+        "hero_cube" | "ecs_anchor" | "shader_hologram" | "pbr_hero_sphere"
+    )
+}
+
+/// Runs `f` for every target hero entity (`OrbitCube` in default mode, or canonical hero names in
+/// `kratu-jit` mode), returning `true` if at least one matching entity existed.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn for_each_target_cube<D: bevy::ecs::query::IterQueryData>(
     query: &mut CubeQuery<D>,
@@ -192,7 +238,7 @@ fn for_each_target_cube<D: bevy::ecs::query::IterQueryData>(
 ) -> bool {
     let mut matched = false;
     for (item, entity_name, orbit) in query.iter_mut() {
-        if orbit.is_some() || entity_name.is_some_and(|n| n.0.as_str() == "hero_cube") {
+        if orbit.is_some() || entity_name.is_some_and(|n| is_target_name(n.0.as_str())) {
             f(item);
             matched = true;
         }
@@ -238,64 +284,69 @@ fn cube_bundle() -> impl Bundle {
     )
 }
 
-/// Spawns the floor, lights, camera, and either the Rust fallback cube or live `scripts/cube.kratu`.
-///
-/// Notice every scene object uses `kalpa_sync`'s POD components (`MeshSource`, `SurfaceParams`,
-/// `LightParams`, `CameraParams`), which `KalpaPlugin` synchronizes into Bevy render types in `PostUpdate`.
+/// Spawns the starter floor, lights, camera (unless `bare_world`), and either the Rust fallback
+/// cube or live Kratu script.
 fn setup_scene(
     mut commands: Commands,
     #[cfg(feature = "kratu-jit")] asset_server: Res<AssetServer>,
+    #[cfg_attr(not(feature = "kratu-jit"), allow(unused_mut))] mut active: ResMut<ActiveKratuScript>,
 ) {
-    commands.spawn((
-        name("Floor"),
-        MeshSource {
-            kind: 2, // Plane3d (12 x 12)
-            dims: [12.0, 0.0, 12.0, 0.0],
-            ..Default::default()
-        },
-        SurfaceParams {
-            base_color: [0.14, 0.16, 0.2, 1.0],
-            roughness: 0.85,
-            ..Default::default()
-        },
-        Transform::default(),
-    ));
-    commands.spawn((
-        name("SunLight"),
-        LightParams {
-            kind: 1, // DirectionalLight
-            color: [1.0, 0.98, 0.94, 1.0],
-            intensity: 4500.0,
-            ..Default::default()
-        },
-        Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    commands.spawn((
-        name("AccentLight"),
-        LightParams {
-            kind: 0, // PointLight
-            color: [0.3, 0.8, 1.0, 1.0],
-            intensity: 14000.0,
-            range: 24.0,
-            shadows_enabled: 0,
-            ..Default::default()
-        },
-        Transform::from_xyz(-2.5, 3.0, 2.5),
-    ));
-    commands.spawn((
-        name("MainCamera"),
-        CameraParams::default(),
-        Transform::from_xyz(0.0, 3.4, 6.5).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+    if !active.bare_world {
+        commands.spawn((
+            name("Floor"),
+            MeshSource {
+                kind: 2, // Plane3d (12 x 12)
+                dims: [12.0, 0.0, 12.0, 0.0],
+                ..Default::default()
+            },
+            SurfaceParams {
+                base_color: [0.14, 0.16, 0.2, 1.0],
+                roughness: 0.85,
+                ..Default::default()
+            },
+            Transform::default(),
+        ));
+        commands.spawn((
+            name("SunLight"),
+            LightParams {
+                kind: 1, // DirectionalLight
+                color: [1.0, 0.98, 0.94, 1.0],
+                intensity: 4500.0,
+                ..Default::default()
+            },
+            Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        commands.spawn((
+            name("AccentLight"),
+            LightParams {
+                kind: 0, // PointLight
+                color: [0.3, 0.8, 1.0, 1.0],
+                intensity: 14000.0,
+                range: 24.0,
+                shadows_enabled: 0,
+                ..Default::default()
+            },
+            Transform::from_xyz(-2.5, 3.0, 2.5),
+        ));
+        commands.spawn((
+            name("MainCamera"),
+            CameraParams::default(),
+            Transform::from_xyz(0.0, 3.4, 6.5).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+    }
 
     #[cfg(not(feature = "kratu-jit"))]
-    commands.spawn(cube_bundle());
+    {
+        let _ = active;
+        commands.spawn(cube_bundle());
+    }
 
     #[cfg(feature = "kratu-jit")]
     {
-        let handle = asset_server.load::<KalpaModuleAsset>("scripts/cube.kratu");
-        commands.insert_resource(ActiveKratuScript { _handle: handle });
-        bevy::log::info!("sandbox watching scripts/cube.kratu via KalpaModuleAsset");
+        let path = active.script_path.clone();
+        let handle = asset_server.load::<KalpaModuleAsset>(path.clone());
+        active._handle = handle;
+        bevy::log::info!(path = %path, "sandbox watching Kratu script via KalpaModuleAsset");
     }
 }
 
@@ -303,7 +354,7 @@ fn setup_scene(
 // 2. Sandbox Shortcuts & FixedUpdate Simulation
 // ============================================================================
 
-/// Switches the hero cube between the custom `hologram.wesl` fragment shader (alpha-blended)
+/// Switches the target mesh between the custom `hologram.wesl` fragment shader (alpha-blended)
 /// and Bevy's default opaque PBR `StandardMaterial`.
 fn toggle_hologram(surf: &mut SurfaceParams, assets: &mut SurfaceAssets) {
     let enable = assets.frag_shader.as_str().is_empty();
@@ -316,34 +367,29 @@ fn toggle_hologram(surf: &mut SurfaceParams, assets: &mut SurfaceAssets) {
     bevy::log::info!(hologram_enabled = enable, "sandbox toggled hologram shader");
 }
 
-/// Handles sandbox-specific keyboard shortcuts: hologram shader toggle (`H`) and soft-reset (`R`,
-/// gated when VEd is collapsed so VEd's `R` script reload takes precedence while open).
+/// Handles sandbox-specific keyboard shortcuts: hologram shader toggle (`H`) and soft-reset (`R`).
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn keyboard_shortcuts(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    ved_focus: Res<VedInputFocus>,
-    ved_state: Res<VedState>,
     asset_server: Res<AssetServer>,
+    active: Res<ActiveKratuScript>,
     mut cubes: CubeQuery<CubeSurfaceRow>,
 ) {
-    if *ved_focus == VedInputFocus::VedTextInput {
-        return;
-    }
     if keys.just_pressed(KeyCode::KeyH) {
         for_each_target_cube(&mut cubes, |(_, mut s, mut a)| {
             toggle_hologram(&mut s, &mut a)
         });
     }
-    if keys.just_pressed(KeyCode::KeyR) && !ved_state.open {
+    if keys.just_pressed(KeyCode::KeyR) {
         reset_sandbox(&mut commands, &mut cubes);
         #[cfg(feature = "kratu-jit")]
-        asset_server.reload("scripts/cube.kratu");
-        let _ = &asset_server;
+        asset_server.reload(active.script_path.clone());
+        let _ = (&asset_server, &active);
     }
 }
 
-/// Restores default cube material/shader state (or reloads `.kratu` assets if `"hero_cube"` is missing).
+/// Restores default material/shader state (or reloads `.kratu` assets if target entity is missing).
 fn reset_sandbox(commands: &mut Commands, cubes: &mut CubeQuery<CubeSurfaceRow>) {
     #[cfg(not(feature = "kratu-jit"))]
     for_each_target_cube(cubes, |(entity, _, _)| {
@@ -357,13 +403,12 @@ fn reset_sandbox(commands: &mut Commands, cubes: &mut CubeQuery<CubeSurfaceRow>)
             surf.alpha_mode = 2;
             assets.frag_shader = InlineStr::from_str_trunc(HOLOGRAM_SHADER);
         });
-        // If a broken reload despawned or failed to spawn "hero_cube", force a full script reload.
         if !found_hero {
             commands.queue(|world: &mut World| kalpa::runtime::reload_kratu_assets(world));
         }
     }
 
-    bevy::log::info!("sandbox reset cube state and material");
+    bevy::log::info!("sandbox reset target state and material");
 }
 
 /// Fallback `FixedUpdate` orbit animation used when `--features kratu-jit` is disabled.
@@ -402,11 +447,41 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn resolve_assets_dir_finds_sandbox_assets_and_hologram_shader() {
-        let dir = resolve_assets_dir().expect("examples/sandbox/assets must resolve");
-        assert!(dir.is_dir());
-        assert!(dir.join(HOLOGRAM_SHADER).is_file());
-        assert!(dir.join("scripts/cube.kratu").is_file());
+    fn assets_dir_contains_hologram_shader_and_default_script() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        assert!(manifest.is_dir());
+        assert!(manifest.join(HOLOGRAM_SHADER).is_file());
+        assert!(manifest.join(DEFAULT_SCRIPT_PATH).is_file());
+    }
+
+    #[test]
+    fn cli_args_parse_script_bare_and_list() {
+        let parsed = parse_cli_args([
+            "--script".to_owned(),
+            "scripts/combined/physics_ui_sandbox.kratu".to_owned(),
+            "--bare".to_owned(),
+        ]);
+        assert_eq!(
+            parsed,
+            SandboxCli {
+                script_path: "scripts/combined/physics_ui_sandbox.kratu".to_owned(),
+                bare_world: true,
+                list_only: false,
+            }
+        );
+
+        let eq = parse_cli_args([
+            "--script=scripts/stress/stress_par_swarm.kratu".to_owned(),
+            "--list".to_owned(),
+        ]);
+        assert_eq!(
+            eq,
+            SandboxCli {
+                script_path: "scripts/stress/stress_par_swarm.kratu".to_owned(),
+                bare_world: false,
+                list_only: true,
+            }
+        );
     }
 
     #[test]
@@ -522,10 +597,8 @@ mod tests {
             .functions_limit(20)
             .build();
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, KalpaPlugin::default()));
+        app.add_plugins((MinimalPlugins, kalpa::runtime::KalpaPlugin::default()));
         app.init_resource::<ButtonInput<KeyCode>>();
-        app.init_resource::<VedInputFocus>();
-        app.init_resource::<VedState>();
         app.add_systems(Update, update_shader_uniforms);
         app.world_mut()
             .spawn((name("hero_cube"), ShaderUniforms::default()));

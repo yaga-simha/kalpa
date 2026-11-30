@@ -318,6 +318,8 @@ pub enum HostItemKind {
     /// Dense or sparse ECS component.
     #[default]
     Component,
+    /// Plain POD value struct (`#[repr(C)]`, not an ECS component).
+    Struct,
     /// Singleton POD resource.
     Resource,
     /// Non-POD opaque host resource borrowed via Slot 4 `res_ptr`.
@@ -363,6 +365,9 @@ pub struct HostSchema {
     /// Host components (`Transform`, `GlobalTransform`, `SurfaceParams`, `DespawnOnExit`, `ChildOf`, etc.).
     #[serde(default)]
     pub components: Vec<HostTypeSchema>,
+    /// Host POD value structs (`UiVal`, `UiRectVal`, `PodOptionVec2`, etc.).
+    #[serde(default)]
+    pub structs: Vec<HostTypeSchema>,
     /// Host resources (`FrameTime`, `InputSnapshot`, `TransformLayout`, `SpatialWorld`, etc.).
     #[serde(default)]
     pub resources: Vec<HostTypeSchema>,
@@ -1167,6 +1172,9 @@ pub enum MirObserverKind {
 pub struct MirObserver {
     /// Unique observer symbol/name.
     pub name: String,
+    /// True when declared as a reusable named template (`on handler(ev: EvType, ...) { ... }`)
+    /// bound per-entity via `observe(handler)` (`OBS_FLAG_TEMPLATE`).
+    pub is_template: bool,
     /// Observer trigger kind.
     pub kind: MirObserverKind,
     /// Event name (`Global`/`Entity`) or component name (`OnAdd`/`OnRemove`).
@@ -1230,12 +1238,14 @@ pub enum MirStmt {
         /// Spawned bundle template (may reference `var`).
         item: MirSpawn,
     },
-    /// `insert(entity, { ... });` (`CmdOpcode::Insert`).
+    /// `insert(entity, { ... });` (`CmdOpcode::Insert` / `CmdOpcode::Observe`).
     Insert {
         /// Target entity expression.
         entity: MirExpr,
         /// Components to insert.
         comps: Vec<MirSpawnComp>,
+        /// Module-local template observer indices attached per-entity (`observe(handler)`).
+        observers: Vec<u32>,
     },
     /// `remove<A, B>(entity);` (`CmdOpcode::Remove`).
     Remove {
@@ -1290,6 +1300,8 @@ pub enum MirStmt {
         /// Message payload expression.
         payload: MirExpr,
     },
+    /// `stop_propagation();` inside an `on ...` observer body (`OBS_CTX_STOP_PROPAGATE` / `ev.propagate(false)`).
+    StopPropagation,
     /// Fluent `query(...)` or `messages<M>()` cascade executed via Slot 2 `for_each_chunk`.
     QueryChain(Box<MirQueryChain>),
     /// Structured log macro (`trace!`/`debug!`/`info!`/`warn!`/`error!`) via Slot 12.
@@ -1568,9 +1580,11 @@ impl MirSink {
 pub struct MirSpawn {
     /// Components inserted onto the spawned entity (copied from `default_bytes` + `field_writes`).
     pub comps: Vec<MirSpawnComp>,
+    /// Module-local template observer indices attached to the spawned entity (`observe(handler)`).
+    pub observers: Vec<u32>,
     /// Nested `children [ spawn ... ]` entities (`ChildOf` attached via this node's `temp_slot`).
     pub children: Vec<MirSpawn>,
-    /// 1-based `TempSlot` index assigned by Pass 4 when `children` is non-empty (`None` = `0` on wire).
+    /// 1-based `TempSlot` index assigned by Pass 4 when `children` or `observers` is non-empty (`None` = `0` on wire).
     pub temp_slot: Option<u32>,
 }
 
@@ -3002,6 +3016,7 @@ mod tests {
         let f32_expr = MirExpr::Literal(MirConst::F32(1.0));
         let empty_spawn = MirSpawn {
             comps: Vec::new(),
+            observers: Vec::new(),
             children: Vec::new(),
             temp_slot: None,
         };

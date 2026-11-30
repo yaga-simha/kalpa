@@ -14,10 +14,11 @@ mod prof {
     #[global_allocator]
     static ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
-    const CUBE_SCRIPT: &str = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
+    const ECS_SCRIPT: &str =
+        include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
     const ARENA_SCRIPT: &str = include_str!("../../../examples/sandbox/tests/fixtures/arena.kratu");
-    const COLISEUM_SCRIPT: &str =
-        include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
+    const SIMD_SCRIPT: &str =
+        include_str!("../../../examples/sandbox/assets/scripts/features/05_parallel_simd.kratu");
 
     fn cursor_pos(src: &str, needle: &str) -> Value {
         let offset = src
@@ -39,79 +40,79 @@ mod prof {
         }
 
         for _ in 0..20 {
-            let _ = state.upsert("file:///cube.kratu".into(), CUBE_SCRIPT.into());
+            let _ = state.upsert("file:///01_ecs_queries.kratu".into(), ECS_SCRIPT.into());
             let _ = state.upsert("file:///arena.kratu".into(), ARENA_SCRIPT.into());
-            let _ = state.upsert("file:///coliseum.kratu".into(), COLISEUM_SCRIPT.into());
+            let _ = state.upsert("file:///05_parallel_simd.kratu".into(), SIMD_SCRIPT.into());
         }
 
-        let cube_hover = json!({
-            "textDocument": { "uri": "file:///cube.kratu" },
-            "position": cursor_pos(CUBE_SCRIPT, "surf.base_color"),
+        let ecs_hover = json!({
+            "textDocument": { "uri": "file:///01_ecs_queries.kratu" },
+            "position": cursor_pos(ECS_SCRIPT, "surf.emissive"),
         });
-        let cube_comp = json!({
-            "textDocument": { "uri": "file:///cube.kratu" },
-            "position": cursor_pos(CUBE_SCRIPT, "with<Cube>()"),
+        let ecs_comp = json!({
+            "textDocument": { "uri": "file:///01_ecs_queries.kratu" },
+            "position": cursor_pos(ECS_SCRIPT, "with<Mover>()"),
         });
-        let cube_def = json!({
-            "textDocument": { "uri": "file:///cube.kratu" },
-            "position": cursor_pos(CUBE_SCRIPT, "pulse_01(t, 1.8)"),
+        let ecs_def = json!({
+            "textDocument": { "uri": "file:///01_ecs_queries.kratu" },
+            "position": cursor_pos(ECS_SCRIPT, "clamp_lane_speed(st.speed, mult)"),
         });
-        let cube_sym = json!({ "textDocument": { "uri": "file:///cube.kratu" } });
+        let ecs_sym = json!({ "textDocument": { "uri": "file:///01_ecs_queries.kratu" } });
 
-        let col_hover = json!({
-            "textDocument": { "uri": "file:///coliseum.kratu" },
-            "position": cursor_pos(COLISEUM_SCRIPT, "tf.translation"),
+        let simd_hover = json!({
+            "textDocument": { "uri": "file:///05_parallel_simd.kratu" },
+            "position": cursor_pos(SIMD_SCRIPT, "tf.translation"),
         });
-        let col_comp = json!({
-            "textDocument": { "uri": "file:///coliseum.kratu" },
-            "position": cursor_pos(COLISEUM_SCRIPT, "with<ClmPlayer>()"),
+        let simd_comp = json!({
+            "textDocument": { "uri": "file:///05_parallel_simd.kratu" },
+            "position": cursor_pos(SIMD_SCRIPT, "with<SimdParticle>()"),
         });
-        let col_def = json!({
-            "textDocument": { "uri": "file:///coliseum.kratu" },
-            "position": cursor_pos(COLISEUM_SCRIPT, "clm_aim_yaw(c.ctrl.aim_x"),
+        let simd_def = json!({
+            "textDocument": { "uri": "file:///05_parallel_simd.kratu" },
+            "position": cursor_pos(SIMD_SCRIPT, "integrate_simd_ring,"),
         });
-        let col_sym = json!({ "textDocument": { "uri": "file:///coliseum.kratu" } });
+        let simd_sym = json!({ "textDocument": { "uri": "file:///05_parallel_simd.kratu" } });
 
         for _ in 0..200 {
             assert!(
                 state
-                    .handle_request("textDocument/hover", &cube_hover)
+                    .handle_request("textDocument/hover", &ecs_hover)
                     .is_some()
             );
             assert!(
                 state
-                    .handle_request("textDocument/completion", &cube_comp)
+                    .handle_request("textDocument/completion", &ecs_comp)
                     .is_some()
             );
             assert!(
                 state
-                    .handle_request("textDocument/definition", &cube_def)
+                    .handle_request("textDocument/definition", &ecs_def)
                     .is_some()
             );
             assert!(
                 state
-                    .handle_request("textDocument/documentSymbol", &cube_sym)
+                    .handle_request("textDocument/documentSymbol", &ecs_sym)
                     .is_some()
             );
 
             assert!(
                 state
-                    .handle_request("textDocument/hover", &col_hover)
+                    .handle_request("textDocument/hover", &simd_hover)
                     .is_some()
             );
             assert!(
                 state
-                    .handle_request("textDocument/completion", &col_comp)
+                    .handle_request("textDocument/completion", &simd_comp)
                     .is_some()
             );
             assert!(
                 state
-                    .handle_request("textDocument/definition", &col_def)
+                    .handle_request("textDocument/definition", &simd_def)
                     .is_some()
             );
             assert!(
                 state
-                    .handle_request("textDocument/documentSymbol", &col_sym)
+                    .handle_request("textDocument/documentSymbol", &simd_sym)
                     .is_some()
             );
         }

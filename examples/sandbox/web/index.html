@@ -121,7 +121,7 @@
     <div id="hud">
       <div id="patchPanel">
         <div><strong>Live .kratu Hot-Patch (WASM)</strong></div>
-        <input id="path" type="text" value="scripts/cube.kratu" aria-label="Script asset path" />
+        <input id="path" type="text" value="scripts/features/01_ecs_queries.kratu" aria-label="Script asset path" />
         <textarea id="src" placeholder="Paste .kratu override or edit via kalpa_hot_patch_kratu(...)"></textarea>
         <div id="patchActions">
           <button id="patchBtn" type="button">Hot-Patch</button>
@@ -139,8 +139,8 @@
       const isArcade = params.get("app") === "arcade";
       const entryModule = isArcade ? "./kalpa-arcade.js" : "./sandbox.js";
       const defaultScript = isArcade
-        ? "scripts/games/coliseum.kratu"
-        : "scripts/cube.kratu";
+        ? "scripts/combined/physics_ui_sandbox.kratu"
+        : "scripts/features/01_ecs_queries.kratu";
 
       document.title = isArcade
         ? "Kalpa Arcade — WebAssembly + Live Kratu"

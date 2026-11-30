@@ -748,6 +748,24 @@ impl LspState {
                 let sig = prefab_sig_header(text, d);
                 out.push(completion_item(&d.name, K::STRUCT, &sig));
             }
+        } else if before_ident.trim_end().ends_with("observe(") {
+            let mut seen_obs = HashSet::<String>::new();
+            if let Some(m) = &doc.mir {
+                for obs in &m.observers {
+                    if obs.kind == MirObserverKind::Entity && seen_obs.insert(obs.name.clone()) {
+                        out.push(completion_item(
+                            &obs.name,
+                            K::EVENT,
+                            &format!("on {}({})", obs.target_name, obs.name),
+                        ));
+                    }
+                }
+            }
+            for d in doc.decls().iter().filter(|d| d.kind == "on") {
+                if seen_obs.insert(d.name.clone()) {
+                    out.push(completion_item(&d.name, K::EVENT, "entity observer template"));
+                }
+            }
         } else if let Some(rest) = before_ident.strip_suffix("::") {
             match tail_id(rest) {
                 "kalpa" => out.push(completion_item(
@@ -783,6 +801,12 @@ impl LspState {
                                 .iter()
                                 .map(|(v, _)| completion_item(v, K::ENUM_MEMBER, d.kind)),
                         );
+                    }
+                    let mod_prefix = format!("{prefix}::");
+                    for f in &self.active_schema().extern_fns {
+                        if let Some(fn_name) = f.path.strip_prefix(&mod_prefix) {
+                            out.push(completion_item(fn_name, K::FUNCTION, "extern fn"));
+                        }
                     }
                 }
             }
@@ -1020,9 +1044,21 @@ fn cached_general_static_completions(s: &HostSchema) -> Arc<Vec<Value>> {
 
 fn build_general_static_completions(s: &HostSchema) -> Vec<Value> {
     let mut out = Vec::with_capacity(
-        s.components.len() + s.resources.len() + s.messages.len() + s.extern_fns.len() + 48,
+        s.components.len()
+            + s.structs.len()
+            + s.resources.len()
+            + s.events.len()
+            + s.messages.len()
+            + s.extern_fns.len()
+            + 48,
     );
-    let host_types = s.components.iter().chain(&s.resources).chain(&s.messages);
+    let host_types = s
+        .components
+        .iter()
+        .chain(&s.structs)
+        .chain(&s.resources)
+        .chain(&s.events)
+        .chain(&s.messages);
     out.extend(host_types.map(|t| completion_item(&t.name, K::STRUCT, "host type")));
     out.extend(
         s.extern_fns
@@ -1286,7 +1322,9 @@ fn push_type_field_completions(
     for h in schema
         .components
         .iter()
+        .chain(&schema.structs)
         .chain(&schema.resources)
+        .chain(&schema.events)
         .chain(&schema.messages)
     {
         if h.name == type_name {
@@ -1665,7 +1703,7 @@ impl<'a> MirOrdSearch<'a> {
                 self.visit_lvalue(target).or_else(|| self.visit_expr(expr))
             }
             MirStmt::Spawn(sp) => self.visit_spawn(sp),
-            MirStmt::Insert { entity, comps } => self.visit_expr(entity).or_else(|| {
+            MirStmt::Insert { entity, comps, .. } => self.visit_expr(entity).or_else(|| {
                 comps
                     .iter()
                     .flat_map(|c| c.field_writes.iter())
@@ -1691,6 +1729,7 @@ impl<'a> MirOrdSearch<'a> {
             MirStmt::SetState { .. }
             | MirStmt::Break
             | MirStmt::Continue
+            | MirStmt::StopPropagation
             | MirStmt::Return(None) => None,
         }
     }
@@ -1785,6 +1824,7 @@ fn disabled_symbol_hint(schema: &HostSchema, d: &kratu::Diagnostic) -> Option<St
 fn host_item_kind_label(kind: HostItemKind) -> &'static str {
     match kind {
         HostItemKind::Component => "component",
+        HostItemKind::Struct => "struct",
         HostItemKind::Resource => "resource",
         HostItemKind::OpaqueResource => "opaque resource",
         HostItemKind::Event => "event",
@@ -2925,7 +2965,9 @@ fn field_hover_md(
     for h in schema
         .components
         .iter()
+        .chain(&schema.structs)
         .chain(&schema.resources)
+        .chain(&schema.events)
         .chain(&schema.messages)
     {
         if let Some((f_hdr, parent)) = lookup_field_in_type(doc, schema, &h.name, field) {
@@ -2990,7 +3032,9 @@ fn lookup_field_in_type(
     for h in schema
         .components
         .iter()
+        .chain(&schema.structs)
         .chain(&schema.resources)
+        .chain(&schema.events)
         .chain(&schema.messages)
     {
         if h.name == type_name
@@ -3070,7 +3114,9 @@ fn lookup_field_type_name(
     for h in schema
         .components
         .iter()
+        .chain(&schema.structs)
         .chain(&schema.resources)
+        .chain(&schema.events)
         .chain(&schema.messages)
     {
         if h.name == type_name
@@ -3626,10 +3672,15 @@ fn cached_default_host_type_hover(s: &HostSchema, n: &str) -> Option<&'static st
     let map = CACHE.get_or_init(|| {
         let base = schema::cached_host_schema();
         let mut m = HashMap::with_capacity(
-            base.components.len() + base.resources.len() + base.messages.len() + base.events.len(),
+            base.components.len()
+                + base.structs.len()
+                + base.resources.len()
+                + base.messages.len()
+                + base.events.len(),
         );
         for (k, list) in [
             ("component", &base.components),
+            ("struct", &base.structs),
             ("resource", &base.resources),
             ("message", &base.messages),
             ("event", &base.events),
@@ -3713,6 +3764,7 @@ fn host_type_hover_md(s: &HostSchema, n: &str) -> Option<String> {
     }
     let groups = [
         ("component", &s.components),
+        ("struct", &s.structs),
         ("resource", &s.resources),
         ("message", &s.messages),
         ("event", &s.events),
@@ -4263,6 +4315,6 @@ const MATH_INTRINSICS: &str = "abs,min,max,clamp,mix,sqrt,sin,cos,dot,cross,leng
 /// Comma-separated qualified built-in enum/debug shortcuts offered in general completion.
 const BUILTIN_SNIPPETS: &str = "Key::Space,Key::Enter,Key::Escape,MouseButton::Left,MouseButton::Right,debug::gizmo_line,debug::gizmo_sphere,debug::gizmo_aabb";
 /// Comma-separated Kratu ECS keywords and built-in macros offered in general completion.
-const KEYWORD_ITEMS: &str = "prefab,query,single,messages,spawn,spawn_batch,insert,remove,despawn,set_state,in_state,add_relation,remove_relation,trigger,send,info!,warn!,error!,debug!,trace!,assert!";
+const KEYWORD_ITEMS: &str = "prefab,query,single,messages,spawn,spawn_batch,insert,remove,despawn,observe,stop_propagation,set_state,in_state,add_relation,remove_relation,trigger,send,info!,warn!,error!,debug!,trace!,assert!";
 /// Comma-separated `Key::*` variants offered after `Key::`.
 const KEY_VARIANTS: &str = "A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,Digit0,Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Up,Down,Left,Right,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,Space,Enter,Escape,Backspace,Tab,ShiftLeft,ShiftRight,ControlLeft,ControlRight,AltLeft,AltRight,SuperLeft,SuperRight,F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12,Minus,Equal,BracketLeft,BracketRight,Backslash,Semicolon,Quote,Backquote,Comma,Period,Slash,Delete,Home,End,PageUp,PageDown,CapsLock";

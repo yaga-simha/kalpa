@@ -9,8 +9,12 @@ use core::mem::{align_of, offset_of, size_of};
 pub enum SyncItemKind {
     /// Entity component.
     Component,
+    /// Plain POD value struct (not an ECS component).
+    Struct,
     /// Singleton world resource.
     Resource,
+    /// Non-POD opaque host resource borrowed via Slot 4 `res_ptr`.
+    OpaqueResource,
     /// Buffered ECS message (`Messages<M>`).
     Message,
     /// Payload struct carried by forwarded ECS events.
@@ -20,22 +24,34 @@ pub enum SyncItemKind {
 /// Scalar, vector, fixed-string, or fixed-array field type descriptor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SyncFieldType {
+    /// Boolean (`bool`, `1 B`).
+    Bool,
     /// Unsigned 8-bit integer (`u8`).
     U8,
     /// Signed 8-bit integer (`i8`).
     I8,
     /// Unsigned 16-bit integer (`u16`).
     U16,
+    /// Signed 16-bit integer (`i16`).
+    I16,
     /// Unsigned 32-bit integer (`u32`).
     U32,
+    /// Signed 32-bit integer (`i32`).
+    I32,
+    /// Unsigned 64-bit integer (`u64`).
+    U64,
     /// 32-bit IEEE-754 float (`f32`).
     F32,
+    /// 64-bit IEEE-754 float (`f64`).
+    F64,
     /// 2-element `f32` vector (`[f32; 2]`).
     Vec2,
     /// 3-element `f32` vector (`[f32; 3]`).
     Vec3,
     /// 4-element `f32` vector (`[f32; 4]`).
     Vec4,
+    /// Bevy `Entity` (`8 B`, align `8`).
+    Entity,
     /// Fixed-capacity UTF-8 `kalpa_abi::InlineStr<N>`.
     InlineStr(usize),
     /// Fixed-length `[u32; N]` array.
@@ -49,6 +65,8 @@ pub enum SyncFieldType {
         /// Number of array elements.
         count: usize,
     },
+    /// Nested POD host struct referenced by canonical name.
+    Struct(&'static str),
 }
 
 /// Metadata describing one field of a `kalpa_sync` `#[repr(C)]` struct.
@@ -67,7 +85,7 @@ pub struct SyncFieldMeta {
 }
 
 /// Metadata describing one `kalpa_sync` POD component, resource, message, or event payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SyncTypeMeta {
     /// Unqualified Rust/Kratu type name (e.g. `"SurfaceParams"`).
     pub name: &'static str,
@@ -87,11 +105,56 @@ pub struct SyncTypeMeta {
     pub rust_plugin_path: &'static str,
     /// Cargo feature on `kalpa_sync` / `kalpa` that enables this type.
     pub required_feature: &'static str,
+    /// True if read-only from Kratu scripts.
+    pub readonly: bool,
+    /// True if stored as `@sparse`.
+    pub is_sparse: bool,
+    /// Optional Bevy world registration callback (`register_component::<T>` / `init_resource::<T>`).
+    pub register_in_world: Option<fn(&mut bevy_ecs::world::World) -> bevy_ecs::component::ComponentId>,
+}
+
+/// Parameter descriptor for a direct-linked `kalpa_sync` C-ABI leaf function.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SyncLeafParamMeta {
+    /// Canonical Kratu parameter type name.
+    pub type_name: &'static str,
+    /// Parameter passing mode (`0 = Value`, `1 = Ref`, `2 = RefMut`).
+    pub mode: u8,
+}
+
+/// Direct-linked pure leaf function metadata exposed by `kalpa_sync`.
+#[derive(Copy, Clone)]
+pub struct SyncLeafFnMeta {
+    /// Canonical Kratu function path (e.g. `"ui::px"`, `"ui_pool::alloc_text"`).
+    pub path: &'static str,
+    /// Exported linker / Cranelift JIT symbol name.
+    pub symbol: &'static str,
+    /// Accessor returning the raw `extern "C"` function pointer.
+    pub ptr: fn() -> *const u8,
+    /// Parameter list in declaration order.
+    pub params: &'static [SyncLeafParamMeta],
+    /// Canonical Kratu return type name.
+    pub ret_type_name: &'static str,
+    /// Safe Rust helper path used by `kratu::transpile_rust`.
+    pub rust_import_path: &'static str,
+    /// Cargo feature on `kalpa` required to enable this leaf function.
+    pub required_feature: &'static str,
+}
+
+/// Returns direct-linked pure leaf functions enabled by `kalpa_sync` Cargo features.
+pub fn sync_leaf_fns() -> Vec<SyncLeafFnMeta> {
+    #[allow(unused_mut)]
+    let mut out = Vec::new();
+    #[cfg(feature = "bevy_ui")]
+    crate::schema_ui::push_ui_leaf_fns(&mut out);
+    #[cfg(feature = "bevy_feathers")]
+    crate::schema_ui::push_feathers_leaf_fns(&mut out);
+    out
 }
 
 #[allow(dead_code)]
 #[inline]
-fn put_u8(buf: &mut [u8], off: usize, v: u8) {
+pub(crate) fn put_u8(buf: &mut [u8], off: usize, v: u8) {
     if let Some(slot) = buf.get_mut(off) {
         *slot = v;
     }
@@ -99,13 +162,13 @@ fn put_u8(buf: &mut [u8], off: usize, v: u8) {
 
 #[allow(dead_code)]
 #[inline]
-fn put_i8(buf: &mut [u8], off: usize, v: i8) {
+pub(crate) fn put_i8(buf: &mut [u8], off: usize, v: i8) {
     put_u8(buf, off, v as u8);
 }
 
 #[allow(dead_code)]
 #[inline]
-fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+pub(crate) fn put_u16(buf: &mut [u8], off: usize, v: u16) {
     if let Some(dst) = buf.get_mut(off..off + 2) {
         dst.copy_from_slice(&v.to_le_bytes());
     }
@@ -113,7 +176,7 @@ fn put_u16(buf: &mut [u8], off: usize, v: u16) {
 
 #[allow(dead_code)]
 #[inline]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+pub(crate) fn put_u32(buf: &mut [u8], off: usize, v: u32) {
     if let Some(dst) = buf.get_mut(off..off + 4) {
         dst.copy_from_slice(&v.to_le_bytes());
     }
@@ -121,7 +184,13 @@ fn put_u32(buf: &mut [u8], off: usize, v: u32) {
 
 #[allow(dead_code)]
 #[inline]
-fn put_f32(buf: &mut [u8], off: usize, v: f32) {
+pub(crate) fn put_i32(buf: &mut [u8], off: usize, v: i32) {
+    put_u32(buf, off, v as u32);
+}
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn put_f32(buf: &mut [u8], off: usize, v: f32) {
     if let Some(dst) = buf.get_mut(off..off + 4) {
         dst.copy_from_slice(&v.to_le_bytes());
     }
@@ -129,7 +198,7 @@ fn put_f32(buf: &mut [u8], off: usize, v: f32) {
 
 #[allow(dead_code)]
 #[inline]
-fn put_f32_slice(buf: &mut [u8], off: usize, vals: &[f32]) {
+pub(crate) fn put_f32_slice(buf: &mut [u8], off: usize, vals: &[f32]) {
     for (idx, &v) in vals.iter().enumerate() {
         put_f32(buf, off + idx * 4, v);
     }
@@ -137,7 +206,7 @@ fn put_f32_slice(buf: &mut [u8], off: usize, vals: &[f32]) {
 
 #[allow(dead_code)]
 #[inline]
-fn put_u32_slice(buf: &mut [u8], off: usize, vals: &[u32]) {
+pub(crate) fn put_u32_slice(buf: &mut [u8], off: usize, vals: &[u32]) {
     for (idx, &v) in vals.iter().enumerate() {
         put_u32(buf, off + idx * 4, v);
     }
@@ -145,7 +214,7 @@ fn put_u32_slice(buf: &mut [u8], off: usize, vals: &[u32]) {
 
 #[allow(dead_code)]
 #[inline]
-fn put_inline_str<const N: usize>(buf: &mut [u8], off: usize, s: &kalpa_abi::InlineStr<N>) {
+pub(crate) fn put_inline_str<const N: usize>(buf: &mut [u8], off: usize, s: &kalpa_abi::InlineStr<N>) {
     put_u32(buf, off, s.len);
     if let Some(dst) = buf.get_mut(off + 4..off + 4 + N) {
         dst.copy_from_slice(&s.bytes);
@@ -244,6 +313,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::SurfaceParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_pbr",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -260,6 +332,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::ShaderUniforms",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_pbr",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -288,6 +363,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::SurfaceAssets",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_pbr",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -308,6 +386,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::MeshSource",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_pbr",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -359,6 +440,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::LightParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_light",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -371,6 +455,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::KalpaNotShadowCaster",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_light",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         let amb = AmbientParams::default();
@@ -395,6 +482,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::AmbientParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_light",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -446,6 +536,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::CameraParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_camera",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -458,6 +551,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::KalpaHidden",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_camera",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -533,6 +629,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::PostProcessParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_post_process",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -557,6 +656,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::SceneSource",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_gltf",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -596,6 +698,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::AnimPlayback",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_animation",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -643,6 +748,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::SpriteParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_sprite",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -664,6 +772,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::SpriteAssets",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_sprite",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -705,6 +816,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::WorldText",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_text",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -721,6 +835,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::FontAsset",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_text",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -754,6 +871,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::AudioEmitter",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_audio",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -770,6 +890,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::AudioAsset",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_audio",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         let ps = PlaySound::default();
@@ -798,6 +921,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::PlaySound",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_audio",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -815,6 +941,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::KalpaPickable",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_picking",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         out.push(SyncTypeMeta {
@@ -832,6 +961,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::PointerEventPayload",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_picking",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
 
@@ -885,6 +1017,9 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::FlyCamParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_camera_controller",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
 
         let po = PanOrbitParams::default();
@@ -955,8 +1090,17 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             rust_import_path: "kalpa_sync::PanOrbitParams",
             rust_plugin_path: "kalpa_sync::KalpaSyncPlugin",
             required_feature: "bevy_camera_controller",
+            readonly: false,
+            is_sparse: false,
+            register_in_world: None,
         });
     }
+
+    #[cfg(feature = "bevy_ui")]
+    crate::schema_ui::push_ui_schemas(&mut out);
+
+    #[cfg(feature = "bevy_feathers")]
+    crate::schema_ui::push_feathers_schemas(&mut out);
 
     out
 }
@@ -1024,6 +1168,8 @@ pub fn disabled_sync_feature_catalog() -> Vec<(&'static str, &'static str)> {
         ("FlyCamParams", "bevy_camera_controller"),
         ("PanOrbitParams", "bevy_camera_controller"),
     ]);
+
+    crate::schema_ui::push_disabled_ui_feathers_catalog(&mut disabled);
 
     disabled
 }

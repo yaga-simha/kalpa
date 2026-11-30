@@ -216,12 +216,18 @@ fn compile_wasm_sandbox_scripts() {
         .join("sandbox")
         .join("assets")
         .join("scripts");
-    let mut script_paths = vec![root.join("cube.kratu")];
-    if let Ok(entries) = std::fs::read_dir(root.join("games")) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|e| e == "kratu") {
-                script_paths.push(p);
+    let manifest_schema = kratu::HostSchema::from_manifest_json(include_str!(
+        "../../../.kalpa/schema_manifest.json"
+    ))
+    .expect("parse schema_manifest.json");
+    let mut script_paths = Vec::new();
+    for sub in ["features", "combined", "stress"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(sub)) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "kratu") {
+                    script_paths.push(p);
+                }
             }
         }
     }
@@ -233,7 +239,7 @@ fn compile_wasm_sandbox_scripts() {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
-        let src = std::fs::read_to_string(&path).expect("read sandbox/arcade script");
+        let src = std::fs::read_to_string(&path).expect("read sandbox example script");
         let parsed = parse(&src);
         assert!(
             !parsed
@@ -243,22 +249,20 @@ fn compile_wasm_sandbox_scripts() {
             "{file} parse errors: {:?}",
             parsed.diagnostics
         );
-        // Scripts with `use` imports (e.g. `coliseum.kratu` importing `coliseum_fx`) require
-        // cross-module schema registration done at runtime; compile every standalone disk script here.
-        if let Ok(mir) = analyze(&parsed, schema) {
-            let wasm = compile_wasm(&mir).unwrap_or_else(|e| panic!("{file} compile_wasm: {e:?}"));
-            let (_sec, exports, has_dylink, non_empty) = parse_wasm_sections(&wasm.wasm_bytes);
-            assert!(has_dylink, "{file} missing dylink.0");
-            assert!(non_empty, "{file} missing code");
-            assert!(exports.contains(&"kalpa_module_init".to_owned()));
-            assert!(exports.contains(&"__wasm_apply_data_relocs".to_owned()));
-            validate_with_node_v8(file, &wasm.wasm_bytes);
-            validated_disk += 1;
-        }
+        let mir = analyze(&parsed, &manifest_schema)
+            .unwrap_or_else(|e| panic!("{file} analyze failed: {e:?}"));
+        let wasm = compile_wasm(&mir).unwrap_or_else(|e| panic!("{file} compile_wasm: {e:?}"));
+        let (_sec, exports, has_dylink, non_empty) = parse_wasm_sections(&wasm.wasm_bytes);
+        assert!(has_dylink, "{file} missing dylink.0");
+        assert!(non_empty, "{file} missing code");
+        assert!(exports.contains(&"kalpa_module_init".to_owned()));
+        assert!(exports.contains(&"__wasm_apply_data_relocs".to_owned()));
+        validate_with_node_v8(file, &wasm.wasm_bytes);
+        validated_disk += 1;
     }
-    assert!(
-        validated_disk >= 8,
-        "expected >=8 standalone sandbox/arcade scripts validated, got {validated_disk}"
+    assert_eq!(
+        validated_disk, 28,
+        "expected all 28 canonical scripts compiled & validated to WASM, got {validated_disk}"
     );
 }
 
@@ -744,24 +748,25 @@ schedule Update { test_scoping }
 
 #[test]
 fn wasm_tier5_outer_scalar_capture_writeback_and_coliseum_in_node() {
-    // 1. Verify `coliseum.kratu` compiles cleanly to Wasm and passes V8 WebAssembly.Module validation.
-    let coliseum_src =
-        include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
-    let col_parsed = parse(coliseum_src);
+    // 1. Verify `stress_compiler_mega.kratu` compiles cleanly to Wasm and passes V8 WebAssembly.Module validation.
+    let mega_src = include_str!(
+        "../../../examples/sandbox/assets/scripts/stress/stress_compiler_mega.kratu"
+    );
+    let mega_parsed = parse(mega_src);
     assert!(
-        !col_parsed
+        !mega_parsed
             .diagnostics
             .iter()
             .any(|d| d.severity == kratu::Severity::Error),
-        "coliseum.kratu parse errors: {:?}",
-        col_parsed.diagnostics
+        "stress_compiler_mega.kratu parse errors: {:?}",
+        mega_parsed.diagnostics
     );
-    let col_mir = analyze(&col_parsed, &kratu::standard_host_schema()).expect("coliseum analyze");
-    let col_wasm = compile_wasm(&col_mir).expect("coliseum compile_wasm");
-    let (_sec, col_exports, has_dylink, non_empty) = parse_wasm_sections(&col_wasm.wasm_bytes);
+    let mega_mir = analyze(&mega_parsed, &kratu::standard_host_schema()).expect("mega analyze");
+    let mega_wasm = compile_wasm(&mega_mir).expect("mega compile_wasm");
+    let (_sec, mega_exports, has_dylink, non_empty) = parse_wasm_sections(&mega_wasm.wasm_bytes);
     assert!(has_dylink && non_empty);
-    assert!(col_exports.contains(&"kalpa_module_init".to_owned()));
-    validate_with_node_v8("coliseum_tier5", &col_wasm.wasm_bytes);
+    assert!(mega_exports.contains(&"kalpa_module_init".to_owned()));
+    validate_with_node_v8("mega_tier5", &mega_wasm.wasm_bytes);
 
     let Ok(ver) = std::process::Command::new("node").arg("--version").output() else {
         return;

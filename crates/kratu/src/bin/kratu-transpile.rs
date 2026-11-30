@@ -37,7 +37,8 @@ OPTIONS:
         --check            Parse, analyze, and transpile without writing any output
         --deny-warnings    Treat parse and semantic warnings as fatal errors (exit 1)
     -q, --quiet            Suppress warning output on stderr (errors are still printed)
-        --no-std-schema    Use empty HostSchema::default() instead of HostSchema::standard()
+        --manifest <PATH>  Load HostSchema from a schema_manifest.json file (default: auto-discover .kalpa/schema_manifest.json)
+        --no-std-schema    Use empty HostSchema::default() instead of discovered/standard HostSchema
         --no-fmt           Skip running rustfmt on generated Rust output
     -h, --help             Print this help message and exit
     -V, --version          Print version information and exit
@@ -48,10 +49,10 @@ EXIT CODES:
     2    CLI usage error
 
 EXAMPLES:
-    kratu-transpile examples/sandbox/assets/scripts/cube.kratu
-    kratu-transpile examples/sandbox/assets/scripts/cube.kratu -o src/generated/cube.rs
+    kratu-transpile examples/sandbox/tests/fixtures/arena.kratu
+    kratu-transpile examples/sandbox/tests/fixtures/arena.kratu -o src/generated/arena.rs
     kratu-transpile --out-dir src/generated examples/sandbox/assets/scripts/
-    kratu-transpile --check --deny-warnings examples/sandbox/tests/fixtures/arena.kratu
+    kratu-transpile --check --deny-warnings examples/sandbox/assets/scripts/features/
     cat script.kratu | kratu-transpile -
 ";
 
@@ -60,6 +61,7 @@ struct CliArgs {
     inputs: Vec<String>,
     output: Option<PathBuf>,
     out_dir: Option<PathBuf>,
+    manifest: Option<PathBuf>,
     check: bool,
     deny_warnings: bool,
     quiet: bool,
@@ -129,8 +131,29 @@ fn run() -> Result<(), u8> {
 
     let schema = if args.no_std_schema {
         HostSchema::default()
+    } else if let Some(manifest_path) = &args.manifest {
+        match HostSchema::load_manifest(manifest_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return Err(1);
+            }
+        }
     } else {
-        HostSchema::standard()
+        let probe_paths: Vec<&Path> = resolved
+            .iter()
+            .filter_map(|src| match src {
+                InputSource::File { path, .. } => Some(path.as_path()),
+                InputSource::Stdin => None,
+            })
+            .collect();
+        match HostSchema::load_discovered_or_standard(&probe_paths) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return Err(1);
+            }
+        }
     };
 
     let out_paths = match compute_out_paths(&resolved, args.out_dir.as_deref()) {
@@ -158,6 +181,7 @@ where
     let mut inputs = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut manifest: Option<PathBuf> = None;
     let mut check = false;
     let mut deny_warnings = false;
     let mut quiet = false;
@@ -182,6 +206,14 @@ where
             "-q" | "--quiet" => quiet = true,
             "--no-std-schema" => no_std_schema = true,
             "--no-fmt" => no_fmt = true,
+            "--manifest" => match args.next() {
+                Some(val) if !val.is_empty() => manifest = Some(PathBuf::from(val)),
+                _ => {
+                    return ParseOutcome::UsageError(
+                        "option `--manifest` requires a <PATH>".to_string(),
+                    );
+                }
+            },
             "-o" | "--output" => match args.next() {
                 Some(val) if !val.is_empty() => output = Some(PathBuf::from(val)),
                 _ => {
@@ -197,6 +229,15 @@ where
                 }
             },
             "-" => inputs.push(arg),
+            other if other.starts_with("--manifest=") => {
+                let val = &other["--manifest=".len()..];
+                if val.is_empty() {
+                    return ParseOutcome::UsageError(
+                        "option `--manifest=` requires a non-empty <PATH>".to_string(),
+                    );
+                }
+                manifest = Some(PathBuf::from(val));
+            }
             other if other.starts_with("--output=") => {
                 let val = &other["--output=".len()..];
                 if val.is_empty() {
@@ -225,6 +266,11 @@ where
     if inputs.is_empty() {
         return ParseOutcome::UsageError("missing required <INPUT> argument".to_string());
     }
+    if no_std_schema && manifest.is_some() {
+        return ParseOutcome::UsageError(
+            "cannot combine `--no-std-schema` with `--manifest`".into(),
+        );
+    }
     if output.is_some() && out_dir.is_some() {
         return ParseOutcome::UsageError("cannot combine `-o`/`--output` with `--out-dir`".into());
     }
@@ -246,6 +292,7 @@ where
         inputs,
         output,
         out_dir,
+        manifest,
         check,
         deny_warnings,
         quiet,

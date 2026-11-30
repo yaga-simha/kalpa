@@ -1,0 +1,94 @@
+// ============================================================================
+// Multi-Module World DAG (3/3): Reactive Feathers UI Controlling Core + FX
+// ============================================================================
+@meta(title: "Multi-Module World UI", color: "#22d3ee")
+module combined::multi_module_world_ui;
+
+use kalpa::prelude;
+use multi_module_world_core;
+use multi_module_world_fx;
+
+extern struct UiVal, UiTextHandle;
+extern opaque resource UiPool;
+
+extern component LinearVelocity, ExternalImpulse, PostProcessParams;
+extern component UiLayout, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiSlider, UiToggleSwitch, UiProgressBar;
+extern entity event UiActivate, UiValueChange, UiCheckedChange;
+
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+
+resource DagUiState {
+    impulse_power: f32 = 5.5,
+    bloom_on: bool = true,
+    bursts_fired: u32 = 0,
+    hud_label_h: UiTextHandle,
+}
+
+on on_burst_clicked(ev: UiActivate, target: Entity, ui_st: &mut DagUiState) {
+    let _s = ev.source;
+    let _t = target;
+    ui_st.bursts_fired += 1_u32;
+    let imp_y = ui_st.impulse_power;
+    query(imp: &mut ExternalImpulse).update(|c| {
+        c.imp.impulse = vec3(0.0, imp_y, 0.0);
+    });
+    stop_propagation();
+}
+
+on on_impulse_slider(ev: UiValueChange, target: Entity, ui_st: &mut DagUiState) {
+    let _t = target;
+    ui_st.impulse_power = ev.value;
+}
+
+on on_fx_bloom_toggle(ev: UiCheckedChange, target: Entity, ui_st: &mut DagUiState) {
+    let _t = target;
+    ui_st.bloom_on = ev.checked != 0_u8;
+    query(pp: &mut PostProcessParams).update(|c| {
+        c.pp.bloom_enabled = if ui_st.bloom_on { 1_u8 } else { 0_u8 };
+    });
+}
+
+sys ui_setup_hud(pool: &mut UiPool, ui_st: &mut DagUiState) {
+    let h = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, h, "DAG Core+FX Telemetry");
+    ui_st.hud_label_h = h;
+
+    spawn {
+        EntityName("dag_ui_root"),
+        UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::px(270.0), row_gap: ui::px(6.0) },
+        UiStyle { bg_color: vec4(0.07, 0.08, 0.12, 0.88), border_radius: vec4(8.0) },
+        children [
+            spawn {
+                EntityName("dag_ui_pane"),
+                UiPane { bordered: 1_u8, padding: 10.0, gap: 6.0 },
+                children [
+                    spawn { EntityName("dag_ui_hdr"), UiSlot { slot: 1_u8 }, UiLabel { pool_handle: h } },
+                    spawn { EntityName("dag_btn_burst"), UiSlot { slot: 3_u8 }, UiButton { label: "Burst Orbs", variant: 1_u8 }, observe(on_burst_clicked) },
+                    spawn { EntityName("dag_sld_imp"), UiSlot { slot: 3_u8 }, UiSlider { value: 5.5, min: 1.0, max: 14.0, step: 0.5, precision: 1_i32 }, observe(on_impulse_slider) },
+                    spawn { EntityName("dag_tgl_bloom"), UiSlot { slot: 3_u8 }, UiToggleSwitch { checked: 1_u8 }, observe(on_fx_bloom_toggle) },
+                    spawn { EntityName("dag_ke_bar"), UiSlot { slot: 3_u8 }, UiProgressBar { value: 0.0, min: 0.0, max: 1.0 } },
+                ],
+            },
+        ],
+    };
+}
+
+sys ui_sync_telemetry(ui_st: &DagUiState, pool: &mut UiPool) {
+    let total_speed = query(vel: &LinearVelocity).reduce(0.0, |acc, c| acc + length(c.vel.value));
+    let bar_val = clamp(total_speed * 0.025, 0.0, 1.0);
+    query(bar: &mut UiProgressBar).named("dag_ke_bar").update(|c| {
+        c.bar.value = bar_val;
+    });
+    if ui_st.bursts_fired > 0_u32 {
+        ui_pool::set_text(pool, ui_st.hud_label_h, "Burst Applied to Core");
+    }
+}
+
+schedule Startup { ui_setup_hud }
+schedule FixedUpdate {
+    chain UiSync after(multi_module_world_fx::FxSync) {
+        ui_sync_telemetry,
+    }
+}

@@ -219,5 +219,56 @@ mod tests {
                 "expected CameraParams in disabled_catalog when camera-requiring features are off"
             );
         }
+
+        #[cfg(feature = "bevy_ui")]
+        {
+            for sym in ["UiLayout", "UiPool", "ui::px"] {
+                assert!(
+                    !disabled_section.contains(&format!("\"{sym}\"")),
+                    "expected `{sym}` NOT in disabled_catalog when bevy_ui is on"
+                );
+                assert!(
+                    json.contains(&format!("\"{sym}\"")),
+                    "expected `{sym}` in enabled schema when bevy_ui is on"
+                );
+            }
+        }
+        #[cfg(not(feature = "bevy_ui"))]
+        {
+            for sym in ["UiLayout", "UiPool", "ui::px"] {
+                assert!(
+                    disabled_section.contains(&format!("\"{sym}\"")),
+                    "expected `{sym}` in disabled_catalog when bevy_ui is off"
+                );
+            }
+        }
+
+        #[cfg(feature = "bevy_feathers")]
+        {
+            for sym in [
+                "UiButton",
+                "FeathersTheme",
+                "UiActivate",
+                "feathers_theme::set_token",
+            ] {
+                assert!(
+                    !disabled_section.contains(&format!("\"{sym}\"")),
+                    "expected `{sym}` NOT in disabled_catalog when bevy_feathers is on"
+                );
+                assert!(
+                    json.contains(&format!("\"{sym}\"")),
+                    "expected `{sym}` in enabled schema when bevy_feathers is on"
+                );
+            }
+        }
+        #[cfg(not(feature = "bevy_feathers"))]
+        {
+            for sym in ["UiButton", "FeathersTheme", "UiActivate", "feathers_theme::set_token"] {
+                assert!(
+                    disabled_section.contains(&format!("\"{sym}\"")),
+                    "expected `{sym}` in disabled_catalog when bevy_feathers is off"
+                );
+            }
+        }
     }
 }

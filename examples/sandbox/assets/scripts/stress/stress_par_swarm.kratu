@@ -1,0 +1,124 @@
+// ============================================================================
+// Stress 1: High-Entity @par Swarm (Trig/Quat/Vec Math, Reduce/Count, Selective Dirty)
+// ============================================================================
+@meta(title: "Stress: @par Swarm", color: "#38bdf8")
+module stress::stress_par_swarm;
+
+use kalpa::prelude;
+
+extern fn ease::cubic_in_out(t: f32) -> f32;
+extern fn ease::smoothstep(t: f32) -> f32;
+
+const SWARM_COUNT: u32 = 256;
+
+tag SwarmAgent;
+
+component AgentState require(Transform, SurfaceParams) {
+    idx: u32 = 0,
+    phase: f32 = 0.0,
+    radius: f32 = 3.0,
+    speed: f32 = 1.2,
+    active: bool = true,
+}
+
+resource SwarmTelemetry {
+    tick_count: u64 = 0,
+    active_count: u32 = 0,
+    changed_10pct_count: u32 = 0,
+    reduced_energy: f32 = 0.0,
+    any_high: bool = false,
+}
+
+fn swarm_orbit_pos(t: f32, phase: f32, radius: f32, speed: f32) -> vec3 {
+    let ang = t * speed + phase;
+    let lift = ease::smoothstep(0.5 + 0.5 * sin(ang * 2.0));
+    vec3(cos(ang) * radius, 0.5 + lift * 2.5, sin(ang) * radius)
+}
+
+sys spawn_swarm {
+    spawn {
+        EntityName("swarm_cam"),
+        Transform { translation: vec3(0.0, 14.0, 18.0), rotation: math::quat_from_euler(vec3(-0.65, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.02, 0.03, 0.06, 1.0) },
+    };
+    spawn_batch(0..SWARM_COUNT, |i| {
+        SwarmAgent,
+        AgentState {
+            idx: i,
+            phase: (i as f32) * 0.02454,
+            radius: 2.5 + (i % 16) as f32 * 0.45,
+            speed: 0.8 + (i % 7) as f32 * 0.15,
+            active: true,
+        },
+        Transform { translation: vec3(0.0, 0.5, 0.0) },
+        MeshSource { kind: 1_u8, dims: vec4(0.18, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.2, 0.85, 1.0, 1.0), metallic: 0.3, roughness: 0.25 },
+    });
+}
+
+// 100% dirty @par write: trig + quat + vec math across every entity
+@par
+sys par_swarm_full_write(time: &FrameTime) {
+    let t = time.elapsed as f32;
+    let dt = time.fixed_dt;
+    query(ag: &mut AgentState, tf: &mut Transform)
+        .with<SwarmAgent>()
+        .filter(|c| c.ag.active)
+        .probe("swarm_100pct")
+        .update(|c| {
+            c.ag.phase += c.ag.speed * dt * 0.25;
+            let p = swarm_orbit_pos(t, c.ag.phase, c.ag.radius, c.ag.speed);
+            let axis_n = normalize(vec3(cos(c.ag.phase), 1.0, sin(c.ag.phase)));
+            let perp = cross(axis_n, vec3::UP);
+            c.tf.translation = p + perp * 0.12;
+            c.tf.rotation = math::quat_from_euler(vec3(sin(t + c.ag.phase), t * 0.8, cos(c.ag.phase)));
+        });
+}
+
+// 10% selective dirty write: only idx % 10 == 0 mutates SurfaceParams (tests selective Changed<T>)
+@par
+sys par_swarm_10pct_dirty(time: &FrameTime) {
+    let t = time.elapsed as f32;
+    let w = ease::cubic_in_out(0.5 + 0.5 * sin(t * 2.0));
+    query(ag: &AgentState, surf: &mut SurfaceParams)
+        .with<SwarmAgent>()
+        .filter(|c| (c.ag.idx % 10_u32) == 0_u32)
+        .probe("swarm_10pct")
+        .update(|c| {
+            c.surf.base_color = mix(vec4(0.15, 0.85, 1.0, 1.0), vec4(1.0, 0.35, 0.72, 1.0), w);
+            c.surf.roughness = clamp(0.15 + w * 0.65, 0.1, 0.9);
+        });
+}
+
+// 0% dirty write: filter excludes all valid indices so zero rows dirty Changed<SurfaceParams>
+@par
+sys par_swarm_0pct_dirty {
+    query(ag: &AgentState, surf: &mut SurfaceParams)
+        .with<SwarmAgent>()
+        .filter(|c| c.ag.idx >= SWARM_COUNT)
+        .probe("swarm_0pct")
+        .update(|c| {
+            c.surf.metallic = 0.99;
+        });
+}
+
+// Deterministic reduction, count, and any() verification
+sys collect_swarm_telemetry(tel: &mut SwarmTelemetry) {
+    tel.tick_count += 1_u64;
+    tel.active_count = query(ag: &AgentState).with<SwarmAgent>().filter(|c| c.ag.active).count() as u32;
+    tel.changed_10pct_count = query(surf: &SurfaceParams).with<SwarmAgent>().changed<SurfaceParams>().count() as u32;
+    tel.reduced_energy = query(tf: &Transform)
+        .with<SwarmAgent>()
+        .reduce(0.0, |acc, c| acc + dot(c.tf.translation, c.tf.translation));
+    tel.any_high = query(tf: &Transform).with<SwarmAgent>().any(|c| c.tf.translation.y > 2.0);
+}
+
+schedule Startup { spawn_swarm }
+schedule FixedUpdate {
+    chain SwarmStep {
+        par_swarm_full_write,
+        par_swarm_10pct_dirty,
+        par_swarm_0pct_dirty,
+        collect_swarm_telemetry,
+    }
+}

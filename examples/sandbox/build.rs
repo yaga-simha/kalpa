@@ -1,212 +1,203 @@
 #![forbid(unsafe_code)]
-//! Compile-time Kratu-to-Rust build script for `sandbox` parity tests.
+//! Compile-time Kratu-to-Rust build script for `sandbox` codegen, parity tests, and benchmarks.
 //!
 //! # Intent
-//! Pre-transpile the orbit-cube script (`assets/scripts/cube.kratu`) and the combat-arena
-//! fixture (`tests/fixtures/arena.kratu`) into standalone Bevy `0.20.1` Rust modules under
-//! `$OUT_DIR` so `examples/sandbox/tests/parity.rs` can compile them directly and assert
-//! tick-for-tick equivalence against live Cranelift JIT execution.
-//!
-//! # How It Delivers
-//! 1. Registers `cargo:rerun-if-changed` paths for both `.kratu` scripts.
-//! 2. Builds a [`HostSchema`] via [`host_schema`], runs `kratu::parse` ->
-//!    `kratu::analyze` -> `kratu::transpile_rust` inside [`transpile_to`], and writes
-//!    `orbit_cube.rs`, `combat_arena.rs`, and the `parity_mods.rs` include file into `$OUT_DIR`
-//!    so both default-feature codegen checks (`assets_and_codegen.rs`) and `kratu-jit` parity
-//!    tests/benchmarks can compile and verify the transpiled modules directly.
+//! Pre-transpile every canonical `.kratu` example under `assets/scripts/{features,combined,stress}/`
+//! as well as the self-contained fixtures under `tests/fixtures/` into standalone Bevy `0.20.1`
+//! Rust modules under `$OUT_DIR`, emitting `parity_mods.rs` so `sandbox` tests and benchmarks can
+//! compile them directly and assert tick-for-tick equivalence against live Cranelift JIT execution.
 //!
 //! # Constraints & Order of Operations
-//! - Enforces `#![forbid(unsafe_code)]`.
-//! - Field sizes, alignments, byte offsets, and `default_bytes` in [`host_schema`] must stay
-//!   synchronized with `kalpa_sync` and `kalpa_runtime::build_host_schema`.
-//!
-//! # Outcomes
-//! Exposes `mod orbit_cube_mod;` and `mod combat_arena_mod;` for
-//! `include!(concat!(env!("OUT_DIR"), "/parity_mods.rs"))`.
-//!
-//! # Examples
-//!
-//! ```text
-//! cargo test -p sandbox --features kratu-jit --test parity
-//! ```
+//! - Enforces `#![forbid(unsafe_code)]` and zero `.unwrap()` / `.expect()` / `panic!()`.
+//! - Registers explicit `cargo:rerun-if-changed` directives for every `.kratu` script and
+//!   `../../.kalpa/schema_manifest.json`.
 
 use std::env;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kratu::mir::{MirField, MirType};
-use kratu::{
-    ExternParamMode, HostFieldSchema, HostFnSig, HostItemKind, HostSchema, HostTypeSchema,
-};
+use kratu::HostSchema;
+use kratu::mir::{HostFnSig, MirType};
 
-/// Builds a [`MirField`] for struct-typed host return payloads in [`host_schema`].
-fn mir_field(name: &str, ty: MirType, offset: u32) -> MirField {
-    MirField {
-        name: name.to_owned(),
-        size: ty.size(),
-        align: ty.align(),
-        type_hash: ty.type_hash(),
-        type_tag: ty.abi_field_tag().unwrap_or(0),
-        ty,
-        offset,
-        is_padding: false,
-    }
+/// Script entry `(mod_name, rel_path, out_stem)` transpiled into `$OUT_DIR`.
+struct TranspileSpec {
+    mod_name: &'static str,
+    rel_path: &'static str,
+    out_stem: &'static str,
 }
 
-/// Builds a [`HostFieldSchema`] from a field name, [`MirType`], byte offset, and mutability flag.
-fn field(name: &str, ty: MirType, offset: u32, readonly: bool) -> HostFieldSchema {
-    HostFieldSchema {
-        name: name.to_owned(),
-        size: ty.size(),
-        align: ty.align(),
-        ty,
-        offset,
-        readonly,
-    }
-}
+const FIXTURE_SPECS: &[TranspileSpec] = &[
+    TranspileSpec {
+        mod_name: "combat_arena_mod",
+        rel_path: "tests/fixtures/arena.kratu",
+        out_stem: "combat_arena",
+    },
+    TranspileSpec {
+        mod_name: "semantics_matrix_mod",
+        rel_path: "tests/fixtures/semantics_matrix.kratu",
+        out_stem: "semantics_matrix",
+    },
+];
 
-/// Writes little-endian `f32` defaults into `buf` starting at `offset` without panicking.
-fn write_f32s(buf: &mut [u8], offset: usize, vals: &[f32]) {
-    if let Some(slice) = buf.get_mut(offset..) {
-        for (dst, v) in slice.as_chunks_mut::<4>().0.iter_mut().zip(vals) {
-            dst.copy_from_slice(&v.to_le_bytes());
-        }
-    }
-}
+const EXAMPLE_SPECS: &[TranspileSpec] = &[
+    // --- Features (15) ---
+    TranspileSpec {
+        mod_name: "features_01_ecs_queries_mod",
+        rel_path: "assets/scripts/features/01_ecs_queries.kratu",
+        out_stem: "features_01_ecs_queries",
+    },
+    TranspileSpec {
+        mod_name: "features_02_prefabs_hierarchy_mod",
+        rel_path: "assets/scripts/features/02_prefabs_hierarchy.kratu",
+        out_stem: "features_02_prefabs_hierarchy",
+    },
+    TranspileSpec {
+        mod_name: "features_03_states_fsm_mod",
+        rel_path: "assets/scripts/features/03_states_fsm.kratu",
+        out_stem: "features_03_states_fsm",
+    },
+    TranspileSpec {
+        mod_name: "features_04_events_messages_mod",
+        rel_path: "assets/scripts/features/04_events_messages.kratu",
+        out_stem: "features_04_events_messages",
+    },
+    TranspileSpec {
+        mod_name: "features_05_parallel_simd_mod",
+        rel_path: "assets/scripts/features/05_parallel_simd.kratu",
+        out_stem: "features_05_parallel_simd",
+    },
+    TranspileSpec {
+        mod_name: "features_06_3d_pbr_camera_mod",
+        rel_path: "assets/scripts/features/06_3d_pbr_camera.kratu",
+        out_stem: "features_06_3d_pbr_camera",
+    },
+    TranspileSpec {
+        mod_name: "features_07_custom_shaders_mod",
+        rel_path: "assets/scripts/features/07_custom_shaders.kratu",
+        out_stem: "features_07_custom_shaders",
+    },
+    TranspileSpec {
+        mod_name: "features_08_2d_sprites_text_mod",
+        rel_path: "assets/scripts/features/08_2d_sprites_text.kratu",
+        out_stem: "features_08_2d_sprites_text",
+    },
+    TranspileSpec {
+        mod_name: "features_09_audio_input_picking_mod",
+        rel_path: "assets/scripts/features/09_audio_input_picking.kratu",
+        out_stem: "features_09_audio_input_picking",
+    },
+    TranspileSpec {
+        mod_name: "features_10_physics_avian3d_mod",
+        rel_path: "assets/scripts/features/10_physics_avian3d.kratu",
+        out_stem: "features_10_physics_avian3d",
+    },
+    TranspileSpec {
+        mod_name: "features_11_ui_layout_mod",
+        rel_path: "assets/scripts/features/11_ui_layout.kratu",
+        out_stem: "features_11_ui_layout",
+    },
+    TranspileSpec {
+        mod_name: "features_12_feathers_widgets_mod",
+        rel_path: "assets/scripts/features/12_feathers_widgets.kratu",
+        out_stem: "features_12_feathers_widgets",
+    },
+    TranspileSpec {
+        mod_name: "features_13_modules_export_mod",
+        rel_path: "assets/scripts/features/13_modules_export.kratu",
+        out_stem: "features_13_modules_export",
+    },
+    TranspileSpec {
+        mod_name: "features_13_modules_consumer_mod",
+        rel_path: "assets/scripts/features/13_modules_consumer.kratu",
+        out_stem: "features_13_modules_consumer",
+    },
+    TranspileSpec {
+        mod_name: "features_14_gltf_animation_mod",
+        rel_path: "assets/scripts/features/14_gltf_animation.kratu",
+        out_stem: "features_14_gltf_animation",
+    },
+    // --- Combined (6) ---
+    TranspileSpec {
+        mod_name: "combined_physics_ui_sandbox_mod",
+        rel_path: "assets/scripts/combined/physics_ui_sandbox.kratu",
+        out_stem: "combined_physics_ui_sandbox",
+    },
+    TranspileSpec {
+        mod_name: "combined_tactical_fsm_hud_mod",
+        rel_path: "assets/scripts/combined/tactical_fsm_hud.kratu",
+        out_stem: "combined_tactical_fsm_hud",
+    },
+    TranspileSpec {
+        mod_name: "combined_arcade_2d_shader_audio_mod",
+        rel_path: "assets/scripts/combined/arcade_2d_shader_audio.kratu",
+        out_stem: "combined_arcade_2d_shader_audio",
+    },
+    TranspileSpec {
+        mod_name: "combined_multi_module_world_core_mod",
+        rel_path: "assets/scripts/combined/multi_module_world_core.kratu",
+        out_stem: "combined_multi_module_world_core",
+    },
+    TranspileSpec {
+        mod_name: "combined_multi_module_world_fx_mod",
+        rel_path: "assets/scripts/combined/multi_module_world_fx.kratu",
+        out_stem: "combined_multi_module_world_fx",
+    },
+    TranspileSpec {
+        mod_name: "combined_multi_module_world_ui_mod",
+        rel_path: "assets/scripts/combined/multi_module_world_ui.kratu",
+        out_stem: "combined_multi_module_world_ui",
+    },
+    // --- Stress (7) ---
+    TranspileSpec {
+        mod_name: "stress_par_swarm_mod",
+        rel_path: "assets/scripts/stress/stress_par_swarm.kratu",
+        out_stem: "stress_par_swarm",
+    },
+    TranspileSpec {
+        mod_name: "stress_cmd_churn_mod",
+        rel_path: "assets/scripts/stress/stress_cmd_churn.kratu",
+        out_stem: "stress_cmd_churn",
+    },
+    TranspileSpec {
+        mod_name: "stress_observer_cascade_mod",
+        rel_path: "assets/scripts/stress/stress_observer_cascade.kratu",
+        out_stem: "stress_observer_cascade",
+    },
+    TranspileSpec {
+        mod_name: "stress_material_sync_cow_mod",
+        rel_path: "assets/scripts/stress/stress_material_sync_cow.kratu",
+        out_stem: "stress_material_sync_cow",
+    },
+    TranspileSpec {
+        mod_name: "stress_physics_queries_mod",
+        rel_path: "assets/scripts/stress/stress_physics_queries.kratu",
+        out_stem: "stress_physics_queries",
+    },
+    TranspileSpec {
+        mod_name: "stress_compiler_mega_mod",
+        rel_path: "assets/scripts/stress/stress_compiler_mega.kratu",
+        out_stem: "stress_compiler_mega",
+    },
+    TranspileSpec {
+        mod_name: "stress_hotreload_lifecycle_mod",
+        rel_path: "assets/scripts/stress/stress_hotreload_lifecycle.kratu",
+        out_stem: "stress_hotreload_lifecycle",
+    },
+];
 
-/// Builds the host ECS [`HostSchema`] matching `kalpa_sync`, `kalpa_runtime`, and `kalpa_avian3d`
-/// for build-time transpilation.
-///
-/// # Constraints & Order of Operations
-/// Starts from [`HostSchema::standard`] (keeping `SurfaceParams`, `LightParams`, `CameraParams`,
-/// `InputSnapshot`, and all core Bevy/Kalpa layouts in lockstep) and appends the sandbox's
-/// `kalpa_avian3d` physics types and test externs (`noise::fbm3`, `host::sync_bounds`).
-fn host_schema() -> HostSchema {
-    let mut schema = HostSchema::standard();
-
-    schema.components.extend([
-        HostTypeSchema {
-            name: "BodyCollider".to_owned(),
-            kind: HostItemKind::Component,
-            schema_hash: 0,
-            size: 32,
-            align: 4,
-            readonly: false,
-            fields: vec![
-                field("body_kind", MirType::U8, 0, false),
-                field("shape_kind", MirType::U8, 1, false),
-                field("sensor", MirType::U8, 2, false),
-                field("friction", MirType::F32, 4, false),
-                field("restitution", MirType::F32, 8, false),
-                HostFieldSchema {
-                    name: "dims".to_owned(),
-                    ty: MirType::Vec4,
-                    offset: 12,
-                    size: 16,
-                    align: 4,
-                    readonly: false,
-                },
-            ],
-            default_bytes: {
-                let mut b = vec![0u8; 32];
-                write_f32s(&mut b, 4, &[0.5, 0.0, 1.0, 1.0, 1.0, 0.0]);
-                b
-            },
-            rust_import_path: "kalpa_avian3d::BodyCollider".to_owned(),
-            rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-            required_feature: Some("kalpa/avian3d".to_owned()),
-            ..HostTypeSchema::default()
-        },
-        HostTypeSchema {
-            name: "LinearVelocity".to_owned(),
-            kind: HostItemKind::Component,
-            schema_hash: 0,
-            size: 12,
-            align: 4,
-            readonly: false,
-            fields: vec![field("value", MirType::Vec3, 0, false)],
-            default_bytes: vec![0u8; 12],
-            rust_import_path: "avian3d::prelude::LinearVelocity".to_owned(),
-            rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-            required_feature: Some("kalpa/avian3d".to_owned()),
-            ..HostTypeSchema::default()
-        },
-        HostTypeSchema {
-            name: "RayProbeHit".to_owned(),
-            kind: HostItemKind::Component,
-            schema_hash: 0,
-            size: 24,
-            align: 8,
-            readonly: false,
-            fields: vec![
-                field("entity", MirType::U64, 0, false),
-                field("toi", MirType::F32, 8, false),
-                field("normal", MirType::Vec3, 12, false),
-            ],
-            default_bytes: vec![0u8; 24],
-            rust_import_path: "kalpa_avian3d::RayProbeHit".to_owned(),
-            rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-            required_feature: Some("kalpa/avian3d".to_owned()),
-            ..HostTypeSchema::default()
-        },
-    ]);
-
-    schema.resources.push(HostTypeSchema {
-        name: "SpatialWorld".to_owned(),
-        kind: HostItemKind::OpaqueResource,
-        schema_hash: 0,
-        size: 0,
-        align: 1,
-        readonly: true,
-        fields: Vec::new(),
-        default_bytes: Vec::new(),
-        rust_import_path: "kalpa_avian3d::SpatialWorld".to_owned(),
-        rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-        required_feature: Some("kalpa/avian3d".to_owned()),
-        ..HostTypeSchema::default()
+/// Builds a [`HostSchema`] starting from `.kalpa/schema_manifest.json` and adding the test
+/// fixture externs (`noise::fbm3`, `host::sync_bounds`) required by `hologram_field.kratu`.
+fn hologram_fixture_schema(base: &HostSchema) -> HostSchema {
+    let mut schema = base.clone();
+    schema.extern_fns.push(HostFnSig {
+        path: "noise::fbm3".to_owned(),
+        symbol: "noise_fbm3".to_owned(),
+        params: vec![MirType::Vec3, MirType::U32],
+        ret: MirType::F32,
+        ..HostFnSig::default()
     });
-
-    schema.extern_fns.extend([
-        HostFnSig {
-            path: "noise::fbm3".to_owned(),
-            symbol: "noise_fbm3".to_owned(),
-            params: vec![MirType::Vec3, MirType::U32],
-            ret: MirType::F32,
-            ..HostFnSig::default()
-        },
-        HostFnSig {
-            path: "avian::raycast".to_owned(),
-            symbol: "avian_raycast".to_owned(),
-            params: vec![
-                MirType::OpaqueResource("SpatialWorld".to_owned()),
-                MirType::Vec3,
-                MirType::Vec3,
-                MirType::F32,
-                MirType::Option(Box::new(MirType::Entity)),
-            ],
-            param_modes: vec![
-                ExternParamMode::Ref,
-                ExternParamMode::Value,
-                ExternParamMode::Value,
-                ExternParamMode::Value,
-                ExternParamMode::Value,
-            ],
-            ret: MirType::Struct {
-                name: "RayProbeHit".to_owned(),
-                size: 24,
-                align: 8,
-                fields: vec![
-                    mir_field("entity", MirType::U64, 0),
-                    mir_field("toi", MirType::F32, 8),
-                    mir_field("normal", MirType::Vec3, 12),
-                ],
-            },
-            rust_import_path: Some("kalpa_avian3d::raycast".to_owned()),
-            required_feature: Some("kalpa/avian3d".to_owned()),
-        },
-    ]);
-
     schema.extern_systems.push("host::sync_bounds".to_owned());
     schema
 }
@@ -237,45 +228,49 @@ fn transpile_to(
     Ok(())
 }
 
-/// Build script entry point: emits Cargo watch directives and transpiles `cube.kratu`,
-/// `arena.kratu`, `hologram_field.kratu`, and `semantics_matrix.kratu`.
-fn main() -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-changed=assets/scripts/cube.kratu");
-    println!("cargo:rerun-if-changed=assets/scripts/arena_physics.kratu");
-    println!("cargo:rerun-if-changed=tests/fixtures/arena.kratu");
-    println!("cargo:rerun-if-changed=tests/fixtures/hologram_field.kratu");
-    println!("cargo:rerun-if-changed=tests/fixtures/semantics_matrix.kratu");
+/// Appends a `pub mod <name>` include directive for `out_path` into `mods`.
+fn append_mod_decl(mods: &mut String, mod_name: &str, out_path: &Path) -> Result<(), Box<dyn Error>> {
+    writeln!(
+        mods,
+        "#[allow(unreachable_pub, unused_imports, unused_variables, unused_mut, dead_code, \
+         unused_braces, clippy::all)]\n\
+         #[path = {:?}]\n\
+         pub mod {mod_name};",
+        out_path
+    )?;
+    Ok(())
+}
 
+fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR")?);
-    let schema = host_schema();
 
-    let cube_out = out_dir.join("orbit_cube.rs");
-    let arena_physics_out = out_dir.join("arena_physics.rs");
-    let arena_out = out_dir.join("combat_arena.rs");
+    let manifest_path = manifest_dir.join("../../.kalpa/schema_manifest.json");
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    let manifest_schema = HostSchema::load_manifest(&manifest_path)
+        .map_err(|e| format!("load {}: {e}", manifest_path.display()))?;
+    let hologram_schema = hologram_fixture_schema(&manifest_schema);
+
+    let mut mods = String::new();
+
+    for spec in FIXTURE_SPECS.iter().chain(EXAMPLE_SPECS.iter()) {
+        println!("cargo:rerun-if-changed={}", spec.rel_path);
+        let src_path = manifest_dir.join(spec.rel_path);
+        let out_path = out_dir.join(format!("{}.rs", spec.out_stem));
+        transpile_to(&src_path, &out_path, &manifest_schema)?;
+        append_mod_decl(&mut mods, spec.mod_name, &out_path)?;
+    }
+
+    // `tests/fixtures/hologram_field.kratu` uses a test-only `noise::fbm3` extern leaf.
+    let hologram_rel = "tests/fixtures/hologram_field.kratu";
+    println!("cargo:rerun-if-changed={hologram_rel}");
     let hologram_out = out_dir.join("hologram_field.rs");
     let hologram_wrapped_out = out_dir.join("hologram_field_wrapped.rs");
-    let semantics_out = out_dir.join("semantics_matrix.rs");
     transpile_to(
-        &manifest_dir.join("assets/scripts/cube.kratu"),
-        &cube_out,
-        &schema,
-    )?;
-    transpile_to(
-        &manifest_dir.join("assets/scripts/arena_physics.kratu"),
-        &arena_physics_out,
-        &schema,
-    )?;
-    transpile_to(
-        &manifest_dir.join("tests/fixtures/arena.kratu"),
-        &arena_out,
-        &schema,
-    )?;
-    transpile_to(
-        &manifest_dir.join("tests/fixtures/hologram_field.kratu"),
+        &manifest_dir.join(hologram_rel),
         &hologram_out,
-        &schema,
+        &hologram_schema,
     )?;
     let hologram_raw = fs::read_to_string(&hologram_out)?;
     let mut inner_attrs = String::new();
@@ -299,31 +294,8 @@ fn main() -> Result<(), Box<dyn Error>> {
          {hologram_body}"
     );
     fs::write(&hologram_wrapped_out, hologram_wrapped)?;
+    append_mod_decl(&mut mods, "hologram_field_mod", &hologram_wrapped_out)?;
 
-    transpile_to(
-        &manifest_dir.join("tests/fixtures/semantics_matrix.kratu"),
-        &semantics_out,
-        &schema,
-    )?;
-
-    let mods = format!(
-        "#[allow(unreachable_pub)]\n\
-         #[path = {:?}]\n\
-         mod orbit_cube_mod;\n\
-         #[allow(unreachable_pub, clippy::derivable_impls, clippy::single_match, clippy::explicit_auto_deref)]\n\
-         #[path = {:?}]\n\
-         mod arena_physics_mod;\n\
-         #[allow(unreachable_pub)]\n\
-         #[path = {:?}]\n\
-         mod combat_arena_mod;\n\
-         #[allow(unreachable_pub)]\n\
-         #[path = {:?}]\n\
-         mod hologram_field_mod;\n\
-         #[allow(unreachable_pub, clippy::zero_divided_by_zero, clippy::eq_op, clippy::collapsible_match, clippy::single_match)]\n\
-         #[path = {:?}]\n\
-         mod semantics_matrix_mod;\n",
-        cube_out, arena_physics_out, arena_out, hologram_wrapped_out, semantics_out
-    );
     fs::write(out_dir.join("parity_mods.rs"), mods)
         .map_err(|e| format!("write parity_mods.rs: {e}"))?;
     Ok(())

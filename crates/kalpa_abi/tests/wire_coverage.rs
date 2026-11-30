@@ -12,7 +12,7 @@ use kalpa_abi::{
     COL_FLAG_WRITE, COMP_FLAG_DENSE, COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT,
     COMP_FLAG_MESSAGE, COMP_FLAG_OPAQUE_RES, COMP_FLAG_RELATION, COMP_FLAG_RESOURCE,
     COMP_FLAG_SPARSE, COMP_FLAG_STATE, ChunkCallbackFn, ChunkView, CmdBatchComp, CmdBuf, CmdComp,
-    CmdCompHeader, CmdHeader, CmdOpcode, CmdWriter, ColView, ComponentDesc, ENTITY_REF_EXISTING,
+    CmdCompHeader, CmdHeader, CmdObservePayload, CmdOpcode, CmdWriter, ColView, ComponentDesc, ENTITY_REF_EXISTING,
     ENTITY_REF_ROOT, ENTITY_REF_TEMP, EntityBits, EntityTarget, ExportedEntryFn, ExportedFnDesc,
     FIELD_TYPE_ARRAY, FIELD_TYPE_BOOL, FIELD_TYPE_ENTITY, FIELD_TYPE_ENUM, FIELD_TYPE_F32,
     FIELD_TYPE_F64, FIELD_TYPE_I8, FIELD_TYPE_I16, FIELD_TYPE_I32, FIELD_TYPE_I64,
@@ -22,12 +22,12 @@ use kalpa_abi::{
     GIZMO_KIND_LINE, GIZMO_KIND_SPHERE, HandleId, HostCtx, InlineStr, KALPA_HOST_API_SLOT_COUNT,
     KalpaCmd, KalpaHostApi, KalpaResult, LOCAL_COMP_HANDLE_BIT, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR,
     LOG_LEVEL_FAULT, LOG_LEVEL_INFO, LOG_LEVEL_TRACE, LOG_LEVEL_WARN, LoadCtx, ModCtx, ModuleDesc,
-    OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE, OBS_FLAG_TEMPLATE, ObserverDesc, ObserverEntryFn,
+    OBS_CTX_STOP_PROPAGATE, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE, OBS_FLAG_TEMPLATE, ObserverDesc, ObserverEntryFn,
     QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, QueryDesc, QueryTermDesc,
     RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_FN, RESOLVE_KIND_MSG, RESOLVE_KIND_REL,
     RESOLVE_KIND_RES, RESOLVE_KIND_STATE, RelationTargetQueryEnv, ResourceAccessDesc,
     SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL, StateDesc, StrView, SysCtx,
-    SystemDesc, SystemEntryFn, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH,
+    SysCtxHeader, SystemDesc, SystemEntryFn, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH,
     TERM_FILTER_WITHOUT, TaskFn, TransformLayout,
 };
 
@@ -1327,6 +1327,10 @@ fn c99_header_parity_with_rust_abi() {
         ("KALPA_OBS_FLAG_TEMPLATE", OBS_FLAG_TEMPLATE as u64),
         ("KALPA_OBS_FLAG_ON_ADD", OBS_FLAG_ON_ADD as u64),
         ("KALPA_OBS_FLAG_ON_REMOVE", OBS_FLAG_ON_REMOVE as u64),
+        (
+            "KALPA_OBS_CTX_STOP_PROPAGATE",
+            OBS_CTX_STOP_PROPAGATE as u64,
+        ),
         ("KALPA_ENTITY_REF_ROOT", ENTITY_REF_ROOT as u64),
         ("KALPA_ENTITY_REF_EXISTING", ENTITY_REF_EXISTING as u64),
         ("KALPA_ENTITY_REF_TEMP", ENTITY_REF_TEMP as u64),
@@ -1349,6 +1353,7 @@ fn c99_header_parity_with_rust_abi() {
         "KalpaInlineStr64",
         "KalpaInlineStr128",
         "KalpaTransformLayout",
+        "KalpaSysCtxHeader",
         "KalpaColView",
         "KalpaCmdBuf",
         "KalpaChunkView",
@@ -1366,6 +1371,7 @@ fn c99_header_parity_with_rust_abi() {
         "KalpaHostApi",
         "KalpaCmdHeader",
         "KalpaCmdCompHeader",
+        "KalpaCmdObservePayload",
     ];
     for name in struct_names {
         assert!(
@@ -1396,6 +1402,7 @@ fn c99_header_parity_with_rust_abi() {
         ("KalpaInlineStr64", size_of::<InlineStr<64>>()),
         ("KalpaInlineStr128", size_of::<InlineStr<128>>()),
         ("KalpaTransformLayout", size_of::<TransformLayout>()),
+        ("KalpaSysCtxHeader", size_of::<SysCtxHeader>()),
         ("KalpaQueryTermDesc", size_of::<QueryTermDesc>()),
         (
             "KalpaRelationTargetQueryEnv",
@@ -1404,6 +1411,7 @@ fn c99_header_parity_with_rust_abi() {
         ("KalpaResourceAccessDesc", size_of::<ResourceAccessDesc>()),
         ("KalpaCmdHeader", size_of::<CmdHeader>()),
         ("KalpaCmdCompHeader", size_of::<CmdCompHeader>()),
+        ("KalpaCmdObservePayload", size_of::<CmdObservePayload>()),
     ];
     for (c_struct, rust_size) in size_checks {
         let needle = format!("sizeof({c_struct}) == {rust_size}");

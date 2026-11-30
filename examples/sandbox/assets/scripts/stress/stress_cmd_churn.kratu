@@ -1,0 +1,147 @@
+// ============================================================================
+// Stress 2: Heavy Per-Frame CmdBuf Structural Churn + @sparse + Hierarchy Despawn
+// ============================================================================
+@meta(title: "Stress: CmdBuf Churn", color: "#f97316")
+module stress::stress_cmd_churn;
+
+use kalpa::prelude;
+
+tag ChurnRoot, ChurnBatchNode, ChurnChildNode;
+
+@sparse component EphemeralBuff {
+    ttl: f32 = 0.08,
+    tier: u8 = 1,
+}
+
+@sparse component ChurnMarker {
+    wave: u32 = 0,
+}
+
+component ChurnLifetime require(Transform) {
+    ttl: f32 = 0.12,
+    wave: u32 = 0,
+}
+
+resource ChurnMetrics {
+    wave: u32 = 0,
+    spawned_batches: u32 = 0,
+    inserted_buffs: u32 = 0,
+    removed_buffs: u32 = 0,
+    despawned_roots: u32 = 0,
+    despawned_batches: u32 = 0,
+    live_entities: u32 = 0,
+}
+
+sys setup_churn_scene {
+    spawn {
+        EntityName("churn_cam"),
+        Transform { translation: vec3(0.0, 9.0, 14.0), rotation: math::quat_from_euler(vec3(-0.55, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.03, 0.03, 0.05, 1.0) },
+    };
+}
+
+sys churn_spawn_wave(metrics: &mut ChurnMetrics) {
+    metrics.wave += 1_u32;
+    let w = metrics.wave;
+
+    // 1. Batch spawn 32 transient entities with @sparse component
+    spawn_batch(0..32, |i| {
+        ChurnBatchNode,
+        ChurnLifetime { ttl: 0.05, wave: w },
+        ChurnMarker { wave: w },
+        Transform { translation: vec3(((i % 8) as f32 - 3.5) * 1.1, 0.5, ((i / 8) as f32 - 1.5) * 1.1) },
+        MeshSource { kind: 0_u8, dims: vec4(0.4, 0.4, 0.4, 0.0) },
+        SurfaceParams { base_color: vec4(0.95, 0.55, 0.18, 1.0) },
+    });
+    metrics.spawned_batches += 32_u32;
+
+    // 2. Spawn nested 3-level ChildOf hierarchy trees (recursive despawn targets)
+    spawn {
+        ChurnRoot,
+        ChurnLifetime { ttl: 0.06, wave: w },
+        Transform { translation: vec3(((w % 5_u32) as f32 - 2.0) * 1.5, 2.0, 0.0) },
+        children [
+            spawn {
+                ChurnChildNode,
+                Transform { translation: vec3(0.5, 0.5, 0.0) },
+                children [
+                    spawn {
+                        ChurnChildNode,
+                        Transform { translation: vec3(0.0, 0.5, 0.5) },
+                    },
+                ],
+            },
+            spawn {
+                ChurnChildNode,
+                Transform { translation: vec3(-0.5, 0.5, 0.0) },
+            },
+        ],
+    };
+}
+
+sys churn_sparse_insert_remove(time: &FrameTime, metrics: &mut ChurnMetrics) {
+    let dt = time.fixed_dt;
+    let w = metrics.wave;
+
+    let ins = query(e: Entity, buff: ?&mut EphemeralBuff, mk: ?&ChurnMarker)
+        .with<ChurnBatchNode>()
+        .for_each(|c| {
+            if let Some(b) = c.buff {
+                b.ttl -= dt;
+                if b.ttl <= 0.0 {
+                    remove<EphemeralBuff>(c.e);
+                }
+            } else if (w % 2_u32) == 1_u32 {
+                insert(c.e, { EphemeralBuff { ttl: 0.04, tier: 2_u8 } });
+            }
+            if c.mk.is_some() && (w % 3_u32) == 0_u32 {
+                remove<ChurnMarker>(c.e);
+            }
+        });
+    metrics.inserted_buffs += ins as u32;
+
+    let rem = query(e: Entity, b: &EphemeralBuff)
+        .filter(|c| c.b.ttl <= 0.0)
+        .for_each(|c| { remove<EphemeralBuff>(c.e); });
+    metrics.removed_buffs += rem as u32;
+}
+
+sys churn_tick_and_despawn(time: &FrameTime, metrics: &mut ChurnMetrics) {
+    let dt = time.fixed_dt;
+
+    query(lt: &mut ChurnLifetime).update(|c| {
+        c.lt.ttl -= dt;
+    });
+
+    // Inspect children of a live ChurnRoot at top level via `.children_of(...)`
+    if let Some(live_root) = single(e: Entity).with<ChurnRoot>() {
+        let _child_cnt = query(ch: Entity).with<ChurnChildNode>().children_of(live_root).count();
+    }
+
+    // Recursive hierarchy despawn of expired roots (despawns root + 3 descendants)
+    let roots_gone = query(e: Entity, lt: &ChurnLifetime)
+        .with<ChurnRoot>()
+        .filter(|c| c.lt.ttl <= 0.0)
+        .for_each(|c| {
+            despawn(c.e);
+        });
+    metrics.despawned_roots += roots_gone as u32;
+
+    // Terminal `.despawn()` sink on expired batch entities
+    let batch_gone = query(lt: &ChurnLifetime)
+        .with<ChurnBatchNode>()
+        .filter(|c| c.lt.ttl <= 0.0)
+        .despawn();
+    metrics.despawned_batches += batch_gone as u32;
+
+    metrics.live_entities = query(tf: &Transform).count() as u32;
+}
+
+schedule Startup { setup_churn_scene }
+schedule FixedUpdate {
+    chain ChurnLoop {
+        churn_spawn_wave,
+        churn_sparse_insert_remove,
+        churn_tick_and_despawn,
+    }
+}

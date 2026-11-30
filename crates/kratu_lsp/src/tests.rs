@@ -145,32 +145,37 @@ fn default_host_schema_matches_kratu_standard_schema() {
     assert_eq!(lsp.extern_sets.len(), std_schema.extern_sets.len());
 }
 
-/// Verifies `default_host_schema()` parity on `cube.kratu`, `< 1 ms` median `didChange` latency,
+/// Verifies `default_host_schema()` parity on `01_ecs_queries.kratu`, `< 1 ms` median `didChange` latency,
 /// diagnostic codes/secondary spans (`E0201`), hover, completion, go-to-definition, and symbols.
 #[test]
 fn default_schema_and_lsp_roundtrip() {
     assert_eq!((json!(S::MODULE), json!(S::EVENT)), (json!(2), json!(24)));
-    let cube = include_str!("../../../examples/sandbox/assets/scripts/cube.kratu");
-    let p = kratu::parse(cube);
+    let ecs = include_str!("../../../examples/sandbox/assets/scripts/features/01_ecs_queries.kratu");
+    let p = kratu::parse(ecs);
     let (m, w) = kratu::sema::analyze_with_warnings(&p, &default_host_schema()).unwrap();
-    assert!(p.diagnostics.is_empty() && w.is_empty() && m.name == "sandbox::cube");
+    assert!(p.diagnostics.is_empty() && w.is_empty() && m.name == "features::ecs_queries");
 
     let (cli, srv) = Connection::memory();
     let th = std::thread::spawn(move || run_server(&srv).unwrap());
-    let cu = "file:///cube.kratu";
+    let cu = "file:///01_ecs_queries.kratu";
     send_request(&cli, "initialize", json!({}));
     send_note(&cli, "initialized", json!({}));
-    assert!(publish_diags(&cli, "didOpen", cu, cube).is_empty());
+    assert!(publish_diags(&cli, "didOpen", cu, ecs).is_empty());
 
     let mut ts = [0.0; 11];
     for x in &mut ts {
         let t = Instant::now();
-        assert!(publish_diags(&cli, "didChange", cu, cube).is_empty());
+        assert!(publish_diags(&cli, "didChange", cu, ecs).is_empty());
         *x = t.elapsed().as_secs_f64() * 1e3;
     }
     ts.sort_by(f64::total_cmp);
     println!("median didChange latency: {:.3} ms", ts[5]);
-    assert!(ts[5] < 1.0);
+    let budget_ms = if cfg!(debug_assertions) { 3.0 } else { 1.0 };
+    assert!(
+        ts[5] < budget_ms,
+        "median didChange latency {:.3} ms exceeded {budget_ms:.1} ms",
+        ts[5]
+    );
 
     let td =
         |u: &str, s: &str, n: &str| json!({"textDocument":{"uri":u},"position":cursor_pos(s,n)});
@@ -183,18 +188,18 @@ fn default_schema_and_lsp_roundtrip() {
     assert!(!bd[0].related_information.as_ref().unwrap().is_empty());
     assert!(bd[0].message.contains("help:"));
     for (m, u, s, n, k) in [
-        ("hover", cu, cube, "CubeMotion {", "size: 16 B"),
-        ("hover", cu, cube, "surf.base_color", "SurfaceParams"),
-        ("completion", cu, cube, "with<Cube>()", "update(|c| { })"),
+        ("hover", cu, ecs, "MoverState {", "size: 16 B"),
+        ("hover", cu, ecs, "surf.emissive", "SurfaceParams"),
+        ("completion", cu, ecs, "with<Mover>()", "update(|c| { })"),
         ("hover", bu, bad, "S {", "@default A"),
     ] {
         assert!(send_request(&cli, m, td(u, s, n)).to_string().contains(k));
     }
-    let def = send_request(&cli, "definition", td(cu, cube, "pulse_01(t, 1.8)"));
-    assert_eq!(def["range"]["start"], cursor_pos(cube, "pulse_01(t: f32"));
+    let def = send_request(&cli, "definition", td(cu, ecs, "clamp_lane_speed(st.speed, mult)"));
+    assert_eq!(def["range"]["start"], cursor_pos(ecs, "clamp_lane_speed(raw: f32"));
     let sym = send_request(&cli, "documentSymbol", json!({"textDocument":{"uri":cu}})).to_string();
     let has = |k: &str| sym.contains(k);
-    assert!(has("orbit_cubes") && has("\"kind\":12") && has("FixedUpdate"));
+    assert!(has("step_movers") && has("\"kind\":12") && has("FixedUpdate"));
     let bsym = send_request(&cli, "documentSymbol", json!({"textDocument":{"uri":bu}})).to_string();
     assert!(bsym.contains("\"name\":\"CompX\""));
     send_request(&cli, "shutdown", json!(null));
@@ -4096,15 +4101,15 @@ fn layout_sidecar_roundtrip_and_missing() {
 
     let tmp_root = std::env::temp_dir().join(format!("kratu_lsp_sidecar_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_root);
-    let mod_path = tmp_root.join("cube.kratu");
+    let mod_path = tmp_root.join("01_ecs_queries.kratu");
     let sidecar_path = sidecar_path_for_module(&mod_path);
-    assert_eq!(sidecar_path, tmp_root.join("cube.kratu.layout"));
+    assert_eq!(sidecar_path, tmp_root.join("01_ecs_queries.kratu.layout"));
     assert_eq!(read_layout_sidecar(&sidecar_path).unwrap(), None);
 
     let mut sidecar = ModuleLayoutSidecar::new();
-    sidecar.set_pos("setup_scene", [40.0, 120.0]);
+    sidecar.set_pos("spawn_ecs_demo", [40.0, 120.0]);
     sidecar.nodes.insert(
-        "orbit_cubes".into(),
+        "step_movers".into(),
         NodeLayout {
             pos: [320.0, 120.0],
             collapsed: Some(false),
@@ -4116,7 +4121,7 @@ fn layout_sidecar_roundtrip_and_missing() {
         .unwrap()
         .expect("sidecar present");
     assert_eq!(reloaded, sidecar);
-    assert_eq!(reloaded.get_pos("setup_scene"), Some([40.0, 120.0]));
+    assert_eq!(reloaded.get_pos("spawn_ecs_demo"), Some([40.0, 120.0]));
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
@@ -4377,4 +4382,128 @@ fn manifest_cache_handles_corruption_and_deletion_without_disk_thrash() {
     );
 
     let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn host_structs_observe_and_stop_propagation_completions_and_hover() {
+    let mut schema = crate::schema::cached_host_schema().clone();
+    schema.structs.push(kratu::mir::HostTypeSchema {
+        name: "UiVal".into(),
+        kind: kratu::mir::HostItemKind::Struct,
+        schema_hash: 0xABCD,
+        size: 8,
+        align: 4,
+        readonly: false,
+        fields: vec![
+            kratu::mir::HostFieldSchema {
+                name: "unit".into(),
+                ty: kratu::mir::MirType::U8,
+                offset: 0,
+                size: 1,
+                align: 1,
+                readonly: false,
+            },
+            kratu::mir::HostFieldSchema {
+                name: "value".into(),
+                ty: kratu::mir::MirType::F32,
+                offset: 4,
+                size: 4,
+                align: 4,
+                readonly: false,
+            },
+        ],
+        default_bytes: vec![0; 8],
+        ..kratu::mir::HostTypeSchema::default()
+    });
+    schema.events.push(kratu::mir::HostTypeSchema {
+        name: "UiActivate".into(),
+        kind: kratu::mir::HostItemKind::EntityEvent,
+        schema_hash: 0xEF01,
+        size: 16,
+        align: 8,
+        readonly: false,
+        fields: vec![],
+        default_bytes: vec![0; 16],
+        ..kratu::mir::HostTypeSchema::default()
+    });
+
+    let tmp_root = std::env::temp_dir().join(format!("kratu_lsp_ui_struct_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let kalpa_dir = tmp_root.join(".kalpa");
+    let scripts_dir = tmp_root.join("assets").join("scripts");
+    std::fs::create_dir_all(&kalpa_dir).unwrap();
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    std::fs::write(
+        kalpa_dir.join("schema_manifest.json"),
+        schema.to_manifest_json().unwrap(),
+    )
+    .unwrap();
+    let script_path = scripts_dir.join("ui_gallery.kratu");
+    let uri = format!("file://{}", script_path.display());
+
+    let mut lsp = crate::LspState::new();
+    let src = "\
+module demo::ui;
+extern struct UiVal;
+extern entity event UiActivate;
+on on_btn(ev: UiActivate, target: Entity) {
+    stop_propagation();
+}
+sys setup {
+    let v = UiVal { unit: 1_u8, value: 12.0 };
+    spawn { observe( ) };
+}
+";
+    let _ = lsp.handle_notification(
+        "textDocument/didOpen",
+        &json!({
+            "textDocument": { "uri": uri, "languageId": "kratu", "version": 1, "text": src }
+        }),
+    );
+
+    // 1. Hover over `UiVal` surfaces host struct layout card.
+    let ui_val_line = 7usize;
+    let ui_val_char = src.lines().nth(ui_val_line).unwrap().find("UiVal").unwrap();
+    let hover = lsp
+        .handle_request(
+            "textDocument/hover",
+            &json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": ui_val_line, "character": ui_val_char }
+            }),
+        )
+        .unwrap();
+    let hover_txt = hover["contents"]["value"].as_str().unwrap_or("");
+    assert!(hover_txt.contains("extern struct UiVal"), "{hover_txt}");
+
+    // 2. Completion inside `observe(...)` suggests `on_btn`.
+    let obs_line = 8usize;
+    let obs_char = src.lines().nth(obs_line).unwrap().find("observe(").unwrap() + "observe(".len();
+    let obs_comp = lsp
+        .handle_request(
+            "textDocument/completion",
+            &json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": obs_line, "character": obs_char }
+            }),
+        )
+        .unwrap();
+    let items = obs_comp.as_array().unwrap();
+    assert!(items.iter().any(|it| it["label"] == "on_btn"), "{obs_comp}");
+
+    // 3. General completion includes `UiVal`, `observe`, and `stop_propagation`.
+    let gen_comp = lsp
+        .handle_request(
+            "textDocument/completion",
+            &json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": obs_line, "character": 4 }
+            }),
+        )
+        .unwrap();
+    let g_items = gen_comp.as_array().unwrap();
+    for expected in ["UiVal", "observe", "stop_propagation"] {
+        assert!(g_items.iter().any(|it| it["label"] == expected), "missing {expected}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

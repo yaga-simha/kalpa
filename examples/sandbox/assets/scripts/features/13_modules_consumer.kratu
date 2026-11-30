@@ -1,0 +1,36 @@
+// ============================================================================
+// Feature 13B: Multi-Module DAG Downstream Consumer (`13_modules_consumer.kratu`)
+// ============================================================================
+// Imports `features::modules_export` via `use` DAG, schedules its reaction
+// strictly `after(features::modules_export::tick_exported_pulse)`, and reads the
+// shared `"shared_dag_beacon"` entity's `ShaderUniforms` + `SurfaceParams`.
+
+@meta(title: "13B - Module DAG Consumer", color: "#f43f5e")
+module features::modules_consumer;
+
+use kalpa::prelude;
+use features::modules_export;
+
+resource ConsumerTelemetry {
+    observed_intensity: f32 = 0.0,
+    sync_ticks: u32 = 0,
+}
+
+sys mirror_shared_beacon(tel: &mut ConsumerTelemetry) {
+    let Some((uni, _tf)) = single(uni: &ShaderUniforms, tf: &Transform).named("shared_dag_beacon") else {
+        return;
+    };
+    tel.observed_intensity = uni.params[0].z;
+    tel.sync_ticks += 1_u32;
+
+    query(surf: &mut SurfaceParams)
+        .named("shared_dag_beacon")
+        .update(|(surf)| {
+            let glow = clamp(uni.params[0].z * 0.35, 0.0, 1.0);
+            surf.emissive = vec4(0.15 * glow, 0.65 * glow, 1.0 * glow, 1.0);
+        });
+}
+
+schedule FixedUpdate {
+    mirror_shared_beacon after(features::modules_export::tick_exported_pulse),
+}

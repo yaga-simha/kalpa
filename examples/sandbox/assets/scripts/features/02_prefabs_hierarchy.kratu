@@ -1,0 +1,132 @@
+// ============================================================================
+// Feature 02: Prefabs, Hierarchy (ChildOf), Relations & Sparse Sets
+// ============================================================================
+// Demonstrates compile-time `prefab` templates with parameter spreads (`..Prefab`),
+// component/field overrides, sparse array init `[0: ..., ..]`, nested `children [...]`,
+// `.children_of(parent)`, custom immutable `relation` (`add_relation`/`remove_relation`/
+// `.related_from<Rel>`), `spawn_batch`, and `@sparse` transient components.
+
+@meta(title: "02 - Prefabs, Hierarchy & Relations", color: "#a78bfa")
+module features::prefabs_hierarchy;
+
+use kalpa::prelude;
+
+tag RigHub, Satellite, OrbitNode;
+relation OrbitTarget;
+
+component OrbitState require(Transform) {
+    angle: f32 = 0.0,
+    radius: f32 = 2.0,
+}
+
+@sparse
+component HighlightPulse {
+    intensity: f32 = 1.0,
+}
+
+component PaletteRack {
+    colors: [vec4; 4] = [
+        0: vec4(0.20, 0.85, 1.0, 1.0),
+        2: vec4(0.96, 0.42, 0.72, 1.0),
+        ..
+    ],
+}
+
+resource HierarchyStats {
+    child_count: u32 = 0,
+    linked_satellites: u32 = 0,
+}
+
+prefab RigSegment(pos: vec3, col: vec4) {
+    OrbitNode,
+    Transform { translation: pos },
+    MeshSource { kind: 0, dims: vec4(0.32, 0.32, 0.32, 0.0) },
+    SurfaceParams { base_color: col, metallic: 0.35, roughness: 0.25 },
+}
+
+prefab HubAssembly(center: vec3, accent: vec4) {
+    EntityName("hierarchy_hub"),
+    RigHub,
+    PaletteRack {},
+    Transform { translation: center },
+    MeshSource { kind: 1, dims: vec4(0.55, 0.0, 0.0, 0.0) },
+    SurfaceParams { base_color: accent, metallic: 0.5, roughness: 0.2 },
+    children [
+        spawn {
+            EntityName("hub_arm_left"),
+            ..RigSegment(vec3(-1.1, 0.35, 0.0), vec4(0.30, 0.90, 0.65, 1.0)),
+        },
+        spawn {
+            EntityName("hub_arm_right"),
+            ..RigSegment(vec3(1.1, 0.35, 0.0), vec4(0.95, 0.62, 0.25, 1.0)),
+            SurfaceParams { roughness: 0.1 },
+        },
+    ],
+}
+
+sys spawn_prefabs_and_relations {
+    spawn {
+        ..HubAssembly(vec3(0.0, 1.2, 0.0), vec4(0.35, 0.72, 1.0, 1.0)),
+    };
+
+    spawn_batch(0_u32..5_u32, |i| {
+            Satellite,
+            OrbitState { angle: (i as f32) * 1.2566, radius: 2.3 },
+            Transform { translation: vec3(cos((i as f32) * 1.2566) * 2.3, 1.2, sin((i as f32) * 1.2566) * 2.3) },
+            MeshSource { kind: 1, dims: vec4(0.22, 0.0, 0.0, 0.0) },
+            SurfaceParams { base_color: vec4(0.95, 0.45, 0.80, 1.0), roughness: 0.2 },
+        });
+}
+
+sys bind_satellites_to_hub {
+    let Some(hub) = single(e: Entity).with<RigHub>() else {
+        return;
+    };
+    query(sat: Entity)
+        .with<Satellite>()
+        .without<OrbitTarget>()
+        .for_each(|(sat)| {
+            add_relation<OrbitTarget>(sat, hub);
+            insert(sat, { HighlightPulse { intensity: 0.8 } });
+        });
+}
+
+sys animate_hierarchy(time: &FrameTime, stats: &mut HierarchyStats) {
+    let dt = time.fixed_dt;
+    let t = time.elapsed as f32;
+
+    let Some(hub) = single(e: Entity).with<RigHub>() else {
+        return;
+    };
+
+    let children_n = query(tf: &mut Transform)
+        .with<OrbitNode>()
+        .children_of(hub)
+        .update(|(tf)| {
+            tf.translation.y = 0.35 + sin(t * 2.4) * 0.22;
+        });
+
+    let linked_n = query(e: Entity, orb: &mut OrbitState, tf: &mut Transform, rel: &OrbitTarget, pulse: ?&HighlightPulse)
+        .related_from<OrbitTarget>(hub)
+        .for_each(|(e, orb, tf, rel, pulse)| {
+            let _target = rel.target;
+            orb.angle += dt * 0.9;
+            tf.translation = vec3(cos(orb.angle) * orb.radius, 1.2 + sin(orb.angle * 2.0) * 0.25, sin(orb.angle) * orb.radius);
+            if pulse.is_some() && sin(orb.angle) < -0.85 {
+                remove<HighlightPulse>(e);
+            } else if pulse.is_none() && sin(orb.angle) > 0.85 {
+                insert(e, { HighlightPulse { intensity: 1.0 } });
+            }
+            if orb.angle > 100.0 {
+                remove_relation<OrbitTarget>(e, rel.target);
+            }
+        });
+
+    stats.child_count = children_n as u32;
+    stats.linked_satellites = linked_n as u32;
+}
+
+schedule Startup { spawn_prefabs_and_relations }
+schedule FixedUpdate {
+    chain HierarchyStep { bind_satellites_to_hub, animate_hierarchy }
+}
