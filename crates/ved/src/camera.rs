@@ -163,7 +163,9 @@ fn ved_handle_detach_cam_input(
 ) {
     let active_now = state.open && state.detach_cam;
     if !active_now {
-        detach.active_last_frame = false;
+        if detach.active_last_frame {
+            detach.active_last_frame = false;
+        }
         return;
     }
 
@@ -318,11 +320,18 @@ fn ved_apply_detach_camera(
     mut disabled: ResMut<VedDisabledCameras>,
     mut editor_cams: Query<&mut Camera, With<VedEditorCamera>>,
     mut game_cams: DetachGameCamsQuery,
+    mut was_active: Local<bool>,
 ) {
     let active_now = state.open && state.detach_cam;
+    if !active_now && !*was_active && disabled.previously_active.is_empty() {
+        return;
+    }
+    *was_active = active_now;
     if active_now {
         for mut cam in &mut editor_cams {
-            cam.is_active = true;
+            if !cam.is_active {
+                cam.is_active = true;
+            }
         }
         for (entity, mut cam, _) in &mut game_cams {
             if cam.is_active {

@@ -176,16 +176,52 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
 
         let sp = SurfaceParams::default();
         let mut sp_bytes = vec![0u8; size_of::<SurfaceParams>()];
-        put_f32_slice(&mut sp_bytes, offset_of!(SurfaceParams, base_color), &sp.base_color);
-        put_f32_slice(&mut sp_bytes, offset_of!(SurfaceParams, emissive), &sp.emissive);
-        put_f32(&mut sp_bytes, offset_of!(SurfaceParams, metallic), sp.metallic);
-        put_f32(&mut sp_bytes, offset_of!(SurfaceParams, roughness), sp.roughness);
+        put_f32_slice(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, base_color),
+            &sp.base_color,
+        );
+        put_f32_slice(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, emissive),
+            &sp.emissive,
+        );
+        put_f32(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, metallic),
+            sp.metallic,
+        );
+        put_f32(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, roughness),
+            sp.roughness,
+        );
         put_u8(&mut sp_bytes, offset_of!(SurfaceParams, unlit), sp.unlit);
-        put_u8(&mut sp_bytes, offset_of!(SurfaceParams, alpha_mode), sp.alpha_mode);
-        put_u8(&mut sp_bytes, offset_of!(SurfaceParams, cull_mode), sp.cull_mode);
-        put_u32(&mut sp_bytes, offset_of!(SurfaceParams, shader_defs), sp.shader_defs);
-        put_f32_slice(&mut sp_bytes, offset_of!(SurfaceParams, uv_scale), &sp.uv_scale);
-        put_f32_slice(&mut sp_bytes, offset_of!(SurfaceParams, uv_offset), &sp.uv_offset);
+        put_u8(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, alpha_mode),
+            sp.alpha_mode,
+        );
+        put_u8(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, cull_mode),
+            sp.cull_mode,
+        );
+        put_u32(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, shader_defs),
+            sp.shader_defs,
+        );
+        put_f32_slice(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, uv_scale),
+            &sp.uv_scale,
+        );
+        put_f32_slice(
+            &mut sp_bytes,
+            offset_of!(SurfaceParams, uv_offset),
+            &sp.uv_offset,
+        );
 
         out.push(SyncTypeMeta {
             name: "SurfaceParams",
@@ -282,7 +318,11 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
         let lp = LightParams::default();
         let mut lp_bytes = vec![0u8; size_of::<LightParams>()];
         put_f32_slice(&mut lp_bytes, offset_of!(LightParams, color), &lp.color);
-        put_f32(&mut lp_bytes, offset_of!(LightParams, intensity), lp.intensity);
+        put_f32(
+            &mut lp_bytes,
+            offset_of!(LightParams, intensity),
+            lp.intensity,
+        );
         put_f32(&mut lp_bytes, offset_of!(LightParams, range), lp.range);
         put_u8(
             &mut lp_bytes,
@@ -364,7 +404,11 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
 
         let cp = CameraParams::default();
         let mut cp_bytes = vec![0u8; size_of::<CameraParams>()];
-        put_f32_slice(&mut cp_bytes, offset_of!(CameraParams, clear_color), &cp.clear_color);
+        put_f32_slice(
+            &mut cp_bytes,
+            offset_of!(CameraParams, clear_color),
+            &cp.clear_color,
+        );
         put_f32(&mut cp_bytes, offset_of!(CameraParams, fov_deg), cp.fov_deg);
         put_f32(&mut cp_bytes, offset_of!(CameraParams, near), cp.near);
         put_f32(&mut cp_bytes, offset_of!(CameraParams, far), cp.far);
@@ -522,7 +566,11 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
 
         let ap = AnimPlayback::default();
         let mut ap_bytes = vec![0u8; size_of::<AnimPlayback>()];
-        put_u32(&mut ap_bytes, offset_of!(AnimPlayback, clip_index), ap.clip_index);
+        put_u32(
+            &mut ap_bytes,
+            offset_of!(AnimPlayback, clip_index),
+            ap.clip_index,
+        );
         put_f32(&mut ap_bytes, offset_of!(AnimPlayback, speed), ap.speed);
         put_f32(
             &mut ap_bytes,
@@ -627,8 +675,16 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
         let mut wt_bytes = vec![0u8; size_of::<WorldText>()];
         put_inline_str(&mut wt_bytes, offset_of!(WorldText, text), &wt.text);
         put_f32_slice(&mut wt_bytes, offset_of!(WorldText, color), &wt.color);
-        put_f32(&mut wt_bytes, offset_of!(WorldText, font_size), wt.font_size);
-        put_u8(&mut wt_bytes, offset_of!(WorldText, billboard), wt.billboard);
+        put_f32(
+            &mut wt_bytes,
+            offset_of!(WorldText, font_size),
+            wt.font_size,
+        );
+        put_u8(
+            &mut wt_bytes,
+            offset_of!(WorldText, billboard),
+            wt.billboard,
+        );
 
         out.push(SyncTypeMeta {
             name: "WorldText",
@@ -785,15 +841,31 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
 
         let fc = FlyCamParams::default();
         let mut fc_bytes = vec![0u8; size_of::<FlyCamParams>()];
-        put_f32(&mut fc_bytes, offset_of!(FlyCamParams, sensitivity), fc.sensitivity);
-        put_f32(&mut fc_bytes, offset_of!(FlyCamParams, walk_speed), fc.walk_speed);
-        put_f32(&mut fc_bytes, offset_of!(FlyCamParams, run_speed), fc.run_speed);
+        put_f32(
+            &mut fc_bytes,
+            offset_of!(FlyCamParams, sensitivity),
+            fc.sensitivity,
+        );
+        put_f32(
+            &mut fc_bytes,
+            offset_of!(FlyCamParams, walk_speed),
+            fc.walk_speed,
+        );
+        put_f32(
+            &mut fc_bytes,
+            offset_of!(FlyCamParams, run_speed),
+            fc.run_speed,
+        );
         put_f32(
             &mut fc_bytes,
             offset_of!(FlyCamParams, scroll_factor),
             fc.scroll_factor,
         );
-        put_f32(&mut fc_bytes, offset_of!(FlyCamParams, friction), fc.friction);
+        put_f32(
+            &mut fc_bytes,
+            offset_of!(FlyCamParams, friction),
+            fc.friction,
+        );
         put_u8(&mut fc_bytes, offset_of!(FlyCamParams, enabled), fc.enabled);
 
         out.push(SyncTypeMeta {
@@ -827,15 +899,31 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             offset_of!(PanOrbitParams, zoom_sensitivity),
             po.zoom_sensitivity,
         );
-        put_f32(&mut po_bytes, offset_of!(PanOrbitParams, min_zoom), po.min_zoom);
-        put_f32(&mut po_bytes, offset_of!(PanOrbitParams, max_zoom), po.max_zoom);
+        put_f32(
+            &mut po_bytes,
+            offset_of!(PanOrbitParams, min_zoom),
+            po.min_zoom,
+        );
+        put_f32(
+            &mut po_bytes,
+            offset_of!(PanOrbitParams, max_zoom),
+            po.max_zoom,
+        );
         put_f32(
             &mut po_bytes,
             offset_of!(PanOrbitParams, smoothing_ms),
             po.smoothing_ms,
         );
-        put_u8(&mut po_bytes, offset_of!(PanOrbitParams, enabled), po.enabled);
-        put_u8(&mut po_bytes, offset_of!(PanOrbitParams, allow_pan), po.allow_pan);
+        put_u8(
+            &mut po_bytes,
+            offset_of!(PanOrbitParams, enabled),
+            po.enabled,
+        );
+        put_u8(
+            &mut po_bytes,
+            offset_of!(PanOrbitParams, allow_pan),
+            po.allow_pan,
+        );
         put_u8(
             &mut po_bytes,
             offset_of!(PanOrbitParams, allow_orbit),

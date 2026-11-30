@@ -4223,6 +4223,8 @@ dependencies = [
  "bevy_ecs",
  "bevy_math",
  "bevy_transform",
+ "criterion 0.8.2",
+ "hotpath",
  "kalpa_abi",
  "kalpa_runtime",
 ]

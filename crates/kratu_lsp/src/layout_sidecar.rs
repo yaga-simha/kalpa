@@ -96,12 +96,8 @@ pub fn read_layout_sidecar(path: &Path) -> Result<Option<ModuleLayoutSidecar>, S
             ));
         }
     };
-    let parsed = serde_json::from_str::<ModuleLayoutSidecar>(&raw).map_err(|err| {
-        format!(
-            "failed to parse layout sidecar `{}`: {err}",
-            path.display()
-        )
-    })?;
+    let parsed = serde_json::from_str::<ModuleLayoutSidecar>(&raw)
+        .map_err(|err| format!("failed to parse layout sidecar `{}`: {err}", path.display()))?;
     Ok(Some(parsed))
 }
 
@@ -120,10 +116,6 @@ pub fn write_layout_sidecar(path: &Path, sidecar: &ModuleLayoutSidecar) -> Resul
     let mut json = serde_json::to_string_pretty(sidecar)
         .map_err(|err| format!("failed to serialize layout sidecar: {err}"))?;
     json.push('\n');
-    fs::write(path, json).map_err(|err| {
-        format!(
-            "failed to write layout sidecar `{}`: {err}",
-            path.display()
-        )
-    })
+    fs::write(path, json)
+        .map_err(|err| format!("failed to write layout sidecar `{}`: {err}", path.display()))
 }

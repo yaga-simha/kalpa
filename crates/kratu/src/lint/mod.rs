@@ -17,8 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::mir::{HostSchema, MirModule};
 use crate::syntax::{
-    SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,
-    tokens_non_trivia,
+    SyntaxKind, SyntaxNode, first_child, has_token, path_text, span_of, tokens_non_trivia,
 };
 
 /// Effective enforcement level for a Kratu lint rule.
@@ -291,8 +290,7 @@ fn run_cst_and_mir_lints(root: &SyntaxNode, mir: &MirModule, out: &mut Vec<Diagn
     lint_unscheduled_systems(root, mir, out);
     lint_redundant_par(root, mir, out);
     lint_unused_externs(root, out);
-    lint_binary_exprs(root, out);
-    lint_blocks(root, out);
+    lint_binary_exprs_and_blocks(root, out);
 }
 
 /// `W0208` (`missing_module_header`): script omits `module foo::bar;`.
@@ -509,26 +507,15 @@ fn lint_redundant_par(root: &SyntaxNode, mir: &MirModule, out: &mut Vec<Diagnost
 
 /// `W0205` (`unused_extern`): `extern component`/`resource`/`message`/`event`/`fn` declared but never referenced.
 fn lint_unused_externs(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
-    let mut used_idents: BTreeSet<String> = BTreeSet::new();
-    let mut used_paths: BTreeSet<String> = BTreeSet::new();
-
-    for child in root.children() {
-        if child.kind() == SyntaxKind::ExternDecl {
-            continue;
-        }
-        for elem in child.descendants_with_tokens() {
-            match elem {
-                rowan::NodeOrToken::Token(tok) if tok.kind() == SyntaxKind::Ident => {
-                    used_idents.insert(tok.text().to_owned());
-                }
-                rowan::NodeOrToken::Node(node) if node.kind() == SyntaxKind::Path => {
-                    used_paths.insert(path_text(&node));
-                }
-                _ => {}
-            }
-        }
+    struct ExternEntry {
+        is_fn: bool,
+        has_sep: bool,
+        name: String,
+        span: std::ops::Range<usize>,
+        used: bool,
     }
 
+    let mut decls: Vec<ExternEntry> = Vec::new();
     for child in root.children() {
         if child.kind() != SyntaxKind::ExternDecl {
             continue;
@@ -546,113 +533,199 @@ fn lint_unused_externs(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         if is_fn {
             if let Some(path_node) = first_child(&child, SyntaxKind::Path) {
                 let full_path = path_text(&path_node);
-                if !used_paths.contains(&full_path) {
-                    out.push(Diagnostic {
-                        code: "W0205",
-                        severity: Severity::Warning,
-                        span: span_of(&path_node),
-                        message: format!("unused `extern fn {full_path}`"),
-                        label: "extern function is never called".into(),
-                        secondary: None,
-                        help: Some(format!("remove unused `extern fn {full_path}` declaration")),
-                    });
-                }
+                let has_sep = full_path.contains("::");
+                decls.push(ExternEntry {
+                    is_fn: true,
+                    has_sep,
+                    name: full_path,
+                    span: span_of(&path_node),
+                    used: false,
+                });
             }
             continue;
         }
 
-        for path_node in children_of(&child, SyntaxKind::Path) {
+        for path_node in child.children().filter(|c| c.kind() == SyntaxKind::Path) {
             let name = path_text(&path_node);
-            if !used_idents.contains(&name) && !used_paths.contains(&name) {
-                out.push(Diagnostic {
-                    code: "W0205",
-                    severity: Severity::Warning,
-                    span: span_of(&path_node),
-                    message: format!("unused `extern` declaration `{name}`"),
-                    label: "never referenced in this module".into(),
-                    secondary: None,
-                    help: Some(format!("remove unused `extern` declaration `{name}`")),
-                });
+            let has_sep = name.contains("::");
+            decls.push(ExternEntry {
+                is_fn: false,
+                has_sep,
+                name,
+                span: span_of(&path_node),
+                used: false,
+            });
+        }
+    }
+
+    if decls.is_empty() {
+        return;
+    }
+
+    let mut remaining = decls.len();
+    let mut path_buf = String::with_capacity(32);
+
+    'outer: for child in root.children() {
+        if child.kind() == SyntaxKind::ExternDecl {
+            continue;
+        }
+        for elem in child.descendants_with_tokens() {
+            match elem {
+                rowan::NodeOrToken::Token(tok) if tok.kind() == SyntaxKind::Ident => {
+                    let txt = tok.text();
+                    for d in &mut decls {
+                        if !d.used && !d.is_fn && d.name == txt {
+                            d.used = true;
+                            remaining -= 1;
+                            if remaining == 0 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                rowan::NodeOrToken::Node(node) if node.kind() == SyntaxKind::Path => {
+                    let need_sep = decls.iter().any(|d| !d.used && d.has_sep);
+                    let need_fn_plain = decls.iter().any(|d| !d.used && d.is_fn && !d.has_sep);
+                    if !need_sep && !need_fn_plain {
+                        continue;
+                    }
+                    path_buf.clear();
+                    for pe in node.children_with_tokens() {
+                        if let Some(tok) = pe.into_token()
+                            && !tok.kind().is_trivia()
+                        {
+                            path_buf.push_str(tok.text());
+                        }
+                    }
+                    for d in &mut decls {
+                        if !d.used && d.name == path_buf {
+                            d.used = true;
+                            remaining -= 1;
+                            if remaining == 0 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+
+    for d in decls {
+        if d.used {
+            continue;
+        }
+        if d.is_fn {
+            out.push(Diagnostic {
+                code: "W0205",
+                severity: Severity::Warning,
+                span: d.span,
+                message: format!("unused `extern fn {}`", d.name),
+                label: "extern function is never called".into(),
+                secondary: None,
+                help: Some(format!("remove unused `extern fn {}` declaration", d.name)),
+            });
+        } else {
+            out.push(Diagnostic {
+                code: "W0205",
+                severity: Severity::Warning,
+                span: d.span,
+                message: format!("unused `extern` declaration `{}`", d.name),
+                label: "never referenced in this module".into(),
+                secondary: None,
+                help: Some(format!("remove unused `extern` declaration `{}`", d.name)),
+            });
         }
     }
 }
 
-/// `W0206` (`boolean_comparison`) and `W0207` (`self_comparison`).
-fn lint_binary_exprs(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+/// Fused single-pass `W0206` (`boolean_comparison`), `W0207` (`self_comparison`),
+/// `W0209` (`unnecessary_mut`), and `W0210` (`dead_code_after_return`).
+fn lint_binary_exprs_and_blocks(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut lhs = String::new();
+    let mut rhs = String::new();
     for node in root.descendants() {
-        if node.kind() != SyntaxKind::BinaryExpr {
-            continue;
+        match node.kind() {
+            SyntaxKind::BinaryExpr => lint_single_binary_expr(&node, &mut lhs, &mut rhs, out),
+            SyntaxKind::Block => lint_single_block(&node, out),
+            _ => {}
         }
+    }
+}
 
-        let op_tok = node
-            .children_with_tokens()
-            .filter_map(|e| e.into_token())
-            .find(|t| {
-                matches!(
-                    t.kind(),
-                    SyntaxKind::EqEq
-                        | SyntaxKind::Ne
-                        | SyntaxKind::Lt
-                        | SyntaxKind::Le
-                        | SyntaxKind::Gt
-                        | SyntaxKind::Ge
-                )
-            });
-        let Some(op) = op_tok else {
-            continue;
-        };
+fn lint_single_binary_expr(
+    node: &SyntaxNode,
+    lhs: &mut String,
+    rhs: &mut String,
+    out: &mut Vec<Diagnostic>,
+) {
+    let op_tok = node
+        .children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| {
+            matches!(
+                t.kind(),
+                SyntaxKind::EqEq
+                    | SyntaxKind::Ne
+                    | SyntaxKind::Lt
+                    | SyntaxKind::Le
+                    | SyntaxKind::Gt
+                    | SyntaxKind::Ge
+            )
+        });
+    let Some(op) = op_tok else {
+        return;
+    };
 
-        let is_eq_or_ne = matches!(op.kind(), SyntaxKind::EqEq | SyntaxKind::Ne);
-        if is_eq_or_ne
-            && (has_token(&node, SyntaxKind::KwTrue) || has_token(&node, SyntaxKind::KwFalse))
+    let is_eq_or_ne = matches!(op.kind(), SyntaxKind::EqEq | SyntaxKind::Ne);
+    if is_eq_or_ne && (has_token(node, SyntaxKind::KwTrue) || has_token(node, SyntaxKind::KwFalse))
+    {
+        out.push(Diagnostic {
+            code: "W0206",
+            severity: Severity::Warning,
+            span: span_of(node),
+            message: "redundant comparison to boolean literal".into(),
+            label: "comparing directly to `true` or `false`".into(),
+            secondary: None,
+            help: Some("use the boolean expression directly (or negate it with `!`)".into()),
+        });
+    }
+
+    let op_range = op.text_range();
+    lhs.clear();
+    rhs.clear();
+    let mut after_op = false;
+    for elem in node.children_with_tokens() {
+        if let rowan::NodeOrToken::Token(ref t) = elem
+            && t.text_range() == op_range
         {
-            out.push(Diagnostic {
-                code: "W0206",
-                severity: Severity::Warning,
-                span: span_of(&node),
-                message: "redundant comparison to boolean literal".into(),
-                label: "comparing directly to `true` or `false`".into(),
-                secondary: None,
-                help: Some("use the boolean expression directly (or negate it with `!`)".into()),
-            });
+            after_op = true;
+            continue;
         }
-
-        let op_range = op.text_range();
-        let mut lhs = String::new();
-        let mut rhs = String::new();
-        let mut after_op = false;
-        for elem in node.children_with_tokens() {
-            if let rowan::NodeOrToken::Token(ref t) = elem
-                && t.text_range() == op_range
-            {
-                after_op = true;
-                continue;
-            }
-            let target = if after_op { &mut rhs } else { &mut lhs };
-            match elem {
-                rowan::NodeOrToken::Token(t) => {
-                    if !t.kind().is_trivia() {
-                        target.push_str(t.text());
-                    }
-                }
-                rowan::NodeOrToken::Node(n) => {
-                    collect_non_trivia_text(&n, target);
+        let target: &mut String = if after_op { rhs } else { lhs };
+        match elem {
+            rowan::NodeOrToken::Token(t) => {
+                if !t.kind().is_trivia() {
+                    target.push_str(t.text());
                 }
             }
+            rowan::NodeOrToken::Node(n) => {
+                collect_non_trivia_text(&n, target);
+            }
         }
+    }
 
-        if !lhs.is_empty() && lhs == rhs {
-            out.push(Diagnostic {
-                code: "W0207",
-                severity: Severity::Warning,
-                span: span_of(&node),
-                message: format!("self-comparison `{lhs} {} {rhs}`", op.text()),
-                label: "both sides of comparison are identical".into(),
-                secondary: None,
-                help: Some("check whether one side was meant to be a different variable".into()),
-            });
-        }
+    if !lhs.is_empty() && lhs == rhs {
+        out.push(Diagnostic {
+            code: "W0207",
+            severity: Severity::Warning,
+            span: span_of(node),
+            message: format!("self-comparison `{lhs} {} {rhs}`", op.text()),
+            label: "both sides of comparison are identical".into(),
+            secondary: None,
+            help: Some("check whether one side was meant to be a different variable".into()),
+        });
     }
 }
 
@@ -667,89 +740,91 @@ fn collect_non_trivia_text(node: &SyntaxNode, out: &mut String) {
     }
 }
 
-/// `W0209` (`unnecessary_mut`) and `W0210` (`dead_code_after_return`).
-fn lint_blocks(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
-    for block in root.descendants() {
-        if block.kind() != SyntaxKind::Block {
-            continue;
-        }
-        let stmts: Vec<SyntaxNode> = block.children().collect();
+/// `W0209` (`unnecessary_mut`) and `W0210` (`dead_code_after_return`) for a single `Block`.
+fn lint_single_block(block: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut terminated = false;
+    let mut reported_dead = false;
+    let mut has_let_mut = false;
 
-        // W0210: dead code after return / break / continue.
-        let mut terminated = false;
-        for stmt in &stmts {
-            if terminated {
-                out.push(Diagnostic {
-                    code: "W0210",
-                    severity: Severity::Warning,
-                    span: span_of(stmt),
-                    message: "unreachable statement after control-flow terminator".into(),
-                    label: "dead code".into(),
-                    secondary: None,
-                    help: Some(
-                        "remove unreachable statements after `return`, `break`, or `continue`"
-                            .into(),
-                    ),
-                });
-                break;
-            }
-            if matches!(
-                stmt.kind(),
-                SyntaxKind::ReturnStmt | SyntaxKind::BreakStmt | SyntaxKind::ContinueStmt
-            ) {
+    for stmt in block.children() {
+        if terminated && !reported_dead {
+            out.push(Diagnostic {
+                code: "W0210",
+                severity: Severity::Warning,
+                span: span_of(&stmt),
+                message: "unreachable statement after control-flow terminator".into(),
+                label: "dead code".into(),
+                secondary: None,
+                help: Some(
+                    "remove unreachable statements after `return`, `break`, or `continue`".into(),
+                ),
+            });
+            reported_dead = true;
+        }
+        match stmt.kind() {
+            SyntaxKind::ReturnStmt | SyntaxKind::BreakStmt | SyntaxKind::ContinueStmt => {
                 terminated = true;
             }
+            SyntaxKind::LetStmt if has_token(&stmt, SyntaxKind::KwMut) => {
+                has_let_mut = true;
+            }
+            _ => {}
         }
+    }
 
-        // W0209: unnecessary `let mut`.
-        for (idx, stmt) in stmts.iter().enumerate() {
-            if stmt.kind() != SyntaxKind::LetStmt || !has_token(stmt, SyntaxKind::KwMut) {
-                continue;
-            }
-            let bound_names: Vec<String> = if let Some(pat) = first_child(stmt, SyntaxKind::Pattern)
-            {
-                collect_let_pattern_idents(&pat)
+    if !has_let_mut {
+        return;
+    }
+
+    let stmts: Vec<SyntaxNode> = block.children().collect();
+    // W0209: unnecessary `let mut`.
+    for (idx, stmt) in stmts.iter().enumerate() {
+        if stmt.kind() != SyntaxKind::LetStmt || !has_token(stmt, SyntaxKind::KwMut) {
+            continue;
+        }
+        let bound_names: Vec<String> = if let Some(pat) = first_child(stmt, SyntaxKind::Pattern) {
+            collect_let_pattern_idents(&pat)
+        } else {
+            stmt.children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .find(|t| t.kind() == SyntaxKind::Ident)
+                .map(|t| vec![t.text().to_owned()])
+                .unwrap_or_default()
+        };
+        let Some(primary_name) = bound_names.first() else {
+            continue;
+        };
+        let mutated = bound_names.iter().any(|var_name| {
+            stmts[idx + 1..]
+                .iter()
+                .any(|later| node_mutates_var(later, var_name))
+        });
+        if !mutated {
+            let mut_span = stmt
+                .children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .find(|t| t.kind() == SyntaxKind::KwMut)
+                .map_or_else(
+                    || span_of(stmt),
+                    |t| {
+                        let r = t.text_range();
+                        usize::from(r.start())..usize::from(r.end())
+                    },
+                );
+            let label_vars = if bound_names.len() == 1 {
+                primary_name.clone()
             } else {
-                tokens_non_trivia(stmt)
-                    .into_iter()
-                    .find(|t| t.kind() == SyntaxKind::Ident)
-                    .map(|t| vec![t.text().to_owned()])
-                    .unwrap_or_default()
+                format!("({})", bound_names.join(", "))
             };
-            let Some(primary_name) = bound_names.first() else {
-                continue;
-            };
-            let mutated = bound_names.iter().any(|var_name| {
-                stmts[idx + 1..]
-                    .iter()
-                    .any(|later| node_mutates_var(later, var_name))
+            out.push(Diagnostic {
+                code: "W0209",
+                severity: Severity::Warning,
+                span: mut_span,
+                message: format!("variable `{label_vars}` does not need to be mutable"),
+                label: "never mutated".into(),
+                secondary: None,
+                help: Some(format!("remove `mut` from `let mut {label_vars}`")),
             });
-            if !mutated {
-                let mut_span = tokens_non_trivia(stmt)
-                    .into_iter()
-                    .find(|t| t.kind() == SyntaxKind::KwMut)
-                    .map_or_else(
-                        || span_of(stmt),
-                        |t| {
-                            let r = t.text_range();
-                            usize::from(r.start())..usize::from(r.end())
-                        },
-                    );
-                let label_vars = if bound_names.len() == 1 {
-                    primary_name.clone()
-                } else {
-                    format!("({})", bound_names.join(", "))
-                };
-                out.push(Diagnostic {
-                    code: "W0209",
-                    severity: Severity::Warning,
-                    span: mut_span,
-                    message: format!("variable `{label_vars}` does not need to be mutable"),
-                    label: "never mutated".into(),
-                    secondary: None,
-                    help: Some(format!("remove `mut` from `let mut {label_vars}`")),
-                });
-            }
         }
     }
 }

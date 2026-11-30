@@ -2,11 +2,10 @@
 #![forbid(unsafe_code)]
 
 use bevy_ecs::prelude::*;
+use bevy_ecs::system::SystemParam;
 use bevy_math::Vec3;
 use bevy_picking::Pickable;
-use bevy_picking::events::{
-    PointerClick, PointerOut, PointerOver, PointerPress, PointerRelease,
-};
+use bevy_picking::events::{PointerClick, PointerOut, PointerOver, PointerPress, PointerRelease};
 use bevy_picking::pointer::PointerButton;
 
 use crate::sync_util::sync_tag_component;
@@ -192,13 +191,18 @@ pub(crate) fn on_pointer_out(
     );
 }
 
-/// Synchronizes [`KalpaPickable`] tags into Bevy's [`Pickable`] component.
-pub(crate) fn sync_pickables(
-    commands: Commands,
-    added: Query<Entity, (With<KalpaPickable>, Without<Pickable>)>,
-    removed: RemovedComponents<KalpaPickable>,
-) {
-    sync_tag_component::<KalpaPickable, Pickable>(commands, added, removed);
+/// Bundled `SystemParam` for [`KalpaPickable`] tag synchronization.
+#[derive(SystemParam)]
+pub(crate) struct PickingSyncParams<'w, 's> {
+    added: Query<'w, 's, Entity, (With<KalpaPickable>, Without<Pickable>)>,
+    removed: RemovedComponents<'w, 's, KalpaPickable>,
+}
+
+impl PickingSyncParams<'_, '_> {
+    #[inline]
+    pub(crate) fn sync(&mut self, commands: &mut Commands) {
+        sync_tag_component::<KalpaPickable, Pickable>(commands, &self.added, &mut self.removed);
+    }
 }
 
 /// Clears any unconsumed [`PendingPointerEvents`] in `Last` so standalone `KalpaSyncPlugin` apps
@@ -207,6 +211,12 @@ pub(crate) fn clear_pending_pointer_events(mut pending: ResMut<PendingPointerEve
     if !pending.events.is_empty() {
         pending.events.clear();
     }
+}
+
+/// Run condition returning `true` only when [`PendingPointerEvents`] has queued events to clear.
+#[inline]
+pub(crate) fn has_pending_pointer_events(pending: Res<PendingPointerEvents>) -> bool {
+    !pending.events.is_empty()
 }
 
 const _: () = {

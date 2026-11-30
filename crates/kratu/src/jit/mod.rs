@@ -134,6 +134,7 @@ pub mod types;
 
 pub use types::*;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -148,8 +149,8 @@ use cranelift_module::{FuncId, Linkage, Module};
 use crate::mir::{MirHelperFn, MirModule, MirType};
 use data::ModuleData;
 use emit::{
-    SharedEmitEnv, emit_chunk_cb, emit_fault_log_fn, emit_helper_fn, emit_init_fn,
-    emit_log_helper_fn, emit_observer_fn, emit_system_fn, emit_when_wrapper_fn,
+    OutlinedHelpers, SharedEmitEnv, emit_chunk_cb, emit_helper_fn, emit_init_fn, emit_observer_fn,
+    emit_outlined_helpers, emit_system_fn, emit_when_wrapper_fn,
 };
 use expr::clif_scalar_type;
 
@@ -318,25 +319,59 @@ pub(crate) fn chunk_cb_signature(module: &JITModule) -> ir::Signature {
 }
 
 /// Core 4-step JIT compilation pipeline shared by [`compile_jit`] and [`compile_jit_with_clif`].
+fn build_host_isa(opt_level: &str) -> Result<OwnedTargetIsa, String> {
+    let mut flag_builder = settings::builder();
+    for (key, val) in [
+        ("use_colocated_libcalls", "false"),
+        ("is_pic", "false"),
+        ("opt_level", opt_level),
+    ] {
+        flag_builder.set(key, val).map_err(|e| e.to_string())?;
+    }
+    let isa_builder = cranelift_native::builder().map_err(|msg| msg.to_owned())?;
+    isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| e.to_string())
+}
+
 fn cached_host_isa() -> Result<OwnedTargetIsa, KratuError> {
     static CACHED_ISA: OnceLock<Result<OwnedTargetIsa, String>> = OnceLock::new();
     CACHED_ISA
-        .get_or_init(|| {
-            let mut flag_builder = settings::builder();
-            for (key, val) in [
-                ("use_colocated_libcalls", "false"),
-                ("is_pic", "false"),
-                ("opt_level", "speed"),
-            ] {
-                flag_builder.set(key, val).map_err(|e| e.to_string())?;
-            }
-            let isa_builder = cranelift_native::builder().map_err(|msg| msg.to_owned())?;
-            isa_builder
-                .finish(settings::Flags::new(flag_builder))
-                .map_err(|e| e.to_string())
-        })
+        .get_or_init(|| build_host_isa("speed"))
         .clone()
         .map_err(KratuError::JitInit)
+}
+
+pub(crate) fn cached_fast_isa() -> Result<OwnedTargetIsa, KratuError> {
+    static CACHED_FAST_ISA: OnceLock<Result<OwnedTargetIsa, String>> = OnceLock::new();
+    CACHED_FAST_ISA
+        .get_or_init(|| build_host_isa("none"))
+        .clone()
+        .map_err(KratuError::JitInit)
+}
+
+thread_local! {
+    static CRANELIFT_SCRATCH: RefCell<Option<(cranelift_codegen::Context, FunctionBuilderContext)>> =
+        const { RefCell::new(None) };
+}
+
+fn take_cranelift_scratch(
+    module: &JITModule,
+) -> (cranelift_codegen::Context, FunctionBuilderContext) {
+    CRANELIFT_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut opt| opt.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (module.make_context(), FunctionBuilderContext::new()))
+}
+
+fn return_cranelift_scratch(mut ctx: cranelift_codegen::Context, fb_ctx: FunctionBuilderContext) {
+    ctx.clear();
+    let _ = CRANELIFT_SCRATCH.try_with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            *opt = Some((ctx, fb_ctx));
+        }
+    });
 }
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -406,19 +441,18 @@ fn compile_jit_module(
     let sys_plans = std::mem::take(&mut data.sys_plans);
     let obs_plans = std::mem::take(&mut data.obs_plans);
     let when_wrappers = std::mem::take(&mut data.when_wrappers);
-    let cranelift_ctx = module.make_context();
+    let (cranelift_ctx, fb_ctx) = take_cranelift_scratch(&module);
     let mut env = SharedEmitEnv {
         mir,
         mod_prefix,
         helper_funcs: &helper_funcs,
         host_syms: &host_syms,
         leaf_funcs: HashMap::new(),
-        fault_log_fn: None,
-        log_fn: None,
+        outlined: OutlinedHelpers::default(),
         chunk_cb_queue: Vec::new(),
         next_cb_id: 0,
         cranelift_ctx,
-        fb_ctx: FunctionBuilderContext::new(),
+        fb_ctx,
     };
     let mut clif_ir = String::new();
 
@@ -491,29 +525,24 @@ fn compile_jit_module(
         )?;
     }
 
-    if let Some(fid) = env.fault_log_fn {
-        emit_fault_log_fn(
-            &mut module,
-            &mut data,
-            fid,
-            &mut env.cranelift_ctx,
-            &mut env.fb_ctx,
-            capture_clif.then_some(&mut clif_ir),
-        )?;
-    }
-    if let Some(fid) = env.log_fn {
-        emit_log_helper_fn(
-            &mut module,
-            &mut data,
-            fid,
-            &mut env.cranelift_ctx,
-            &mut env.fb_ctx,
-            capture_clif.then_some(&mut clif_ir),
-        )?;
-    }
+    emit_outlined_helpers(
+        &mut module,
+        &mut data,
+        &mut env.outlined,
+        &mut env.cranelift_ctx,
+        &mut env.fb_ctx,
+        capture_clif.then_some(&mut clif_ir),
+    )?;
+    let SharedEmitEnv {
+        leaf_funcs,
+        cranelift_ctx,
+        fb_ctx,
+        ..
+    } = env;
+    return_cranelift_scratch(cranelift_ctx, fb_ctx);
 
-    if capture_clif && !env.leaf_funcs.is_empty() {
-        let mut syms: Vec<&str> = env.leaf_funcs.keys().map(String::as_str).collect();
+    if capture_clif && !leaf_funcs.is_empty() {
+        let mut syms: Vec<&str> = leaf_funcs.keys().map(String::as_str).collect();
         syms.sort_unstable();
         clif_ir.push_str(&format!("; linked_leaves: {}\n", syms.join(", ")));
     }
@@ -666,7 +695,7 @@ schedule Update { tick }
         let (_, clif) = compile_src(src);
         let cb_clif = fn_section(&clif, "chunk_cb_0");
         assert!(
-            cb_clif.contains("icmp eq"),
+            cb_clif.contains("icmp eq") || cb_clif.contains("icmp.i64 eq"),
             "nullable chunk column must emit null check:\n{cb_clif}"
         );
     }
@@ -770,8 +799,8 @@ schedule Update { tick }
             "quat_from_euler must be inlined in SIMD:\n{cb1}"
         );
         assert!(
-            cb1.contains("shuffle") && cb1.contains("bitselect"),
-            "expected F32X4 SIMD sin/cos + shuffle in quat_from_euler:\n{cb1}"
+            cb1.contains("bitselect") && (cb1.contains("shuffle") || cb1.contains("insertlane")),
+            "expected F32X4 SIMD sin/cos + lane permute in quat_from_euler:\n{cb1}"
         );
     }
 
@@ -1215,12 +1244,7 @@ schedule Update { tick }
                             (
                                 MirPattern::VariantStruct {
                                     discriminant: 1,
-                                    bindings: vec![(
-                                        "radius".into(),
-                                        "r".into(),
-                                        4,
-                                        MirType::F32,
-                                    )],
+                                    bindings: vec![("radius".into(), "r".into(), 4, MirType::F32)],
                                 },
                                 vec![MirStmt::Log {
                                     level: 2,
@@ -1298,9 +1322,11 @@ schedule Update { tick }
             ..Default::default()
         };
         crate::mir::passes::run_passes(&mut mir).expect("mir passes");
-        let (compiled, clif) =
-            compile_jit_with_clif(&mir, &[("kalpa_test_spatial_step", dummy_step as *const u8)])
-                .expect("compile_jit");
+        let (compiled, clif) = compile_jit_with_clif(
+            &mir,
+            &[("kalpa_test_spatial_step", dummy_step as *const u8)],
+        )
+        .expect("compile_jit");
         let tick_clif = fn_section(&clif, "tick");
         let cb0_clif = fn_section(&clif, "chunk_cb_0");
         assert!(

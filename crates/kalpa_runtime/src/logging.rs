@@ -95,10 +95,7 @@ impl KalpaLogLayer {
     /// Clears the shared backing buffer while holding the mutex once so no events are duplicated.
     pub fn drain_into(&self, dst: &mut LogRingBuffer) {
         let mut guard = self.buffer.lock();
-        for entry in guard.entries().iter().cloned() {
-            dst.push(entry);
-        }
-        guard.clear();
+        guard.drain_into(dst);
     }
 }
 

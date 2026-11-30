@@ -234,19 +234,10 @@ fn run_body_passes(
         diags,
     }
     .visit_stmts(body);
-    if has_queries {
-        sync_queries(body, queries);
-    }
 
     SelectiveDirtyPass.visit_stmts(body);
-    if has_queries {
-        sync_queries(body, queries);
-    }
 
     infer_param_sets_and_disjointness(body, queries, diags);
-    if has_queries {
-        sync_queries(body, queries);
-    }
 
     SpawnBatchAndTempSlotPass { next_slot: 1 }.visit_stmts(body);
     if has_queries {
@@ -855,10 +846,7 @@ impl MirVisitMut for ResHoister<'_> {
             MirExpr::ResRead { res_idx, .. } => is_ro(*res_idx),
             _ => false,
         };
-        if hoistable
-            && expr.ty().size() <= 16
-            && !matches!(expr.ty(), MirType::OpaqueResource(_))
-        {
+        if hoistable && expr.ty().size() <= 16 && !matches!(expr.ty(), MirType::OpaqueResource(_)) {
             let name = if let Some((_, existing)) = self.cache.iter().find(|(e, _)| e == expr) {
                 existing.clone()
             } else {
@@ -1322,15 +1310,6 @@ fn infer_param_sets_and_disjointness(
     .visit_stmts(stmts);
 }
 
-/// Collects component names whose `MirQueryAccess` satisfies `pred`.
-fn term_names(q: &MirQueryChain, pred: impl Fn(MirQueryAccess) -> bool) -> HashSet<&str> {
-    q.terms
-        .iter()
-        .filter(|t| pred(t.access))
-        .map(|t| t.comp_name.as_str())
-        .collect()
-}
-
 /// Returns `true` if two non-nested queries can match the same archetype and at least one writes
 /// a shared component.
 fn queries_overlap(a: &MirQueryChain, b: &MirQueryChain) -> bool {
@@ -1346,11 +1325,18 @@ fn queries_overlap(a: &MirQueryChain, b: &MirQueryChain) -> bool {
     };
     let is_excl = |acc| acc == MirQueryAccess::Without;
 
-    let (a_with, b_with) = (term_names(a, is_req), term_names(b, is_req));
-    let (a_without, b_without) = (term_names(a, is_excl), term_names(b, is_excl));
-    if a_with.intersection(&b_without).next().is_some()
-        || b_with.intersection(&a_without).next().is_some()
-    {
+    let disjoint = a.terms.iter().any(|ta| {
+        is_req(ta.access)
+            && b.terms
+                .iter()
+                .any(|tb| is_excl(tb.access) && tb.comp_name == ta.comp_name)
+    }) || b.terms.iter().any(|tb| {
+        is_req(tb.access)
+            && a.terms
+                .iter()
+                .any(|ta| is_excl(ta.access) && ta.comp_name == tb.comp_name)
+    });
+    if disjoint {
         return false;
     }
 

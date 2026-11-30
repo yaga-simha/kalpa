@@ -133,11 +133,7 @@ mod pbr_coverage {
         assert_eq!(custom.base.emissive, LinearRgba::new(2.0, 3.0, 4.0, 1.0));
         assert_eq!(
             custom.base.uv_transform,
-            Affine2::from_scale_angle_translation(
-                Vec2::new(2.0, 3.0),
-                0.0,
-                Vec2::new(0.25, -0.5)
-            )
+            Affine2::from_scale_angle_translation(Vec2::new(2.0, 3.0), 0.0, Vec2::new(0.25, -0.5))
         );
     }
 
@@ -563,8 +559,21 @@ mod pbr_coverage {
             .shadows_enabled = 0;
         app.update();
 
-        assert!((app.world().get::<PointLight>(e_point).expect("pl").intensity - 4200.0).abs() < 1e-6);
-        assert!(!app.world().get::<DirectionalLight>(e_dir).expect("dl").shadow_maps_enabled);
+        assert!(
+            (app.world()
+                .get::<PointLight>(e_point)
+                .expect("pl")
+                .intensity
+                - 4200.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            !app.world()
+                .get::<DirectionalLight>(e_dir)
+                .expect("dl")
+                .shadow_maps_enabled
+        );
     }
 
     #[test]
@@ -733,7 +742,9 @@ fn sync_scenes_attaches_world_asset_root() {
 #[cfg(feature = "bevy_animation")]
 #[test]
 fn sync_animations_attaches_player_and_transitions() {
-    use bevy_animation::{AnimationPlayer, graph::AnimationGraph, transition::AnimationTransitions};
+    use bevy_animation::{
+        AnimationPlayer, graph::AnimationGraph, transition::AnimationTransitions,
+    };
     use bevy_app::prelude::*;
     use bevy_asset::Assets;
     use kalpa_sync::{AnimPlayback, KalpaSyncPlugin};
@@ -761,7 +772,9 @@ fn sync_animations_attaches_player_and_transitions() {
 #[cfg(feature = "bevy_animation")]
 #[test]
 fn sync_animations_handles_non_finite_and_huge_transition_secs() {
-    use bevy_animation::{AnimationPlayer, graph::AnimationGraph, transition::AnimationTransitions};
+    use bevy_animation::{
+        AnimationPlayer, graph::AnimationGraph, transition::AnimationTransitions,
+    };
     use bevy_app::prelude::*;
     use bevy_asset::Assets;
     use kalpa_sync::{AnimPlayback, KalpaSyncPlugin};
@@ -1127,9 +1140,7 @@ fn sync_audio_emitter_and_play_sound_message() {
     assert!(settings.spatial);
 
     // One-shot PlaySound entity spawned with PlaybackMode::Despawn
-    let mut one_shots = app
-        .world_mut()
-        .query::<(&AudioPlayer, &PlaybackSettings)>();
+    let mut one_shots = app.world_mut().query::<(&AudioPlayer, &PlaybackSettings)>();
     let spawned: Vec<_> = one_shots
         .iter(app.world())
         .filter(|(_, s)| matches!(s.mode, PlaybackMode::Despawn))

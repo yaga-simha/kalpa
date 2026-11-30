@@ -405,7 +405,8 @@ unsafe fn validate_accesses(
         }
         let mut data_count = 0usize;
         for (idx, t) in raw_terms.iter().enumerate() {
-            let (kind, readonly) = resolve_kind_ro(t.component).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            let (kind, readonly) =
+                resolve_kind_ro(t.component).ok_or(KalpaResult::ERR_NOT_FOUND)?;
             if is_message {
                 if kind != HandleKind::Message {
                     return Err(KalpaResult::ERR_INVALID_ARG);
@@ -547,46 +548,46 @@ fn commit_module_descs(
     // `KalpaHostRegistry` from `World`, then immediately refresh it with live provenance afterward.
     ctx.registry_during_init
         .store(ptr::null_mut(), Ordering::Release);
-    let scope_res = ctx
-        .world
-        .try_resource_scope(|world, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
-            let local_handles = reg.commit_components(world, comps)?;
-            if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
-                for &h in &local_handles {
-                    if let Some(entry) = reg.get(h)
-                        && entry.kind == HandleKind::Message
-                    {
-                        queues.ensure_channel(h, entry.size, entry.schema_hash);
+    let scope_res =
+        ctx.world
+            .try_resource_scope(|world, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
+                let local_handles = reg.commit_components(world, comps)?;
+                if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
+                    for &h in &local_handles {
+                        if let Some(entry) = reg.get(h)
+                            && entry.kind == HandleKind::Message
+                        {
+                            queues.ensure_channel(h, entry.size, entry.schema_hash);
+                        }
                     }
                 }
-            }
-            for s in states {
-                let sname = str_from_view(s.name).map_err(|e| (e, String::new()))?;
-                let pname = str_from_view(s.parent_state).map_err(|e| (e, String::new()))?;
-                let parent = if pname.is_empty() {
-                    None
-                } else {
-                    let ph = reg
-                        .lookup_by_name(HandleKind::State, pname)
-                        .ok_or_else(|| (KalpaResult::ERR_NOT_FOUND, pname.to_owned()))?;
-                    Some((ph, s.parent_variant))
-                };
-                let sh = reg.register_or_reuse_state(sname);
-                if let Some(mut dyn_states) = world.get_resource_mut::<DynamicStates>() {
-                    dyn_states.register_state(sh, parent, s.variant_count, s.default_variant);
-                    dyn_states.set_state_metadata(sh, sname, Vec::new());
+                for s in states {
+                    let sname = str_from_view(s.name).map_err(|e| (e, String::new()))?;
+                    let pname = str_from_view(s.parent_state).map_err(|e| (e, String::new()))?;
+                    let parent = if pname.is_empty() {
+                        None
+                    } else {
+                        let ph = reg
+                            .lookup_by_name(HandleKind::State, pname)
+                            .ok_or_else(|| (KalpaResult::ERR_NOT_FOUND, pname.to_owned()))?;
+                        Some((ph, s.parent_variant))
+                    };
+                    let sh = reg.register_or_reuse_state(sname);
+                    if let Some(mut dyn_states) = world.get_resource_mut::<DynamicStates>() {
+                        dyn_states.register_state(sh, parent, s.variant_count, s.default_variant);
+                        dyn_states.set_state_metadata(sh, sname, Vec::new());
+                    }
                 }
-            }
-            let mut exported_handles = Vec::with_capacity(exports.len());
-            for ex in exports {
-                let ename = str_from_view(ex.name).map_err(|e| (e, String::new()))?;
-                if let Some(func) = ex.func {
-                    exported_handles.push(reg.register_exported_fn(ename, ex.sig_hash, func));
+                let mut exported_handles = Vec::with_capacity(exports.len());
+                for ex in exports {
+                    let ename = str_from_view(ex.name).map_err(|e| (e, String::new()))?;
+                    if let Some(func) = ex.func {
+                        exported_handles.push(reg.register_exported_fn(ename, ex.sig_hash, func));
+                    }
                 }
-            }
-            reg.refresh_exported_snapshot();
-            Ok(exported_handles)
-        });
+                reg.refresh_exported_snapshot();
+                Ok(exported_handles)
+            });
 
     let refreshed_ptr = ctx
         .world

@@ -71,15 +71,15 @@
 use std::mem::{offset_of, size_of};
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{self, InstBuilder, Value};
 use kalpa_abi::{
     CmdBuf, CmdCompHeader, CmdHeader, CmdOpcode, ENTITY_REF_EXISTING, ENTITY_REF_ROOT,
     ENTITY_REF_TEMP, GIZMO_KIND_SPHERE, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG,
     RESOLVE_KIND_REL, RESOLVE_KIND_STATE,
 };
 
-use super::emit::{FnEmitCtx, LocalBinding, emit_counted_loop};
-use super::expr::{clif_scalar_type, emit_mem_zero, store_val_to_mem};
+use super::emit::{FnEmitCtx, LocalBinding};
+use super::expr::{clif_scalar_type, emit_mem_zero};
 use super::types::KratuError;
 use crate::mir::{MirExpr, MirSpawn, MirSpawnComp, MirType, align_up};
 
@@ -160,8 +160,7 @@ impl FnEmitCtx<'_, '_> {
         let scope = self.enter_cmd_scope();
         body(self, &scope)?;
         if scope.is_standalone {
-            let zero = self.ptr_const(0);
-            let _ = self.call_slot6_cmd_grow(scope.cmd_buf_ptr, zero)?;
+            self.call_cmd_flush(scope.cmd_buf_ptr)?;
         }
         Ok(())
     }
@@ -185,8 +184,8 @@ impl FnEmitCtx<'_, '_> {
         }
     }
 
-    /// Reserves `total_bytes` (multiple of 16) in `scope`, growing via Slot 6 if needed,
-    /// invokes `write_body(self, rec)`, and advances `CmdBuf.cursor`.
+    /// Reserves `total_bytes` (multiple of 16) in `scope`, growing via outlined `__kalpa_cmd_ensure`
+    /// if needed, invokes `write_body(self, rec)`, and advances `CmdBuf.cursor`.
     fn with_cmd_record<F>(
         &mut self,
         scope: &CmdScope,
@@ -197,46 +196,16 @@ impl FnEmitCtx<'_, '_> {
         F: FnOnce(&mut Self, CmdRecord) -> Result<(), KratuError>,
     {
         let cb = scope.cmd_buf_ptr;
-        let ptr_off = offset_of!(CmdBuf, ptr) as i32;
         let cur_off = offset_of!(CmdBuf, cursor) as i32;
-        let cap_off = offset_of!(CmdBuf, cap) as i32;
-
-        let cur = self.load(self.ptr_ty, cb, cur_off);
-        let cap = self.load(self.ptr_ty, cb, cap_off);
-        let avail = self.builder.ins().isub(cap, cur);
-        let need_grow = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, avail, total_bytes);
-
-        let (grow_b, write_b, done_b) = (
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-        );
-        self.builder
-            .ins()
-            .brif(need_grow, grow_b, &[], write_b, &[]);
-
-        self.builder.switch_to_block(grow_b);
-        self.builder.seal_block(grow_b);
-        let res = self.call_slot6_cmd_grow(cb, total_bytes)?;
-        let grow_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, res, 0);
-        self.builder.ins().brif(grow_ok, write_b, &[], done_b, &[]);
-
-        self.builder.switch_to_block(write_b);
-        self.builder.seal_block(write_b);
-        let ptr = self.load(self.ptr_ty, cb, ptr_off);
-        let cur2 = self.load(self.ptr_ty, cb, cur_off);
-        let rec_ptr = self.builder.ins().iadd(ptr, cur2);
-        write_body(self, CmdRecord(rec_ptr))?;
-        let new_cur = self.builder.ins().iadd(cur2, total_bytes);
-        self.store(new_cur, cb, cur_off);
-        self.builder.ins().jump(done_b, &[]);
-
-        self.builder.switch_to_block(done_b);
-        self.builder.seal_block(done_b);
-        Ok(())
+        let rec_ptr = self.call_cmd_ensure(cb, total_bytes)?;
+        let ok = self.is_non_null(rec_ptr);
+        self.emit_if_res(ok, |ctx| {
+            write_body(ctx, CmdRecord(rec_ptr))?;
+            let cur = ctx.load(ctx.ptr_ty, cb, cur_off);
+            let new_cur = ctx.builder.ins().iadd(cur, total_bytes);
+            ctx.store(new_cur, cb, cur_off);
+            Ok(())
+        })
     }
 
     /// Allocates and zero-initializes a fixed-size 16 B-aligned command record and writes `CmdHeader`.
@@ -257,7 +226,31 @@ impl FnEmitCtx<'_, '_> {
             self.i32(i64::from(payload_len)),
         );
         self.with_cmd_record(scope, total_v, |ctx, rec| {
-            emit_mem_zero(&mut ctx.builder, ctx.ptr_ty, rec.0, total);
+            ctx.mem_zero(rec.0, total)?;
+            ctx.write_cmd_header(rec, opcode, cmd_flags, plen_v);
+            write_payload(ctx, rec)
+        })
+    }
+
+    /// Allocates a fixed-size 16 B-aligned command record and writes `CmdHeader` without
+    /// pre-zeroing the entire payload (caller initializes all payload bytes + padding).
+    fn emit_static_cmd_record_exact<F>(
+        &mut self,
+        scope: &CmdScope,
+        opcode: CmdOpcode,
+        cmd_flags: u8,
+        payload_len: u32,
+        write_payload: F,
+    ) -> Result<(), KratuError>
+    where
+        F: FnOnce(&mut Self, CmdRecord) -> Result<(), KratuError>,
+    {
+        let total = 16 + align_up(payload_len, 16);
+        let (total_v, plen_v) = (
+            self.ptr_const(i64::from(total)),
+            self.i32(i64::from(payload_len)),
+        );
+        self.with_cmd_record(scope, total_v, |ctx, rec| {
             ctx.write_cmd_header(rec, opcode, cmd_flags, plen_v);
             write_payload(ctx, rec)
         })
@@ -291,7 +284,7 @@ impl FnEmitCtx<'_, '_> {
         if comp.size == 0 {
             return Ok(());
         }
-        self.init_bytes_into(dst, comp.size, &comp.default_bytes);
+        self.init_bytes_into(dst, comp.size, &comp.default_bytes)?;
         for (off, expr) in &comp.field_writes {
             let expected = self.lookup_comp_field_type(&comp.comp_name, *off);
             let fptr = self.ptr_add(dst, i64::from(*off));
@@ -316,7 +309,13 @@ impl FnEmitCtx<'_, '_> {
             self.write_comp_header(hdr_ptr, ch, blen_v, c.align);
             let data_ptr = rec.ptr_at(self, off + 16);
             self.materialize_spawn_comp(c, data_ptr)?;
-            off += 16 + i64::from(align_up(c.size, 16));
+            let aligned = align_up(c.size, 16);
+            let pad = aligned - c.size;
+            if pad > 0 {
+                let pad_ptr = rec.ptr_at(self, off + 16 + i64::from(c.size));
+                self.mem_zero(pad_ptr, pad)?;
+            }
+            off += 16 + i64::from(aligned);
         }
         Ok(())
     }
@@ -377,12 +376,18 @@ impl FnEmitCtx<'_, '_> {
 
         // Spawn payload: [parent_ref: u64, temp_slot: u32, comp_count: u32] + comps
         let plen = comps_payload_len(&node.comps);
-        self.emit_static_cmd_record(scope, CmdOpcode::Spawn, parent_kind, plen, |ctx, rec| {
-            rec.u64(ctx, 16, parent_ref);
-            rec.u32(ctx, 24, temp_slot);
-            rec.u32(ctx, 28, node.comps.len() as u32);
-            ctx.emit_comp_entries(rec, 32, &node.comps)
-        })?;
+        self.emit_static_cmd_record_exact(
+            scope,
+            CmdOpcode::Spawn,
+            parent_kind,
+            plen,
+            |ctx, rec| {
+                rec.u64(ctx, 16, parent_ref);
+                rec.u32(ctx, 24, temp_slot);
+                rec.u32(ctx, 28, node.comps.len() as u32);
+                ctx.emit_comp_entries(rec, 32, &node.comps)
+            },
+        )?;
         for ch in &node.children {
             self.emit_spawn_node(scope, ch, ENTITY_REF_TEMP, u64::from(temp_slot), next_slot)?;
         }
@@ -520,19 +525,15 @@ impl FnEmitCtx<'_, '_> {
                             ctx.write_comp_header(hdr_ptr, ch, blen32, c.align);
 
                             let data_base = ctx.ptr_add(hdr_ptr, 16);
-                            let aligned_blen = align16_ir(ctx, blen64);
-                            let ptr_ty = ctx.ptr_ty;
-                            emit_counted_loop(
-                                &mut ctx.builder,
-                                ptr_ty,
-                                blen64,
-                                aligned_blen,
-                                |b, pcur| {
-                                    let pp = b.ins().iadd(data_base, pcur);
-                                    let z8 = b.ins().iconst(ir::types::I8, 0);
-                                    b.ins().store(MemFlagsData::new(), z8, pp, 0);
-                                },
-                            );
+                            let aligned_blen = if c.size % 16 == 0 {
+                                blen64
+                            } else {
+                                let ab = align16_ir(ctx, blen64);
+                                let pad_len = ctx.builder.ins().isub(ab, blen64);
+                                let pad_ptr = ctx.builder.ins().iadd(data_base, blen64);
+                                ctx.mem_zero_dyn(pad_ptr, pad_len)?;
+                                ab
+                            };
 
                             ctx.emit_counted_loop_try(z64, count64, |ctx, iv| {
                                 let val64 = ctx.builder.ins().iadd(s64, iv);
@@ -569,7 +570,7 @@ impl FnEmitCtx<'_, '_> {
         let ent = self.eval_expr(entity)?;
         let plen = comps_payload_len(comps);
         self.with_cmd_scope(|ctx, scope| {
-            ctx.emit_static_cmd_record(
+            ctx.emit_static_cmd_record_exact(
                 scope,
                 CmdOpcode::Insert,
                 ENTITY_REF_EXISTING,
@@ -577,6 +578,7 @@ impl FnEmitCtx<'_, '_> {
                 |c, r| {
                     r.store(c, 16, ent);
                     r.u32(c, 24, comps.len() as u32);
+                    r.u32(c, 28, 0);
                     c.emit_comp_entries(r, 32, comps)
                 },
             )
@@ -738,7 +740,7 @@ impl FnEmitCtx<'_, '_> {
                 write_sub_header(c, r, byte_len);
                 if byte_len > 0 {
                     let dst = r.ptr_at(c, 32);
-                    store_val_to_mem(&mut c.builder, c.ptr_ty, dst, &p_ty, p_val);
+                    c.store_val_into(dst, &p_ty, p_val)?;
                 }
                 Ok(())
             })

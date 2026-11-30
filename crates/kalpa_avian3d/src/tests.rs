@@ -357,7 +357,10 @@ fn external_force_and_impulse_apply_and_clear_non_persistent() {
         .get::<LinearVelocity>(impulse_body)
         .expect("LinearVelocity")
         .x;
-    assert!(imp_vx > 0.1, "expected positive vx from impulse, got {imp_vx}");
+    assert!(
+        imp_vx > 0.1,
+        "expected positive vx from impulse, got {imp_vx}"
+    );
 
     let oneshot_ef = app
         .world()
@@ -450,7 +453,11 @@ fn ray_probe_hits_floor_and_ignores_self() {
         .get::<RayProbeHit>(probe_entity)
         .expect("RayProbeHit");
     assert_eq!(hit.entity, floor.to_bits());
-    assert!((hit.toi - 5.0).abs() < 0.05, "expected toi ~5.0, got {}", hit.toi);
+    assert!(
+        (hit.toi - 5.0).abs() < 0.05,
+        "expected toi ~5.0, got {}",
+        hit.toi
+    );
     assert!((hit.normal[1] - 1.0).abs() < 1e-3);
 
     // Pointing upward should miss (`entity == 0`).
@@ -554,7 +561,11 @@ fn spatial_world_raycast_and_shapecast_and_c_abi_leaves() {
     );
     assert_ne!(shape_hit.entity, 0, "expected shapecast hit");
     assert_eq!(shape_hit.entity, wall.to_bits());
-    assert!((shape_hit.toi - 4.5).abs() < 1e-2, "got toi {}", shape_hit.toi);
+    assert!(
+        (shape_hit.toi - 4.5).abs() < 1e-2,
+        "got toi {}",
+        shape_hit.toi
+    );
 
     // Direct C-ABI leaf `avian_shapecast` matches safe `shapecast`.
     let mut c_shape_hit = RayHit::default();
@@ -615,7 +626,12 @@ fn collision_start_and_end_forward_to_collision_hit_and_ended() {
 
     for _ in 0..45 {
         app.update();
-        if !app.world().resource::<TestCollisionSink>().started.is_empty() {
+        if !app
+            .world()
+            .resource::<TestCollisionSink>()
+            .started
+            .is_empty()
+        {
             break;
         }
     }
@@ -627,7 +643,11 @@ fn collision_start_and_end_forward_to_collision_hit_and_ended() {
         .find(|(target, payload)| *target == ball && payload.other == floor.to_bits())
         .map(|(_, p)| *p);
     let hit = ball_hit.expect("expected CollisionHit event for ball hitting floor");
-    assert!(hit.normal[1].abs() > 0.9, "expected vertical normal, got {:?}", hit.normal);
+    assert!(
+        hit.normal[1].abs() > 0.9,
+        "expected vertical normal, got {:?}",
+        hit.normal
+    );
     assert!(hit.impulse >= 0.0);
 
     // Move the ball far above the floor and stop velocity so `CollisionEnd` fires.
@@ -686,24 +706,7 @@ fn non_finite_inputs_are_safely_ignored() {
     assert_eq!(out.entity, 0);
 
     avian_shapecast(
-        &sw,
-        1,
-        0.5,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        10.0,
-        0,
+        &sw, 1, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 10.0, 0,
         &mut out,
     );
     assert_eq!(out.entity, 0);

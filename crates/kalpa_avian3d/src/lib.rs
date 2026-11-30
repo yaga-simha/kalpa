@@ -69,6 +69,7 @@ macro_rules! assert_pod_layout {
 /// force continues applying every fixed physics step until modified or removed.
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalForce {
     /// World-space force vector in Newtons (`[fx, fy, fz]`).
     pub force: [f32; 3],
@@ -84,6 +85,7 @@ pub struct ExternalForce {
 /// automatically cleared to `[0.0; 3]` immediately afterwards.
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalImpulse {
     /// World-space linear impulse vector in `N*s` (`[ix, iy, iz]`).
     pub impulse: [f32; 3],
@@ -96,6 +98,7 @@ pub struct ExternalImpulse {
 /// scene shapes), `Sensor`, `Friction`, `Restitution`, and `CollisionEventsEnabled`.
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct BodyCollider {
     /// Body dynamics mode: `0 = Dynamic`, `1 = Static`, `2 = Kinematic`.
     pub body_kind: u8,

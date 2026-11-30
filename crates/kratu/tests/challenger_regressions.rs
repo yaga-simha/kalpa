@@ -354,8 +354,14 @@ sys par_query_row_fuel(cfg: &Cfg) {
 schedule Update { seq_query_in_loop, par_query_row_fuel }
 "#;
     let mir = analyze_src(src, &HostSchema::default());
-    assert!(!mir.systems[0].queries[0].parallel, "seq query must be sequential");
-    assert!(mir.systems[1].queries[0].parallel, "par query must be auto-@par");
+    assert!(
+        !mir.systems[0].queries[0].parallel,
+        "seq query must be sequential"
+    );
+    assert!(
+        mir.systems[1].queries[0].parallel,
+        "par query must be auto-@par"
+    );
 
     let (_, clif) = compile_jit_with_clif(&mir, &[]).expect("jit");
     assert_clif_clean(&clif);
@@ -557,13 +563,21 @@ sys setup {
 schedule Startup { setup }
 "#;
     let mir = analyze_src(src, &HostSchema::default());
-    let setup = mir.systems.iter().find(|s| s.name == "setup").expect("setup");
+    let setup = mir
+        .systems
+        .iter()
+        .find(|s| s.name == "setup")
+        .expect("setup");
 
     // Verify spawn MIR
     let MirStmt::Spawn(sp) = &setup.body[0] else {
         panic!("expected Spawn stmt");
     };
-    let bot_comp = sp.comps.iter().find(|c| c.comp_name == "BotAi").expect("BotAi");
+    let bot_comp = sp
+        .comps
+        .iter()
+        .find(|c| c.comp_name == "BotAi")
+        .expect("BotAi");
     let MirExpr::TaggedEnumLit {
         variant,
         default_bytes,
@@ -594,10 +608,17 @@ schedule Startup { setup }
     let MirStmt::Insert { comps, .. } = &body[0] else {
         panic!("expected Insert");
     };
-    let MirExpr::TaggedEnumLit { field_writes: iw, .. } = &comps[0].field_writes[0].1 else {
+    let MirExpr::TaggedEnumLit {
+        field_writes: iw, ..
+    } = &comps[0].field_writes[0].1
+    else {
         panic!("expected TaggedEnumLit in insert");
     };
-    assert_eq!(iw.len(), 1, "explicit FieldInitList must be preserved in insert");
+    assert_eq!(
+        iw.len(),
+        1,
+        "explicit FieldInitList must be preserved in insert"
+    );
 
     let (_, clif) = compile_jit_with_clif(&mir, &[]).expect("jit");
     assert_clif_clean(&clif);
@@ -688,7 +709,11 @@ schedule Update { mutate_places }
     else {
         panic!("expected Update sink");
     };
-    assert_eq!(d0, &[0], "WrittenColsCollector must capture RefMut column writes");
+    assert_eq!(
+        d0,
+        &[0],
+        "WrittenColsCollector must capture RefMut column writes"
+    );
     let MirSink::Update {
         selective_dirty_cols: d1,
         ..
@@ -696,7 +721,11 @@ schedule Update { mutate_places }
     else {
         panic!("expected Update sink");
     };
-    assert_eq!(d1, &[0], "WrittenColsCollector must capture RefMut column writes on q1");
+    assert_eq!(
+        d1,
+        &[0],
+        "WrittenColsCollector must capture RefMut column writes on q1"
+    );
 
     let (_, clif) = compile_jit_with_clif(
         &mir,
@@ -892,7 +921,10 @@ schedule Update { check_elision }
     assert_eq!(sys_fors[1].1, None);
 
     // 3. Inner `for _j in 0..100` inside dynamic `for _i in 0..cfg.n` MUST NOT elide (`None`).
-    let MirStmt::ForRange { body: outer_body, .. } = sys_fors[1].0 else {
+    let MirStmt::ForRange {
+        body: outer_body, ..
+    } = sys_fors[1].0
+    else {
         panic!("expected outer ForRange");
     };
     let MirStmt::ForRange {
@@ -978,16 +1010,31 @@ schedule Update { test_defaults }
     let mir = analyze_src(src, &HostSchema::default());
 
     // #9: `const C_PHASE: Phase` must lower to `TaggedEnumLit` (NOT `ConstructStruct`)
-    let sys = mir.systems.iter().find(|s| s.name == "test_defaults").expect("sys");
+    let sys = mir
+        .systems
+        .iter()
+        .find(|s| s.name == "test_defaults")
+        .expect("sys");
     let MirStmt::Let {
-        expr: MirExpr::TaggedEnumLit { variant, default_bytes, .. },
+        expr:
+            MirExpr::TaggedEnumLit {
+                variant,
+                default_bytes,
+                ..
+            },
         ..
     } = &sys.body[1]
     else {
-        panic!("const of TaggedEnum must lower to TaggedEnumLit, got {:?}", sys.body[1]);
+        panic!(
+            "const of TaggedEnum must lower to TaggedEnumLit, got {:?}",
+            sys.body[1]
+        );
     };
     assert_eq!(variant, "B");
-    assert!(default_bytes.contains(&2u8), "const TaggedEnumLit must preserve Option<bool>::None");
+    assert!(
+        default_bytes.contains(&2u8),
+        "const TaggedEnumLit must preserve Option<bool>::None"
+    );
 
     // #8: JIT & Wasm compile cleanly and Wasm execution preserves omitted defaults (5.0 & None)!
     let (_, clif) = compile_jit_with_clif(&mir, &[]).expect("jit");
@@ -1096,7 +1143,13 @@ fn bug10_sync_vec_array_and_no_unused_inlinestr_import() {
         rust_plugin_path: Some("kalpa_sync::KalpaSyncPlugin".into()),
         ..HostTypeSchema::default()
     });
-    for name in ["SpriteAssets", "WorldText", "GltfScene", "AnimClip", "PlaySound"] {
+    for name in [
+        "SpriteAssets",
+        "WorldText",
+        "GltfScene",
+        "AnimClip",
+        "PlaySound",
+    ] {
         add_comp(
             &mut schema,
             name,
@@ -1349,7 +1402,11 @@ schedule Update { mutate_lanes }
     else {
         panic!("expected Update sink");
     };
-    assert_eq!(d0, &[0], "WrittenColsCollector must capture 1-lane Swizzle RefMut write");
+    assert_eq!(
+        d0,
+        &[0],
+        "WrittenColsCollector must capture 1-lane Swizzle RefMut write"
+    );
     let MirSink::Update {
         selective_dirty_cols: d1,
         ..
@@ -1357,7 +1414,11 @@ schedule Update { mutate_lanes }
     else {
         panic!("expected Update sink");
     };
-    assert_eq!(d1, &[0], "WrittenColsCollector must capture 1-lane Swizzle RefMut write on q1");
+    assert_eq!(
+        d1,
+        &[0],
+        "WrittenColsCollector must capture 1-lane Swizzle RefMut write on q1"
+    );
 
     let (_, clif) =
         compile_jit_with_clif(&mir, &[("ext_bump_f", dummy_bump_f as *const u8)]).expect("jit");
@@ -1604,7 +1665,10 @@ schedule Startup { spawn_holder }
         .find(|(k, _)| k == "Foo")
         .map(|(_, b)| b.as_slice())
         .expect("MirModule::enum_defaults must contain Foo");
-    assert_eq!(foo_def[0], 0, "Foo canonical default discriminant must be 0");
+    assert_eq!(
+        foo_def[0], 0,
+        "Foo canonical default discriminant must be 0"
+    );
     assert!(
         foo_def.windows(4).any(|w| w == 5.0_f32.to_le_bytes()),
         "Foo canonical default must contain 5.0_f32: {foo_def:?}"

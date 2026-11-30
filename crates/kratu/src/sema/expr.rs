@@ -43,8 +43,8 @@ use std::ops::Range;
 
 use super::builtins::{
     BinOpClass, binary_op_class, float_suffix_type, int_suffix_type, lookup_ease_leaf,
-    lookup_gizmo_args, lookup_global_transform_method, lookup_input_method,
-    lookup_math_intrinsic, lookup_vec_ctor, swizzle_lane, vec_lanes,
+    lookup_gizmo_args, lookup_global_transform_method, lookup_input_method, lookup_math_intrinsic,
+    lookup_vec_ctor, swizzle_lane, vec_lanes,
 };
 use super::check::{BodyChecker, OptColInfo, PendingIntLit, validate_state_variant_path};
 use super::const_eval::{int_fits_negated, int_fits_nonneg};
@@ -266,7 +266,10 @@ impl BodyChecker<'_, '_> {
         {
             if let Some(term) = qs.terms.iter().find(|t| t.binding == fname) {
                 let is_narrowed = self.is_opt_col_narrowed(scope_depth, &qs.cursor_name, fname);
-                if term.optional && !is_narrowed {
+                let optional = term.optional;
+                let mutable = term.mutable;
+                let tty = term.ty.clone();
+                if optional && !is_narrowed {
                     self.ctx.err_help(
                         "E0201",
                         span_of(node),
@@ -278,7 +281,7 @@ impl BodyChecker<'_, '_> {
                     );
                     return SemaTy::Error;
                 }
-                if !term.mutable {
+                if !mutable {
                     self.ctx.err(
                         "E0302",
                         span_of(node),
@@ -286,13 +289,14 @@ impl BodyChecker<'_, '_> {
                         "term declared `&T`, not `&mut T`",
                     );
                 }
-                self.ctx.expr_types.insert(key_of(node), term.ty.clone());
-                return SemaTy::Known(term.ty.clone());
+                self.ctx.expr_types.insert(key_of(node), tty.clone());
+                return SemaTy::Known(tty);
             }
+            let cname = qs.cursor_name.clone();
             self.ctx.err(
                 "E0301",
                 span_of(node),
-                format!("unknown query column `{fname}` on `{}`", qs.cursor_name),
+                format!("unknown query column `{fname}` on `{cname}`"),
                 "no such binding",
             );
             return SemaTy::Error;
@@ -1051,11 +1055,7 @@ impl BodyChecker<'_, '_> {
             }
         }
         if self.ctx.opaque_resources.contains(&name)
-            || self
-                .ctx
-                .resources
-                .get(&name)
-                .is_some_and(|r| r.is_opaque)
+            || self.ctx.resources.get(&name).is_some_and(|r| r.is_opaque)
         {
             self.ctx.err_help(
                 "E0103",
@@ -1419,17 +1419,17 @@ impl BodyChecker<'_, '_> {
             && let Some(qs) = self.find_query_scope(&path_text(bn))
         {
             if qs.is_message {
-                return if let Some(f) = find_field(&qs.msg_fields, fname) {
-                    SemaTy::Known(f.ty.clone())
-                } else {
-                    self.ctx.err(
-                        "E0106",
-                        span_of(node),
-                        format!("unknown field `{fname}` on message `{}`", qs.msg_name),
-                        "no such field",
-                    );
-                    SemaTy::Error
-                };
+                if let Some(f) = find_field(&qs.msg_fields, fname) {
+                    return SemaTy::Known(f.ty.clone());
+                }
+                let mname = qs.msg_name.clone();
+                self.ctx.err(
+                    "E0106",
+                    span_of(node),
+                    format!("unknown field `{fname}` on message `{mname}`"),
+                    "no such field",
+                );
+                return SemaTy::Error;
             }
             if fname == "entity" && qs.allow_implicit_entity {
                 return SemaTy::Known(MirType::Entity);
@@ -1441,13 +1441,11 @@ impl BodyChecker<'_, '_> {
                     SemaTy::Known(term.ty.clone())
                 };
             }
+            let cname = qs.cursor_name.clone();
             self.ctx.err(
                 "E0301",
                 span_of(node),
-                format!(
-                    "unknown query column `{fname}` on cursor `{}`",
-                    qs.cursor_name
-                ),
+                format!("unknown query column `{fname}` on cursor `{cname}`"),
                 "no such binding in `query(...)`",
             );
             return SemaTy::Error;
@@ -1610,7 +1608,9 @@ impl BodyChecker<'_, '_> {
                                 self.ctx.err(
                                     "E0102",
                                     span_of(node),
-                                    format!("`.{fname}(...)` expects 1 `GamepadButton::*` argument"),
+                                    format!(
+                                        "`.{fname}(...)` expects 1 `GamepadButton::*` argument"
+                                    ),
                                     "expected `GamepadButton::*`",
                                 );
                                 0
@@ -2080,9 +2080,7 @@ impl BodyChecker<'_, '_> {
                             self.ctx.err(
                                 "E0202",
                                 inner.span(),
-                                format!(
-                                    "cannot pass `&mut {rname}` inside `@par` query chain"
-                                ),
+                                format!("cannot pass `&mut {rname}` inside `@par` query chain"),
                                 "mutable resource access in parallel loop",
                             );
                         }
@@ -3080,7 +3078,9 @@ impl BodyChecker<'_, '_> {
                             self.ctx.err_help(
                                 "E0102",
                                 span_of(pat),
-                                format!("variant `{txt}` has payload fields and requires `{{ ... }}`"),
+                                format!(
+                                    "variant `{txt}` has payload fields and requires `{{ ... }}`"
+                                ),
                                 "missing variant field pattern",
                                 &format!("destructure as `{txt} {{ .. }}`"),
                             );
@@ -3136,7 +3136,7 @@ impl BodyChecker<'_, '_> {
 
     /// Finds the innermost active query/message scope matching `cursor_name` and its stack depth,
     /// returning `None` if an inner local variable shadows `cursor_name`.
-    fn find_query_scope_with_depth(&self, cursor_name: &str) -> Option<(usize, QueryScope)> {
+    fn find_query_scope_with_depth(&self, cursor_name: &str) -> Option<(usize, &QueryScope)> {
         let (depth, qs) = self
             .query_scopes
             .iter()
@@ -3148,11 +3148,11 @@ impl BodyChecker<'_, '_> {
         {
             return None;
         }
-        Some((depth, qs.clone()))
+        Some((depth, qs))
     }
 
     /// Finds the innermost active query/message scope matching `cursor_name`.
-    fn find_query_scope(&self, cursor_name: &str) -> Option<QueryScope> {
+    fn find_query_scope(&self, cursor_name: &str) -> Option<&QueryScope> {
         self.find_query_scope_with_depth(cursor_name)
             .map(|(_, q)| q)
     }

@@ -268,6 +268,19 @@ struct EntityTabScratch {
     pulse_buf: Vec<u8>,
     active_pulses: HashMap<Entity, f32>,
     pulse_dots: Vec<(Entity, Entity)>,
+    has_active_pulse: bool,
+}
+
+fn ved_entity_tab_open(state: Res<VedState>) -> bool {
+    state.open && state.active_tab == VedTab::Entity
+}
+
+fn ved_inspector_sync_needed(state: Res<VedState>) -> bool {
+    (state.open && state.active_tab == VedTab::Entity) || state.active_drag_widget.is_some()
+}
+
+fn ved_has_selected(state: Res<VedState>) -> bool {
+    state.selected.is_some()
 }
 
 pub(crate) fn register(app: &mut App) {
@@ -279,13 +292,16 @@ pub(crate) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
-                ved_sync_filter_input,
-                ved_rebuild_entity_tab_if_needed,
-                ved_sync_inspector_values,
+                ved_sync_filter_input.run_if(ved_entity_tab_open),
+                ved_rebuild_entity_tab_if_needed.run_if(ved_entity_tab_open),
+                ved_sync_inspector_values.run_if(ved_inspector_sync_needed),
             )
                 .chain(),
         )
-        .add_systems(PostUpdate, ved_draw_selection_triad);
+        .add_systems(
+            PostUpdate,
+            ved_draw_selection_triad.run_if(ved_has_selected),
+        );
 }
 
 // ============================================================================
@@ -594,9 +610,11 @@ fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
     }
 
     if needs_picker_rebuild {
-        let picker_cont = world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
-            let cont = qs.picker_q.iter(world).next();
-            if let Some(cont_ent) = cont {
+        let picker_cont = world
+            .resource_scope::<EntityTabQueries, _>(|world, mut qs| qs.picker_q.iter(world).next());
+        if let Some(cont_ent) = picker_cont {
+            let picker_data = collect_picker_data(world, &filter, &expanded);
+            world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
                 let children: Vec<Entity> = qs
                     .children_q
                     .get(world, cont_ent)
@@ -608,14 +626,8 @@ fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
                 for child in children {
                     commands.entity(child).despawn();
                 }
-            }
-            cont
-        });
-        if let Some(cont_ent) = picker_cont {
-            world.flush();
-            let picker_data = collect_picker_data(world, &filter, &expanded);
-            let mut commands = world.commands();
-            build_picker_list(&mut commands, cont_ent, selected, &picker_data);
+                build_picker_list(&mut commands, cont_ent, selected, &picker_data);
+            });
             world.flush();
         }
     } else if selected_changed {
@@ -635,8 +647,11 @@ fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
 
     if needs_inspector_rebuild {
         let insp_cont = world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
-            let cont = qs.inspector_q.iter(world).next();
-            if let Some(cont_ent) = cont {
+            qs.inspector_q.iter(world).next()
+        });
+        if let Some(cont_ent) = insp_cont {
+            let selected_info = collect_selected_components(world, selected);
+            world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
                 let children: Vec<Entity> = qs
                     .children_q
                     .get(world, cont_ent)
@@ -648,23 +663,17 @@ fn ved_rebuild_entity_tab_if_needed(world: &mut World) {
                 for child in children {
                     commands.entity(child).despawn();
                 }
-            }
-            cont
-        });
-        if let Some(cont_ent) = insp_cont {
-            world.flush();
-            let selected_info = collect_selected_components(world, selected);
-            let mut commands = world.commands();
-            build_inspector_section(
-                &mut commands,
-                cont_ent,
-                selected,
-                &selected_info,
-                &expanded_shader_rows,
-                open_picker,
-                &cached_files,
-                global_tf_expanded,
-            );
+                build_inspector_section(
+                    &mut commands,
+                    cont_ent,
+                    selected,
+                    &selected_info,
+                    &expanded_shader_rows,
+                    open_picker,
+                    &cached_files,
+                    global_tf_expanded,
+                );
+            });
             world.flush();
         }
     }
@@ -853,45 +862,56 @@ fn collect_picker_data(
 
     // Order named entries hierarchically by `ChildOf` where parent is also in `named_entries`.
     named_entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.entity.cmp(&b.entity)));
-    let named_set: HashSet<Entity> = named_entries.iter().map(|e| e.entity).collect();
-    let mut children_map: HashMap<Entity, Vec<usize>> = HashMap::new();
-    let mut roots: Vec<usize> = Vec::new();
-    for (idx, entry) in named_entries.iter().enumerate() {
-        if let Some(p) = entry.parent
-            && named_set.contains(&p)
-        {
-            children_map.entry(p).or_default().push(idx);
+    let named_rows =
+        if named_entries.len() <= 1 || !named_entries.iter().any(|e| e.parent.is_some()) {
+            if named_entries.len() > PICKER_ROW_CAP {
+                omitted_count += named_entries.len() - PICKER_ROW_CAP;
+                named_entries.truncate(PICKER_ROW_CAP);
+            }
+            named_entries.into_iter().map(|e| (e, 0)).collect()
         } else {
-            roots.push(idx);
-        }
-    }
-
-    let mut ordered: Vec<(Option<NamedPickerEntry>, usize)> =
-        Vec::with_capacity(named_entries.len());
-    let mut slots: Vec<Option<NamedPickerEntry>> = named_entries.into_iter().map(Some).collect();
-    let mut stack: Vec<(usize, usize)> = roots.into_iter().rev().map(|i| (i, 0)).collect();
-    while let Some((idx, depth)) = stack.pop() {
-        if let Some(entry) = slots.get_mut(idx).and_then(Option::take) {
-            let ent = entry.entity;
-            ordered.push((Some(entry), depth.min(4)));
-            if let Some(kids) = children_map.get(&ent) {
-                for &kid_idx in kids.iter().rev() {
-                    stack.push((kid_idx, depth + 1));
+            let named_set: HashSet<Entity> = named_entries.iter().map(|e| e.entity).collect();
+            let mut children_map: HashMap<Entity, Vec<usize>> = HashMap::new();
+            let mut roots: Vec<usize> = Vec::new();
+            for (idx, entry) in named_entries.iter().enumerate() {
+                if let Some(p) = entry.parent
+                    && named_set.contains(&p)
+                {
+                    children_map.entry(p).or_default().push(idx);
+                } else {
+                    roots.push(idx);
                 }
             }
-        }
-    }
 
-    let mut named_rows = Vec::new();
-    for (opt_entry, depth) in ordered {
-        if let Some(entry) = opt_entry {
-            if named_rows.len() < PICKER_ROW_CAP {
-                named_rows.push((entry, depth));
-            } else {
-                omitted_count += 1;
+            let mut ordered: Vec<(Option<NamedPickerEntry>, usize)> =
+                Vec::with_capacity(named_entries.len());
+            let mut slots: Vec<Option<NamedPickerEntry>> =
+                named_entries.into_iter().map(Some).collect();
+            let mut stack: Vec<(usize, usize)> = roots.into_iter().rev().map(|i| (i, 0)).collect();
+            while let Some((idx, depth)) = stack.pop() {
+                if let Some(entry) = slots.get_mut(idx).and_then(Option::take) {
+                    let ent = entry.entity;
+                    ordered.push((Some(entry), depth.min(4)));
+                    if let Some(kids) = children_map.get(&ent) {
+                        for &kid_idx in kids.iter().rev() {
+                            stack.push((kid_idx, depth + 1));
+                        }
+                    }
+                }
             }
-        }
-    }
+
+            let mut rows = Vec::with_capacity(ordered.len().min(PICKER_ROW_CAP));
+            for (opt_entry, depth) in ordered {
+                if let Some(entry) = opt_entry {
+                    if rows.len() < PICKER_ROW_CAP {
+                        rows.push((entry, depth));
+                    } else {
+                        omitted_count += 1;
+                    }
+                }
+            }
+            rows
+        };
 
     PickerData {
         named_rows,
@@ -3721,18 +3741,22 @@ fn ved_sync_inspector_values(world: &mut World) {
                     .push((txt_ent, chip.btn_entity, target, text, color));
             }
             for (txt_ent, btn_ent, target, s, color) in scratch.chip_updates.drain(..) {
-                if let Some(mut t) = world.get_mut::<Text>(txt_ent)
-                    && t.0 != s
+                if world.get::<Text>(txt_ent).is_some_and(|t| t.0 != s)
+                    && let Some(mut t) = world.get_mut::<Text>(txt_ent)
                 {
                     t.0 = s;
                 }
-                if let Some(mut tc) = world.get_mut::<TextColor>(txt_ent)
-                    && tc.0 != color
+                if world
+                    .get::<TextColor>(txt_ent)
+                    .is_some_and(|tc| tc.0 != color)
+                    && let Some(mut tc) = world.get_mut::<TextColor>(txt_ent)
                 {
                     tc.0 = color;
                 }
-                if let Some(mut ct) = world.get_mut::<EntityChipTarget>(btn_ent)
-                    && ct.0 != target
+                if world
+                    .get::<EntityChipTarget>(btn_ent)
+                    .is_some_and(|ct| ct.0 != target)
+                    && let Some(mut ct) = world.get_mut::<EntityChipTarget>(btn_ent)
                 {
                     ct.0 = target;
                 }
@@ -3744,6 +3768,9 @@ fn ved_sync_inspector_values(world: &mut World) {
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn update_live_pulse_dots(world: &mut World, dt: f32, paused: bool, tick_10hz: bool) {
     world.resource_scope::<EntityTabScratch, _>(|world, mut scratch| {
+        if !tick_10hz && !scratch.has_active_pulse {
+            return;
+        }
         world.resource_scope::<EntityTabQueries, _>(|world, mut qs| {
             scratch.pulse_cards.clear();
             for (card_ent, card) in qs.cards_q.iter(world) {
@@ -3756,14 +3783,16 @@ fn update_live_pulse_dots(world: &mut World, dt: f32, paused: bool, tick_10hz: b
                 ));
             }
             if scratch.pulse_cards.is_empty() {
+                scratch.has_active_pulse = false;
                 return;
             }
 
             scratch.active_pulses.clear();
+            let mut any_pulse = false;
             for idx in 0..scratch.pulse_cards.len() {
-                let (card_ent, target_ent, handle, last_tick, mut pulse_rem) =
+                let (card_ent, target_ent, handle, last_tick, old_pulse_rem) =
                     scratch.pulse_cards[idx];
-                pulse_rem = (pulse_rem - dt).max(0.0);
+                let mut pulse_rem = (old_pulse_rem - dt).max(0.0);
                 let mut next_tick = last_tick;
                 if tick_10hz
                     && !paused
@@ -3774,16 +3803,24 @@ fn update_live_pulse_dots(world: &mut World, dt: f32, paused: bool, tick_10hz: b
                     next_tick = t;
                     pulse_rem = 0.45;
                 }
+                if pulse_rem > 0.0 {
+                    any_pulse = true;
+                }
                 scratch.active_pulses.insert(card_ent, pulse_rem);
-                if let Some(mut card) = world.get_mut::<CompLiveCard>(card_ent) {
-                    if card.last_tick != next_tick {
+                let tick_changed = last_tick != next_tick;
+                let pulse_changed = (old_pulse_rem - pulse_rem).abs() > f32::EPSILON;
+                if (tick_changed || pulse_changed)
+                    && let Some(mut card) = world.get_mut::<CompLiveCard>(card_ent)
+                {
+                    if tick_changed {
                         card.last_tick = next_tick;
                     }
-                    if (card.pulse_rem - pulse_rem).abs() > f32::EPSILON {
+                    if pulse_changed {
                         card.pulse_rem = pulse_rem;
                     }
                 }
             }
+            scratch.has_active_pulse = any_pulse;
 
             scratch.pulse_dots.clear();
             for (dot_ent, d) in qs.dots_q.iter(world) {
@@ -3797,8 +3834,10 @@ fn update_live_pulse_dots(world: &mut World, dt: f32, paused: bool, tick_10hz: b
                 } else {
                     theme::TEXT_MUTED
                 };
-                if let Some(mut tc) = world.get_mut::<TextColor>(dot_ent)
-                    && tc.0 != target
+                if world
+                    .get::<TextColor>(dot_ent)
+                    .is_some_and(|tc| tc.0 != target)
+                    && let Some(mut tc) = world.get_mut::<TextColor>(dot_ent)
                 {
                     tc.0 = target;
                 }
@@ -3843,9 +3882,50 @@ fn sync_widget_from_world(
                 sync_f32_widget(world, widget, tf.scale[axis]);
             }
         }
-        PodTarget::EntityNameStr | PodTarget::SurfaceAssetPath(_) | PodTarget::MeshPath => {
-            let s = read_text_binding(world, binding);
-            if let Some(mut ed) = world.get_mut::<EditableText>(widget) {
+        PodTarget::EntityNameStr => {
+            let needs_update = {
+                let s = world.get::<EntityName>(e).map_or("", |n| n.0.as_str());
+                world
+                    .get::<EditableText>(widget)
+                    .is_some_and(|ed| ed.value() != s)
+                    .then(|| s.to_owned())
+            };
+            if let Some(s) = needs_update
+                && let Some(mut ed) = world.get_mut::<EditableText>(widget)
+            {
+                set_editable_text_if_changed(&mut ed, &s);
+            }
+        }
+        PodTarget::SurfaceAssetPath(slot) => {
+            let needs_update = {
+                let s = world.get::<SurfaceAssets>(e).map_or("", |a| match slot {
+                    0 => a.vert_shader.as_str(),
+                    1 => a.frag_shader.as_str(),
+                    2..=5 => a.tex_paths[slot - 2].as_str(),
+                    _ => "",
+                });
+                world
+                    .get::<EditableText>(widget)
+                    .is_some_and(|ed| ed.value() != s)
+                    .then(|| s.to_owned())
+            };
+            if let Some(s) = needs_update
+                && let Some(mut ed) = world.get_mut::<EditableText>(widget)
+            {
+                set_editable_text_if_changed(&mut ed, &s);
+            }
+        }
+        PodTarget::MeshPath => {
+            let needs_update = {
+                let s = world.get::<MeshSource>(e).map_or("", |m| m.path.as_str());
+                world
+                    .get::<EditableText>(widget)
+                    .is_some_and(|ed| ed.value() != s)
+                    .then(|| s.to_owned())
+            };
+            if let Some(s) = needs_update
+                && let Some(mut ed) = world.get_mut::<EditableText>(widget)
+            {
                 set_editable_text_if_changed(&mut ed, &s);
             }
         }
@@ -4031,7 +4111,11 @@ fn sync_widget_from_world(
                 }
                 FIELD_TYPE_INLINE_STR => {
                     let s = read_inline_str(buf, off, size as usize);
-                    if let Some(mut ed) = world.get_mut::<EditableText>(widget) {
+                    if world
+                        .get::<EditableText>(widget)
+                        .is_some_and(|ed| ed.value() != s.as_str())
+                        && let Some(mut ed) = world.get_mut::<EditableText>(widget)
+                    {
                         set_editable_text_if_changed(&mut ed, &s);
                     }
                 }

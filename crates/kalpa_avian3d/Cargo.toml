@@ -8,6 +8,10 @@ description = "UI-free Avian 3D 0.8.0 physics bridge for Kalpa + Kratu (#![forbi
 
 [features]
 default = []
+# Opt-in hotpath profiling (ZERO compile cost in normal builds).
+profiling = ["dep:hotpath", "hotpath/hotpath"]
+profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
+profiling-callgrind = ["profiling", "hotpath/hotpath-callgrind"]
 
 [dependencies]
 kalpa_abi.workspace = true
@@ -17,9 +21,15 @@ bevy_ecs.workspace = true
 bevy_math.workspace = true
 bevy_transform.workspace = true
 avian3d = { workspace = true, features = ["collider-from-mesh", "bevy_scene"] }
+hotpath = { workspace = true, optional = true }
 
 [dev-dependencies]
 bevy = { workspace = true, features = ["bevy_mesh", "bevy_world_serialization"] }
+criterion.workspace = true
+
+[[bench]]
+name = "physics_sync"
+harness = false
 
 [lints]
 workspace = true

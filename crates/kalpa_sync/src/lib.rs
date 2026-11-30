@@ -57,9 +57,7 @@ pub use material::{
     SurfaceMaterialCache,
 };
 #[cfg(feature = "bevy_picking")]
-pub use picking::{
-    KalpaPickable, KalpaPointerEvent, PendingPointerEvents, PointerEventPayload,
-};
+pub use picking::{KalpaPickable, KalpaPointerEvent, PendingPointerEvents, PointerEventPayload};
 #[cfg(feature = "bevy_post_process")]
 pub use post_process::PostProcessParams;
 #[cfg(feature = "bevy_sprite")]
@@ -69,7 +67,13 @@ pub use text::{FontAsset, WorldText};
 
 #[allow(unused_imports)]
 use bevy_app::{App, Last, Plugin, PostUpdate};
-#[cfg(feature = "bevy_pbr")]
+#[cfg(any(
+    feature = "bevy_pbr",
+    feature = "bevy_gltf",
+    feature = "bevy_sprite",
+    feature = "bevy_text",
+    feature = "bevy_audio"
+))]
 use bevy_asset::AssetServer;
 #[cfg(feature = "bevy_camera")]
 use bevy_camera::{ClearColorConfig, OrthographicProjection, PerspectiveProjection};
@@ -78,6 +82,8 @@ use bevy_color::Color;
 use bevy_color::LinearRgba;
 #[allow(unused_imports)]
 use bevy_ecs::prelude::*;
+#[allow(unused_imports)]
+use bevy_ecs::system::SystemParam;
 #[cfg(feature = "bevy_pbr")]
 use bevy_material::AlphaMode;
 #[cfg(feature = "bevy_pbr")]
@@ -107,17 +113,19 @@ pub(crate) fn linear_rgba_color([r, g, b, a]: [f32; 4]) -> Color {
     Color::linear_rgba(r, g, b, a)
 }
 
-/// Canonicalizes IEEE-754 floats before bit-casting:
+/// Canonicalizes IEEE-754 floats before bit-casting using branchless integer ops:
 /// all NaN bit patterns collapse to `f32::NAN.to_bits()`, and `-0.0` normalizes to `+0.0`.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn norm_f32_bits(v: f32) -> u32 {
-    if v.is_nan() {
+    let bits = v.to_bits();
+    let abs_bits = bits & 0x7FFF_FFFF;
+    if abs_bits == 0 {
+        0
+    } else if abs_bits > 0x7F80_0000 {
         f32::NAN.to_bits()
-    } else if v == 0.0 {
-        0.0_f32.to_bits()
     } else {
-        v.to_bits()
+        bits
     }
 }
 
@@ -199,6 +207,7 @@ pub enum CullModeKind {
 #[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct SurfaceParams {
     /// Linear RGBA base color (default `[1.0, 1.0, 1.0, 1.0]`).
     pub base_color: [f32; 4],
@@ -280,6 +289,7 @@ impl SurfaceParams {
 #[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ShaderUniforms {
     /// Eight `vec4<f32>` uniform slots bound directly to `kalpa_params`.
     pub params: [[f32; 4]; 8],
@@ -289,6 +299,7 @@ pub struct ShaderUniforms {
 #[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[component(summary_tick)]
 pub struct SurfaceAssets {
     /// Optional custom vertex `.wesl` / `.wgsl` asset path (empty = default `StandardMaterial` vertex shader).
     pub vert_shader: InlineStr<128>,
@@ -353,6 +364,7 @@ impl SurfaceMaterialKey {
 #[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct MeshSource {
     /// Primitive or asset kind discriminant (`0..=6`, see [`MeshKind`]).
     pub kind: u8,
@@ -400,6 +412,7 @@ impl LightKind {
 #[cfg(feature = "bevy_light")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct LightParams {
     /// Linear RGBA light color (default white `[1.0, 1.0, 1.0, 1.0]`).
     pub color: [f32; 4],
@@ -483,6 +496,7 @@ impl Default for AmbientParams {
 #[cfg(feature = "bevy_camera")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct CameraParams {
     /// Linear RGBA clear color (default dark slate `[0.05, 0.05, 0.07, 1.0]`).
     pub clear_color: [f32; 4],
@@ -572,8 +586,116 @@ impl CameraParams {
 pub struct KalpaHidden;
 
 // ============================================================================
-// 4. Bevy Plugin Registration
+// 4. Consolidated PostUpdate Scene Sync & Bevy Plugin Registration
 // ============================================================================
+
+#[cfg(any(
+    feature = "bevy_pbr",
+    feature = "bevy_light",
+    feature = "bevy_camera",
+    feature = "bevy_post_process",
+    feature = "bevy_gltf",
+    feature = "bevy_animation",
+    feature = "bevy_sprite",
+    feature = "bevy_text",
+    feature = "bevy_audio",
+    feature = "bevy_picking",
+    feature = "bevy_camera_controller"
+))]
+#[derive(SystemParam)]
+struct KalpaSceneSyncParams<'w, 's> {
+    commands: Commands<'w, 's>,
+    #[cfg(any(
+        feature = "bevy_pbr",
+        feature = "bevy_gltf",
+        feature = "bevy_sprite",
+        feature = "bevy_text",
+        feature = "bevy_audio"
+    ))]
+    asset_server: Option<Res<'w, AssetServer>>,
+    #[cfg(feature = "bevy_pbr")]
+    pbr: sync::PbrSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_light")]
+    light: sync::LightSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_camera")]
+    camera: sync::CameraSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_post_process")]
+    post_process: post_process::PostProcessSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_gltf")]
+    gltf: gltf::GltfSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_animation")]
+    animation: animation::AnimSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_sprite")]
+    sprite: sprite::SpriteSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_text")]
+    text: text::TextSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_audio")]
+    audio: audio::AudioSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_picking")]
+    picking: picking::PickingSyncParams<'w, 's>,
+    #[cfg(feature = "bevy_camera_controller")]
+    camera_controller: camera_controller::CameraControllerSyncParams<'w, 's>,
+}
+
+/// Unified `PostUpdate` sync system combining all non-transform domain sync passes into one
+/// scheduled system to eliminate per-system `MultiThreadedExecutor` task allocations and dispatch
+/// overhead on steady-state no-op frames.
+#[cfg(any(
+    feature = "bevy_pbr",
+    feature = "bevy_light",
+    feature = "bevy_camera",
+    feature = "bevy_post_process",
+    feature = "bevy_gltf",
+    feature = "bevy_animation",
+    feature = "bevy_sprite",
+    feature = "bevy_text",
+    feature = "bevy_audio",
+    feature = "bevy_picking",
+    feature = "bevy_camera_controller"
+))]
+fn sync_kalpa_scene(mut params: KalpaSceneSyncParams) {
+    #[cfg(any(
+        feature = "bevy_pbr",
+        feature = "bevy_gltf",
+        feature = "bevy_sprite",
+        feature = "bevy_text",
+        feature = "bevy_audio"
+    ))]
+    let server = params.asset_server.as_deref();
+
+    #[cfg(feature = "bevy_pbr")]
+    params.pbr.sync(&mut params.commands, server);
+
+    #[cfg(feature = "bevy_light")]
+    params.light.sync(&mut params.commands);
+
+    #[cfg(feature = "bevy_camera")]
+    params.camera.sync(&mut params.commands);
+
+    #[cfg(feature = "bevy_post_process")]
+    params.post_process.sync(&mut params.commands);
+
+    #[cfg(feature = "bevy_gltf")]
+    params.gltf.sync(&mut params.commands, server);
+
+    #[cfg(feature = "bevy_animation")]
+    params.animation.sync(&mut params.commands);
+
+    #[cfg(feature = "bevy_sprite")]
+    params.sprite.sync(&mut params.commands, server);
+
+    #[cfg(feature = "bevy_text")]
+    params.text.sync(&mut params.commands, server);
+
+    #[cfg(feature = "bevy_audio")]
+    params.audio.sync(&mut params.commands, server);
+
+    #[cfg(feature = "bevy_picking")]
+    params.picking.sync(&mut params.commands);
+
+    #[cfg(feature = "bevy_camera_controller")]
+    params.camera_controller.sync(&mut params.commands);
+}
 
 /// Bevy plugin registering enabled `kalpa_sync` resources, messages, observers, and `PostUpdate`
 /// `Changed<T>` sync systems.
@@ -589,50 +711,14 @@ impl Plugin for KalpaSyncPlugin {
                 app.add_plugins(MaterialPlugin::<AbstractMaterial>::default());
             }
             app.init_resource::<SurfaceMaterialCache>()
-                .init_resource::<MeshCache>()
-                .add_systems(PostUpdate, (sync::sync_surface_materials, sync::sync_meshes));
+                .init_resource::<MeshCache>();
         }
 
-        #[cfg(feature = "bevy_light")]
-        app.add_systems(
-            PostUpdate,
-            (
-                sync::sync_lights,
-                sync::sync_not_shadow_caster,
-                sync::sync_ambient_light,
-            ),
-        );
-
-        #[cfg(feature = "bevy_camera")]
-        app.add_systems(PostUpdate, (sync::sync_cameras, sync::sync_visibility));
-
-        #[cfg(feature = "bevy_post_process")]
-        app.add_systems(PostUpdate, post_process::sync_post_process);
-
-        #[cfg(feature = "bevy_gltf")]
-        app.add_systems(PostUpdate, gltf::sync_scenes);
-
-        #[cfg(feature = "bevy_animation")]
-        app.add_systems(PostUpdate, animation::sync_animations);
-
         #[cfg(feature = "bevy_sprite")]
-        app.init_resource::<AtlasLayoutCache>()
-            .add_systems(PostUpdate, sprite::sync_sprites);
-
-        #[cfg(feature = "bevy_text")]
-        app.add_systems(
-            PostUpdate,
-            (
-                text::sync_world_text,
-                text::sync_text_billboards.before(bevy_transform::TransformSystems::Propagate),
-            ),
-        );
+        app.init_resource::<AtlasLayoutCache>();
 
         #[cfg(feature = "bevy_audio")]
-        app.add_message::<PlaySound>().add_systems(
-            PostUpdate,
-            (audio::sync_audio_emitters, audio::sync_play_sounds),
-        );
+        app.add_message::<PlaySound>();
 
         #[cfg(feature = "bevy_picking")]
         app.init_resource::<PendingPointerEvents>()
@@ -642,16 +728,32 @@ impl Plugin for KalpaSyncPlugin {
             .add_observer(picking::on_pointer_click)
             .add_observer(picking::on_pointer_over)
             .add_observer(picking::on_pointer_out)
-            .add_systems(PostUpdate, picking::sync_pickables)
-            .add_systems(Last, picking::clear_pending_pointer_events);
+            .add_systems(
+                Last,
+                picking::clear_pending_pointer_events.run_if(picking::has_pending_pointer_events),
+            );
 
-        #[cfg(feature = "bevy_camera_controller")]
+        #[cfg(any(
+            feature = "bevy_pbr",
+            feature = "bevy_light",
+            feature = "bevy_camera",
+            feature = "bevy_post_process",
+            feature = "bevy_gltf",
+            feature = "bevy_animation",
+            feature = "bevy_sprite",
+            feature = "bevy_text",
+            feature = "bevy_audio",
+            feature = "bevy_picking",
+            feature = "bevy_camera_controller"
+        ))]
+        app.add_systems(PostUpdate, sync_kalpa_scene);
+
+        #[cfg(feature = "bevy_text")]
         app.add_systems(
             PostUpdate,
-            (
-                camera_controller::sync_fly_cam,
-                camera_controller::sync_pan_orbit_cam,
-            ),
+            text::sync_text_billboards
+                .before(bevy_transform::TransformSystems::Propagate)
+                .run_if(text::has_world_texts),
         );
     }
 }
@@ -720,7 +822,9 @@ mod tests {
         use super::*;
         use bevy_asset::Assets;
         use bevy_camera::{Camera, Camera3d, ClearColorConfig, Projection, visibility::Visibility};
-        use bevy_light::{DirectionalLight, GlobalAmbientLight, NotShadowCaster, PointLight, SpotLight};
+        use bevy_light::{
+            DirectionalLight, GlobalAmbientLight, NotShadowCaster, PointLight, SpotLight,
+        };
         use bevy_mesh::{Mesh, Mesh3d};
         use bevy_pbr::MeshMaterial3d;
         use bevy_render::render_resource::{FragmentState, RenderPipelineDescriptor, VertexState};
@@ -990,7 +1094,10 @@ mod tests {
             assert!(matches!(cam.clear_color, ClearColorConfig::Custom(_)));
             assert!(app.world().get::<Camera3d>(cam_e).is_some());
             assert!(app.world().get::<bevy_camera::Hdr>(cam_e).is_some());
-            assert_eq!(app.world().get::<Visibility>(cam_e), Some(&Visibility::Hidden));
+            assert_eq!(
+                app.world().get::<Visibility>(cam_e),
+                Some(&Visibility::Hidden)
+            );
             let proj = app.world().get::<Projection>(cam_e).expect("proj");
             assert!(matches!(
                 proj,
@@ -998,9 +1105,7 @@ mod tests {
             ));
 
             // Switch camera to Camera2d + remove KalpaHidden + KalpaNotShadowCaster
-            app.world_mut()
-                .entity_mut(cam_e)
-                .remove::<KalpaHidden>();
+            app.world_mut().entity_mut(cam_e).remove::<KalpaHidden>();
             app.world_mut()
                 .entity_mut(dir_e)
                 .remove::<KalpaNotShadowCaster>();

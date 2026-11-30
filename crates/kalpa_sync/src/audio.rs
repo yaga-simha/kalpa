@@ -6,16 +6,19 @@ use bevy_audio::{
     AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackMode, PlaybackSettings,
     SpatialAudioSink, Volume,
 };
+use bevy_ecs::change_detection::ContiguousRef;
 use bevy_ecs::prelude::*;
+use bevy_ecs::system::SystemParam;
 use kalpa_abi::InlineStr;
 
-use crate::sync_util::load_opt_asset;
+use crate::sync_util::{load_opt_asset, mutate_contiguous_at, table_has_changes};
 
 /// Hot audio emitter playback parameters (`16 B`, align `4`, zero implicit padding).
 ///
 /// Synced in `PostUpdate` to [`PlaybackSettings`] and live [`AudioSink`] / [`SpatialAudioSink`].
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct AudioEmitter {
     /// Linear volume multiplier (`1.0` = nominal).
     pub volume: f32,
@@ -69,6 +72,7 @@ impl AudioEmitter {
 /// Cold audio clip asset path paired with [`AudioEmitter`] (`132 B`, align `4`, zero padding).
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[component(summary_tick)]
 pub struct AudioAsset {
     /// Asset path to audio file (`.ogg`, `.wav`, `.mp3`, `.flac`, etc.).
     pub path: InlineStr<128>,
@@ -140,107 +144,134 @@ type AudioEmitterQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        Option<&'static AudioEmitter>,
+        Option<Ref<'static, AudioEmitter>>,
         Option<Ref<'static, AudioAsset>>,
         Option<&'static mut AudioPlayer>,
         Option<&'static mut PlaybackSettings>,
         Option<&'static mut AudioSink>,
         Option<&'static mut SpatialAudioSink>,
     ),
-    Or<(Changed<AudioEmitter>, Changed<AudioAsset>)>,
+    Or<(With<AudioEmitter>, With<AudioAsset>)>,
 >;
 
-/// Synchronizes changed [`AudioEmitter`] and [`AudioAsset`] into [`AudioPlayer`] and [`PlaybackSettings`].
-pub(crate) fn sync_audio_emitters(
-    mut commands: Commands,
-    asset_server: Option<Res<AssetServer>>,
-    mut query: AudioEmitterQuery,
-) {
-    if query.is_empty() {
-        return;
-    }
-    let server = asset_server.as_deref();
-    let default_emitter = AudioEmitter::default();
-
-    for (entity, emitter_opt, asset_ref, player_opt, settings_opt, sink_opt, spatial_sink_opt) in
-        &mut query
-    {
-        let emitter = emitter_opt.unwrap_or(&default_emitter);
-        let settings = emitter.playback_settings();
-
-        if let Some(mut existing_settings) = settings_opt {
-            *existing_settings = settings;
-        }
-
-        let asset_changed = asset_ref.as_ref().is_some_and(Ref::is_changed);
-        if should_reset_audio_sink(
-            asset_changed,
-            emitter.spatial,
-            sink_opt.is_some(),
-            spatial_sink_opt.is_some(),
-        ) {
-            if let Some(sink) = sink_opt {
-                sink.stop();
-            }
-            if let Some(sink) = spatial_sink_opt {
-                sink.stop();
-            }
-            commands
-                .entity(entity)
-                .try_remove::<AudioSink>()
-                .try_remove::<SpatialAudioSink>();
-        } else {
-            if let Some(mut sink) = sink_opt {
-                update_live_sink(&mut *sink, emitter);
-            }
-            if let Some(mut sink) = spatial_sink_opt {
-                update_live_sink(&mut *sink, emitter);
-            }
-        }
-
-        let reload_asset = player_opt.is_none() || asset_changed;
-        if reload_asset && let Some(asset) = asset_ref.as_deref() {
-            if asset.path.as_str().is_empty() {
-                if player_opt.is_some() {
-                    commands.entity(entity).try_remove::<AudioPlayer>();
-                }
-            } else if let Some(handle) = load_opt_asset::<AudioSource>(server, &asset.path) {
-                if let Some(mut player) = player_opt {
-                    player.0 = handle;
-                } else {
-                    commands
-                        .entity(entity)
-                        .insert((AudioPlayer::new(handle), settings));
-                }
-            }
-        }
-    }
+/// Bundled `SystemParam` for audio emitter and one-shot sound synchronization.
+#[derive(SystemParam)]
+pub(crate) struct AudioSyncParams<'w, 's> {
+    emitters: AudioEmitterQuery<'w, 's>,
+    play_sounds: MessageReader<'w, 's, PlaySound>,
 }
 
-/// Spawns one-shot [`PlaybackMode::Despawn`] audio entities for each [`PlaySound`] message.
-pub(crate) fn sync_play_sounds(
-    mut commands: Commands,
-    asset_server: Option<Res<AssetServer>>,
-    mut reader: MessageReader<PlaySound>,
-) {
-    let Some(server) = asset_server.as_deref() else {
-        reader.clear();
-        return;
-    };
-    for msg in reader.read() {
-        let Some(handle) = load_opt_asset::<AudioSource>(Some(server), &msg.path) else {
-            continue;
+impl AudioSyncParams<'_, '_> {
+    #[inline]
+    pub(crate) fn sync(&mut self, commands: &mut Commands, server: Option<&AssetServer>) {
+        if let Ok(iter) = self.emitters.contiguous_iter_mut() {
+            let default_emitter = AudioEmitter::default();
+            for (
+                entities,
+                emitter_opt,
+                asset_opt,
+                mut player_opt,
+                mut settings_opt,
+                mut sink_opt,
+                mut spatial_sink_opt,
+            ) in iter
+            {
+                let e_parts = emitter_opt.map(ContiguousRef::split);
+                let a_parts = asset_opt.map(ContiguousRef::split);
+                let e_changed = e_parts.as_ref().is_some_and(|(_, t)| table_has_changes(t));
+                let a_changed = a_parts.as_ref().is_some_and(|(_, t)| table_has_changes(t));
+                if !e_changed && !a_changed {
+                    continue;
+                }
+                let has_sink = sink_opt.is_some();
+                let has_spatial_sink = spatial_sink_opt.is_some();
+                let has_player = player_opt.is_some();
+
+                for i in 0..entities.len() {
+                    let ec = e_changed
+                        && e_parts.as_ref().is_some_and(|(_, t)| {
+                            t.changed()[i].is_newer_than(t.last_run(), t.this_run())
+                        });
+                    let ac = a_changed
+                        && a_parts.as_ref().is_some_and(|(_, t)| {
+                            t.changed()[i].is_newer_than(t.last_run(), t.this_run())
+                        });
+                    if !ec && !ac {
+                        continue;
+                    }
+                    let entity = entities[i];
+                    let emitter = e_parts.as_ref().map_or(&default_emitter, |(e, _)| &e[i]);
+                    let settings = emitter.playback_settings();
+
+                    if let Some(ref mut existing_settings) = settings_opt {
+                        mutate_contiguous_at(existing_settings, i, |s| *s = settings);
+                    }
+
+                    if should_reset_audio_sink(ac, emitter.spatial, has_sink, has_spatial_sink) {
+                        if let Some(ref mut sinks) = sink_opt {
+                            sinks[i].stop();
+                        }
+                        if let Some(ref mut sinks) = spatial_sink_opt {
+                            sinks[i].stop();
+                        }
+                        commands
+                            .entity(entity)
+                            .try_remove::<AudioSink>()
+                            .try_remove::<SpatialAudioSink>();
+                    } else {
+                        if let Some(ref mut sinks) = sink_opt {
+                            mutate_contiguous_at(sinks, i, |s| update_live_sink(s, emitter));
+                        }
+                        if let Some(ref mut sinks) = spatial_sink_opt {
+                            mutate_contiguous_at(sinks, i, |s| update_live_sink(s, emitter));
+                        }
+                    }
+
+                    let reload_asset = !has_player || ac;
+                    if reload_asset && let Some((assets, _)) = a_parts.as_ref() {
+                        let asset = &assets[i];
+                        if asset.path.as_str().is_empty() {
+                            if has_player {
+                                commands.entity(entity).try_remove::<AudioPlayer>();
+                            }
+                        } else if let Some(handle) =
+                            load_opt_asset::<AudioSource>(server, &asset.path)
+                        {
+                            if let Some(ref mut players) = player_opt {
+                                mutate_contiguous_at(players, i, |p| p.0 = handle);
+                            } else {
+                                commands
+                                    .entity(entity)
+                                    .insert((AudioPlayer::new(handle), settings));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.play_sounds.is_empty() {
+            return;
+        }
+        let Some(server) = server else {
+            self.play_sounds.clear();
+            return;
         };
-        commands.spawn((
-            AudioPlayer::new(handle),
-            PlaybackSettings {
-                mode: PlaybackMode::Despawn,
-                volume: Volume::Linear(msg.volume),
-                speed: msg.speed,
-                spatial: msg.spatial != 0,
-                ..PlaybackSettings::DESPAWN
-            },
-        ));
+        for msg in self.play_sounds.read() {
+            let Some(handle) = load_opt_asset::<AudioSource>(Some(server), &msg.path) else {
+                continue;
+            };
+            commands.spawn((
+                AudioPlayer::new(handle),
+                PlaybackSettings {
+                    mode: PlaybackMode::Despawn,
+                    volume: Volume::Linear(msg.volume),
+                    speed: msg.speed,
+                    spatial: msg.spatial != 0,
+                    ..PlaybackSettings::DESPAWN
+                },
+            ));
+        }
     }
 }
 

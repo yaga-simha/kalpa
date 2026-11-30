@@ -37,8 +37,8 @@ use bevy::ui_widgets::Activate;
 use kalpa::KalpaDefaultPlugins;
 use kalpa::abi::{LOG_LEVEL_ERROR, LOG_LEVEL_WARN};
 use kalpa::runtime::{
-    CameraParams, EntityName, KalpaDespawnOnExit, KalpaLogLayer, LightParams,
-    LogRingBuffer, MeshSource, SimTransport, SurfaceParams,
+    CameraParams, EntityName, KalpaDespawnOnExit, KalpaLogLayer, LightParams, LogRingBuffer,
+    MeshSource, SimTransport, SurfaceParams,
 };
 #[cfg(feature = "kratu-jit")]
 use kalpa::runtime::{KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry};
@@ -1032,10 +1032,13 @@ fn sync_cartridge_button_variants(
     }
 }
 
-/// Drains captured `tracing` events from [`KalpaLogLayer`] into [`LogRingBuffer`].
+/// Drains captured `tracing` events from [`KalpaLogLayer`] into [`LogRingBuffer`],
+/// avoiding spurious `ResMut<LogRingBuffer>` change-detection triggers on quiet frames.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn drain_kalpa_logs(drain: Option<Res<ArcadeLogDrain>>, mut ring: ResMut<LogRingBuffer>) {
-    if let Some(drain) = drain {
+    if let Some(drain) = drain
+        && !drain.0.shared_buffer().lock().is_empty()
+    {
         drain.0.drain_into(&mut ring);
     }
 }

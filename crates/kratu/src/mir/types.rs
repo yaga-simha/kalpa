@@ -640,7 +640,12 @@ impl MirType {
             Self::Bool | Self::U8 | Self::I8 | Self::Enum { .. } => (1, 1),
             Self::U16 | Self::I16 => (2, 2),
             Self::U32 | Self::I32 | Self::F32 => (4, 4),
-            Self::U64 | Self::I64 | Self::F64 | Self::Entity | Self::Usize | Self::OpaqueResource(_) => (8, 8),
+            Self::U64
+            | Self::I64
+            | Self::F64
+            | Self::Entity
+            | Self::Usize
+            | Self::OpaqueResource(_) => (8, 8),
             Self::Vec2 => (8, 4),
             Self::Vec3 => (12, 4),
             Self::Vec4 | Self::Quat => (16, 16),
@@ -650,7 +655,9 @@ impl MirType {
                 let (es, ea) = elem.layout();
                 (es.saturating_mul(*len), ea)
             }
-            Self::Struct { size, align, .. } | Self::TaggedEnum { size, align, .. } => (*size, *align),
+            Self::Struct { size, align, .. } | Self::TaggedEnum { size, align, .. } => {
+                (*size, *align)
+            }
             Self::Option(inner) => match Self::option_niche_layout(inner) {
                 OptionLayout::EntityNiche => (8, 8),
                 OptionLayout::BoolNiche | OptionLayout::EnumNiche => (1, 1),
@@ -2378,7 +2385,10 @@ pub(crate) fn all_cov_with<'a>(
         !variants.is_empty()
             && variants.iter().all(|(_, d)| {
                 pats.clone().any(|p| match p {
-                    MirPattern::EnumVariant(x) | MirPattern::VariantStruct { discriminant: x, .. } => x == d,
+                    MirPattern::EnumVariant(x)
+                    | MirPattern::VariantStruct {
+                        discriminant: x, ..
+                    } => x == d,
                     _ => false,
                 })
             })
@@ -2427,14 +2437,16 @@ fn pat_subsumed_by_with(
         MirPattern::Bool(b) => prev
             .iter()
             .any(|p| matches!(p, MirPattern::Bool(x) if x == b)),
-        MirPattern::EnumVariant(d) | MirPattern::VariantStruct { discriminant: d, .. } => {
-            prev.iter().any(|p| match p {
-                MirPattern::EnumVariant(x) | MirPattern::VariantStruct { discriminant: x, .. } => {
-                    x == d
-                }
-                _ => false,
-            })
-        }
+        MirPattern::EnumVariant(d)
+        | MirPattern::VariantStruct {
+            discriminant: d, ..
+        } => prev.iter().any(|p| match p {
+            MirPattern::EnumVariant(x)
+            | MirPattern::VariantStruct {
+                discriminant: x, ..
+            } => x == d,
+            _ => false,
+        }),
         MirPattern::None => prev.iter().any(|p| matches!(p, MirPattern::None)),
         MirPattern::Some { binding, inner } => {
             let inner_ty = match sty {
@@ -2657,7 +2669,10 @@ fn tuple_row_subsumed_by_with(
                 .collect();
             tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
         }
-        MirPattern::EnumVariant(d) | MirPattern::VariantStruct { discriminant: d, .. } => {
+        MirPattern::EnumVariant(d)
+        | MirPattern::VariantStruct {
+            discriminant: d, ..
+        } => {
             let sub: Vec<&[&MirPattern]> = prev_rows
                 .iter()
                 .filter(|r| {

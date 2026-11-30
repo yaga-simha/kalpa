@@ -320,6 +320,7 @@ pub struct InlineStr<const N: usize> {
 
 impl<const N: usize> InlineStr<N> {
     /// Creates an empty, zero-filled [`InlineStr`].
+    #[inline]
     pub const fn new() -> Self {
         Self {
             len: 0,
@@ -328,19 +329,40 @@ impl<const N: usize> InlineStr<N> {
     }
 
     /// Creates an [`InlineStr`] from `s`, truncating cleanly on a UTF-8 char boundary if `s.len() > N`.
+    #[inline]
     pub fn from_str_trunc(s: &str) -> Self {
-        let mut out = Self::new();
-        // Walk back from `min(s.len(), N)` so multi-byte UTF-8 code points are never split.
-        let mut end = s.len().min(N);
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
+        let end = if s.len() <= N {
+            s.len()
+        } else {
+            // Walk back from `N` so multi-byte UTF-8 code points are never split.
+            let mut e = N;
+            while e > 0 && !s.is_char_boundary(e) {
+                e -= 1;
+            }
+            e
+        };
+        let mut bytes = core::mem::MaybeUninit::<[u8; N]>::uninit();
+        let dst = bytes.as_mut_ptr().cast::<u8>();
+        // SAFETY: `end <= N` and `end <= s.len()`, `dst` is writable for `N` bytes and disjoint
+        // from `s`; we initialize `[0..end]` via copy and `[end..N]` via zero-fill so all `N`
+        // bytes are initialized before `assume_init()`.
+        let bytes = unsafe {
+            if end > 0 {
+                core::ptr::copy_nonoverlapping(s.as_ptr(), dst, end);
+            }
+            if end < N {
+                core::ptr::write_bytes(dst.add(end), 0, N - end);
+            }
+            bytes.assume_init()
+        };
+        Self {
+            len: end as u32,
+            bytes,
         }
-        out.bytes[..end].copy_from_slice(&s.as_bytes()[..end]);
-        out.len = end as u32;
-        out
     }
 
     /// Returns the valid UTF-8 prefix currently stored in this buffer (never panics).
+    #[inline]
     pub fn as_str(&self) -> &str {
         // Untrusted guest POD bytes may write `len > N` or invalid UTF-8; clamp defensively.
         let slice = &self.bytes[..(self.len as usize).min(N)];

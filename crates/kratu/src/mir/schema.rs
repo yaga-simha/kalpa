@@ -385,6 +385,13 @@ pub fn standard_host_schema() -> HostSchema {
     }
 }
 
+/// Returns a process-wide cached reference to [`standard_host_schema`] so internal compiler
+/// fallbacks never repeatedly rebuild `HostSchema` on hot paths.
+pub(crate) fn cached_standard_host_schema() -> &'static HostSchema {
+    static SCHEMA: std::sync::OnceLock<HostSchema> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(standard_host_schema)
+}
+
 impl HostSchema {
     /// Returns the canonical built-in Kalpa/Bevy [`HostSchema`].
     ///
@@ -401,8 +408,7 @@ impl HostSchema {
 
     /// Parses a `.kalpa/schema_manifest.json` string into a [`HostSchema`].
     pub fn from_manifest_json(json: &str) -> Result<Self, String> {
-        serde_json::from_str(json)
-            .map_err(|e| format!("failed to parse HostSchema manifest: {e}"))
+        serde_json::from_str(json).map_err(|e| format!("failed to parse HostSchema manifest: {e}"))
     }
 
     /// Loads a [`HostSchema`] manifest file from disk.

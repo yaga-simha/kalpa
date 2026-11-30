@@ -308,7 +308,11 @@ pub(super) fn check_fsm(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
         return;
     };
     let valid_vars: HashSet<&str> = fsm_info.variants.iter().map(|(v, _)| v.as_str()).collect();
-    let fuel_limit = ctx.sys_fuel_limits.get(&fsm_name).copied().unwrap_or(65_536);
+    let fuel_limit = ctx
+        .sys_fuel_limits
+        .get(&fsm_name)
+        .copied()
+        .unwrap_or(65_536);
     let res_params = check_sys_params(
         ctx,
         first_child(node, SyntaxKind::SysParamList)
@@ -458,7 +462,7 @@ impl BodyChecker<'_, '_> {
     ) -> R {
         let scope_depth = self.query_scopes.len();
         self.push_scope();
-        scope.var_scope_depth = self.vars.len().saturating_sub(1);
+        scope.var_scope_depth = self.var_scope_marks.len().saturating_sub(1);
         self.query_scopes.push(scope);
         if let ClosureBinding::Tuple(elems, sp) = binding {
             let visible_terms = self.query_scopes[scope_depth].terms[term_offset..].to_vec();

@@ -100,14 +100,15 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::mem::{offset_of, size_of};
 
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types as clif_types;
 use cranelift_codegen::ir::{self, AtomicRmwOp, InstBuilder, MemFlagsData, StackSlot, Value};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc};
 use kalpa_abi::{
-    ABI_VERSION, CHUNK_STOP, ChunkView, ColView, FOR_EACH_PAR, FOR_EACH_SEQ, KalpaHostApi,
+    ABI_VERSION, CHUNK_STOP, ChunkView, CmdBuf, ColView, FOR_EACH_PAR, FOR_EACH_SEQ, KalpaHostApi,
     KalpaResult, LOG_LEVEL_ERROR, LOG_LEVEL_TRACE, RelationTargetQueryEnv,
 };
 
@@ -116,19 +117,19 @@ use super::data::{
     collect_query_captured_locals, collect_query_opaque_res,
 };
 use super::expr::{
-    alloc_stack_slot, clif_scalar_type, emit_mem_zero, load_val_from_mem, store_val_to_mem,
-    vec_lanes,
+    alloc_stack_slot, clif_scalar_type, emit_mem_copy, emit_mem_zero, load_val_from_mem,
+    store_val_to_mem, vec_lanes,
 };
 use super::types::{JIT_LOOP_FUEL, JIT_STACK_LOG_CAP, KratuError};
 use super::{
-    chunk_cb_signature, helper_signature, init_signature, make_sig, observer_signature,
-    system_signature,
+    cached_fast_isa, chunk_cb_signature, helper_signature, init_signature, make_sig,
+    observer_signature, system_signature,
 };
 use crate::mir::passes::query_uses_entity;
 use crate::mir::{
     AssignOp, BinOp, MirExpr, MirHelperFn, MirLValue, MirModule, MirObserver, MirPattern,
-    MirQueryAccess, MirQueryChain, MirQueryTerm, MirResParam, MirSink, MirStmt, MirSystem,
-    MirType, OptionLayout, align_up,
+    MirQueryAccess, MirQueryChain, MirQueryTerm, MirResParam, MirSink, MirStmt, MirSystem, MirType,
+    OptionLayout, align_up,
 };
 
 /// Frozen host ABI function-table slots invoked by Kratu JIT code.
@@ -260,6 +261,20 @@ pub(crate) struct ChunkColRuntime {
 /// One arm of a value-producing `match` expression: `(pattern, body_stmts, optional_tail_expr)`.
 pub(crate) type MatchExprArm = (MirPattern, Vec<MirStmt>, Option<Box<MirExpr>>);
 
+/// Lazily declared module-local outlined helpers shared across all functions in one [`MirModule`].
+#[derive(Default)]
+pub(crate) struct OutlinedHelpers {
+    pub(crate) fault_log_fn: Option<FuncId>,
+    pub(crate) log_fn: Option<FuncId>,
+    pub(crate) mem_zero_fn: Option<FuncId>,
+    pub(crate) mem_copy_fn: Option<FuncId>,
+    pub(crate) cmd_ensure_fn: Option<FuncId>,
+    pub(crate) cmd_flush_fn: Option<FuncId>,
+    pub(crate) fmt_bytes_fn: Option<FuncId>,
+    pub(crate) fmt_u64_fn: Option<FuncId>,
+    pub(crate) fmt_f64_fn: Option<FuncId>,
+}
+
 /// Module-wide mutable compilation state shared across all functions in one [`MirModule`].
 pub(crate) struct SharedEmitEnv<'a> {
     pub(crate) mir: &'a MirModule,
@@ -267,8 +282,7 @@ pub(crate) struct SharedEmitEnv<'a> {
     pub(crate) helper_funcs: &'a HashMap<String, FuncId>,
     pub(crate) host_syms: &'a HashMap<&'a str, *const u8>,
     pub(crate) leaf_funcs: HashMap<String, FuncId>,
-    pub(crate) fault_log_fn: Option<FuncId>,
-    pub(crate) log_fn: Option<FuncId>,
+    pub(crate) outlined: OutlinedHelpers,
     pub(crate) chunk_cb_queue: Vec<PendingChunkCb>,
     pub(crate) next_cb_id: u32,
     pub(crate) cranelift_ctx: cranelift_codegen::Context,
@@ -356,6 +370,7 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) fuel_limit: u32,
     pub(crate) fuel_ptr: Option<Value>,
     pub(crate) opaque_res_ptrs: HashMap<u32, Value>,
+    pub(crate) ro_res_ptrs: HashMap<u32, Value>,
     pub(crate) locals: HashMap<String, LocalBinding>,
     pub(crate) queries: HashMap<u32, ActiveQuery>,
     pub(crate) in_state_map: &'a HashMap<String, u32>,
@@ -364,8 +379,7 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) loop_stack: Vec<LoopTargets>,
     pub(crate) helper_funcs: &'a HashMap<String, FuncId>,
     pub(crate) leaf_funcs: &'a mut HashMap<String, FuncId>,
-    pub(crate) fault_log_fn: &'a mut Option<FuncId>,
-    pub(crate) log_fn: &'a mut Option<FuncId>,
+    pub(crate) outlined: &'a mut OutlinedHelpers,
     pub(crate) host_syms: &'a HashMap<&'a str, *const u8>,
     pub(crate) chunk_cb_queue: &'a mut Vec<PendingChunkCb>,
     pub(crate) next_cb_id: &'a mut u32,
@@ -377,6 +391,9 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) chunk_count_flush: Option<(Variable, Value, i32, bool)>,
     pub(crate) chunk_reduce_flush: Option<ReduceFlush>,
     pub(crate) straight_line_dirty: Option<(u32, u64)>,
+    pub(crate) dm_hoisted_mask: u64,
+    pub(crate) sincos_cache: Vec<(ir::Block, Value, Value, Value)>,
+    pub(crate) f32_mul_const_cache: Vec<(ir::Block, Value, u32, Value)>,
 }
 
 /// Emits a counted loop `for idx in start..limit` (`unsigned <`), sealing header & body blocks.
@@ -428,8 +445,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         in_state_map: &'a HashMap<String, u32>,
         helper_funcs: &'a HashMap<String, FuncId>,
         leaf_funcs: &'a mut HashMap<String, FuncId>,
-        fault_log_fn: &'a mut Option<FuncId>,
-        log_fn: &'a mut Option<FuncId>,
+        outlined: &'a mut OutlinedHelpers,
         host_syms: &'a HashMap<&'a str, *const u8>,
         chunk_cb_queue: &'a mut Vec<PendingChunkCb>,
         next_cb_id: &'a mut u32,
@@ -459,6 +475,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             fuel_limit: JIT_LOOP_FUEL,
             fuel_ptr: None,
             opaque_res_ptrs: HashMap::new(),
+            ro_res_ptrs: HashMap::new(),
             locals: HashMap::new(),
             queries: HashMap::new(),
             in_state_map,
@@ -467,8 +484,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             loop_stack: Vec::new(),
             helper_funcs,
             leaf_funcs,
-            fault_log_fn,
-            log_fn,
+            outlined,
             host_syms,
             chunk_cb_queue,
             next_cb_id,
@@ -480,6 +496,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             chunk_count_flush: None,
             chunk_reduce_flush: None,
             straight_line_dirty: None,
+            dm_hoisted_mask: 0,
+            sincos_cache: Vec::new(),
+            f32_mul_const_cache: Vec::new(),
         }
     }
 
@@ -502,11 +521,36 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     }
 
     /// Caches live resource pointers for `extern opaque resource` parameters once at entry.
-    pub(crate) fn cache_opaque_res_ptrs(&mut self, params: &[MirResParam]) -> Result<(), KratuError> {
+    pub(crate) fn cache_opaque_res_ptrs(
+        &mut self,
+        params: &[MirResParam],
+    ) -> Result<(), KratuError> {
         for (idx, rp) in params.iter().enumerate() {
             if rp.is_opaque {
                 let ptr = self.call_res_ptr(idx as u32, rp.mutable)?;
                 self.opaque_res_ptrs.insert(idx as u32, ptr);
+            }
+        }
+        Ok(())
+    }
+
+    /// Caches read-only non-opaque resource pointers (`!mutable`) that are read at least twice
+    /// in the top-level body (e.g. `InputSnapshot` across many `is_pressed` checks) so Slot 4 is
+    /// called once instead of dozens of times.
+    pub(crate) fn cache_hot_ro_res_ptrs(
+        &mut self,
+        params: &[MirResParam],
+        body: &[MirStmt],
+    ) -> Result<(), KratuError> {
+        if params.is_empty() {
+            return Ok(());
+        }
+        let mut counts = vec![0u32; params.len()];
+        count_direct_ro_res_stmts(body, &mut counts);
+        for (idx, rp) in params.iter().enumerate() {
+            if !rp.is_opaque && !rp.mutable && counts[idx] >= 2 {
+                let ptr = self.call_res_ptr(idx as u32, false)?;
+                self.ro_res_ptrs.insert(idx as u32, ptr);
             }
         }
         Ok(())
@@ -918,6 +962,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     /// Invokes Slot 4 (`res_ptr`) to fetch a declared singleton POD resource pointer.
     pub(crate) fn call_res_ptr(&mut self, res_idx: u32, is_mut: bool) -> Result<Value, KratuError> {
+        if !is_mut && let Some(&cached) = self.ro_res_ptrs.get(&res_idx) {
+            return Ok(cached);
+        }
         let null_ptr = self.ptr_const(0);
         let Some(sys_ctx) = self.sys_ctx else {
             return Ok(null_ptr);
@@ -959,45 +1006,189 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         )
     }
 
-    /// Invokes Slot 6 (`cmd_flush_or_grow`) to grow a `CmdBuf` slab or flush a stack command scope.
-    pub(crate) fn call_slot6_cmd_grow(
-        &mut self,
-        cmd_buf_ptr: Value,
-        min_bytes: Value,
-    ) -> Result<Value, KratuError> {
-        let err_null = self.i32(i64::from(KalpaResult::ERR_NULL_PTR.0));
-        let Some(sys_ctx) = self.sys_ctx else {
-            return Ok(err_null);
-        };
-        Ok(
-            self.call_slot_ret(AbiSlot::CmdFlushOrGrow, clif_types::I32, err_null, |_| {
-                vec![sys_ctx, cmd_buf_ptr, min_bytes]
-            }),
-        )
-    }
-
     /// Ensures the shared module-local `__kalpa_fault_log` helper is declared and returns its `FuncId`.
     fn ensure_fault_log_fn(&mut self) -> Result<FuncId, KratuError> {
-        if let Some(fid) = *self.fault_log_fn {
+        if let Some(fid) = self.outlined.fault_log_fn {
             return Ok(fid);
         }
         let sig = fault_log_signature(self.module);
         let sym = format!("__kalpa_fault_log_{}", self.mod_prefix);
         let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
-        *self.fault_log_fn = Some(fid);
+        self.outlined.fault_log_fn = Some(fid);
         Ok(fid)
     }
 
     /// Ensures the shared module-local `__kalpa_log` helper is declared and returns its `FuncId`.
     fn ensure_log_fn(&mut self) -> Result<FuncId, KratuError> {
-        if let Some(fid) = *self.log_fn {
+        if let Some(fid) = self.outlined.log_fn {
             return Ok(fid);
         }
         let sig = log_helper_signature(self.module);
         let sym = format!("__kalpa_log_{}", self.mod_prefix);
         let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
-        *self.log_fn = Some(fid);
+        self.outlined.log_fn = Some(fid);
         Ok(fid)
+    }
+
+    fn ensure_mem_zero_fn(&mut self) -> Result<FuncId, KratuError> {
+        if let Some(fid) = self.outlined.mem_zero_fn {
+            return Ok(fid);
+        }
+        let sig = mem_zero_signature(self.module);
+        let sym = format!("__kalpa_mem_zero_{}", self.mod_prefix);
+        let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
+        self.outlined.mem_zero_fn = Some(fid);
+        Ok(fid)
+    }
+
+    fn ensure_mem_copy_fn(&mut self) -> Result<FuncId, KratuError> {
+        if let Some(fid) = self.outlined.mem_copy_fn {
+            return Ok(fid);
+        }
+        let sig = mem_copy_signature(self.module);
+        let sym = format!("__kalpa_mem_copy_{}", self.mod_prefix);
+        let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
+        self.outlined.mem_copy_fn = Some(fid);
+        Ok(fid)
+    }
+
+    fn ensure_cmd_ensure_fn(&mut self) -> Result<FuncId, KratuError> {
+        if let Some(fid) = self.outlined.cmd_ensure_fn {
+            return Ok(fid);
+        }
+        let sig = cmd_ensure_signature(self.module);
+        let sym = format!("__kalpa_cmd_ensure_{}", self.mod_prefix);
+        let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
+        self.outlined.cmd_ensure_fn = Some(fid);
+        Ok(fid)
+    }
+
+    fn ensure_cmd_flush_fn(&mut self) -> Result<FuncId, KratuError> {
+        if let Some(fid) = self.outlined.cmd_flush_fn {
+            return Ok(fid);
+        }
+        let sig = cmd_flush_signature(self.module);
+        let sym = format!("__kalpa_cmd_flush_{}", self.mod_prefix);
+        let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
+        self.outlined.cmd_flush_fn = Some(fid);
+        Ok(fid)
+    }
+
+    fn ensure_fmt_bytes_fn(&mut self) -> Result<FuncId, KratuError> {
+        if let Some(fid) = self.outlined.fmt_bytes_fn {
+            return Ok(fid);
+        }
+        let sig = fmt_bytes_signature(self.module);
+        let sym = format!("__kalpa_fmt_bytes_{}", self.mod_prefix);
+        let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
+        self.outlined.fmt_bytes_fn = Some(fid);
+        Ok(fid)
+    }
+
+    fn ensure_fmt_u64_fn(&mut self) -> Result<FuncId, KratuError> {
+        if let Some(fid) = self.outlined.fmt_u64_fn {
+            return Ok(fid);
+        }
+        let sig = fmt_u64_signature(self.module);
+        let sym = format!("__kalpa_fmt_u64_{}", self.mod_prefix);
+        let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
+        self.outlined.fmt_u64_fn = Some(fid);
+        Ok(fid)
+    }
+
+    fn ensure_fmt_f64_fn(&mut self) -> Result<FuncId, KratuError> {
+        if let Some(fid) = self.outlined.fmt_f64_fn {
+            return Ok(fid);
+        }
+        let _ = self.ensure_fmt_bytes_fn()?;
+        let _ = self.ensure_fmt_u64_fn()?;
+        let sig = fmt_f64_signature(self.module);
+        let sym = format!("__kalpa_fmt_f64_{}", self.mod_prefix);
+        let fid = self.module.declare_function(&sym, Linkage::Local, &sig)?;
+        self.outlined.fmt_f64_fn = Some(fid);
+        Ok(fid)
+    }
+
+    /// Zero-fills `size` bytes at `dst`, outlining loops `> 64 B` to `__kalpa_mem_zero`.
+    pub(crate) fn mem_zero(&mut self, dst: Value, size: u32) -> Result<(), KratuError> {
+        if size == 0 {
+            return Ok(());
+        }
+        if size <= 64 {
+            emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+            return Ok(());
+        }
+        let len_v = self.ptr_const(i64::from(size));
+        self.mem_zero_dyn(dst, len_v)
+    }
+
+    /// Zero-fills a dynamic `len` byte count at `dst` via outlined `__kalpa_mem_zero`.
+    pub(crate) fn mem_zero_dyn(&mut self, dst: Value, len: Value) -> Result<(), KratuError> {
+        let fid = self.ensure_mem_zero_fn()?;
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[dst, len]);
+        Ok(())
+    }
+
+    /// Copies `size` bytes from `src` to `dst`, outlining loops `> 64 B` to `__kalpa_mem_copy`.
+    pub(crate) fn mem_copy(&mut self, dst: Value, src: Value, size: u32) -> Result<(), KratuError> {
+        if size == 0 {
+            return Ok(());
+        }
+        if size <= 64 {
+            emit_mem_copy(&mut self.builder, self.ptr_ty, dst, src, size);
+            return Ok(());
+        }
+        let fid = self.ensure_mem_copy_fn()?;
+        let len_v = self.ptr_const(i64::from(size));
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[dst, src, len_v]);
+        Ok(())
+    }
+
+    /// Stores a register scalar or POD aggregate into `dst`, using outlined `__kalpa_mem_copy` for `> 64 B`.
+    pub(crate) fn store_val_into(
+        &mut self,
+        dst: Value,
+        ty: &MirType,
+        val: Value,
+    ) -> Result<(), KratuError> {
+        if clif_scalar_type(ty).is_some() {
+            self.store(val, dst, 0);
+        } else if ty.size() > 0 {
+            self.mem_copy(dst, val, ty.size())?;
+        }
+        Ok(())
+    }
+
+    /// Ensures `cmd_buf_ptr` has capacity for `total_bytes` via outlined `__kalpa_cmd_ensure`,
+    /// returning the writable record pointer (`ptr + cursor`) or `0` on failure.
+    pub(crate) fn call_cmd_ensure(
+        &mut self,
+        cmd_buf_ptr: Value,
+        total_bytes: Value,
+    ) -> Result<Value, KratuError> {
+        let Some(sys_ctx) = self.sys_ctx else {
+            return Ok(self.ptr_const(0));
+        };
+        let fid = self.ensure_cmd_ensure_fn()?;
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        let call = self
+            .builder
+            .ins()
+            .call(fref, &[sys_ctx, cmd_buf_ptr, total_bytes]);
+        Ok(self.builder.inst_results(call)[0])
+    }
+
+    /// Flushes a standalone stack-local `CmdBuf` via outlined `__kalpa_cmd_flush`.
+    pub(crate) fn call_cmd_flush(&mut self, cmd_buf_ptr: Value) -> Result<(), KratuError> {
+        let Some(sys_ctx) = self.sys_ctx else {
+            return Ok(());
+        };
+        let fid = self.ensure_cmd_flush_fn()?;
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[sys_ctx, cmd_buf_ptr]);
+        Ok(())
     }
 
     /// Emits a compact direct call to the outlined `__kalpa_fault_log` helper for zero-fault guards.
@@ -1145,10 +1336,11 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         if let Some(dm_var) = self.dirty_mask_var
             && col_idx < 63
         {
-            let cur = self.builder.use_var(dm_var);
-            let bit = self.i64(1i64 << col_idx);
-            let next = self.builder.ins().bor(cur, bit);
-            self.builder.def_var(dm_var, next);
+            if (self.dm_hoisted_mask & (1u64 << col_idx)) == 0 {
+                let cur = self.builder.use_var(dm_var);
+                let next = self.builder.ins().bor_imm_u(cur, 1i64 << col_idx);
+                self.builder.def_var(dm_var, next);
+            }
             let prev = match self.straight_line_dirty {
                 Some((sq, m)) if sq == q_idx => m,
                 _ => 0,
@@ -1189,6 +1381,17 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 } else if clif_scalar_type(ty).is_some() {
                     let v = self.eval_expr_for_type(expr, ty)?;
                     self.bind_local_val(name, ty, v, *mutable);
+                } else if !*mutable && vec_lanes(ty).is_some() {
+                    let v = self.eval_vec_simd(expr)?;
+                    let var = self.builder.declare_var(clif_types::F32X4);
+                    self.builder.def_var(var, v);
+                    self.locals.insert(
+                        name.clone(),
+                        LocalBinding::SimdVec {
+                            var,
+                            ty: ty.clone(),
+                        },
+                    );
                 } else {
                     let (sz, al) = ty.layout();
                     let ss = alloc_stack_slot(&mut self.builder, sz, al);
@@ -1554,9 +1757,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                     query_idx, col_idx, ..
                 } => {
                     if let Some(ActiveQuery::Chunk { cols, .. }) = self.queries.get(query_idx) {
-                        return cols
-                            .iter()
-                            .any(|c| c.col_idx == *col_idx && self.is_sync_component_name(&c.comp_name));
+                        return cols.iter().any(|c| {
+                            c.col_idx == *col_idx && self.is_sync_component_name(&c.comp_name)
+                        });
                     }
                     return false;
                 }
@@ -1581,14 +1784,19 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     fn simd_vecs_not_equal(&mut self, ty: &MirType, a: Value, b: Value) -> Value {
         let lanes = vec_lanes(ty).unwrap_or(4);
-        let mut any_ne = self.i8(0);
-        for lane in 0..lanes {
-            let la = self.builder.ins().extractlane(a, lane as u8);
-            let lb = self.builder.ins().extractlane(b, lane as u8);
-            let ne = self.builder.ins().fcmp(FloatCC::NotEqual, la, lb);
-            any_ne = self.builder.ins().bor(any_ne, ne);
-        }
-        any_ne
+        let ne = self.builder.ins().fcmp(FloatCC::NotEqual, a, b);
+        let masked = match lanes {
+            2 => {
+                let m = self.i32x4_const([-1, -1, 0, 0]);
+                self.builder.ins().band(ne, m)
+            }
+            3 => {
+                let m = self.i32x4_const([-1, -1, -1, 0]);
+                self.builder.ins().band(ne, m)
+            }
+            _ => ne,
+        };
+        self.builder.ins().vany_true(masked)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1642,7 +1850,8 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 let (sz, al) = lhs_ty.layout();
                 let tmp = self.alloc_stack_buf(sz, al);
                 self.eval_into_mem(expr, tmp, Some(lhs_ty))?;
-                let eq = self.apply_binary_vals(BinOp::Eq, lhs_ty, addr, lhs_ty, tmp, &MirType::Bool)?;
+                let eq =
+                    self.apply_binary_vals(BinOp::Eq, lhs_ty, addr, lhs_ty, tmp, &MirType::Bool)?;
                 let changed = self.bool_not(eq);
                 self.emit_if(changed, |ctx| {
                     crate::jit::expr::emit_mem_copy(&mut ctx.builder, ctx.ptr_ty, addr, tmp, sz);
@@ -1655,8 +1864,27 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             self.eval_into_mem(expr, addr, Some(lhs_ty))?;
         } else if vec_lanes(lhs_ty).is_some() {
             let lv_simd = self.load_f32x4(addr, lhs_ty);
-            let res_simd =
-                self.apply_vec_binary_rhs_simd(assign_to_binop(op), lv_simd, rhs_ty, expr)?;
+            let res_simd = if op == AssignOp::AddAssign
+                && let MirExpr::Binary {
+                    op: BinOp::Mul,
+                    lhs: mul_lhs,
+                    rhs: mul_rhs,
+                    ..
+                } = expr
+                && vec_lanes(&mul_lhs.ty()).is_some()
+                && !matches!(mul_lhs.ty(), MirType::Quat | MirType::Mat4)
+            {
+                let a = self.eval_vec_simd(mul_lhs)?;
+                let b = if vec_lanes(&mul_rhs.ty()).is_some() {
+                    self.eval_vec_simd(mul_rhs)?
+                } else {
+                    let s = self.eval_expr(mul_rhs)?;
+                    self.splat_f32x4(s)
+                };
+                self.fma_or_mul_add(a, b, lv_simd)
+            } else {
+                self.apply_vec_binary_rhs_simd(assign_to_binop(op), lv_simd, rhs_ty, expr)?
+            };
             self.store_f32x4_to_mem(addr, lhs_ty, res_simd);
         } else {
             let rv = self.eval_expr(expr)?;
@@ -1973,259 +2201,72 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     /// below Darwin's 4 KiB stack-probe guard page) and delivers it via Slot 12.
     fn emit_stack_log(&mut self, level: u8, fmt: &str, args: &[MirExpr]) -> Result<(), KratuError> {
         let buf = self.alloc_stack_buf(JIT_STACK_LOG_CAP as u32, 16);
-        let cursor = self.builder.declare_var(self.ptr_ty);
+        let cur_ptr = self.alloc_stack_buf(8, 8);
         let z = self.ptr_const(0);
-        self.builder.def_var(cursor, z);
+        self.store(z, cur_ptr, 0);
 
         for (i, part) in fmt.split("{}").enumerate() {
             if !part.is_empty() {
                 let (sp, sl) = self.intern_str_ptr_len(part);
-                self.append_log_utf8_bytes(buf, cursor, sp, sl);
+                self.call_fmt_bytes(buf, cur_ptr, sp, sl)?;
             }
             if let Some(arg) = args.get(i) {
                 let val = self.eval_expr(arg)?;
-                self.append_log_arg(buf, cursor, val, &arg.ty());
+                self.append_log_arg(buf, cur_ptr, val, &arg.ty())?;
             }
         }
-        let total_len = self.builder.use_var(cursor);
+        let total_len = self.load(self.ptr_ty, cur_ptr, 0);
         let tgt = self.mir.name.clone();
         self.call_slot12_log(u32::from(level), &tgt, buf, total_len)?;
         Ok(())
     }
 
-    /// Appends UTF-8 bytes into `buf[cursor..512]`, backing up past any split UTF-8
-    /// continuation byte (`(byte & 0xC0) == 0x80`) when truncated.
-    fn append_log_utf8_bytes(&mut self, buf: Value, cursor: Variable, src: Value, src_len: Value) {
-        let cur = self.builder.use_var(cursor);
-        let cap = self.ptr_const(JIT_STACK_LOG_CAP as i64);
-        let avail = self.builder.ins().isub(cap, cur);
-        let truncated = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, src_len, avail);
-        let copy_len_v = self.builder.declare_var(self.ptr_ty);
-        let raw_copy = self.builder.ins().umin(src_len, avail);
-        self.builder.def_var(copy_len_v, raw_copy);
-
-        let (adj_hdr, do_copy) = (self.builder.create_block(), self.builder.create_block());
-        self.builder
-            .ins()
-            .brif(truncated, adj_hdr, &[], do_copy, &[]);
-
-        self.builder.switch_to_block(adj_hdr);
-        let cl = self.builder.use_var(copy_len_v);
-        let gt0 = self
-            .builder
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedGreaterThan, cl, 0);
-        self.guard_or_jump(gt0, do_copy);
-        let p = self.builder.ins().iadd(src, cl);
-        let b = self.load(clif_types::I8, p, 0);
-        let masked = self.builder.ins().band_imm_s(b, 0xC0);
-        let is_cont = self.builder.ins().icmp_imm_u(IntCC::Equal, masked, 0x80);
-        self.guard_or_jump(is_cont, do_copy);
-        let cl_dec = self.builder.ins().iadd_imm_s(cl, -1);
-        self.builder.def_var(copy_len_v, cl_dec);
-        self.builder.ins().jump(adj_hdr, &[]);
-        self.builder.seal_block(adj_hdr);
-
-        self.builder.switch_to_block(do_copy);
-        self.builder.seal_block(do_copy);
-        let final_len = self.builder.use_var(copy_len_v);
-        let zero = self.ptr_const(0);
-        let flags = MemFlagsData::new();
-        emit_counted_loop(&mut self.builder, self.ptr_ty, zero, final_len, |b, i| {
-            let sp = b.ins().iadd(src, i);
-            let cur_plus = b.ins().iadd(cur, i);
-            let dp = b.ins().iadd(buf, cur_plus);
-            let ch = b.ins().load(clif_types::I8, flags, sp, 0);
-            b.ins().store(flags, ch, dp, 0);
-        });
-        let new_cur = self.builder.ins().iadd(cur, final_len);
-        self.builder.def_var(cursor, new_cur);
+    fn call_fmt_bytes(
+        &mut self,
+        buf: Value,
+        cur_ptr: Value,
+        src: Value,
+        src_len: Value,
+    ) -> Result<(), KratuError> {
+        let fid = self.ensure_fmt_bytes_fn()?;
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[buf, cur_ptr, src, src_len]);
+        Ok(())
     }
 
-    fn append_log_ascii_byte(&mut self, buf: Value, cursor: Variable, byte_val: Value) {
-        let cur = self.builder.use_var(cursor);
-        let ok =
-            self.builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedLessThan, cur, JIT_STACK_LOG_CAP as i64);
-        self.emit_if(ok, |ctx| {
-            let dp = ctx.builder.ins().iadd(buf, cur);
-            ctx.store(byte_val, dp, 0);
-            let next = ctx.builder.ins().iadd_imm_s(cur, 1);
-            ctx.builder.def_var(cursor, next);
-        });
-    }
-
-    fn append_log_char(&mut self, buf: Value, cursor: Variable, ch: u8) {
-        let v = self.i8(i64::from(ch));
-        self.append_log_ascii_byte(buf, cursor, v);
-    }
-
-    fn append_log_lit(&mut self, buf: Value, cursor: Variable, s: &str) {
+    fn call_fmt_lit(&mut self, buf: Value, cur_ptr: Value, s: &str) -> Result<(), KratuError> {
         let (sp, sl) = self.intern_str_ptr_len(s);
-        self.append_log_utf8_bytes(buf, cursor, sp, sl);
+        self.call_fmt_bytes(buf, cur_ptr, sp, sl)
     }
 
-    /// Formats a `u64` in base 10 via reciprocal multiplication ([`emit_div_rem_10`]).
-    fn append_log_u64(&mut self, buf: Value, cursor: Variable, val: Value) {
-        let tmp_ptr = self.alloc_stack_buf(24, 1);
-        let len_v = self.builder.declare_var(self.ptr_ty);
-        let cur_v = self.builder.declare_var(clif_types::I64);
-        let z = self.ptr_const(0);
-        self.builder.def_var(len_v, z);
-        self.builder.def_var(cur_v, val);
-
-        let (hdr, rev_hdr, done) = (
-            self.builder.create_block(),
-            self.builder.create_block(),
-            self.builder.create_block(),
-        );
-        self.builder.ins().jump(hdr, &[]);
-
-        self.builder.switch_to_block(hdr);
-        let v = self.builder.use_var(cur_v);
-        let (q, rem) = emit_div_rem_10(&mut self.builder, v);
-        let digit = self.builder.ins().iadd_imm_s(rem, i64::from(b'0'));
-        let digit8 = self.builder.ins().ireduce(clif_types::I8, digit);
-        let l = self.builder.use_var(len_v);
-        let tp = self.builder.ins().iadd(tmp_ptr, l);
-        self.store(digit8, tp, 0);
-        let l1 = self.builder.ins().iadd_imm_s(l, 1);
-        self.builder.def_var(len_v, l1);
-        self.builder.def_var(cur_v, q);
-        let nz = self.builder.ins().icmp_imm_u(IntCC::NotEqual, q, 0);
-        self.builder.ins().brif(nz, hdr, &[], rev_hdr, &[]);
-        self.builder.seal_block(hdr);
-
-        self.builder.switch_to_block(rev_hdr);
-        let rem_len = self.builder.use_var(len_v);
-        let gt0 = self
-            .builder
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedGreaterThan, rem_len, 0);
-        self.guard_or_jump(gt0, done);
-        let r1 = self.builder.ins().iadd_imm_s(rem_len, -1);
-        self.builder.def_var(len_v, r1);
-        let sp = self.builder.ins().iadd(tmp_ptr, r1);
-        let ch = self.load(clif_types::I8, sp, 0);
-        self.append_log_ascii_byte(buf, cursor, ch);
-        self.builder.ins().jump(rev_hdr, &[]);
-        self.builder.seal_block(rev_hdr);
-
-        self.builder.switch_to_block(done);
-        self.builder.seal_block(done);
+    fn call_fmt_u64(&mut self, buf: Value, cur_ptr: Value, val: Value) -> Result<(), KratuError> {
+        let fid = self.ensure_fmt_u64_fn()?;
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[buf, cur_ptr, val]);
+        Ok(())
     }
 
-    /// Formats an `f64` with 3 decimal places (`NaN`, `[-]inf`, `[-]<large>` for `>= 1e15`),
-    /// handling rounding carry (`1.9999 -> 2.000`) with zero hardware division.
-    fn append_log_f64(&mut self, buf: Value, cursor: Variable, val: Value) {
-        let done_b = self.builder.create_block();
-
-        let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, val, val);
-        let not_nan = self.builder.create_block();
-        let nan_b = self.builder.create_block();
-        self.builder.ins().brif(is_nan, nan_b, &[], not_nan, &[]);
-        self.builder.switch_to_block(nan_b);
-        self.builder.seal_block(nan_b);
-        self.append_log_lit(buf, cursor, "NaN");
-        self.builder.ins().jump(done_b, &[]);
-
-        self.builder.switch_to_block(not_nan);
-        self.builder.seal_block(not_nan);
-        let zero = self.builder.ins().f64const(0.0);
-        let is_neg = self.builder.ins().fcmp(FloatCC::LessThan, val, zero);
-        let av = self.emit_branch(
-            is_neg,
-            clif_types::F64,
-            |ctx| {
-                ctx.append_log_char(buf, cursor, b'-');
-                ctx.builder.ins().fneg(val)
-            },
-            |_| val,
-        );
-
-        let max_f = self.builder.ins().f64const(f64::MAX);
-        let is_inf = self.builder.ins().fcmp(FloatCC::GreaterThan, av, max_f);
-        let (inf_b, fin_chk) = (self.builder.create_block(), self.builder.create_block());
-        self.builder.ins().brif(is_inf, inf_b, &[], fin_chk, &[]);
-        self.builder.switch_to_block(inf_b);
-        self.builder.seal_block(inf_b);
-        self.append_log_lit(buf, cursor, "inf");
-        self.builder.ins().jump(done_b, &[]);
-
-        self.builder.switch_to_block(fin_chk);
-        self.builder.seal_block(fin_chk);
-        let lim = self.builder.ins().f64const(1e15);
-        let too_big = self
-            .builder
-            .ins()
-            .fcmp(FloatCC::GreaterThanOrEqual, av, lim);
-        let (big_b, fin_b) = (self.builder.create_block(), self.builder.create_block());
-        self.builder.ins().brif(too_big, big_b, &[], fin_b, &[]);
-        self.builder.switch_to_block(big_b);
-        self.builder.seal_block(big_b);
-        self.append_log_lit(buf, cursor, "<large>");
-        self.builder.ins().jump(done_b, &[]);
-
-        self.builder.switch_to_block(fin_b);
-        self.builder.seal_block(fin_b);
-        let ip = self.builder.ins().fcvt_to_uint_sat(clif_types::I64, av);
-        let ipf = self.builder.ins().fcvt_from_uint(clif_types::F64, ip);
-        let frac = self.builder.ins().fsub(av, ipf);
-        let k1000 = self.builder.ins().f64const(1000.0);
-        let half = self.builder.ins().f64const(0.5);
-        let scaled = self.builder.ins().fmul(frac, k1000);
-        let rounded = self.builder.ins().fadd(scaled, half);
-        let f_int_raw = self
-            .builder
-            .ins()
-            .fcvt_to_uint_sat(clif_types::I64, rounded);
-        // Carry handling (e.g. `1.9999` -> `f_int_raw == 1000` -> `2.000`).
-        let carry =
-            self.builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, f_int_raw, 1000);
-        let ip_plus_1 = self.builder.ins().iadd_imm_s(ip, 1);
-        let ip_adj = self.builder.ins().select(carry, ip_plus_1, ip);
-        let f_sub = self.builder.ins().iadd_imm_s(f_int_raw, -1000);
-        let f_int = self.builder.ins().select(carry, f_sub, f_int_raw);
-
-        self.append_log_u64(buf, cursor, ip_adj);
-        self.append_log_char(buf, cursor, b'.');
-        let (q1, d0) = emit_div_rem_10(&mut self.builder, f_int);
-        let (q2, d1) = emit_div_rem_10(&mut self.builder, q1);
-        let (_, d2) = emit_div_rem_10(&mut self.builder, q2);
-        for d in [d2, d1, d0] {
-            let dc = self.builder.ins().iadd_imm_s(d, i64::from(b'0'));
-            let dc8 = self.builder.ins().ireduce(clif_types::I8, dc);
-            self.append_log_ascii_byte(buf, cursor, dc8);
-        }
-        self.builder.ins().jump(done_b, &[]);
-
-        self.builder.switch_to_block(done_b);
-        self.builder.seal_block(done_b);
+    fn call_fmt_f64(&mut self, buf: Value, cur_ptr: Value, val: Value) -> Result<(), KratuError> {
+        let fid = self.ensure_fmt_f64_fn()?;
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[buf, cur_ptr, val]);
+        Ok(())
     }
 
-    fn append_log_arg(&mut self, buf: Value, cursor: Variable, val: Value, ty: &MirType) {
+    fn append_log_arg(
+        &mut self,
+        buf: Value,
+        cur_ptr: Value,
+        val: Value,
+        ty: &MirType,
+    ) -> Result<(), KratuError> {
         match ty {
             MirType::Bool => {
-                let (tb, fb, mb) = (
-                    self.builder.create_block(),
-                    self.builder.create_block(),
-                    self.builder.create_block(),
-                );
-                self.builder.ins().brif(val, tb, &[], fb, &[]);
-                for (blk, text) in [(tb, "true"), (fb, "false")] {
-                    self.builder.switch_to_block(blk);
-                    self.builder.seal_block(blk);
-                    self.append_log_lit(buf, cursor, text);
-                    self.builder.ins().jump(mb, &[]);
-                }
-                self.builder.switch_to_block(mb);
-                self.builder.seal_block(mb);
+                let (tp, tl) = self.intern_str_ptr_len("true");
+                let (fp, fl) = self.intern_str_ptr_len("false");
+                let sp = self.builder.ins().select(val, tp, fp);
+                let sl = self.builder.ins().select(val, tl, fl);
+                self.call_fmt_bytes(buf, cur_ptr, sp, sl)?;
             }
             MirType::U8
             | MirType::U16
@@ -2234,31 +2275,31 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             | MirType::Usize
             | MirType::Enum { .. } => {
                 let u = self.extend_to_i64(val, false);
-                self.append_log_u64(buf, cursor, u);
+                self.call_fmt_u64(buf, cur_ptr, u)?;
             }
             MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 => {
                 let s = self.extend_to_i64(val, true);
                 let is_neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, s, 0);
-                let mag = self.emit_branch(
+                let mag = self.emit_branch_res::<KratuError, _, _>(
                     is_neg,
                     clif_types::I64,
                     |ctx| {
-                        ctx.append_log_char(buf, cursor, b'-');
-                        ctx.builder.ins().ineg(s)
+                        ctx.call_fmt_lit(buf, cur_ptr, "-")?;
+                        Ok(ctx.builder.ins().ineg(s))
                     },
-                    |_| s,
-                );
-                self.append_log_u64(buf, cursor, mag);
+                    |_| Ok(s),
+                )?;
+                self.call_fmt_u64(buf, cur_ptr, mag)?;
             }
             MirType::F32 => {
                 let f64v = self.builder.ins().fpromote(clif_types::F64, val);
-                self.append_log_f64(buf, cursor, f64v);
+                self.call_fmt_f64(buf, cur_ptr, f64v)?;
             }
-            MirType::F64 => self.append_log_f64(buf, cursor, val),
+            MirType::F64 => self.call_fmt_f64(buf, cur_ptr, val)?,
             MirType::Entity => {
-                self.append_log_lit(buf, cursor, "Entity(");
-                self.append_log_u64(buf, cursor, val);
-                self.append_log_char(buf, cursor, b')');
+                self.call_fmt_lit(buf, cur_ptr, "Entity(")?;
+                self.call_fmt_u64(buf, cur_ptr, val)?;
+                self.call_fmt_lit(buf, cur_ptr, ")")?;
             }
             MirType::InlineStr(cap) => {
                 let raw_len = self.load(clif_types::I32, val, 0);
@@ -2266,23 +2307,24 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 let clen = self.builder.ins().umin(raw_len, cap_v);
                 let clen_ptr = self.builder.ins().uextend(self.ptr_ty, clen);
                 let sp = self.ptr_add(val, 4);
-                self.append_log_utf8_bytes(buf, cursor, sp, clen_ptr);
+                self.call_fmt_bytes(buf, cur_ptr, sp, clen_ptr)?;
             }
             _ if vec_lanes(ty).is_some() => {
                 let lanes = vec_lanes(ty).unwrap_or(0);
-                self.append_log_char(buf, cursor, b'(');
+                self.call_fmt_lit(buf, cur_ptr, "(")?;
                 for i in 0..lanes {
                     if i > 0 {
-                        self.append_log_lit(buf, cursor, ", ");
+                        self.call_fmt_lit(buf, cur_ptr, ", ")?;
                     }
                     let fv = self.load_f32_lane(val, i);
                     let f64v = self.builder.ins().fpromote(clif_types::F64, fv);
-                    self.append_log_f64(buf, cursor, f64v);
+                    self.call_fmt_f64(buf, cur_ptr, f64v)?;
                 }
-                self.append_log_char(buf, cursor, b')');
+                self.call_fmt_lit(buf, cur_ptr, ")")?;
             }
-            _ => self.append_log_lit(buf, cursor, "<pod>"),
+            _ => self.call_fmt_lit(buf, cur_ptr, "<pod>")?,
         }
+        Ok(())
     }
 
     // --- Query Chain Lowering (Slot 5 `.entity()` & Unified Slot 2 `for_each_chunk`) ---
@@ -2558,7 +2600,10 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         } else {
             None
         };
-        let fuel_offset = if chain.parallel {
+        let uses_fuel = !chain.parallel || chain_uses_fuel(chain);
+        let fuel_offset = if !uses_fuel {
+            None
+        } else if chain.parallel {
             Some(alloc_ud(4, 4))
         } else {
             self.fuel_ptr.map(|_| alloc_ud(8, 8))
@@ -2659,7 +2704,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         );
 
         if !chain.parallel {
-            self.reload_fuel_from_ptr();
+            if uses_fuel {
+                self.reload_fuel_from_ptr();
+            }
             for cap in &captures {
                 if cap.is_scalar && cap.mutable {
                     match self.locals.get(&cap.name).cloned() {
@@ -2803,6 +2850,31 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
 // --- Top-Level Function Emitters ---
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CompileTier {
+    /// `opt_level = none`: skips egraph mid-end for cold glue/init/loop-free entrypoints.
+    Fast,
+    /// `opt_level = speed`: full Cranelift optimizer for hot chunk callbacks, helpers, and loops.
+    Speed,
+}
+
+fn stmts_have_loop(stmts: &[MirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        MirStmt::ForRange { .. } => true,
+        MirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_have_loop(then_body) || stmts_have_loop(else_body),
+        MirStmt::Match { arms, .. } => arms.iter().any(|(_, b)| stmts_have_loop(b)),
+        MirStmt::LetPat {
+            else_body: Some(eb),
+            ..
+        } => stmts_have_loop(eb),
+        _ => false,
+    })
+}
+
 /// Shared prologue/epilogue harness that builds, verifies, defines, and clears a Cranelift function.
 #[allow(clippy::too_many_arguments)]
 fn emit_jit_fn<F>(
@@ -2812,6 +2884,7 @@ fn emit_jit_fn<F>(
     func_id: FuncId,
     label: &str,
     sig: ir::Signature,
+    tier: CompileTier,
     in_state_map: &HashMap<String, u32>,
     env: &mut SharedEmitEnv<'_>,
     clif_out: Option<&mut String>,
@@ -2827,8 +2900,7 @@ where
         helper_funcs,
         host_syms,
         leaf_funcs,
-        fault_log_fn,
-        log_fn,
+        outlined,
         chunk_cb_queue,
         next_cb_id,
         cranelift_ctx,
@@ -2847,8 +2919,7 @@ where
             in_state_map,
             helper_funcs,
             leaf_funcs,
-            fault_log_fn,
-            log_fn,
+            outlined,
             host_syms,
             chunk_cb_queue,
             next_cb_id,
@@ -2861,7 +2932,7 @@ where
         build_body(&mut ectx, params)?;
         ectx.builder.finalize(target_cfg);
     }
-    verify_and_define(module, func_id, label, cranelift_ctx, clif_out)
+    verify_and_define(module, func_id, label, tier, cranelift_ctx, clif_out)
 }
 
 /// Emits `kalpa_module_init(api, load_ctx, host_ctx, mod_ctx) -> KalpaResult`.
@@ -3077,7 +3148,14 @@ pub(crate) fn emit_init_fn(
         b.ins().return_(&[err_code]);
         b.finalize(target_cfg);
     }
-    verify_and_define(module, init_func_id, "kalpa_module_init", ctx, clif_out)
+    verify_and_define(
+        module,
+        init_func_id,
+        "kalpa_module_init",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
 }
 
 /// Emits a module-local pure helper function (`__kalpa_fn_*`).
@@ -3100,6 +3178,7 @@ pub(crate) fn emit_helper_fn(
         func_id,
         &hfn.name,
         sig,
+        CompileTier::Speed,
         &empty_states,
         env,
         clif_out,
@@ -3141,6 +3220,11 @@ pub(crate) fn emit_system_fn(
 ) -> Result<(), KratuError> {
     let sig = system_signature(module);
     let mir = env.mir;
+    let tier = if stmts_have_loop(&sys.body) {
+        CompileTier::Speed
+    } else {
+        CompileTier::Fast
+    };
     emit_jit_fn(
         module,
         data,
@@ -3148,6 +3232,7 @@ pub(crate) fn emit_system_fn(
         func_id,
         &sys.name,
         sig,
+        tier,
         in_state_map,
         env,
         clif_out,
@@ -3156,6 +3241,7 @@ pub(crate) fn emit_system_fn(
             ectx.init_fuel_with_slot_limit(limit);
             ectx.sys_ctx = Some(params[0]);
             ectx.cache_opaque_res_ptrs(&sys.params)?;
+            ectx.cache_hot_ro_res_ptrs(&sys.params, &sys.body)?;
             if !ectx.emit_stmts(&sys.body)? {
                 ectx.builder.ins().return_(&[]);
             }
@@ -3185,6 +3271,7 @@ pub(crate) fn emit_when_wrapper_fn(
         w.func_id,
         &w.label,
         sig,
+        CompileTier::Fast,
         &w.in_state_res_idx,
         env,
         clif_out,
@@ -3228,6 +3315,11 @@ pub(crate) fn emit_observer_fn(
 ) -> Result<(), KratuError> {
     let sig = observer_signature(module);
     let mir = env.mir;
+    let tier = if stmts_have_loop(&obs.body) {
+        CompileTier::Speed
+    } else {
+        CompileTier::Fast
+    };
     emit_jit_fn(
         module,
         data,
@@ -3235,6 +3327,7 @@ pub(crate) fn emit_observer_fn(
         func_id,
         &obs.name,
         sig,
+        tier,
         in_state_map,
         env,
         clif_out,
@@ -3242,6 +3335,7 @@ pub(crate) fn emit_observer_fn(
             ectx.init_fuel_with_slot_limit(obs.fuel_limit.unwrap_or(JIT_LOOP_FUEL));
             ectx.sys_ctx = Some(params[0]);
             ectx.cache_opaque_res_ptrs(&obs.params)?;
+            ectx.cache_hot_ro_res_ptrs(&obs.params, &obs.body)?;
             ectx.event_target = Some(params[1]);
             if let Some(tb) = &obs.target_binding {
                 ectx.bind_local_val(tb, &MirType::Entity, params[1], false);
@@ -3329,6 +3423,7 @@ pub(crate) fn emit_chunk_cb(
         pcb.func_id,
         &cb_label,
         sig,
+        CompileTier::Speed,
         &pcb.in_state_map,
         env,
         clif_out,
@@ -3339,7 +3434,10 @@ pub(crate) fn emit_chunk_cb(
             let (chunk_ptr, ud_ptr) = (params[0], params[1]);
             let z64 = ectx.i64(0);
 
-            let par_row_fuel = if let Some(foff) = pcb.fuel_offset {
+            let uses_fuel = pcb.fuel_offset.is_some() || chain_uses_fuel(&pcb.chain);
+            let par_row_fuel = if !uses_fuel {
+                None
+            } else if let Some(foff) = pcb.fuel_offset {
                 if pcb.chain.parallel {
                     let cap = ectx.load(clif_types::I32, ud_ptr, foff);
                     let max_f = ectx.i32(i64::from(pcb.fuel_limit));
@@ -3402,7 +3500,17 @@ pub(crate) fn emit_chunk_cb(
             }
 
             for cap in &pcb.captures {
-                let b = if cap.is_scalar {
+                let b = if cap.is_scalar && !cap.mutable {
+                    let cty = clif_scalar_type(&cap.ty).unwrap_or(ptr_ty);
+                    let val = ectx.load(cty, ud_ptr, cap.offset);
+                    let var = ectx.builder.declare_var(cty);
+                    ectx.builder.def_var(var, val);
+                    LocalBinding::Scalar {
+                        var,
+                        ty: cap.ty.clone(),
+                        mutable: false,
+                    }
+                } else if cap.is_scalar {
                     LocalBinding::UserDataScalar {
                         ud_ptr,
                         offset: cap.offset,
@@ -3618,6 +3726,50 @@ pub(crate) fn emit_chunk_cb(
                     None
                 };
 
+            // Hoist unconditional dirty-mask bits for straight-line non-sync `Update`/`ForEach`.
+            if let MirSink::Update { body, .. } | MirSink::ForEach { body } = &pcb.chain.sink
+                && pcb.chain.filter.is_none()
+                && pcb.named_offset.is_none()
+                && hoisted_cols.iter().all(|hc| hc.fticks_nn.is_none())
+            {
+                let mask = collect_unconditional_dirty_mask(
+                    body,
+                    pcb.chain.query_idx,
+                    &hoisted_cols,
+                    ectx,
+                );
+                if mask != 0 {
+                    ectx.dm_hoisted_mask = mask;
+                    let mv = ectx.i64(mask as i64);
+                    ectx.builder.def_var(dm_var, mv);
+                }
+            }
+
+            // O(1) fast-path for unfiltered `MirSink::Count` (no filter, name, or tick guards).
+            if matches!(pcb.chain.sink, MirSink::Count)
+                && pcb.chain.filter.is_none()
+                && pcb.named_offset.is_none()
+                && hoisted_cols.iter().all(|hc| hc.fticks_nn.is_none())
+            {
+                if let Some((cnt_var, _, _, _)) = ectx.chunk_count_flush {
+                    let len64 = if ptr_ty == clif_types::I64 {
+                        chunk_len
+                    } else {
+                        ectx.builder.ins().uextend(clif_types::I64, chunk_len)
+                    };
+                    ectx.builder.def_var(cnt_var, len64);
+                }
+                ectx.builder.ins().jump(exit_ret, &[]);
+                ectx.builder.switch_to_block(exit_ret);
+                ectx.builder.seal_block(exit_ret);
+                ectx.flush_chunk_count();
+                ectx.builder.ins().return_(&[z64]);
+                ectx.builder.switch_to_block(empty_ret);
+                ectx.builder.seal_block(empty_ret);
+                ectx.builder.ins().return_(&[z64]);
+                return Ok(());
+            }
+
             // Inner row loop over `0..chunk_len`.
             let row_var = ectx.builder.declare_var(ptr_ty);
             ectx.builder.def_var(row_var, zero_ptr);
@@ -3627,7 +3779,230 @@ pub(crate) fn emit_chunk_cb(
                 ectx.builder.create_block(),
                 ectx.builder.create_block(),
             );
-            ectx.builder.ins().jump(row_hdr, &[]);
+
+            // 64 B/iter SIMD fast-path for dense 1 B bool filtered `MirSink::Count`
+            // and 64 B/iter 4-wide SIMD fast-path for contiguous `i32`/`u32`/`i64`/`u64` `MirSink::Reduce`.
+            let mut simd_jumped = false;
+            if matches!(pcb.chain.sink, MirSink::Count)
+                && pcb.named_offset.is_none()
+                && ent_hoist.is_none()
+                && hoisted_cols.len() == 1
+                && !hoisted_cols[0].sparse
+                && !hoisted_cols[0].is_opt
+                && hoisted_cols[0].fticks_nn.is_none()
+                && let Some((cnt_var, _, _, _)) = ectx.chunk_count_flush
+                && let Some(negated) = match_simd_bool_count(
+                    pcb.chain.filter.as_ref(),
+                    pcb.chain.query_idx,
+                    hoisted_cols[0].col_idx,
+                )
+            {
+                let hc = &hoisted_cols[0];
+                let is_1b = ectx.builder.ins().icmp_imm_u(IntCC::Equal, hc.ptr_step, 1);
+                let has_64 =
+                    ectx.builder
+                        .ins()
+                        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, chunk_len, 64);
+                let do_simd = ectx.builder.ins().band(is_1b, has_64);
+                let (simd_pre, simd_hdr, simd_body, simd_done) = (
+                    ectx.builder.create_block(),
+                    ectx.builder.create_block(),
+                    ectx.builder.create_block(),
+                    ectx.builder.create_block(),
+                );
+                ectx.builder
+                    .ins()
+                    .brif(do_simd, simd_pre, &[], row_hdr, &[]);
+
+                ectx.builder.switch_to_block(simd_pre);
+                ectx.builder.seal_block(simd_pre);
+                let simd_limit = ectx.builder.ins().iadd_imm_s(chunk_len, -64);
+                let one_b = ectx.i8x16_const([1u8; 16]);
+                let acc_v = ectx.builder.declare_var(clif_types::I32X4);
+                let z_v = ectx.i32x4_const([0; 4]);
+                ectx.builder.def_var(acc_v, z_v);
+                ectx.builder.ins().jump(simd_hdr, &[]);
+
+                ectx.builder.switch_to_block(simd_hdr);
+                let r = ectx.builder.use_var(row_var);
+                let more = ectx
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, r, simd_limit);
+                ectx.builder
+                    .ins()
+                    .brif(more, simd_body, &[], simd_done, &[]);
+
+                ectx.builder.switch_to_block(simd_body);
+                ectx.builder.seal_block(simd_body);
+                let p = ectx.builder.use_var(hc.ptr_var);
+                let mut lanes_01 = [z_v; 4];
+                for (i, dst) in lanes_01.iter_mut().enumerate() {
+                    let raw = ectx.load(clif_types::I8X16, p, (i * 16) as i32);
+                    let mut b = ectx.builder.ins().umin(raw, one_b);
+                    if negated {
+                        b = ectx.builder.ins().isub(one_b, b);
+                    }
+                    *dst = b;
+                }
+                let s01 = ectx.builder.ins().iadd(lanes_01[0], lanes_01[1]);
+                let s23 = ectx.builder.ins().iadd(lanes_01[2], lanes_01[3]);
+                let s0123 = ectx.builder.ins().iadd(s01, s23);
+                let lo16 = ectx.builder.ins().uwiden_low(s0123);
+                let hi16 = ectx.builder.ins().uwiden_high(s0123);
+                let s16 = ectx.builder.ins().iadd(lo16, hi16);
+                let lo32 = ectx.builder.ins().uwiden_low(s16);
+                let hi32 = ectx.builder.ins().uwiden_high(s16);
+                let s32 = ectx.builder.ins().iadd(lo32, hi32);
+                let cur_acc = ectx.builder.use_var(acc_v);
+                let next_acc = ectx.builder.ins().iadd(cur_acc, s32);
+                ectx.builder.def_var(acc_v, next_acc);
+                let next_p = ectx.builder.ins().iadd_imm_s(p, 64);
+                ectx.builder.def_var(hc.ptr_var, next_p);
+                let next_r = ectx.builder.ins().iadd_imm_s(r, 64);
+                ectx.builder.def_var(row_var, next_r);
+                ectx.builder.ins().jump(simd_hdr, &[]);
+                ectx.builder.seal_block(simd_hdr);
+
+                ectx.builder.switch_to_block(simd_done);
+                ectx.builder.seal_block(simd_done);
+                let fv = ectx.builder.use_var(acc_v);
+                let l0 = ectx.builder.ins().extractlane(fv, 0);
+                let l1 = ectx.builder.ins().extractlane(fv, 1);
+                let l2 = ectx.builder.ins().extractlane(fv, 2);
+                let l3 = ectx.builder.ins().extractlane(fv, 3);
+                let e0 = ectx.builder.ins().uextend(clif_types::I64, l0);
+                let e1 = ectx.builder.ins().uextend(clif_types::I64, l1);
+                let e2 = ectx.builder.ins().uextend(clif_types::I64, l2);
+                let e3 = ectx.builder.ins().uextend(clif_types::I64, l3);
+                let h01 = ectx.builder.ins().iadd(e0, e1);
+                let h23 = ectx.builder.ins().iadd(e2, e3);
+                let hsum = ectx.builder.ins().iadd(h01, h23);
+                let prev_cnt = ectx.builder.use_var(cnt_var);
+                let new_cnt = ectx.builder.ins().iadd(prev_cnt, hsum);
+                ectx.builder.def_var(cnt_var, new_cnt);
+                ectx.builder.ins().jump(row_hdr, &[]);
+                simd_jumped = true;
+            } else if pcb.chain.filter.is_none()
+                && pcb.named_offset.is_none()
+                && ent_hoist.is_none()
+                && hoisted_cols.len() == 1
+                && !hoisted_cols[0].sparse
+                && !hoisted_cols[0].is_opt
+                && hoisted_cols[0].fticks_nn.is_none()
+                && let Some((acc_name, _, Some(acc_var), sty)) = &reduce_acc_binding
+                && let Some(elem_bytes) = match_simd_int_reduce(
+                    &pcb.chain.sink,
+                    pcb.chain.query_idx,
+                    hoisted_cols[0].col_idx,
+                    acc_name,
+                    sty,
+                )
+            {
+                let hc = &hoisted_cols[0];
+                let step_rows = 64i64 / i64::from(elem_bytes);
+                let vec_ty = if elem_bytes == 4 {
+                    clif_types::I32X4
+                } else {
+                    clif_types::I64X2
+                };
+                let is_packed =
+                    ectx.builder
+                        .ins()
+                        .icmp_imm_u(IntCC::Equal, hc.ptr_step, i64::from(elem_bytes));
+                let has_step = ectx.builder.ins().icmp_imm_u(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    chunk_len,
+                    step_rows,
+                );
+                let do_simd = ectx.builder.ins().band(is_packed, has_step);
+                let (simd_pre, simd_hdr, simd_body, simd_done) = (
+                    ectx.builder.create_block(),
+                    ectx.builder.create_block(),
+                    ectx.builder.create_block(),
+                    ectx.builder.create_block(),
+                );
+                ectx.builder
+                    .ins()
+                    .brif(do_simd, simd_pre, &[], row_hdr, &[]);
+
+                ectx.builder.switch_to_block(simd_pre);
+                ectx.builder.seal_block(simd_pre);
+                let simd_limit = ectx.builder.ins().iadd_imm_s(chunk_len, -step_rows);
+                let z_raw = ectx.i32x4_const([0; 4]);
+                let z_vec = if vec_ty == clif_types::I32X4 {
+                    z_raw
+                } else {
+                    ectx.builder
+                        .ins()
+                        .bitcast(clif_types::I64X2, MemFlagsData::new(), z_raw)
+                };
+                let v0 = ectx.builder.declare_var(vec_ty);
+                let v1 = ectx.builder.declare_var(vec_ty);
+                let v2 = ectx.builder.declare_var(vec_ty);
+                let v3 = ectx.builder.declare_var(vec_ty);
+                for vv in [v0, v1, v2, v3] {
+                    ectx.builder.def_var(vv, z_vec);
+                }
+                ectx.builder.ins().jump(simd_hdr, &[]);
+
+                ectx.builder.switch_to_block(simd_hdr);
+                let r = ectx.builder.use_var(row_var);
+                let more = ectx
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, r, simd_limit);
+                ectx.builder
+                    .ins()
+                    .brif(more, simd_body, &[], simd_done, &[]);
+
+                ectx.builder.switch_to_block(simd_body);
+                ectx.builder.seal_block(simd_body);
+                let p = ectx.builder.use_var(hc.ptr_var);
+                for (i, vv) in [v0, v1, v2, v3].into_iter().enumerate() {
+                    let lv = ectx.load(vec_ty, p, (i * 16) as i32);
+                    let cur = ectx.builder.use_var(vv);
+                    let sum = ectx.builder.ins().iadd(cur, lv);
+                    ectx.builder.def_var(vv, sum);
+                }
+                let next_p = ectx.builder.ins().iadd_imm_s(p, 64);
+                ectx.builder.def_var(hc.ptr_var, next_p);
+                let next_r = ectx.builder.ins().iadd_imm_s(r, step_rows);
+                ectx.builder.def_var(row_var, next_r);
+                ectx.builder.ins().jump(simd_hdr, &[]);
+                ectx.builder.seal_block(simd_hdr);
+
+                ectx.builder.switch_to_block(simd_done);
+                ectx.builder.seal_block(simd_done);
+                let a0 = ectx.builder.use_var(v0);
+                let a1 = ectx.builder.use_var(v1);
+                let a2 = ectx.builder.use_var(v2);
+                let a3 = ectx.builder.use_var(v3);
+                let s01 = ectx.builder.ins().iadd(a0, a1);
+                let s23 = ectx.builder.ins().iadd(a2, a3);
+                let sv = ectx.builder.ins().iadd(s01, s23);
+                let lane_sum = if elem_bytes == 4 {
+                    let l0 = ectx.builder.ins().extractlane(sv, 0);
+                    let l1 = ectx.builder.ins().extractlane(sv, 1);
+                    let l2 = ectx.builder.ins().extractlane(sv, 2);
+                    let l3 = ectx.builder.ins().extractlane(sv, 3);
+                    let h01 = ectx.builder.ins().iadd(l0, l1);
+                    let h23 = ectx.builder.ins().iadd(l2, l3);
+                    ectx.builder.ins().iadd(h01, h23)
+                } else {
+                    let l0 = ectx.builder.ins().extractlane(sv, 0);
+                    let l1 = ectx.builder.ins().extractlane(sv, 1);
+                    ectx.builder.ins().iadd(l0, l1)
+                };
+                let cur_acc = ectx.builder.use_var(*acc_var);
+                let next_acc = ectx.builder.ins().iadd(cur_acc, lane_sum);
+                ectx.builder.def_var(*acc_var, next_acc);
+                ectx.builder.ins().jump(row_hdr, &[]);
+                simd_jumped = true;
+            }
+            if !simd_jumped {
+                ectx.builder.ins().jump(row_hdr, &[]);
+            }
 
             ectx.builder.switch_to_block(row_hdr);
             let row = ectx.builder.use_var(row_var);
@@ -3709,6 +4084,12 @@ pub(crate) fn emit_chunk_cb(
                 },
             );
 
+            let branchless_count = matches!(pcb.chain.sink, MirSink::Count)
+                && pcb.chain.filter.is_some()
+                && pcb.named_offset.is_none()
+                && hoisted_cols.iter().all(|hc| hc.fticks_nn.is_none())
+                && ectx.chunk_count_flush.is_some();
+
             if let (Some((noff, ncap)), Some(en_ptr)) = (pcb.named_offset, entity_name_ptr) {
                 let has_name = ectx.is_non_null(en_ptr);
                 ectx.guard_or_jump(has_name, row_step);
@@ -3718,7 +4099,16 @@ pub(crate) fn emit_chunk_cb(
             }
             if let Some(filt) = &pcb.chain.filter {
                 let ok = ectx.eval_expr(filt)?;
-                ectx.guard_or_jump(ok, row_step);
+                if branchless_count {
+                    if let Some((cnt_var, _, _, _)) = ectx.chunk_count_flush {
+                        let ok64 = ectx.builder.ins().uextend(clif_types::I64, ok);
+                        let cur = ectx.builder.use_var(cnt_var);
+                        let next = ectx.builder.ins().iadd(cur, ok64);
+                        ectx.builder.def_var(cnt_var, next);
+                    }
+                } else {
+                    ectx.guard_or_jump(ok, row_step);
+                }
             }
 
             let mut matched_row_step = false;
@@ -3758,7 +4148,7 @@ pub(crate) fn emit_chunk_cb(
                     false
                 }
                 MirSink::Count => {
-                    matched_row_step = true;
+                    matched_row_step = !branchless_count;
                     false
                 }
                 MirSink::Reduce { expr, .. } => {
@@ -3797,7 +4187,7 @@ pub(crate) fn emit_chunk_cb(
                             ectx.store(one, ud_ptr, soff);
                         }
                     }
-                    if !pcb.chain.parallel {
+                    if uses_fuel && !pcb.chain.parallel {
                         ectx.flush_fuel_to_ptr();
                     }
                     let dm = ectx.builder.use_var(dm_var);
@@ -3834,7 +4224,7 @@ pub(crate) fn emit_chunk_cb(
                         ectx.builder.seal_block(second_b);
                         let sp2 = ectx.ptr_add(ud_ptr, i64::from(soff));
                         ectx.store_option_none(sp2, inner_ty);
-                        if !pcb.chain.parallel {
+                        if uses_fuel && !pcb.chain.parallel {
                             ectx.flush_fuel_to_ptr();
                         }
                         let dm = ectx.builder.use_var(dm_var);
@@ -3899,7 +4289,7 @@ pub(crate) fn emit_chunk_cb(
             ectx.builder.seal_block(exit_ret);
             ectx.flush_chunk_count();
             ectx.flush_chunk_reduce();
-            if !pcb.chain.parallel {
+            if uses_fuel && !pcb.chain.parallel {
                 ectx.flush_fuel_to_ptr();
             }
             let final_dm = ectx.builder.use_var(dm_var);
@@ -3973,6 +4363,823 @@ fn log_helper_signature(module: &JITModule) -> ir::Signature {
     make_sig(module, &[clif_types::I32, ptr, ptr, ptr, ptr], &[])
 }
 
+fn mem_zero_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr], &[])
+}
+
+fn mem_copy_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr, ptr], &[])
+}
+
+fn cmd_ensure_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr, ptr], &[ptr])
+}
+
+fn cmd_flush_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr], &[])
+}
+
+fn fmt_bytes_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr, ptr, ptr], &[])
+}
+
+fn fmt_u64_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr, clif_types::I64], &[])
+}
+
+fn fmt_f64_signature(module: &JITModule) -> ir::Signature {
+    let ptr = module.target_config().pointer_type();
+    make_sig(module, &[ptr, ptr, clif_types::F64], &[])
+}
+
+/// Emits all lazily declared module-local outlined helpers once per compiled module.
+pub(crate) fn emit_outlined_helpers(
+    module: &mut JITModule,
+    data: &mut ModuleData,
+    outlined: &mut OutlinedHelpers,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    mut clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    if let Some(fid) = outlined.fault_log_fn {
+        emit_fault_log_fn(module, data, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let Some(fid) = outlined.log_fn {
+        emit_log_helper_fn(module, data, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let Some(fid) = outlined.mem_zero_fn {
+        emit_mem_zero_fn(module, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let Some(fid) = outlined.mem_copy_fn {
+        emit_mem_copy_fn(module, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let Some(fid) = outlined.cmd_ensure_fn {
+        emit_cmd_ensure_fn(module, data, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let Some(fid) = outlined.cmd_flush_fn {
+        emit_cmd_flush_fn(module, data, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let Some(fid) = outlined.fmt_bytes_fn {
+        emit_fmt_bytes_fn(module, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let Some(fid) = outlined.fmt_u64_fn {
+        emit_fmt_u64_fn(module, fid, ctx, fb_ctx, clif_out.as_deref_mut())?;
+    }
+    if let (Some(fid), Some(bytes_fid), Some(u64_fid)) = (
+        outlined.fmt_f64_fn,
+        outlined.fmt_bytes_fn,
+        outlined.fmt_u64_fn,
+    ) {
+        emit_fmt_f64_fn(module, data, fid, bytes_fid, u64_fid, ctx, fb_ctx, clif_out)?;
+    }
+    Ok(())
+}
+
+/// Emits the shared outlined `__kalpa_mem_zero(dst, len)` helper (zero `libc`).
+fn emit_mem_zero_fn(
+    module: &mut JITModule,
+    func_id: FuncId,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let target_cfg = module.target_config();
+    let ptr_ty = target_cfg.pointer_type();
+    ctx.func.signature = mem_zero_signature(module);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let (dst, len) = (params[0], params[1]);
+        let flags = MemFlagsData::new();
+        let qwords = b.ins().ushr_imm_u(len, 3);
+        let zero_p = b.ins().iconst(ptr_ty, 0);
+        let zero64 = b.ins().iconst(clif_types::I64, 0);
+        emit_counted_loop(&mut b, ptr_ty, zero_p, qwords, |b, i| {
+            let off = b.ins().ishl_imm_u(i, 3);
+            let p = b.ins().iadd(dst, off);
+            b.ins().store(flags, zero64, p, 0);
+        });
+        let qbytes = b.ins().ishl_imm_u(qwords, 3);
+        let zero8 = b.ins().iconst(clif_types::I8, 0);
+        emit_counted_loop(&mut b, ptr_ty, qbytes, len, |b, i| {
+            let p = b.ins().iadd(dst, i);
+            b.ins().store(flags, zero8, p, 0);
+        });
+        b.ins().return_(&[]);
+        b.finalize(target_cfg);
+    }
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_mem_zero",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
+}
+
+/// Emits the shared outlined `__kalpa_mem_copy(dst, src, len)` helper (zero `libc`).
+fn emit_mem_copy_fn(
+    module: &mut JITModule,
+    func_id: FuncId,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let target_cfg = module.target_config();
+    let ptr_ty = target_cfg.pointer_type();
+    ctx.func.signature = mem_copy_signature(module);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let (dst, src, len) = (params[0], params[1], params[2]);
+        let flags = MemFlagsData::new();
+        let qwords = b.ins().ushr_imm_u(len, 3);
+        let zero_p = b.ins().iconst(ptr_ty, 0);
+        emit_counted_loop(&mut b, ptr_ty, zero_p, qwords, |b, i| {
+            let off = b.ins().ishl_imm_u(i, 3);
+            let sp = b.ins().iadd(src, off);
+            let dp = b.ins().iadd(dst, off);
+            let v = b.ins().load(clif_types::I64, flags, sp, 0);
+            b.ins().store(flags, v, dp, 0);
+        });
+        let qbytes = b.ins().ishl_imm_u(qwords, 3);
+        emit_counted_loop(&mut b, ptr_ty, qbytes, len, |b, i| {
+            let sp = b.ins().iadd(src, i);
+            let dp = b.ins().iadd(dst, i);
+            let v = b.ins().load(clif_types::I8, flags, sp, 0);
+            b.ins().store(flags, v, dp, 0);
+        });
+        b.ins().return_(&[]);
+        b.finalize(target_cfg);
+    }
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_mem_copy",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
+}
+
+/// Emits `__kalpa_cmd_ensure(sys_ctx, cmd_buf_ptr, total_bytes) -> rec_ptr` (returns `0` on failure).
+fn emit_cmd_ensure_fn(
+    module: &mut JITModule,
+    data: &mut ModuleData,
+    func_id: FuncId,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let target_cfg = module.target_config();
+    let ptr_ty = target_cfg.pointer_type();
+    ctx.func.signature = cmd_ensure_signature(module);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let (sys_ctx, cb, total_bytes) = (params[0], params[1], params[2]);
+        let flags = MemFlagsData::new();
+        let ptr_off = offset_of!(CmdBuf, ptr) as i32;
+        let cur_off = offset_of!(CmdBuf, cursor) as i32;
+        let cap_off = offset_of!(CmdBuf, cap) as i32;
+
+        let cur = b.ins().load(ptr_ty, flags, cb, cur_off);
+        let cap = b.ins().load(ptr_ty, flags, cb, cap_off);
+        let avail = b.ins().isub(cap, cur);
+        let need_grow = b.ins().icmp(IntCC::UnsignedLessThan, avail, total_bytes);
+
+        let (grow_b, ok_b, fail_b) = (b.create_block(), b.create_block(), b.create_block());
+        b.ins().brif(need_grow, grow_b, &[], ok_b, &[]);
+
+        b.switch_to_block(grow_b);
+        b.seal_block(grow_b);
+        let rt_gv = module.declare_data_in_func(data.rt_data, b.func);
+        let rt_ptr = b.ins().symbol_value(ptr_ty, rt_gv);
+        let fn_ptr = b
+            .ins()
+            .load(ptr_ty, flags, rt_ptr, AbiSlot::CmdFlushOrGrow.rt_offset());
+        let fn_nn = b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
+        let call_b = b.create_block();
+        b.ins().brif(fn_nn, call_b, &[], fail_b, &[]);
+
+        b.switch_to_block(call_b);
+        b.seal_block(call_b);
+        let sig_ref = b.import_signature(AbiSlot::CmdFlushOrGrow.signature(module));
+        let call = b
+            .ins()
+            .call_indirect(sig_ref, fn_ptr, &[sys_ctx, cb, total_bytes]);
+        let res = b.inst_results(call)[0];
+        let res_ok = b.ins().icmp_imm_u(IntCC::Equal, res, 0);
+        b.ins().brif(res_ok, ok_b, &[], fail_b, &[]);
+
+        b.switch_to_block(ok_b);
+        b.seal_block(ok_b);
+        let ptr = b.ins().load(ptr_ty, flags, cb, ptr_off);
+        let cur2 = b.ins().load(ptr_ty, flags, cb, cur_off);
+        let rec_ptr = b.ins().iadd(ptr, cur2);
+        b.ins().return_(&[rec_ptr]);
+
+        b.switch_to_block(fail_b);
+        b.seal_block(fail_b);
+        let zero = b.ins().iconst(ptr_ty, 0);
+        b.ins().return_(&[zero]);
+        b.finalize(target_cfg);
+    }
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_cmd_ensure",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
+}
+
+/// Emits `__kalpa_cmd_flush(sys_ctx, cmd_buf_ptr)` calling Slot 6 with `min_bytes = 0`.
+fn emit_cmd_flush_fn(
+    module: &mut JITModule,
+    data: &mut ModuleData,
+    func_id: FuncId,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let target_cfg = module.target_config();
+    let ptr_ty = target_cfg.pointer_type();
+    ctx.func.signature = cmd_flush_signature(module);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let (sys_ctx, cb) = (params[0], params[1]);
+        let flags = MemFlagsData::new();
+        let rt_gv = module.declare_data_in_func(data.rt_data, b.func);
+        let rt_ptr = b.ins().symbol_value(ptr_ty, rt_gv);
+        let fn_ptr = b
+            .ins()
+            .load(ptr_ty, flags, rt_ptr, AbiSlot::CmdFlushOrGrow.rt_offset());
+        let fn_nn = b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
+        let (call_b, done_b) = (b.create_block(), b.create_block());
+        b.ins().brif(fn_nn, call_b, &[], done_b, &[]);
+
+        b.switch_to_block(call_b);
+        b.seal_block(call_b);
+        let zero = b.ins().iconst(ptr_ty, 0);
+        let sig_ref = b.import_signature(AbiSlot::CmdFlushOrGrow.signature(module));
+        b.ins().call_indirect(sig_ref, fn_ptr, &[sys_ctx, cb, zero]);
+        b.ins().jump(done_b, &[]);
+
+        b.switch_to_block(done_b);
+        b.seal_block(done_b);
+        b.ins().return_(&[]);
+        b.finalize(target_cfg);
+    }
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_cmd_flush",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
+}
+
+/// Emits `__kalpa_fmt_bytes(buf, cur_ptr, src, src_len)` with UTF-8 boundary truncation.
+fn emit_fmt_bytes_fn(
+    module: &mut JITModule,
+    func_id: FuncId,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let target_cfg = module.target_config();
+    let ptr_ty = target_cfg.pointer_type();
+    ctx.func.signature = fmt_bytes_signature(module);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let (buf, cur_ptr, src, src_len) = (params[0], params[1], params[2], params[3]);
+        let flags = MemFlagsData::new();
+
+        let cur = b.ins().load(ptr_ty, flags, cur_ptr, 0);
+        let cap = b.ins().iconst(ptr_ty, JIT_STACK_LOG_CAP as i64);
+        let avail = b.ins().isub(cap, cur);
+        let truncated = b.ins().icmp(IntCC::UnsignedGreaterThan, src_len, avail);
+        let copy_len_v = b.declare_var(ptr_ty);
+        let raw_copy = b.ins().umin(src_len, avail);
+        b.def_var(copy_len_v, raw_copy);
+
+        let (adj_hdr, do_copy) = (b.create_block(), b.create_block());
+        b.ins().brif(truncated, adj_hdr, &[], do_copy, &[]);
+
+        b.switch_to_block(adj_hdr);
+        let cl = b.use_var(copy_len_v);
+        let gt0 = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, cl, 0);
+        let chk_cont = b.create_block();
+        b.ins().brif(gt0, chk_cont, &[], do_copy, &[]);
+        b.switch_to_block(chk_cont);
+        b.seal_block(chk_cont);
+        let p = b.ins().iadd(src, cl);
+        let byte = b.ins().load(clif_types::I8, flags, p, 0);
+        let masked = b.ins().band_imm_s(byte, 0xC0);
+        let is_cont = b.ins().icmp_imm_u(IntCC::Equal, masked, 0x80);
+        let dec_b = b.create_block();
+        b.ins().brif(is_cont, dec_b, &[], do_copy, &[]);
+        b.switch_to_block(dec_b);
+        b.seal_block(dec_b);
+        let cl_dec = b.ins().iadd_imm_s(cl, -1);
+        b.def_var(copy_len_v, cl_dec);
+        b.ins().jump(adj_hdr, &[]);
+        b.seal_block(adj_hdr);
+
+        b.switch_to_block(do_copy);
+        b.seal_block(do_copy);
+        let final_len = b.use_var(copy_len_v);
+        let zero = b.ins().iconst(ptr_ty, 0);
+        emit_counted_loop(&mut b, ptr_ty, zero, final_len, |b, i| {
+            let sp = b.ins().iadd(src, i);
+            let cur_plus = b.ins().iadd(cur, i);
+            let dp = b.ins().iadd(buf, cur_plus);
+            let ch = b.ins().load(clif_types::I8, flags, sp, 0);
+            b.ins().store(flags, ch, dp, 0);
+        });
+        let new_cur = b.ins().iadd(cur, final_len);
+        b.ins().store(flags, new_cur, cur_ptr, 0);
+        b.ins().return_(&[]);
+        b.finalize(target_cfg);
+    }
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_fmt_bytes",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
+}
+
+/// Appends one ASCII byte into `buf[*cur_ptr]` inside outlined formatting helpers.
+fn emit_append_ascii_byte_raw(
+    b: &mut FunctionBuilder<'_>,
+    ptr_ty: ir::Type,
+    buf: Value,
+    cur_ptr: Value,
+    byte_val: Value,
+) {
+    let flags = MemFlagsData::new();
+    let cur = b.ins().load(ptr_ty, flags, cur_ptr, 0);
+    let ok = b
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThan, cur, JIT_STACK_LOG_CAP as i64);
+    let (wr_b, done_b) = (b.create_block(), b.create_block());
+    b.ins().brif(ok, wr_b, &[], done_b, &[]);
+    b.switch_to_block(wr_b);
+    b.seal_block(wr_b);
+    let dp = b.ins().iadd(buf, cur);
+    b.ins().store(flags, byte_val, dp, 0);
+    let next = b.ins().iadd_imm_s(cur, 1);
+    b.ins().store(flags, next, cur_ptr, 0);
+    b.ins().jump(done_b, &[]);
+    b.switch_to_block(done_b);
+    b.seal_block(done_b);
+}
+
+/// Emits `__kalpa_fmt_u64(buf, cur_ptr, val)` using division-free `umulhi` base-10 formatting.
+fn emit_fmt_u64_fn(
+    module: &mut JITModule,
+    func_id: FuncId,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let target_cfg = module.target_config();
+    let ptr_ty = target_cfg.pointer_type();
+    ctx.func.signature = fmt_u64_signature(module);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let (buf, cur_ptr, val) = (params[0], params[1], params[2]);
+        let flags = MemFlagsData::new();
+
+        let tmp_ss = alloc_stack_slot(&mut b, 24, 1);
+        let tmp_ptr = b.ins().stack_addr(ptr_ty, tmp_ss, 0);
+        let len_v = b.declare_var(ptr_ty);
+        let cur_v = b.declare_var(clif_types::I64);
+        let z = b.ins().iconst(ptr_ty, 0);
+        b.def_var(len_v, z);
+        b.def_var(cur_v, val);
+
+        let (hdr, rev_hdr, rev_body, done) = (
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+        );
+        b.ins().jump(hdr, &[]);
+
+        b.switch_to_block(hdr);
+        let v = b.use_var(cur_v);
+        let (q, rem) = emit_div_rem_10(&mut b, v);
+        let digit = b.ins().iadd_imm_s(rem, i64::from(b'0'));
+        let digit8 = b.ins().ireduce(clif_types::I8, digit);
+        let l = b.use_var(len_v);
+        let tp = b.ins().iadd(tmp_ptr, l);
+        b.ins().store(flags, digit8, tp, 0);
+        let l1 = b.ins().iadd_imm_s(l, 1);
+        b.def_var(len_v, l1);
+        b.def_var(cur_v, q);
+        let nz = b.ins().icmp_imm_u(IntCC::NotEqual, q, 0);
+        b.ins().brif(nz, hdr, &[], rev_hdr, &[]);
+        b.seal_block(hdr);
+
+        b.switch_to_block(rev_hdr);
+        let rem_len = b.use_var(len_v);
+        let gt0 = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, rem_len, 0);
+        b.ins().brif(gt0, rev_body, &[], done, &[]);
+        b.switch_to_block(rev_body);
+        b.seal_block(rev_body);
+        let r1 = b.ins().iadd_imm_s(rem_len, -1);
+        b.def_var(len_v, r1);
+        let sp = b.ins().iadd(tmp_ptr, r1);
+        let ch = b.ins().load(clif_types::I8, flags, sp, 0);
+        emit_append_ascii_byte_raw(&mut b, ptr_ty, buf, cur_ptr, ch);
+        b.ins().jump(rev_hdr, &[]);
+        b.seal_block(rev_hdr);
+
+        b.switch_to_block(done);
+        b.seal_block(done);
+        b.ins().return_(&[]);
+        b.finalize(target_cfg);
+    }
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_fmt_u64",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
+}
+
+/// Emits `__kalpa_fmt_f64(buf, cur_ptr, val)` with 3 decimal places and zero hardware division.
+#[allow(clippy::too_many_arguments)]
+fn emit_fmt_f64_fn(
+    module: &mut JITModule,
+    data: &mut ModuleData,
+    func_id: FuncId,
+    fmt_bytes_fid: FuncId,
+    fmt_u64_fid: FuncId,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let target_cfg = module.target_config();
+    let ptr_ty = target_cfg.pointer_type();
+    ctx.func.signature = fmt_f64_signature(module);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let (buf, cur_ptr, val) = (params[0], params[1], params[2]);
+
+        let strs_gv = module.declare_data_in_func(data.strs_data, b.func);
+        let bytes_ref = module.declare_func_in_func(fmt_bytes_fid, b.func);
+        let u64_ref = module.declare_func_in_func(fmt_u64_fid, b.func);
+        let mut append_lit = |b: &mut FunctionBuilder<'_>, s: &str| {
+            let (off, len) = data.str_pool.intern(s);
+            let base = b.ins().symbol_value(ptr_ty, strs_gv);
+            let sp = if off == 0 {
+                base
+            } else {
+                b.ins().iadd_imm_s(base, i64::from(off))
+            };
+            let sl = b.ins().iconst(ptr_ty, i64::from(len));
+            b.ins().call(bytes_ref, &[buf, cur_ptr, sp, sl]);
+        };
+
+        let done_b = b.create_block();
+        let is_nan = b.ins().fcmp(FloatCC::Unordered, val, val);
+        let (nan_b, not_nan) = (b.create_block(), b.create_block());
+        b.ins().brif(is_nan, nan_b, &[], not_nan, &[]);
+        b.switch_to_block(nan_b);
+        b.seal_block(nan_b);
+        append_lit(&mut b, "NaN");
+        b.ins().jump(done_b, &[]);
+
+        b.switch_to_block(not_nan);
+        b.seal_block(not_nan);
+        let zero = b.ins().f64const(0.0);
+        let is_neg = b.ins().fcmp(FloatCC::LessThan, val, zero);
+        let (neg_b, pos_b, abs_b) = (b.create_block(), b.create_block(), b.create_block());
+        b.append_block_param(abs_b, clif_types::F64);
+        b.ins().brif(is_neg, neg_b, &[], pos_b, &[]);
+        b.switch_to_block(neg_b);
+        b.seal_block(neg_b);
+        let minus = b.ins().iconst(clif_types::I8, i64::from(b'-'));
+        emit_append_ascii_byte_raw(&mut b, ptr_ty, buf, cur_ptr, minus);
+        let neg_v = b.ins().fneg(val);
+        b.ins().jump(abs_b, &[neg_v.into()]);
+        b.switch_to_block(pos_b);
+        b.seal_block(pos_b);
+        b.ins().jump(abs_b, &[val.into()]);
+
+        b.switch_to_block(abs_b);
+        b.seal_block(abs_b);
+        let av = b.block_params(abs_b)[0];
+
+        let max_f = b.ins().f64const(f64::MAX);
+        let is_inf = b.ins().fcmp(FloatCC::GreaterThan, av, max_f);
+        let (inf_b, fin_chk) = (b.create_block(), b.create_block());
+        b.ins().brif(is_inf, inf_b, &[], fin_chk, &[]);
+        b.switch_to_block(inf_b);
+        b.seal_block(inf_b);
+        append_lit(&mut b, "inf");
+        b.ins().jump(done_b, &[]);
+
+        b.switch_to_block(fin_chk);
+        b.seal_block(fin_chk);
+        let lim = b.ins().f64const(1e15);
+        let too_big = b.ins().fcmp(FloatCC::GreaterThanOrEqual, av, lim);
+        let (big_b, fin_b) = (b.create_block(), b.create_block());
+        b.ins().brif(too_big, big_b, &[], fin_b, &[]);
+        b.switch_to_block(big_b);
+        b.seal_block(big_b);
+        append_lit(&mut b, "<large>");
+        b.ins().jump(done_b, &[]);
+
+        b.switch_to_block(fin_b);
+        b.seal_block(fin_b);
+        let ip = b.ins().fcvt_to_uint_sat(clif_types::I64, av);
+        let ipf = b.ins().fcvt_from_uint(clif_types::F64, ip);
+        let frac = b.ins().fsub(av, ipf);
+        let k1000 = b.ins().f64const(1000.0);
+        let half = b.ins().f64const(0.5);
+        let scaled = b.ins().fmul(frac, k1000);
+        let rounded = b.ins().fadd(scaled, half);
+        let f_int_raw = b.ins().fcvt_to_uint_sat(clif_types::I64, rounded);
+        let carry = b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, f_int_raw, 1000);
+        let ip_plus_1 = b.ins().iadd_imm_s(ip, 1);
+        let ip_adj = b.ins().select(carry, ip_plus_1, ip);
+        let f_sub = b.ins().iadd_imm_s(f_int_raw, -1000);
+        let f_int = b.ins().select(carry, f_sub, f_int_raw);
+
+        b.ins().call(u64_ref, &[buf, cur_ptr, ip_adj]);
+        let dot = b.ins().iconst(clif_types::I8, i64::from(b'.'));
+        emit_append_ascii_byte_raw(&mut b, ptr_ty, buf, cur_ptr, dot);
+        let (q1, d0) = emit_div_rem_10(&mut b, f_int);
+        let (q2, d1) = emit_div_rem_10(&mut b, q1);
+        let (_, d2) = emit_div_rem_10(&mut b, q2);
+        for d in [d2, d1, d0] {
+            let dc = b.ins().iadd_imm_s(d, i64::from(b'0'));
+            let dc8 = b.ins().ireduce(clif_types::I8, dc);
+            emit_append_ascii_byte_raw(&mut b, ptr_ty, buf, cur_ptr, dc8);
+        }
+        b.ins().jump(done_b, &[]);
+
+        b.switch_to_block(done_b);
+        b.seal_block(done_b);
+        b.ins().return_(&[]);
+        b.finalize(target_cfg);
+    }
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_fmt_f64",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
+}
+
+/// Counts top-level (outside chunk callbacks) read-only resource accesses per `res_idx` so
+/// hot resources like `InputSnapshot` can be cached once at function entry.
+fn count_direct_ro_res_stmts(stmts: &[MirStmt], counts: &mut [u32]) {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Let { expr, .. }
+            | MirStmt::Assign { expr, .. }
+            | MirStmt::Despawn { entity: expr } => {
+                count_direct_ro_res_expr(expr, counts);
+            }
+            MirStmt::LetPat {
+                expr, else_body, ..
+            } => {
+                count_direct_ro_res_expr(expr, counts);
+                if let Some(eb) = else_body {
+                    count_direct_ro_res_stmts(eb, counts);
+                }
+            }
+            MirStmt::Spawn(sp) => count_direct_ro_res_spawn(sp, counts),
+            MirStmt::SpawnBatch {
+                start, end, item, ..
+            } => {
+                count_direct_ro_res_expr(start, counts);
+                count_direct_ro_res_expr(end, counts);
+                count_direct_ro_res_spawn(item, counts);
+            }
+            MirStmt::Insert { entity, comps } => {
+                count_direct_ro_res_expr(entity, counts);
+                for c in comps {
+                    for (_, e) in &c.field_writes {
+                        count_direct_ro_res_expr(e, counts);
+                    }
+                }
+            }
+            MirStmt::Remove { entity, .. } => count_direct_ro_res_expr(entity, counts),
+            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+                count_direct_ro_res_expr(src, counts);
+                count_direct_ro_res_expr(dst, counts);
+            }
+            MirStmt::Trigger {
+                target, payload, ..
+            } => {
+                if let Some(t) = target {
+                    count_direct_ro_res_expr(t, counts);
+                }
+                count_direct_ro_res_expr(payload, counts);
+            }
+            MirStmt::SendMsg { payload, .. } => count_direct_ro_res_expr(payload, counts),
+            MirStmt::QueryChain(q) => {
+                if let Some(et) = &q.entity_target {
+                    count_direct_ro_res_expr(et, counts);
+                    if let Some(f) = &q.filter {
+                        count_direct_ro_res_expr(f, counts);
+                    }
+                    if let MirSink::Update { body, .. } | MirSink::ForEach { body } = &q.sink {
+                        count_direct_ro_res_stmts(body, counts);
+                    }
+                }
+                if let Some(nt) = &q.named_target {
+                    count_direct_ro_res_expr(nt, counts);
+                }
+            }
+            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+                for a in args {
+                    count_direct_ro_res_expr(a, counts);
+                }
+            }
+            MirStmt::Assert { cond, .. } => count_direct_ro_res_expr(cond, counts),
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                count_direct_ro_res_expr(cond, counts);
+                count_direct_ro_res_stmts(then_body, counts);
+                count_direct_ro_res_stmts(else_body, counts);
+            }
+            MirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                count_direct_ro_res_expr(scrutinee, counts);
+                for (_, body) in arms {
+                    count_direct_ro_res_stmts(body, counts);
+                }
+            }
+            MirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                count_direct_ro_res_expr(start, counts);
+                count_direct_ro_res_expr(end, counts);
+                count_direct_ro_res_stmts(body, counts);
+            }
+            MirStmt::Return(Some(e)) => count_direct_ro_res_expr(e, counts),
+            MirStmt::SetState { .. }
+            | MirStmt::Break
+            | MirStmt::Continue
+            | MirStmt::Return(None) => {}
+        }
+    }
+}
+
+fn count_direct_ro_res_spawn(sp: &crate::mir::MirSpawn, counts: &mut [u32]) {
+    for c in &sp.comps {
+        for (_, e) in &c.field_writes {
+            count_direct_ro_res_expr(e, counts);
+        }
+    }
+    for ch in &sp.children {
+        count_direct_ro_res_spawn(ch, counts);
+    }
+}
+
+fn count_direct_ro_res_expr(expr: &MirExpr, counts: &mut [u32]) {
+    match expr {
+        MirExpr::ResRead { res_idx, .. }
+        | MirExpr::InputMethod { res_idx, .. }
+        | MirExpr::FrameTimeWrappedSecs { res_idx, .. } => {
+            if let Some(slot) = counts.get_mut(*res_idx as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+        MirExpr::Field { base, .. }
+        | MirExpr::Swizzle { base, .. }
+        | MirExpr::Unary { expr: base, .. }
+        | MirExpr::Cast { expr: base, .. }
+        | MirExpr::OptionSome { expr: base, .. }
+        | MirExpr::InlineStrMethod { expr: base, .. }
+        | MirExpr::GlobalTransformMethod { expr: base, .. } => {
+            count_direct_ro_res_expr(base, counts);
+        }
+        MirExpr::OptionMethod { expr, default, .. } => {
+            count_direct_ro_res_expr(expr, counts);
+            if let Some(d) = default {
+                count_direct_ro_res_expr(d, counts);
+            }
+        }
+        MirExpr::Index { base, index, .. } => {
+            count_direct_ro_res_expr(base, counts);
+            count_direct_ro_res_expr(index, counts);
+        }
+        MirExpr::Binary { lhs, rhs, .. } => {
+            count_direct_ro_res_expr(lhs, counts);
+            count_direct_ro_res_expr(rhs, counts);
+        }
+        MirExpr::ConstructVec { elems, .. }
+        | MirExpr::ConstructMat { elems }
+        | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
+        | MirExpr::MathIntrinsic { args: elems, .. }
+        | MirExpr::ExternFnCall { args: elems, .. }
+        | MirExpr::HelperFnCall { args: elems, .. } => {
+            for e in elems {
+                count_direct_ro_res_expr(e, counts);
+            }
+        }
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
+            for (_, e) in field_writes {
+                count_direct_ro_res_expr(e, counts);
+            }
+        }
+        MirExpr::IfExpr {
+            cond,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ..
+        } => {
+            count_direct_ro_res_expr(cond, counts);
+            count_direct_ro_res_stmts(then_body, counts);
+            if let Some(tv) = then_val {
+                count_direct_ro_res_expr(tv, counts);
+            }
+            count_direct_ro_res_stmts(else_body, counts);
+            if let Some(ev) = else_val {
+                count_direct_ro_res_expr(ev, counts);
+            }
+        }
+        MirExpr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            count_direct_ro_res_expr(scrutinee, counts);
+            for (_, body, tail) in arms {
+                count_direct_ro_res_stmts(body, counts);
+                if let Some(tv) = tail {
+                    count_direct_ro_res_expr(tv, counts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Emits the shared outlined `__kalpa_fault_log(msg_ptr, msg_len)` helper called by guards.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn emit_fault_log_fn(
@@ -4028,7 +5235,14 @@ pub(crate) fn emit_fault_log_fn(
         b.ins().return_(&[]);
         b.finalize(target_cfg);
     }
-    verify_and_define(module, func_id, "__kalpa_fault_log", ctx, clif_out)
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_fault_log",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
 }
 
 /// Emits the shared outlined `__kalpa_log(level, tptr, tlen, mptr, mlen)` helper for Slot 12 logs.
@@ -4074,16 +5288,25 @@ pub(crate) fn emit_log_helper_fn(
         b.ins().return_(&[]);
         b.finalize(target_cfg);
     }
-    verify_and_define(module, func_id, "__kalpa_log", ctx, clif_out)
+    verify_and_define(
+        module,
+        func_id,
+        "__kalpa_log",
+        CompileTier::Fast,
+        ctx,
+        clif_out,
+    )
 }
 
 /// Runs Cranelift's IR verifier when capturing CLIF or in debug builds, compiles the
-/// function into `module`, and immediately clears `ctx` to keep peak compile memory tiny.
+/// function into `module` using either `opt_level=none` (`Fast`) or `opt_level=speed` (`Speed`),
+/// and immediately clears `ctx` to keep peak compile memory tiny.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn verify_and_define(
     module: &mut JITModule,
     func_id: FuncId,
     label: &str,
+    tier: CompileTier,
     ctx: &mut cranelift_codegen::Context,
     clif_out: Option<&mut String>,
 ) -> Result<(), KratuError> {
@@ -4097,7 +5320,29 @@ fn verify_and_define(
     if let Some(out) = clif_out {
         out.push_str(&format!("; fn {label}\n{}\n", ctx.func.display()));
     }
-    module.define_function(func_id, ctx)?;
+    let mut ctrl_plane = ControlPlane::default();
+    let compile_res = match tier {
+        CompileTier::Fast => {
+            let fast_isa = cached_fast_isa()?;
+            ctx.compile(&*fast_isa, &mut ctrl_plane)
+        }
+        CompileTier::Speed => ctx.compile(module.isa(), &mut ctrl_plane),
+    };
+    let alignment = u64::from(
+        compile_res
+            .map_err(|e| ModuleError::Compilation(e.inner))?
+            .buffer
+            .alignment,
+    );
+    let compiled = ctx
+        .compiled_code()
+        .ok_or_else(|| KratuError::Codegen("missing compiled code buffer".into()))?;
+    let raw_relocs = compiled.buffer.relocs();
+    let mut relocs = Vec::with_capacity(raw_relocs.len());
+    for reloc in raw_relocs {
+        relocs.push(ModuleReloc::from_mach_reloc(reloc, &ctx.func, func_id));
+    }
+    module.define_function_bytes(func_id, alignment, compiled.code_buffer(), &relocs)?;
     module.clear_context(ctx);
     Ok(())
 }
@@ -4125,4 +5370,305 @@ fn lvalue_ty(lv: &MirLValue) -> MirType {
         | MirLValue::Field { ty, .. } => ty.clone(),
         MirLValue::Index { elem_ty, .. } => elem_ty.clone(),
     }
+}
+
+/// Returns `true` if executing `chain`'s chunk callback can ever consume or forward `loop_fuel`
+/// (i.e. contains a `ForRange`, `SpawnBatch`, `HelperFnCall`, or nested query chain).
+fn chain_uses_fuel(chain: &MirQueryChain) -> bool {
+    if chain.filter.as_ref().is_some_and(expr_uses_fuel) {
+        return true;
+    }
+    match &chain.sink {
+        MirSink::Update { body, .. } | MirSink::ForEach { body } => stmts_use_fuel(body),
+        MirSink::SpawnBatch { item, .. } => spawn_uses_fuel(item),
+        MirSink::Trigger {
+            payload, target, ..
+        } => expr_uses_fuel(payload) || target.as_ref().is_some_and(expr_uses_fuel),
+        MirSink::SendMsg { payload, .. } => expr_uses_fuel(payload),
+        MirSink::Reduce { expr, .. } | MirSink::Any { expr } => expr_uses_fuel(expr),
+        MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => false,
+    }
+}
+
+fn spawn_uses_fuel(sp: &crate::mir::MirSpawn) -> bool {
+    sp.comps
+        .iter()
+        .any(|c| c.field_writes.iter().any(|(_, e)| expr_uses_fuel(e)))
+        || sp.children.iter().any(spawn_uses_fuel)
+}
+
+fn stmts_use_fuel(stmts: &[MirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        MirStmt::ForRange { .. } | MirStmt::SpawnBatch { .. } | MirStmt::QueryChain(_) => true,
+        MirStmt::Let { expr, .. } => expr_uses_fuel(expr),
+        MirStmt::Assign { target, expr, .. } => lvalue_uses_fuel(target) || expr_uses_fuel(expr),
+        MirStmt::Spawn(sp) => spawn_uses_fuel(sp),
+        MirStmt::Insert { entity, comps } => {
+            expr_uses_fuel(entity)
+                || comps
+                    .iter()
+                    .any(|c| c.field_writes.iter().any(|(_, e)| expr_uses_fuel(e)))
+        }
+        MirStmt::Remove { entity, .. } | MirStmt::Despawn { entity } => expr_uses_fuel(entity),
+        MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+            expr_uses_fuel(src) || expr_uses_fuel(dst)
+        }
+        MirStmt::Trigger {
+            target, payload, ..
+        } => target.as_ref().is_some_and(expr_uses_fuel) || expr_uses_fuel(payload),
+        MirStmt::SendMsg { payload, .. } => expr_uses_fuel(payload),
+        MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+            args.iter().any(expr_uses_fuel)
+        }
+        MirStmt::Assert { cond, .. } => expr_uses_fuel(cond),
+        MirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => expr_uses_fuel(cond) || stmts_use_fuel(then_body) || stmts_use_fuel(else_body),
+        MirStmt::Match {
+            scrutinee, arms, ..
+        } => expr_uses_fuel(scrutinee) || arms.iter().any(|(_, b)| stmts_use_fuel(b)),
+        MirStmt::Return(e) => e.as_ref().is_some_and(expr_uses_fuel),
+        MirStmt::LetPat {
+            expr, else_body, ..
+        } => expr_uses_fuel(expr) || else_body.as_deref().is_some_and(stmts_use_fuel),
+        MirStmt::SetState { .. } | MirStmt::Break | MirStmt::Continue => false,
+    })
+}
+
+fn lvalue_uses_fuel(lv: &MirLValue) -> bool {
+    match lv {
+        MirLValue::Field { base, .. } => lvalue_uses_fuel(base),
+        MirLValue::Index { base, index, .. } => lvalue_uses_fuel(base) || expr_uses_fuel(index),
+        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => false,
+    }
+}
+
+fn expr_uses_fuel(e: &MirExpr) -> bool {
+    match e {
+        MirExpr::HelperFnCall { .. } | MirExpr::QueryExpr(_) => true,
+        MirExpr::Field { base, .. }
+        | MirExpr::Swizzle { base, .. }
+        | MirExpr::GlobalTransformMethod { expr: base, .. }
+        | MirExpr::InlineStrMethod { expr: base, .. } => expr_uses_fuel(base),
+        MirExpr::Index { base, index, .. } => expr_uses_fuel(base) || expr_uses_fuel(index),
+        MirExpr::Unary { expr, .. }
+        | MirExpr::Cast { expr, .. }
+        | MirExpr::OptionSome { expr, .. } => expr_uses_fuel(expr),
+        MirExpr::Binary { lhs, rhs, .. } => expr_uses_fuel(lhs) || expr_uses_fuel(rhs),
+        MirExpr::ConstructVec { elems, .. }
+        | MirExpr::ConstructMat { elems }
+        | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
+        | MirExpr::MathIntrinsic { args: elems, .. }
+        | MirExpr::ExternFnCall { args: elems, .. } => elems.iter().any(expr_uses_fuel),
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
+            field_writes.iter().any(|(_, ex)| expr_uses_fuel(ex))
+        }
+        MirExpr::FrameTimeWrappedSecs { period, .. } => expr_uses_fuel(period),
+        MirExpr::OptionMethod { expr, default, .. } => {
+            expr_uses_fuel(expr) || default.as_deref().is_some_and(expr_uses_fuel)
+        }
+        MirExpr::IfExpr {
+            cond,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ..
+        } => {
+            expr_uses_fuel(cond)
+                || stmts_use_fuel(then_body)
+                || then_val.as_deref().is_some_and(expr_uses_fuel)
+                || stmts_use_fuel(else_body)
+                || else_val.as_deref().is_some_and(expr_uses_fuel)
+        }
+        MirExpr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            expr_uses_fuel(scrutinee)
+                || arms.iter().any(|(_, b, tv)| {
+                    stmts_use_fuel(b) || tv.as_deref().is_some_and(expr_uses_fuel)
+                })
+        }
+        MirExpr::Literal(_)
+        | MirExpr::Local { .. }
+        | MirExpr::StateHandle(_)
+        | MirExpr::QueryEntity(_)
+        | MirExpr::QueryColRead { .. }
+        | MirExpr::QueryOptIsSome { .. }
+        | MirExpr::ResRead { .. }
+        | MirExpr::EventPayload(_)
+        | MirExpr::EventTarget
+        | MirExpr::InState { .. }
+        | MirExpr::OptionNone { .. }
+        | MirExpr::InputMethod { .. } => false,
+    }
+}
+
+fn stmt_may_early_exit(stmt: &MirStmt) -> bool {
+    match stmt {
+        MirStmt::Return(_) | MirStmt::Break | MirStmt::Continue => true,
+        MirStmt::LetPat {
+            else_body: Some(_), ..
+        } => true,
+        MirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body.iter().any(stmt_may_early_exit) || else_body.iter().any(stmt_may_early_exit),
+        MirStmt::Match { arms, .. } => arms.iter().any(|(_, b)| b.iter().any(stmt_may_early_exit)),
+        _ => false,
+    }
+}
+
+fn lvalue_root_dense_query_col(lv: &MirLValue, q_idx: u32) -> Option<u32> {
+    let mut cur = lv;
+    loop {
+        match cur {
+            MirLValue::QueryCol {
+                query_idx,
+                col_idx,
+                is_opt: false,
+                sparse: false,
+                ..
+            } if *query_idx == q_idx && *col_idx < 63 => return Some(*col_idx),
+            MirLValue::Field { base, .. } | MirLValue::Index { base, .. } => cur = base,
+            _ => return None,
+        }
+    }
+}
+
+/// Collects the bitmask of non-sync required dense columns written unconditionally on every row
+/// of a non-empty chunk, allowing `dm_var` updates to be hoisted outside the inner row loop.
+fn collect_unconditional_dirty_mask(
+    body: &[MirStmt],
+    q_idx: u32,
+    hoisted_cols: &[HoistedColVars],
+    ectx: &FnEmitCtx<'_, '_>,
+) -> u64 {
+    let mut mask = 0u64;
+    for stmt in body {
+        if let MirStmt::Assign { target, .. } = stmt
+            && let Some(cidx) = lvalue_root_dense_query_col(target, q_idx)
+            && hoisted_cols.iter().any(|hc| {
+                hc.col_idx == cidx
+                    && !hc.is_opt
+                    && !hc.sparse
+                    && !ectx.is_sync_component_name(&hc.comp_name)
+            })
+        {
+            mask |= 1u64 << cidx;
+        }
+        if stmt_may_early_exit(stmt) {
+            break;
+        }
+    }
+    mask
+}
+
+/// Matches a simple single-column 1-byte `bool` filter (`c.m.active` or `!c.m.active` at offset 0)
+/// eligible for the 64 B/iter `I8X16` SIMD `MirSink::Count` fast-path. Returns `Some(negated)`.
+fn match_simd_bool_count(filter: Option<&MirExpr>, q_idx: u32, col_idx: u32) -> Option<bool> {
+    let (inner, negated) = match filter? {
+        MirExpr::Unary {
+            op: crate::mir::UnaryOp::Not,
+            expr,
+            ..
+        } => (expr.as_ref(), true),
+        other => (other, false),
+    };
+    let is_offset0_bool = match inner {
+        MirExpr::Field {
+            base,
+            offset: 0,
+            ty: MirType::Bool,
+        } => matches!(
+            base.as_ref(),
+            MirExpr::QueryColRead {
+                query_idx,
+                col_idx: ci,
+                is_opt: false,
+                sparse: false,
+                ..
+            } if *query_idx == q_idx && *ci == col_idx
+        ),
+        MirExpr::QueryColRead {
+            query_idx,
+            col_idx: ci,
+            is_opt: false,
+            sparse: false,
+            ty: MirType::Bool,
+            ..
+        } if *query_idx == q_idx && *ci == col_idx => true,
+        _ => false,
+    };
+    is_offset0_bool.then_some(negated)
+}
+
+/// Matches a contiguous wrapping integer addition `MirSink::Reduce` (`s + c.v.x` or `c.v.x + s`
+/// at offset `0`) for `i32`/`u32`/`i64`/`u64`. Returns `Some(elem_bytes)` (`4` or `8`).
+fn match_simd_int_reduce(
+    sink: &MirSink,
+    q_idx: u32,
+    col_idx: u32,
+    acc_name: &str,
+    sty: &MirType,
+) -> Option<u32> {
+    let elem_bytes = match sty {
+        MirType::I32 | MirType::U32 => 4u32,
+        MirType::I64 | MirType::U64 => 8u32,
+        _ => return None,
+    };
+    let MirSink::Reduce { expr, .. } = sink else {
+        return None;
+    };
+    let MirExpr::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ty,
+    } = expr
+    else {
+        return None;
+    };
+    if ty != sty {
+        return None;
+    }
+    let is_acc = |e: &MirExpr| matches!(e, MirExpr::Local { name, .. } if name == acc_name);
+    let col_expr = if is_acc(lhs) {
+        rhs.as_ref()
+    } else if is_acc(rhs) {
+        lhs.as_ref()
+    } else {
+        return None;
+    };
+    let is_offset0_col = match col_expr {
+        MirExpr::Field {
+            base,
+            offset: 0,
+            ty: fty,
+        } if fty == sty => matches!(
+            base.as_ref(),
+            MirExpr::QueryColRead {
+                query_idx,
+                col_idx: ci,
+                is_opt: false,
+                sparse: false,
+                ..
+            } if *query_idx == q_idx && *ci == col_idx
+        ),
+        MirExpr::QueryColRead {
+            query_idx,
+            col_idx: ci,
+            is_opt: false,
+            sparse: false,
+            ty: cty,
+            ..
+        } if *query_idx == q_idx && *ci == col_idx && cty == sty => true,
+        _ => false,
+    };
+    is_offset0_col.then_some(elem_bytes)
 }

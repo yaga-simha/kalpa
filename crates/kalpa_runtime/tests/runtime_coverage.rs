@@ -209,7 +209,12 @@ fn inspector_ext_metadata_live_rw_errors_and_tick_bumping() {
         .write_pod_resource(amb_h, &buf)
         .expect("write AmbientParams");
     assert!(
-        (app.world().resource::<kalpa_runtime::AmbientParams>().brightness - 420.0).abs() < 1e-6
+        (app.world()
+            .resource::<kalpa_runtime::AmbientParams>()
+            .brightness
+            - 420.0)
+            .abs()
+            < 1e-6
     );
 
     #[cfg(feature = "kratu-jit")]

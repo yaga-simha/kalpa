@@ -208,6 +208,7 @@ pub enum CmdOpcode {
 
 impl CmdOpcode {
     /// Converts a raw wire `u8` discriminant back into a [`CmdOpcode`], or `None` if unknown.
+    #[inline]
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             1 => Some(Self::Spawn),
@@ -230,6 +231,7 @@ impl CmdOpcode {
 }
 
 impl From<CmdOpcode> for u8 {
+    #[inline]
     fn from(op: CmdOpcode) -> Self {
         op as u8
     }
@@ -264,6 +266,7 @@ pub enum EntityTarget {
 
 impl EntityTarget {
     /// Encodes this target into `(entity_ref_kind, raw_bits)` for wire serialization.
+    #[inline]
     pub const fn encode(self) -> (u8, u64) {
         match self {
             Self::Root => (ENTITY_REF_ROOT, 0),
@@ -454,6 +457,7 @@ fn checked_u32(val: usize, err: KalpaResult) -> Result<u32, KalpaResult> {
 }
 
 /// Sums a 16-byte fixed prefix plus one `[CmdCompHeader (16 B) + aligned(bytes)]` block per item.
+#[inline]
 fn sum_comp_payload(
     mut lengths: impl Iterator<Item = Result<usize, KalpaResult>>,
 ) -> Result<usize, KalpaResult> {
@@ -476,6 +480,7 @@ impl KalpaCmd<'_> {
     /// - `total_record_bytes` equals `16 + align_up_16(payload_len)` (always a multiple of `16`).
     /// - Returns [`KalpaResult::ERR_INVALID_ARG`] if a `SpawnBatch` column length mismatches
     ///   `count * stride` or counts overflow `u32`.
+    #[inline]
     pub fn encoded_len(&self) -> Result<(usize, usize), KalpaResult> {
         let payload_len = match self {
             Self::Spawn { comps, .. } | Self::Insert { comps, .. } => {
@@ -526,95 +531,137 @@ impl KalpaCmd<'_> {
 // 4. Scoped Record Encoder & Zero-Alloc `CmdWriter`
 // ============================================================================
 
-/// Slice scoped to a single 16-byte-aligned command record (`[0..total_bytes]`).
+/// Pointer-backed writer scoped to a single pre-validated, 16-byte-aligned command record
+/// (`[0..total_bytes]`).
 ///
-/// Scoping every write to the exact record window eliminates `start + offset` arithmetic across
-/// opcodes and guarantees out-of-record writes are structurally impossible. Each field and trailing
-/// `<16 B` alignment pad is written explicitly so large bulk payloads (e.g. `SpawnBatch`) avoid
-/// redundant full-buffer zeroing before copy.
-struct RecordSlice<'a>(&'a mut [u8]);
+/// [`CmdWriter::write`] checks `total_bytes <= self.remaining()` and 16-byte alignment once up
+/// front, allowing every header, field, and `<16 B` padding store inside this record to execute
+/// without per-field bounds checks or variable-length `memset` calls.
+struct RecordWriter<'a> {
+    base: *mut u8,
+    _marker: core::marker::PhantomData<&'a mut [u8]>,
+}
 
-impl<'a> RecordSlice<'a> {
+impl<'a> RecordWriter<'a> {
+    /// Creates a writer over a pre-validated, 16-byte-aligned record slice `[0..total_bytes]`.
     #[inline]
     fn new(buf: &'a mut [u8]) -> Self {
-        Self(buf)
+        debug_assert!(is_aligned_16(buf.as_ptr() as usize));
+        debug_assert!(is_aligned_16(buf.len()));
+        Self {
+            base: buf.as_mut_ptr(),
+            _marker: core::marker::PhantomData,
+        }
     }
 
+    /// Writes the 16-byte [`CmdHeader`] at offset `0`.
+    ///
+    /// # Safety
+    /// - The scoped record slice must have length `>= 16`.
     #[inline]
-    fn header(&mut self, op: CmdOpcode, flags: u8, payload_len: u32) {
-        self.0[0] = u8::from(op);
-        self.0[1] = flags;
-        self.0[2] = 0;
-        self.0[3] = 0;
-        self.u32(4, payload_len);
-        self.u64(8, 0);
+    unsafe fn header(&mut self, op: CmdOpcode, flags: u8, payload_len: u32) {
+        let hdr = CmdHeader {
+            opcode: u8::from(op),
+            flags,
+            reserved: 0,
+            payload_len,
+            aux: 0,
+        };
+        // SAFETY: `self.base` is writable for >= 16 bytes (16-byte aligned by `CmdWriter`).
+        unsafe { core::ptr::write_unaligned(self.base.cast::<CmdHeader>(), hdr) };
     }
 
+    /// Writes a native-endian `u32` at offset `off`.
+    ///
+    /// # Safety
+    /// - `off + 4 <= total_bytes`.
     #[inline]
-    fn zero_range(&mut self, start: usize, end: usize) {
-        self.0[start..end].fill(0);
+    unsafe fn u32(&mut self, off: usize, val: u32) {
+        // SAFETY: Caller guarantees `off + 4 <= total_bytes`.
+        unsafe { core::ptr::write_unaligned(self.base.add(off).cast::<u32>(), val) };
     }
 
+    /// Writes a native-endian `u64` at offset `off`.
+    ///
+    /// # Safety
+    /// - `off + 8 <= total_bytes`.
     #[inline]
-    fn u8(&mut self, off: usize, val: u8) {
-        self.0[off] = val;
+    unsafe fn u64(&mut self, off: usize, val: u64) {
+        // SAFETY: Caller guarantees `off + 8 <= total_bytes`.
+        unsafe { core::ptr::write_unaligned(self.base.add(off).cast::<u64>(), val) };
     }
 
+    /// Copies `src` at 16-byte-aligned `off` and zeroes any trailing `<16 B` alignment padding.
+    ///
+    /// # Safety
+    /// - `off` must be 16-byte aligned and `off + align_up_16(src.len()) <= total_bytes`.
     #[inline]
-    fn u32(&mut self, off: usize, val: u32) {
-        self.0[off..off + 4].copy_from_slice(&val.to_ne_bytes());
-    }
-
-    #[inline]
-    fn u64(&mut self, off: usize, val: u64) {
-        self.0[off..off + 8].copy_from_slice(&val.to_ne_bytes());
-    }
-
-    #[inline]
-    fn bytes(&mut self, off: usize, src: &[u8]) {
-        self.0[off..off + src.len()].copy_from_slice(src);
-    }
-
-    /// Copies `src` at `off` and zeroes only the trailing `<16 B` alignment padding.
-    #[inline]
-    fn bytes_padded_16(&mut self, off: usize, src: &[u8]) -> usize {
-        self.bytes(off, src);
-        let aligned = align_up_16(src.len());
-        if aligned > src.len() {
-            self.zero_range(off + src.len(), off + aligned);
+    unsafe fn bytes_padded_16(&mut self, off: usize, src: &[u8]) -> usize {
+        let len = src.len();
+        let aligned = align_up_16(len);
+        if aligned > len {
+            // Zero only the final 16-byte word before copying `src` over its prefix, avoiding a
+            // variable-length `memset` call while leaving every trailing pad byte strictly zero.
+            // SAFETY: `aligned > len` implies `aligned >= 16` and `[off + aligned - 16 .. off + aligned]`
+            // lies strictly within `total_bytes`.
+            unsafe {
+                core::ptr::write_unaligned(
+                    self.base
+                        .add(off + aligned - RECORD_ALIGN)
+                        .cast::<[u64; 2]>(),
+                    [0u64; 2],
+                );
+            }
+        }
+        if len > 0 {
+            // SAFETY: `src` is a shared borrow disjoint from the unique `&mut [u8]` backing
+            // `self.base`, and `off + len <= off + aligned <= total_bytes`.
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(off), len) };
         }
         off + aligned
     }
 
-    fn f32s(&mut self, off: usize, vals: &[f32]) {
-        for (i, v) in vals.iter().enumerate() {
-            self.u32(off + i * 4, v.to_bits());
-        }
-    }
-
-    /// Writes `[CmdCompHeader (16 B), data, <16 B pad]` at `off` and returns the next 16-byte-aligned offset.
+    /// Copies `vals` as raw native-endian `f32` bytes at offset `off`.
+    ///
+    /// # Safety
+    /// - `off + vals.len() * 4 <= total_bytes`.
     #[inline]
-    fn comp_entry(&mut self, off: usize, comp: HandleId, align: u32, data: &[u8]) -> usize {
-        self.u32(off, comp.0);
-        self.u32(off + 4, data.len() as u32);
-        self.u32(off + 8, align);
-        self.u32(off + 12, 0);
-        self.bytes_padded_16(off + 16, data)
+    unsafe fn f32s(&mut self, off: usize, vals: &[f32]) {
+        // SAFETY: `vals` is disjoint from `self.base` and `off + vals.len() * 4 <= total_bytes`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                vals.as_ptr().cast::<u8>(),
+                self.base.add(off),
+                core::mem::size_of_val(vals),
+            );
+        }
     }
 
-    /// Writes a sequence of 16-byte-aligned component entries starting at `off`.
-    fn comp_entries<'b>(
-        &mut self,
-        mut off: usize,
-        entries: impl IntoIterator<Item = (HandleId, u32, &'b [u8])>,
-    ) {
-        for (comp, align, data) in entries {
-            off = self.comp_entry(off, comp, align, data);
-        }
+    /// Writes `[CmdCompHeader (16 B), data, <16 B pad]` at 16-byte-aligned `off` and returns the
+    /// next 16-byte-aligned offset.
+    ///
+    /// # Safety
+    /// - `off` must be 16-byte aligned and `off + 16 + align_up_16(data.len()) <= total_bytes`.
+    #[inline]
+    unsafe fn comp_entry(&mut self, off: usize, comp: HandleId, align: u32, data: &[u8]) -> usize {
+        let hdr = CmdCompHeader {
+            comp,
+            byte_len: data.len() as u32,
+            align,
+            _pad: 0,
+        };
+        // SAFETY: `off + 16 <= total_bytes` within the 16-byte-aligned record slice.
+        unsafe { core::ptr::write_unaligned(self.base.add(off).cast::<CmdCompHeader>(), hdr) };
+        // SAFETY: `off + 16` is 16-byte aligned and `off + 16 + align_up_16(data.len()) <= total_bytes`.
+        unsafe { self.bytes_padded_16(off + 16, data) }
     }
 
     /// Encodes the shared 32-byte payload of [`CmdOpcode::AddRelation`] and [`CmdOpcode::RemoveRelation`].
-    fn relation(
+    ///
+    /// # Safety
+    /// - The scoped record slice must have length `>= 48`.
+    #[inline]
+    unsafe fn relation(
         &mut self,
         op: CmdOpcode,
         source: EntityTarget,
@@ -622,13 +669,15 @@ impl<'a> RecordSlice<'a> {
         rel: HandleId,
     ) {
         let ((s_kind, s_bits), (t_kind, t_bits)) = (source.encode(), target.encode());
-        self.header(op, 0, 32);
-        self.u64(16, s_bits);
-        self.u64(24, t_bits);
-        self.u32(32, rel.0);
-        self.u8(36, s_kind);
-        self.u8(37, t_kind);
-        self.zero_range(38, 48);
+        // SAFETY: Caller guarantees record length >= 48 and 16-byte alignment.
+        unsafe {
+            self.header(op, 0, 32);
+            self.u64(16, s_bits);
+            self.u64(24, t_bits);
+            self.u32(32, rel.0);
+            self.u32(36, u32::from_ne_bytes([s_kind, t_kind, 0, 0]));
+            self.u64(40, 0);
+        }
     }
 }
 
@@ -672,6 +721,7 @@ impl<'a> CmdWriter<'a> {
     /// Creates a writer over a 16-byte-aligned byte slice starting at offset `0`.
     ///
     /// Returns [`KalpaResult::ERR_INVALID_ARG`] if `buf.as_ptr()` is not 16-byte aligned.
+    #[inline]
     pub fn new(buf: &'a mut [u8]) -> Result<Self, KalpaResult> {
         if !is_aligned_16(buf.as_ptr() as usize) {
             return Err(KalpaResult::ERR_INVALID_ARG);
@@ -726,16 +776,19 @@ impl<'a> CmdWriter<'a> {
     }
 
     /// Current byte offset written into the slab (always 16-byte aligned).
+    #[inline]
     pub const fn cursor(&self) -> usize {
         self.cursor
     }
 
     /// Remaining writable bytes in the underlying slab.
+    #[inline]
     pub const fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.cursor)
     }
 
     /// Returns the encoded prefix written so far (`&buf[..cursor]`).
+    #[inline]
     pub fn written(&self) -> &[u8] {
         &self.buf[..self.cursor]
     }
@@ -744,6 +797,7 @@ impl<'a> CmdWriter<'a> {
     ///
     /// If validation fails or the slab lacks space ([`KalpaResult::ERR_OUT_OF_MEMORY`]), neither
     /// the buffer nor `cursor` is modified — the caller can grow the slab via Slot 6 and retry.
+    #[inline]
     pub fn write(&mut self, cmd: KalpaCmd<'_>) -> Result<(), KalpaResult> {
         let (payload_len, total_bytes) = cmd.encoded_len()?;
         if total_bytes > self.remaining() {
@@ -752,122 +806,135 @@ impl<'a> CmdWriter<'a> {
         let payload_len_u32 = payload_len as u32;
         let start = self.cursor;
         let end = start + total_bytes;
-        let mut rec = RecordSlice::new(&mut self.buf[start..end]);
+        let mut rec = RecordWriter::new(&mut self.buf[start..end]);
 
-        match cmd {
-            KalpaCmd::Spawn {
-                parent,
-                temp_slot,
-                comps,
-            } => {
-                let (p_kind, p_ref) = parent.encode();
-                rec.header(CmdOpcode::Spawn, p_kind, payload_len_u32);
-                rec.u64(16, p_ref);
-                rec.u32(24, temp_slot);
-                rec.u32(28, comps.len() as u32);
-                rec.comp_entries(32, comps.iter().map(|c| (c.comp, c.align, c.bytes)));
-            }
-            KalpaCmd::SpawnBatch { count, comps } => {
-                rec.header(CmdOpcode::SpawnBatch, 0, payload_len_u32);
-                rec.u32(16, count);
-                rec.u32(20, comps.len() as u32);
-                rec.u64(24, 0);
-                rec.comp_entries(32, comps.iter().map(|c| (c.comp, c.align, c.bytes)));
-            }
-            KalpaCmd::Despawn { target } => {
-                let (kind, bits) = target.encode();
-                rec.header(CmdOpcode::Despawn, kind, 16);
-                rec.u64(16, bits);
-                rec.u64(24, 0);
-            }
-            KalpaCmd::Insert { target, comps } => {
-                let (kind, bits) = target.encode();
-                rec.header(CmdOpcode::Insert, kind, payload_len_u32);
-                rec.u64(16, bits);
-                rec.u32(24, comps.len() as u32);
-                rec.u32(28, 0);
-                rec.comp_entries(32, comps.iter().map(|c| (c.comp, c.align, c.bytes)));
-            }
-            KalpaCmd::Remove { target, comp } => {
-                let (kind, bits) = target.encode();
-                rec.header(CmdOpcode::Remove, kind, 16);
-                rec.u64(16, bits);
-                rec.u32(24, comp.0);
-                rec.u32(28, 0);
-            }
-            KalpaCmd::InsertRes { comp } => {
-                rec.header(CmdOpcode::InsertRes, 0, payload_len_u32);
-                rec.comp_entry(16, comp.comp, comp.align, comp.bytes);
-            }
-            KalpaCmd::RemoveRes { res } => {
-                rec.header(CmdOpcode::RemoveRes, 0, 16);
-                rec.u32(16, res.0);
-                rec.zero_range(20, 32);
-            }
-            KalpaCmd::SetState {
-                state,
-                next_variant,
-                force,
-            } => {
-                rec.header(CmdOpcode::SetState, u8::from(force), 16);
-                rec.u32(16, state.0);
-                rec.u32(20, next_variant);
-                rec.u64(24, 0);
-            }
-            KalpaCmd::Trigger {
-                target,
-                event,
-                bytes,
-            } => {
-                let (kind, bits) = target.encode();
-                rec.header(CmdOpcode::Trigger, kind, payload_len_u32);
-                rec.u64(16, bits);
-                rec.u32(24, event.0);
-                rec.u32(28, bytes.len() as u32);
-                rec.bytes_padded_16(32, bytes);
-            }
-            KalpaCmd::SendMsg { msg, bytes } => {
-                rec.header(CmdOpcode::SendMsg, 0, payload_len_u32);
-                rec.u32(16, msg.0);
-                rec.u32(20, bytes.len() as u32);
-                rec.u64(24, 0);
-                rec.bytes_padded_16(32, bytes);
-            }
-            KalpaCmd::Observe {
-                target,
-                observer_idx,
-            } => {
-                let (kind, bits) = target.encode();
-                rec.header(CmdOpcode::Observe, 0, 16);
-                rec.u64(16, bits);
-                rec.u32(24, observer_idx);
-                rec.u8(28, kind);
-                rec.zero_range(29, 32);
-            }
-            KalpaCmd::AddRelation {
-                source,
-                target,
-                rel,
-            } => rec.relation(CmdOpcode::AddRelation, source, target, rel),
-            KalpaCmd::RemoveRelation {
-                source,
-                target,
-                rel,
-            } => rec.relation(CmdOpcode::RemoveRelation, source, target, rel),
-            KalpaCmd::DebugGizmo {
-                kind,
-                radius,
-                p0,
-                p1,
-                color,
-            } => {
-                rec.header(CmdOpcode::DebugGizmo, 0, 48);
-                rec.u8(16, kind);
-                rec.zero_range(17, 20);
-                rec.u32(20, radius.to_bits());
-                rec.f32s(24, &p0);
-                rec.f32s(36, &p1);
-                rec.f32s(48, &color);
+        // SAFETY: `self.buf.as_ptr()` and `start` are 16-byte aligned, `total_bytes` was computed
+        // by `cmd.encoded_len()` and verified `<= self.remaining()`, and every field/component
+        // offset below matches the exact wire layout counted by `encoded_len()`.
+        unsafe {
+            match cmd {
+                KalpaCmd::Spawn {
+                    parent,
+                    temp_slot,
+                    comps,
+                } => {
+                    let (p_kind, p_ref) = parent.encode();
+                    rec.header(CmdOpcode::Spawn, p_kind, payload_len_u32);
+                    rec.u64(16, p_ref);
+                    rec.u32(24, temp_slot);
+                    rec.u32(28, comps.len() as u32);
+                    let mut off = 32;
+                    for c in comps {
+                        off = rec.comp_entry(off, c.comp, c.align, c.bytes);
+                    }
+                }
+                KalpaCmd::SpawnBatch { count, comps } => {
+                    rec.header(CmdOpcode::SpawnBatch, 0, payload_len_u32);
+                    rec.u32(16, count);
+                    rec.u32(20, comps.len() as u32);
+                    rec.u64(24, 0);
+                    let mut off = 32;
+                    for c in comps {
+                        off = rec.comp_entry(off, c.comp, c.align, c.bytes);
+                    }
+                }
+                KalpaCmd::Despawn { target } => {
+                    let (kind, bits) = target.encode();
+                    rec.header(CmdOpcode::Despawn, kind, 16);
+                    rec.u64(16, bits);
+                    rec.u64(24, 0);
+                }
+                KalpaCmd::Insert { target, comps } => {
+                    let (kind, bits) = target.encode();
+                    rec.header(CmdOpcode::Insert, kind, payload_len_u32);
+                    rec.u64(16, bits);
+                    rec.u32(24, comps.len() as u32);
+                    rec.u32(28, 0);
+                    let mut off = 32;
+                    for c in comps {
+                        off = rec.comp_entry(off, c.comp, c.align, c.bytes);
+                    }
+                }
+                KalpaCmd::Remove { target, comp } => {
+                    let (kind, bits) = target.encode();
+                    rec.header(CmdOpcode::Remove, kind, 16);
+                    rec.u64(16, bits);
+                    rec.u32(24, comp.0);
+                    rec.u32(28, 0);
+                }
+                KalpaCmd::InsertRes { comp } => {
+                    rec.header(CmdOpcode::InsertRes, 0, payload_len_u32);
+                    rec.comp_entry(16, comp.comp, comp.align, comp.bytes);
+                }
+                KalpaCmd::RemoveRes { res } => {
+                    rec.header(CmdOpcode::RemoveRes, 0, 16);
+                    rec.u32(16, res.0);
+                    rec.u32(20, 0);
+                    rec.u64(24, 0);
+                }
+                KalpaCmd::SetState {
+                    state,
+                    next_variant,
+                    force,
+                } => {
+                    rec.header(CmdOpcode::SetState, u8::from(force), 16);
+                    rec.u32(16, state.0);
+                    rec.u32(20, next_variant);
+                    rec.u64(24, 0);
+                }
+                KalpaCmd::Trigger {
+                    target,
+                    event,
+                    bytes,
+                } => {
+                    let (kind, bits) = target.encode();
+                    rec.header(CmdOpcode::Trigger, kind, payload_len_u32);
+                    rec.u64(16, bits);
+                    rec.u32(24, event.0);
+                    rec.u32(28, bytes.len() as u32);
+                    rec.bytes_padded_16(32, bytes);
+                }
+                KalpaCmd::SendMsg { msg, bytes } => {
+                    rec.header(CmdOpcode::SendMsg, 0, payload_len_u32);
+                    rec.u32(16, msg.0);
+                    rec.u32(20, bytes.len() as u32);
+                    rec.u64(24, 0);
+                    rec.bytes_padded_16(32, bytes);
+                }
+                KalpaCmd::Observe {
+                    target,
+                    observer_idx,
+                } => {
+                    let (kind, bits) = target.encode();
+                    rec.header(CmdOpcode::Observe, 0, 16);
+                    rec.u64(16, bits);
+                    rec.u32(24, observer_idx);
+                    rec.u32(28, u32::from_ne_bytes([kind, 0, 0, 0]));
+                }
+                KalpaCmd::AddRelation {
+                    source,
+                    target,
+                    rel,
+                } => rec.relation(CmdOpcode::AddRelation, source, target, rel),
+                KalpaCmd::RemoveRelation {
+                    source,
+                    target,
+                    rel,
+                } => rec.relation(CmdOpcode::RemoveRelation, source, target, rel),
+                KalpaCmd::DebugGizmo {
+                    kind,
+                    radius,
+                    p0,
+                    p1,
+                    color,
+                } => {
+                    rec.header(CmdOpcode::DebugGizmo, 0, 48);
+                    rec.u32(16, u32::from_ne_bytes([kind, 0, 0, 0]));
+                    rec.u32(20, radius.to_bits());
+                    rec.f32s(24, &p0);
+                    rec.f32s(36, &p1);
+                    rec.f32s(48, &color);
+                }
             }
         }
 

@@ -5,8 +5,9 @@ use avian3d::prelude::{
     CollisionEventsEnabled, CollisionStart, Collisions, Forces, Friction, Restitution, RigidBody,
     Sensor, WriteRigidBodyForces,
 };
+use bevy_ecs::change_detection::ContiguousRef;
 use bevy_ecs::prelude::{
-    Add, Changed, ChildOf, Children, Commands, Entity, Has, On, Or, Query, With, World,
+    Add, ChildOf, Children, Commands, Entity, Has, Local, On, Or, Query, Ref, With, World,
 };
 use bevy_math::Vec3;
 
@@ -32,6 +33,7 @@ pub(crate) fn pos_dim(val: f32, default: f32) -> f32 {
 }
 
 /// Builds a primitive Avian [`Collider`] from `shape_kind` (`0..=3`) and `dims`.
+#[inline]
 pub(crate) fn build_primitive_collider(shape_kind: u8, dims: [f32; 4]) -> Collider {
     match shape_kind {
         1 => Collider::sphere(pos_dim(dims[0], 0.5)),
@@ -47,19 +49,21 @@ pub(crate) fn build_primitive_collider(shape_kind: u8, dims: [f32; 4]) -> Collid
 
 /// Propagates [`Sensor`] add/remove across descendant [`Collider`] entities belonging to a
 /// scene-hierarchy [`BodyCollider`] (`shape_kind` `4` or `5`), stopping at nested [`BodyCollider`]
-/// subtrees.
+/// subtrees. Reuses `scratch` to avoid heap allocation on steady-state calls.
 fn propagate_hierarchy_sensor(
     commands: &mut Commands,
     root: Entity,
     want_sensor: bool,
     children_query: &Query<&Children>,
     descendants: &Query<(Has<Collider>, Has<Sensor>, Has<BodyCollider>)>,
+    scratch: &mut Vec<Entity>,
 ) {
     let Ok(root_children) = children_query.get(root) else {
         return;
     };
-    let mut stack: Vec<Entity> = root_children.iter().copied().collect();
-    while let Some(desc) = stack.pop() {
+    scratch.clear();
+    scratch.extend(root_children.iter().copied());
+    while let Some(desc) = scratch.pop() {
         let (has_collider, has_sensor, has_body_collider) =
             descendants.get(desc).unwrap_or((false, false, false));
         if has_body_collider {
@@ -75,112 +79,215 @@ fn propagate_hierarchy_sensor(
             }
         }
         if let Ok(grand_children) = children_query.get(desc) {
-            stack.extend(grand_children.iter().copied());
+            scratch.extend(grand_children.iter().copied());
         }
     }
 }
 
+type SolidPrimitiveBundle = (
+    RigidBody,
+    Collider,
+    Friction,
+    Restitution,
+    CollisionEventsEnabled,
+);
+type SensorPrimitiveBundle = (
+    RigidBody,
+    Collider,
+    Friction,
+    Restitution,
+    CollisionEventsEnabled,
+    Sensor,
+);
+
 /// Synchronizes `Changed<BodyCollider>` in `PreUpdate` into Avian's `RigidBody`, `Collider` (or
 /// `ColliderConstructorHierarchy` for scene meshes), `Sensor`, `Friction`, `Restitution`, and
 /// `CollisionEventsEnabled`.
+///
+/// Uses `#[component(summary_tick)]` + `contiguous_iter()` for O(1) untouched-table skipping and
+/// batches freshly spawned primitive bodies into a single `Commands::insert_batch` per table.
 #[allow(clippy::type_complexity)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn sync_body_colliders(
     mut commands: Commands,
-    query: Query<
-        (
-            Entity,
-            &BodyCollider,
-            Has<Sensor>,
-            Has<Collider>,
-            Has<ColliderConstructorHierarchy>,
-            Has<CollisionEventsEnabled>,
-        ),
-        Changed<BodyCollider>,
-    >,
+    query: Query<(
+        Entity,
+        Ref<BodyCollider>,
+        Has<Sensor>,
+        Has<Collider>,
+        Has<ColliderConstructorHierarchy>,
+        Has<CollisionEventsEnabled>,
+    )>,
     children_query: Query<&Children>,
     descendants: Query<(Has<Collider>, Has<Sensor>, Has<BodyCollider>)>,
+    mut scratch: Local<Vec<Entity>>,
 ) {
-    for (entity, bc, has_sensor, has_collider, has_hierarchy, has_events_enabled) in &query {
-        let rb = match bc.body_kind {
-            1 => RigidBody::Static,
-            2 => RigidBody::Kinematic,
-            _ => RigidBody::Dynamic,
-        };
-        let friction = Friction::new(if bc.friction.is_finite() {
-            bc.friction.max(0.0)
-        } else {
-            0.5
-        });
-        let restitution = Restitution::new(if bc.restitution.is_finite() {
-            bc.restitution.max(0.0)
-        } else {
-            0.0
-        });
+    let Ok(iter) = query.contiguous_iter() else {
+        return;
+    };
 
-        let mut ecmd = commands.entity(entity);
-        if !has_events_enabled {
-            ecmd.insert(CollisionEventsEnabled);
+    let mut solid_batch: Vec<(Entity, SolidPrimitiveBundle)> = Vec::new();
+    let mut sensor_batch: Vec<(Entity, SensorPrimitiveBundle)> = Vec::new();
+
+    for (entities, bc_ref, has_sensor, has_collider, has_hierarchy, has_events_enabled) in iter {
+        let (bcs, ticks) = ContiguousRef::split(bc_ref);
+        if ticks.summary_tick_is_changed() == Some(false) {
+            continue;
         }
-        match bc.shape_kind {
-            4 => {
-                ecmd.insert((
-                    rb,
-                    ColliderConstructorHierarchy::new(ColliderConstructor::TrimeshFromMesh),
-                    friction,
-                    restitution,
-                ));
-                if has_collider {
-                    ecmd.remove::<Collider>();
+        let changed = ticks.changed();
+        let last_run = ticks.last_run();
+        let this_run = ticks.this_run();
+        let len = bcs.len();
+        let fresh_primitive_table =
+            !has_collider && !has_hierarchy && !has_events_enabled && !has_sensor;
+
+        for i in 0..len {
+            if !changed[i].is_newer_than(last_run, this_run) {
+                continue;
+            }
+            let entity = entities[i];
+            let bc = &bcs[i];
+            let rb = match bc.body_kind {
+                1 => RigidBody::Static,
+                2 => RigidBody::Kinematic,
+                _ => RigidBody::Dynamic,
+            };
+            let friction = Friction::new(if bc.friction.is_finite() {
+                bc.friction.max(0.0)
+            } else {
+                0.5
+            });
+            let restitution = Restitution::new(if bc.restitution.is_finite() {
+                bc.restitution.max(0.0)
+            } else {
+                0.0
+            });
+            let want_sensor = bc.sensor != 0;
+
+            // Fast batched path for freshly spawned primitive BodyColliders (1 archetype move + 1 batch command).
+            if fresh_primitive_table && !matches!(bc.shape_kind, 4 | 5) {
+                let collider = build_primitive_collider(bc.shape_kind, bc.dims);
+                if want_sensor {
+                    if sensor_batch.is_empty() && len > 1 {
+                        sensor_batch.reserve(len);
+                    }
+                    sensor_batch.push((
+                        entity,
+                        (
+                            rb,
+                            collider,
+                            friction,
+                            restitution,
+                            CollisionEventsEnabled,
+                            Sensor,
+                        ),
+                    ));
+                } else {
+                    if solid_batch.is_empty() && len > 1 {
+                        solid_batch.reserve(len);
+                    }
+                    solid_batch.push((
+                        entity,
+                        (rb, collider, friction, restitution, CollisionEventsEnabled),
+                    ));
+                }
+                continue;
+            }
+
+            let mut ecmd = commands.entity(entity);
+            match bc.shape_kind {
+                4 => {
+                    if !has_events_enabled {
+                        ecmd.insert((
+                            rb,
+                            ColliderConstructorHierarchy::new(ColliderConstructor::TrimeshFromMesh),
+                            friction,
+                            restitution,
+                            CollisionEventsEnabled,
+                        ));
+                    } else {
+                        ecmd.insert((
+                            rb,
+                            ColliderConstructorHierarchy::new(ColliderConstructor::TrimeshFromMesh),
+                            friction,
+                            restitution,
+                        ));
+                    }
+                    if has_collider {
+                        ecmd.remove::<Collider>();
+                    }
+                }
+                5 => {
+                    if !has_events_enabled {
+                        ecmd.insert((
+                            rb,
+                            ColliderConstructorHierarchy::new(
+                                ColliderConstructor::ConvexHullFromMesh,
+                            ),
+                            friction,
+                            restitution,
+                            CollisionEventsEnabled,
+                        ));
+                    } else {
+                        ecmd.insert((
+                            rb,
+                            ColliderConstructorHierarchy::new(
+                                ColliderConstructor::ConvexHullFromMesh,
+                            ),
+                            friction,
+                            restitution,
+                        ));
+                    }
+                    if has_collider {
+                        ecmd.remove::<Collider>();
+                    }
+                }
+                _ => {
+                    let collider = build_primitive_collider(bc.shape_kind, bc.dims);
+                    if !has_events_enabled {
+                        ecmd.insert((rb, collider, friction, restitution, CollisionEventsEnabled));
+                    } else {
+                        ecmd.insert((rb, collider, friction, restitution));
+                    }
+                    if has_hierarchy {
+                        ecmd.remove::<ColliderConstructorHierarchy>();
+                    }
                 }
             }
-            5 => {
-                ecmd.insert((
-                    rb,
-                    ColliderConstructorHierarchy::new(ColliderConstructor::ConvexHullFromMesh),
-                    friction,
-                    restitution,
-                ));
-                if has_collider {
-                    ecmd.remove::<Collider>();
-                }
-            }
-            _ => {
-                ecmd.insert((
-                    rb,
-                    build_primitive_collider(bc.shape_kind, bc.dims),
-                    friction,
-                    restitution,
-                ));
-                if has_hierarchy {
-                    ecmd.remove::<ColliderConstructorHierarchy>();
-                }
-            }
-        }
 
-        let want_sensor = bc.sensor != 0;
-        if want_sensor {
-            if !has_sensor {
-                ecmd.insert(Sensor);
+            if want_sensor {
+                if !has_sensor {
+                    ecmd.insert(Sensor);
+                }
+            } else if has_sensor {
+                ecmd.remove::<Sensor>();
             }
-        } else if has_sensor {
-            ecmd.remove::<Sensor>();
-        }
 
-        if matches!(bc.shape_kind, 4 | 5) {
-            propagate_hierarchy_sensor(
-                &mut commands,
-                entity,
-                want_sensor,
-                &children_query,
-                &descendants,
-            );
+            if matches!(bc.shape_kind, 4 | 5) {
+                propagate_hierarchy_sensor(
+                    &mut commands,
+                    entity,
+                    want_sensor,
+                    &children_query,
+                    &descendants,
+                    &mut scratch,
+                );
+            }
         }
+    }
+
+    if !solid_batch.is_empty() {
+        commands.insert_batch(solid_batch);
+    }
+    if !sensor_batch.is_empty() {
+        commands.insert_batch(sensor_batch);
     }
 }
 
 /// Applies [`ExternalForce`] and [`ExternalImpulse`] into Avian's [`Forces`] query item before
 /// `PhysicsSystems::StepSimulation`, clearing non-persistent forces and impulses afterwards.
 #[allow(clippy::type_complexity)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn sync_external_forces(
     mut query: Query<
         (
@@ -191,31 +298,37 @@ pub(crate) fn sync_external_forces(
         Or<(With<ExternalForce>, With<ExternalImpulse>)>,
     >,
 ) {
+    if query.is_empty() {
+        return;
+    }
     for (mut forces, ext_force, ext_impulse) in &mut query {
-        if let Some(mut ef) = ext_force {
+        if let Some(mut ef) = ext_force
+            && ef.force != [0.0; 3]
+        {
             let f = Vec3::from_array(ef.force);
-            if f.is_finite() && f != Vec3::ZERO {
+            if f.is_finite() {
                 forces.apply_force(f);
             }
-            if ef.persistent == 0 && ef.force != [0.0; 3] {
+            if ef.persistent == 0 {
                 ef.force = [0.0; 3];
             }
         }
 
-        if let Some(mut ei) = ext_impulse {
+        if let Some(mut ei) = ext_impulse
+            && ei.impulse != [0.0; 3]
+        {
             let imp = Vec3::from_array(ei.impulse);
-            if imp.is_finite() && imp != Vec3::ZERO {
+            if imp.is_finite() {
                 forces.apply_linear_impulse(imp);
             }
-            if ei.impulse != [0.0; 3] {
-                ei.impulse = [0.0; 3];
-            }
+            ei.impulse = [0.0; 3];
         }
     }
 }
 
 /// Propagates [`CollisionEventsEnabled`] and [`Sensor`] onto descendant [`Collider`] entities
 /// generated by `ColliderConstructorHierarchy` under a [`BodyCollider`] (`shape_kind` `4` or `5`).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn on_collider_added(
     event: On<Add<Collider>>,
     child_of: Query<&ChildOf>,
@@ -227,12 +340,12 @@ pub(crate) fn on_collider_added(
     if body_colliders.contains(entity) {
         return;
     }
-    let (has_events, has_sensor) = collider_flags.get(entity).unwrap_or((false, false));
     let mut cur = entity;
     while let Ok(parent) = child_of.get(cur) {
         let ancestor = parent.parent();
         if let Ok(bc) = body_colliders.get(ancestor) {
             if matches!(bc.shape_kind, 4 | 5) {
+                let (has_events, has_sensor) = collider_flags.get(entity).unwrap_or((false, false));
                 let mut ecmd = commands.entity(entity);
                 if !has_events {
                     ecmd.insert(CollisionEventsEnabled);
@@ -333,6 +446,7 @@ pub(crate) fn build_collision_ended(target: Entity, other: Entity) -> (Entity, C
 }
 
 /// Global observer forwarding Avian `CollisionStart` into Kratu `"CollisionHit"` entity events.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn on_collision_start(
     event: On<CollisionStart>,
     collisions: Collisions,
@@ -340,18 +454,10 @@ pub(crate) fn on_collision_start(
     child_of: Query<&ChildOf>,
     mut commands: Commands,
 ) {
-    let target = resolve_owning_body_collider(
-        event.collider1,
-        event.body1,
-        &body_colliders,
-        &child_of,
-    );
-    let other = resolve_owning_body_collider(
-        event.collider2,
-        event.body2,
-        &body_colliders,
-        &child_of,
-    );
+    let target =
+        resolve_owning_body_collider(event.collider1, event.body1, &body_colliders, &child_of);
+    let other =
+        resolve_owning_body_collider(event.collider2, event.body2, &body_colliders, &child_of);
     let (target, payload) = build_collision_hit(&event, &collisions, target, other);
     commands.queue(move |world: &mut World| {
         #[cfg(test)]
@@ -368,24 +474,17 @@ pub(crate) fn on_collision_start(
 }
 
 /// Global observer forwarding Avian `CollisionEnd` into Kratu `"CollisionEnded"` entity events.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn on_collision_end(
     event: On<CollisionEnd>,
     body_colliders: Query<(), With<BodyCollider>>,
     child_of: Query<&ChildOf>,
     mut commands: Commands,
 ) {
-    let target = resolve_owning_body_collider(
-        event.collider1,
-        event.body1,
-        &body_colliders,
-        &child_of,
-    );
-    let other = resolve_owning_body_collider(
-        event.collider2,
-        event.body2,
-        &body_colliders,
-        &child_of,
-    );
+    let target =
+        resolve_owning_body_collider(event.collider1, event.body1, &body_colliders, &child_of);
+    let other =
+        resolve_owning_body_collider(event.collider2, event.body2, &body_colliders, &child_of);
     let (target, payload) = build_collision_ended(target, other);
     commands.queue(move |world: &mut World| {
         #[cfg(test)]

@@ -718,9 +718,7 @@ impl SemaCtx<'_> {
         if let Some((ename, vname)) = name.split_once("::")
             && let Some(et) = self.enums.get(ename).cloned()
             && let MirType::TaggedEnum {
-                size,
-                ref variants,
-                ..
+                size, ref variants, ..
             } = et
         {
             if *expected != MirType::Unit && *expected != et {
@@ -862,9 +860,7 @@ impl SemaCtx<'_> {
                 }
                 Some(
                     ref ety @ MirType::TaggedEnum {
-                        size,
-                        ref variants,
-                        ..
+                        size, ref variants, ..
                     },
                 ) => {
                     if let Some(v) = variants.iter().find(|v| v.name == vname)

@@ -1706,7 +1706,11 @@ fn opaque_resource_filtered_access_and_slot4_res_ptr() {
         .resource::<KalpaHostRegistry>()
         .lookup_by_name(HandleKind::Resource, "SpatialWorld")
         .unwrap();
-    let entry = app.world().resource::<KalpaHostRegistry>().get(res_h).unwrap();
+    let entry = app
+        .world()
+        .resource::<KalpaHostRegistry>()
+        .get(res_h)
+        .unwrap();
     assert_ne!(entry.comp_flags & kalpa_abi::COMP_FLAG_OPAQUE_RES, 0);
     assert!(entry.default_bytes.is_empty());
     let mut pod_buf = Vec::new();
@@ -1810,7 +1814,8 @@ fn opaque_resource_filtered_access_and_slot4_res_ptr() {
         last_error: None,
     };
     // SAFETY: `load_ctx` and `&md` are valid for Slot 0.
-    let rc = unsafe { (HOST_API.register_module.unwrap())(ptr::from_mut(&mut load_ctx).cast(), &md) };
+    let rc =
+        unsafe { (HOST_API.register_module.unwrap())(ptr::from_mut(&mut load_ctx).cast(), &md) };
     assert_eq!(rc, KalpaResult::OK);
     let staged = load_ctx.staged.unwrap();
 
@@ -1947,8 +1952,11 @@ fn relation_target_query_children_and_custom_relation_with_filters_and_ticks() {
     let c2 = world.spawn_empty().id();
     let c3 = world.spawn_empty().id();
     replay_cmds(world, 1024, |w| {
-        for (child, hp, with_ignored) in [(c1, 10.0_f32, false), (c2, 20.0_f32, true), (c3, 30.0_f32, false)]
-        {
+        for (child, hp, with_ignored) in [
+            (c1, 10.0_f32, false),
+            (c2, 20.0_f32, true),
+            (c3, 30.0_f32, false),
+        ] {
             w.write(KalpaCmd::AddRelation {
                 source: EntityTarget::Existing(EntityBits(child.to_bits())),
                 target: EntityTarget::Existing(EntityBits(parent.to_bits())),
@@ -2074,8 +2082,16 @@ fn relation_target_query_children_and_custom_relation_with_filters_and_ticks() {
         },
     );
     assert_eq!(hit_log.entities, vec![c1.to_bits(), c3.to_bits()]);
-    let c1_ticks = world.get_entity(c1).unwrap().get_change_ticks_by_id(hp_cid).unwrap();
-    let c3_ticks = world.get_entity(c3).unwrap().get_change_ticks_by_id(hp_cid).unwrap();
+    let c1_ticks = world
+        .get_entity(c1)
+        .unwrap()
+        .get_change_ticks_by_id(hp_cid)
+        .unwrap();
+    let c3_ticks = world
+        .get_entity(c3)
+        .unwrap()
+        .get_change_ticks_by_id(hp_cid)
+        .unwrap();
     assert_eq!(c1_ticks.changed, tick_before);
     assert_ne!(c3_ticks.changed, tick_before);
 
@@ -2168,9 +2184,7 @@ fn relation_target_query_children_and_custom_relation_with_filters_and_ticks() {
 
 #[test]
 fn safe_registration_builders_trigger_entity_event_and_manifest() {
-    use crate::types::{
-        KalpaAppExt, KalpaLeafParam, KalpaSchemaFieldInput, KalpaWorldExt,
-    };
+    use crate::types::{KalpaAppExt, KalpaLeafParam, KalpaSchemaFieldInput, KalpaWorldExt};
     use bevy::prelude::{Component, Resource, SystemSet};
 
     #[derive(Component, Copy, Clone, Default)]
@@ -2413,8 +2427,14 @@ fn safe_registration_builders_trigger_entity_event_and_manifest() {
         {
             let syms = crate::host_api_syms_for_world(app.world());
             assert!(syms.iter().any(|(name, _)| *name == "host_leaf_double"));
-            assert!(syms.iter().any(|(name, _)| *name == "host_ease_cubic_in_out"));
-            assert!(syms.iter().any(|(name, _)| *name == "host_frame_time_wrapped_secs"));
+            assert!(
+                syms.iter()
+                    .any(|(name, _)| *name == "host_ease_cubic_in_out")
+            );
+            assert!(
+                syms.iter()
+                    .any(|(name, _)| *name == "host_frame_time_wrapped_secs")
+            );
         }
     }
     let _ = std::fs::remove_file(&manifest_path);
@@ -2481,7 +2501,9 @@ fn register_test_module_with_systems(
 fn optional_col_filtered_access_conflicts_with_without_and_with_changed_reads() {
     use bevy::ecs::system::{System, SystemAccess};
     use bevy::prelude::Component;
-    use kalpa_abi::{COL_FLAG_OPTIONAL, TERM_FILTER_CHANGED, TERM_FILTER_WITH, TERM_FILTER_WITHOUT};
+    use kalpa_abi::{
+        COL_FLAG_OPTIONAL, TERM_FILTER_CHANGED, TERM_FILTER_WITH, TERM_FILTER_WITHOUT,
+    };
 
     #[derive(Component)]
     struct CompA;
@@ -2632,9 +2654,9 @@ fn optional_col_filtered_access_conflicts_with_without_and_with_changed_reads() 
 /// and `InputSnapshot`.
 #[test]
 fn readonly_enforcement_blocks_write_insert_remove_and_remove_res() {
+    use crate::types::{FrameTime, InputSnapshot, KalpaAppExt, KalpaInspectorExt};
     use bevy::prelude::Component;
     use kalpa_abi::CmdComp;
-    use crate::types::{FrameTime, InputSnapshot, KalpaAppExt, KalpaInspectorExt};
 
     #[derive(Component)]
     #[allow(dead_code)]
@@ -2654,12 +2676,14 @@ fn readonly_enforcement_blocks_write_insert_remove_and_remove_res() {
     let (drop_h, gt_h, child_of_h, ft_h, inp_h) = {
         let reg = app.world().resource::<KalpaHostRegistry>();
         (
-            reg.resolve(HandleKind::Component, "HostDropComp", 0).unwrap(),
+            reg.resolve(HandleKind::Component, "HostDropComp", 0)
+                .unwrap(),
             reg.resolve(HandleKind::Component, "GlobalTransform", 0)
                 .unwrap(),
             reg.resolve(HandleKind::Component, "ChildOf", 0).unwrap(),
             reg.resolve(HandleKind::Resource, "FrameTime", 0).unwrap(),
-            reg.resolve(HandleKind::Resource, "InputSnapshot", 0).unwrap(),
+            reg.resolve(HandleKind::Resource, "InputSnapshot", 0)
+                .unwrap(),
         )
     };
 
@@ -2734,18 +2758,18 @@ fn readonly_enforcement_blocks_write_insert_remove_and_remove_res() {
     }
 
     // 2. Inspector write_pod_component / write_pod_resource reject readonly entries.
-    let e = app
-        .world_mut()
-        .spawn(HostDropComp("safe".to_owned()))
-        .id();
+    let e = app.world_mut().spawn(HostDropComp("safe".to_owned())).id();
     let fake_bytes = vec![0u8; size_of::<HostDropComp>()];
     assert_eq!(
         app.world_mut().write_pod_component(e, drop_h, &fake_bytes),
         Err(KalpaResult::ERR_INVALID_ARG)
     );
     assert_eq!(
-        app.world_mut()
-            .write_pod_component(e, child_of_h, &[0u8; size_of::<bevy::prelude::ChildOf>()]),
+        app.world_mut().write_pod_component(
+            e,
+            child_of_h,
+            &[0u8; size_of::<bevy::prelude::ChildOf>()]
+        ),
         Err(KalpaResult::ERR_INVALID_ARG)
     );
     assert_eq!(
@@ -2919,7 +2943,13 @@ fn for_each_par_rejects_mut_res_ptr_and_mut_entity_get() {
 fn replay_relation_validates_liveness_skips_child_of_and_repoints_cleanly() {
     let mut app = test_app();
     let world = app.world_mut();
-    let rel_descs = [comp_desc("Targets", 0x9911, 8, 8, kalpa_abi::COMP_FLAG_RELATION)];
+    let rel_descs = [comp_desc(
+        "Targets",
+        0x9911,
+        8,
+        8,
+        kalpa_abi::COMP_FLAG_RELATION,
+    )];
     assert_eq!(
         register_test_module(world, "rel_bug9", &rel_descs, &[]),
         KalpaResult::OK
@@ -3029,7 +3059,13 @@ fn observe_per_module_scoping_clone_despawn_prune_and_trigger_size_check() {
 
     let mut app = test_app();
     let world = app.world_mut();
-    let ev_descs = [comp_desc("PingEv", 0xBEEF_0010, 4, 4, kalpa_abi::COMP_FLAG_ENTITY_EVENT)];
+    let ev_descs = [comp_desc(
+        "PingEv",
+        0xBEEF_0010,
+        4,
+        4,
+        kalpa_abi::COMP_FLAG_ENTITY_EVENT,
+    )];
     assert_eq!(
         register_test_module(world, "obs_ev_reg", &ev_descs, &[]),
         KalpaResult::OK
@@ -3226,7 +3262,9 @@ fn slot0_rollback_atomicity_preserves_lkg_resource_on_validation_failure() {
     let entry = world.resource::<KalpaHostRegistry>().get(res_h).unwrap();
     assert_eq!(entry.comp_id, Some(old_cid));
     assert_eq!(entry.size, 4);
-    let live_ptr = world.get_resource_by_id(old_cid).expect("LKG resource still live");
+    let live_ptr = world
+        .get_resource_by_id(old_cid)
+        .expect("LKG resource still live");
     // SAFETY: `live_ptr` points to the 4-byte `AtomicRes` resource.
     let live_val = unsafe { ptr::read_unaligned(live_ptr.as_ptr().cast::<u32>()) };
     assert_eq!(live_val, 42);
@@ -3323,7 +3361,10 @@ fn hot_swap_same_topology_dedups_state_schedule_control_and_bumps_revision() {
         let id_next = commit_once(world, v2_sys);
         assert_eq!(id_next, id1);
         let cur_rev = world.resource::<KalpaRegistryRevision>().0;
-        assert!(cur_rev > prev_rev, "hot_swap_same_topology must bump revision");
+        assert!(
+            cur_rev > prev_rev,
+            "hot_swap_same_topology must bump revision"
+        );
         prev_rev = cur_rev;
         let count_now = world
             .resource::<ScheduleControl>()
@@ -3331,7 +3372,10 @@ fn hot_swap_same_topology_dedups_state_schedule_control_and_bumps_revision() {
             .iter()
             .filter(|e| e.mod_id == id1)
             .count();
-        assert_eq!(count_now, 2, "OnEnter ScheduleControl entries must not duplicate");
+        assert_eq!(
+            count_now, 2,
+            "OnEnter ScheduleControl entries must not duplicate"
+        );
     }
 }
 
@@ -3376,14 +3420,23 @@ fn relation_target_dirty_tick_fallback_and_summary_tick_write_untracked_guards()
     let child_of_cid = world.component_id::<bevy::prelude::ChildOf>().unwrap();
 
     let parent = world.spawn_empty().id();
-    let c0 = world.spawn((RelVal(1), bevy::prelude::ChildOf(parent))).id();
-    let c1 = world.spawn((RelVal(2), bevy::prelude::ChildOf(parent))).id();
+    let c0 = world
+        .spawn((RelVal(1), bevy::prelude::ChildOf(parent)))
+        .id();
+    let c1 = world
+        .spawn((RelVal(2), bevy::prelude::ChildOf(parent)))
+        .id();
 
     let last_run = world.change_tick();
     world.increment_change_tick();
     let this_run = world.change_tick();
     // Pre-stamp ONLY c0's changed tick to `this_run` while c1 stays older than `last_run`.
-    world.get_entity_mut(c0).unwrap().get_mut::<RelVal>().unwrap().0 = 10;
+    world
+        .get_entity_mut(c0)
+        .unwrap()
+        .get_mut::<RelVal>()
+        .unwrap()
+        .0 = 10;
     assert!(
         world
             .get_entity(c0)
@@ -3568,8 +3621,8 @@ fn relation_target_dirty_tick_fallback_and_summary_tick_write_untracked_guards()
 /// `#[repr(transparent)]` layout on `TransformLayoutRes`.
 #[test]
 fn kalpa_app_ext_disabled_symbol_required_feature_and_sparse_table_meta() {
-    use bevy::prelude::Component;
     use crate::types::{KalpaAppExt, KalpaHostItemKind, KalpaLeafParam};
+    use bevy::prelude::Component;
 
     #[derive(Component, Copy, Clone, Default)]
     #[repr(C)]
@@ -3579,8 +3632,14 @@ fn kalpa_app_ext_disabled_symbol_required_feature_and_sparse_table_meta() {
         x
     }
 
-    assert_eq!(size_of::<TransformLayoutRes>(), size_of::<TransformLayout>());
-    assert_eq!(align_of::<TransformLayoutRes>(), align_of::<TransformLayout>());
+    assert_eq!(
+        size_of::<TransformLayoutRes>(),
+        size_of::<TransformLayout>()
+    );
+    assert_eq!(
+        align_of::<TransformLayoutRes>(),
+        align_of::<TransformLayout>()
+    );
 
     let mut app = App::new();
     app.add_plugins(crate::KalpaPlugin::default());
@@ -3603,7 +3662,11 @@ fn kalpa_app_ext_disabled_symbol_required_feature_and_sparse_table_meta() {
         None,
     )
     .set_kalpa_symbol_required_feature("custom::nop", "kalpa/custom_feat")
-    .register_kalpa_disabled_symbol("avian::raycast", KalpaHostItemKind::ExternFn, "kalpa/avian3d")
+    .register_kalpa_disabled_symbol(
+        "avian::raycast",
+        KalpaHostItemKind::ExternFn,
+        "kalpa/avian3d",
+    )
     .register_kalpa_disabled_symbol(
         "avian::PhysicsSystems",
         KalpaHostItemKind::Set,
@@ -3650,4 +3713,121 @@ fn kalpa_app_ext_disabled_symbol_required_feature_and_sparse_table_meta() {
         assert!(raw_json.contains(ev), "missing disabled picking event {ev}");
     }
     let _ = std::fs::remove_file(&manifest_path);
+}
+
+/// Verifies single-table intra-table `FOR_EACH_PAR` splitting across `ComputeTaskPool`: every row
+/// in a large homogeneous table is visited exactly once, receives exact entity/data/tick pointers,
+/// stamps `changed_ticks` without false sharing, and bumps `Column::get_summary_tick()` once.
+#[test]
+fn single_table_intra_table_for_each_par_visits_all_rows_once_and_stamps_summary_tick() {
+    #[derive(bevy::prelude::Component)]
+    #[component(summary_tick)]
+    #[repr(C)]
+    struct ParVal(u32);
+
+    bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+    let mut app = test_app();
+    let cid = app.world_mut().register_component::<ParVal>();
+
+    const COUNT: usize = 5000;
+    app.world_mut().spawn_batch((0..COUNT as u32).map(ParVal));
+    app.update();
+
+    let world = app.world_mut();
+    let tick_before = world.change_tick();
+    world.increment_change_tick();
+
+    let queries = [CompiledQuery {
+        kind: 0,
+        schema_hash: 0,
+        terms: vec![CompiledQueryTerm {
+            handle: HandleId(1),
+            comp_id: Some(cid),
+            stride: size_of::<ParVal>() as u32,
+            is_sparse: false,
+            flags: COL_FLAG_WRITE,
+        }],
+        data_term_indices: vec![0],
+    }];
+
+    struct ParCounters {
+        rows: AtomicUsize,
+        chunks: AtomicUsize,
+    }
+
+    unsafe extern "C" fn add_one_cb(chunk: *const ChunkView, ud: *mut c_void) -> u64 {
+        // SAFETY: Host passes a valid `ChunkView` for the duration of the callback.
+        let ch = unsafe { &*chunk };
+        // SAFETY: Test passes `&ParCounters` as `user_data`.
+        let counters = unsafe { &*ud.cast::<ParCounters>() };
+        counters.rows.fetch_add(ch.len, Ordering::Relaxed);
+        counters.chunks.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Column 0 is `ParVal(u32)` (`stride = 4`) with `ch.len` contiguous elements.
+        unsafe {
+            let col = &*ch.cols;
+            assert!(!ch.entities.is_null());
+            assert!(!col.changed_ticks.is_null());
+            for i in 0..ch.len {
+                let raw = col.ptr.add(i * col.stride as usize);
+                let prev = ptr::read_unaligned(raw.cast::<u32>());
+                ptr::write_unaligned(raw.cast::<u32>(), prev.wrapping_add(10));
+                *col.changed_ticks.add(i) = ch.this_run_tick;
+            }
+        }
+        1u64
+    }
+
+    let counters = ParCounters {
+        rows: AtomicUsize::new(0),
+        chunks: AtomicUsize::new(0),
+    };
+    with_test_sys_ctx(
+        world,
+        "par_single_table",
+        "bump_all",
+        None,
+        &queries,
+        &[],
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` and `counters` remain live across `for_each_chunk`.
+            let rc = unsafe {
+                (HOST_API.for_each_chunk.unwrap())(
+                    sys_ctx,
+                    0,
+                    FOR_EACH_PAR,
+                    add_one_cb,
+                    ptr::from_ref(&counters).cast_mut().cast(),
+                )
+            };
+            assert_eq!(rc, KalpaResult::OK);
+        },
+    );
+
+    assert_eq!(counters.rows.load(Ordering::Relaxed), COUNT);
+    assert!(
+        counters.chunks.load(Ordering::Relaxed) >= 1,
+        "at least one chunk must execute"
+    );
+
+    let mut q = world.query::<&ParVal>();
+    let mut vals: Vec<u32> = q.iter(world).map(|v| v.0).collect();
+    vals.sort_unstable();
+    assert_eq!(vals.len(), COUNT);
+    for (i, v) in vals.into_iter().enumerate() {
+        assert_eq!(v, (i as u32) + 10);
+    }
+
+    // Verify `summary_tick` was stamped to `> tick_before`.
+    let tick_after = world.change_tick();
+    let mut found_summary = false;
+    for table in world.storages().tables.iter() {
+        if let Some(col) = table.get_column(cid)
+            && let Some(summary) = col.get_summary_tick()
+        {
+            assert!(summary.get().is_newer_than(tick_before, tick_after));
+            found_summary = true;
+        }
+    }
+    assert!(found_summary, "dense table column should have summary_tick");
 }

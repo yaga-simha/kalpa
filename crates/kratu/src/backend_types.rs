@@ -170,9 +170,11 @@ impl LeafCallConv {
             }
             MirType::U16 | MirType::I16 => AbiShape::Scalar(LeafAbiScalar::I16),
             MirType::U32 | MirType::I32 => AbiShape::Scalar(LeafAbiScalar::I32),
-            MirType::U64 | MirType::I64 | MirType::Entity | MirType::Usize | MirType::OpaqueResource(_) => {
-                AbiShape::Scalar(LeafAbiScalar::I64)
-            }
+            MirType::U64
+            | MirType::I64
+            | MirType::Entity
+            | MirType::Usize
+            | MirType::OpaqueResource(_) => AbiShape::Scalar(LeafAbiScalar::I64),
             MirType::F32 => AbiShape::Scalar(LeafAbiScalar::F32),
             MirType::F64 => AbiShape::Scalar(LeafAbiScalar::F64),
             MirType::Vec2 => AbiShape::FloatLanes {

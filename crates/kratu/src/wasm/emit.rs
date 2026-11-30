@@ -128,7 +128,11 @@ pub(crate) fn wasm_scalar_type(ty: &MirType) -> Option<ValType> {
         | MirType::U32
         | MirType::I32
         | MirType::Enum { .. } => Some(ValType::I32),
-        MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity | MirType::OpaqueResource(_) => Some(ValType::I64),
+        MirType::U64
+        | MirType::I64
+        | MirType::Usize
+        | MirType::Entity
+        | MirType::OpaqueResource(_) => Some(ValType::I64),
         MirType::F32 => Some(ValType::F32),
         MirType::F64 => Some(ValType::F64),
         MirType::Option(inner) => match MirType::option_niche_layout(inner) {
@@ -229,6 +233,50 @@ pub(crate) enum FuelMode {
     SeqUserData { ud_arg: u32, ud_off: u32 },
 }
 
+/// Flat scope-stacked local binding table avoiding `HashMap` cloning at every control-flow block.
+#[derive(Default)]
+pub(crate) struct WasmLocals {
+    entries: Vec<(String, LocalBinding)>,
+}
+
+impl WasmLocals {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(16),
+        }
+    }
+
+    pub(crate) fn mark(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn restore(&mut self, mark: usize) {
+        self.entries.truncate(mark);
+    }
+
+    pub(crate) fn insert(&mut self, name: String, binding: LocalBinding) {
+        self.entries.push((name, binding));
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&LocalBinding> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+
+    pub(crate) fn unique_names(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.entries.len());
+        for (k, _) in &self.entries {
+            if !out.contains(k) {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
+}
+
 pub(crate) struct FuncEmit<'a> {
     pub(crate) builder: &'a mut WasmModuleBuilder,
     pub(crate) data: &'a mut WasmModuleData,
@@ -239,7 +287,7 @@ pub(crate) struct FuncEmit<'a> {
     unit_idx: i32,
     unit_ctx_local: Option<u32>,
     in_state_map: HashMap<String, u32>,
-    pub(crate) locals: HashMap<String, LocalBinding>,
+    pub(crate) locals: WasmLocals,
     queries: HashMap<u32, ActiveQuery>,
     event_payload: Option<(u32, MirType)>,
     event_target_local: Option<u32>,
@@ -288,7 +336,7 @@ impl<'a> FuncEmit<'a> {
             unit_idx,
             unit_ctx_local,
             in_state_map,
-            locals: HashMap::new(),
+            locals: WasmLocals::new(),
             queries: HashMap::new(),
             event_payload: None,
             event_target_local: None,
@@ -1186,9 +1234,9 @@ impl<'a> FuncEmit<'a> {
                 if let Some(eb) = else_body {
                     self.fb.op(0x45); // i32.eqz
                     self.push_if_void();
-                    let saved_locals = self.locals.clone();
+                    let mark = self.locals.mark();
                     let _ = self.emit_stmts(eb)?;
-                    self.locals = saved_locals;
+                    self.locals.restore(mark);
                     self.pop_end();
                 } else {
                     self.fb.drop_();
@@ -1276,14 +1324,14 @@ impl<'a> FuncEmit<'a> {
             } => {
                 self.eval_expr(cond)?;
                 self.push_if_void();
-                let saved_locals = self.locals.clone();
+                let mark = self.locals.mark();
                 let t = self.emit_stmts(then_body)?;
-                self.locals = saved_locals;
+                self.locals.restore(mark);
                 if !else_body.is_empty() {
                     self.fb.else_();
-                    let saved_locals = self.locals.clone();
+                    let mark = self.locals.mark();
                     let e = self.emit_stmts(else_body)?;
-                    self.locals = saved_locals;
+                    self.locals.restore(mark);
                     self.pop_end();
                     if t && e {
                         self.fb.op(0x00); // unreachable: both branches diverged
@@ -1359,12 +1407,12 @@ impl<'a> FuncEmit<'a> {
         for (pat, body) in arms {
             let binds = self.emit_test_pattern(sv, sty, pat)?;
             self.push_if_void();
-            let saved_locals = self.locals.clone();
+            let mark = self.locals.mark();
             for (n, _, b) in binds {
                 self.locals.insert(n, b);
             }
             let term = self.emit_stmts(body)?;
-            self.locals = saved_locals;
+            self.locals.restore(mark);
             if !term {
                 let rel = self.ctrl_depth - (outer_depth + 1);
                 self.fb.br(rel);
@@ -1428,7 +1476,7 @@ impl<'a> FuncEmit<'a> {
         let idx_loc = self.fb.local(vty);
         self.fb.local_get(s_loc);
         self.fb.local_set(idx_loc);
-        let saved_locals = self.locals.clone();
+        let mark = self.locals.mark();
         self.locals.insert(
             var_name.to_owned(),
             LocalBinding::Scalar {
@@ -1498,7 +1546,7 @@ impl<'a> FuncEmit<'a> {
         self.pop_end();
         self.pop_end();
 
-        self.locals = saved_locals;
+        self.locals.restore(mark);
         Ok(())
     }
 
@@ -1899,9 +1947,9 @@ impl<'a> FuncEmit<'a> {
                 let prev_exit = self.chunk_row_exit_depth;
                 self.push_block_void();
                 self.chunk_row_exit_depth = Some(self.ctrl_depth);
-                let saved_locals = self.locals.clone();
+                let mark = self.locals.mark();
                 let _ = self.emit_stmts(body)?;
-                self.locals = saved_locals;
+                self.locals.restore(mark);
                 self.chunk_row_exit_depth = prev_exit;
                 self.pop_end();
                 if let Some(ol) = out_loc {
@@ -1960,14 +2008,11 @@ impl<'a> FuncEmit<'a> {
                     } else {
                         LocalBinding::PtrLocal { local_idx: ol }
                     };
-                    let saved = self.locals.insert(acc_name.clone(), bind);
+                    let mark = self.locals.mark();
+                    self.locals.insert(acc_name.clone(), bind);
                     self.emit_eval_for_type(expr, &ity)?;
                     self.fb.local_set(ol);
-                    if let Some(prev) = saved {
-                        self.locals.insert(acc_name.clone(), prev);
-                    } else {
-                        self.locals.remove(acc_name);
-                    }
+                    self.locals.restore(mark);
                 }
             }
             MirSink::Count => {
@@ -2029,7 +2074,7 @@ impl<'a> FuncEmit<'a> {
         // parallel `@par` queries receive a per-worker `u32` fuel snapshot capped at `JIT_LOOP_FUEL`.
         let fuel_ud_off = alloc_ud(4, 4);
 
-        let mut local_names: Vec<String> = self.locals.keys().cloned().collect();
+        let mut local_names: Vec<String> = self.locals.unique_names();
         local_names.sort();
         let mut captures = Vec::new();
         for lname in local_names {
@@ -2448,9 +2493,9 @@ impl<'a> FuncEmit<'a> {
                 let prev_exit = self.chunk_row_exit_depth;
                 self.push_block_void();
                 self.chunk_row_exit_depth = Some(self.ctrl_depth);
-                let saved_locals = self.locals.clone();
+                let mark = self.locals.mark();
                 let _ = self.emit_stmts(body)?;
-                self.locals = saved_locals;
+                self.locals.restore(mark);
                 self.chunk_row_exit_depth = prev_exit;
                 self.pop_end();
                 if let Some(soff) = sink_offset {
@@ -2503,14 +2548,11 @@ impl<'a> FuncEmit<'a> {
                     } else {
                         LocalBinding::PtrLocal { local_idx: cur_acc }
                     };
-                    let saved = self.locals.insert(acc_name.clone(), bind);
+                    let mark = self.locals.mark();
+                    self.locals.insert(acc_name.clone(), bind);
                     let next_l = self.emit_eval_for_type_to_local(expr, &ity)?;
                     self.emit_store_val(ud_arg, soff, &ity, next_l);
-                    if let Some(prev) = saved {
-                        self.locals.insert(acc_name.clone(), prev);
-                    } else {
-                        self.locals.remove(acc_name);
-                    }
+                    self.locals.restore(mark);
                 }
             }
             MirSink::Count => {
@@ -4656,7 +4698,10 @@ impl<'a> FuncEmit<'a> {
         let src_terms: Vec<&MirQueryTerm> =
             chain.terms.iter().filter(|t| t.binding.is_some()).collect();
         match MirType::option_niche_layout(inner_ty) {
-            OptionLayout::EntityNiche | OptionLayout::BoolNiche | OptionLayout::EnumNiche | OptionLayout::TaggedEnumNiche { .. } => {
+            OptionLayout::EntityNiche
+            | OptionLayout::BoolNiche
+            | OptionLayout::EnumNiche
+            | OptionLayout::TaggedEnumNiche { .. } => {
                 if let Some(term) = src_terms.first() {
                     let v = self.emit_eval_single_term_to_local(chain.query_idx, term)?;
                     self.emit_store_val(ud_arg, soff, inner_ty, v);
@@ -5032,7 +5077,7 @@ impl<'a> FuncEmit<'a> {
         self.eval_expr(cond)?;
         let res_vty = wasm_val_type(ty);
         self.push_if_val(res_vty);
-        let saved_locals = self.locals.clone();
+        let mark = self.locals.mark();
         let t = self.emit_stmts(then_body)?;
         if !t {
             if let Some(tv) = then_val {
@@ -5041,9 +5086,9 @@ impl<'a> FuncEmit<'a> {
                 self.emit_zero_val(ty);
             }
         }
-        self.locals = saved_locals;
+        self.locals.restore(mark);
         self.fb.else_();
-        let saved_locals = self.locals.clone();
+        let mark = self.locals.mark();
         let e = self.emit_stmts(else_body)?;
         if !e {
             if let Some(ev) = else_val {
@@ -5052,7 +5097,7 @@ impl<'a> FuncEmit<'a> {
                 self.emit_zero_val(ty);
             }
         }
-        self.locals = saved_locals;
+        self.locals.restore(mark);
         self.pop_end();
         Ok(())
     }
@@ -5074,7 +5119,7 @@ impl<'a> FuncEmit<'a> {
         for (pat, body, tail) in arms {
             let binds = self.emit_test_pattern(sv, scrutinee_ty, pat)?;
             self.push_if_void();
-            let saved_locals = self.locals.clone();
+            let mark = self.locals.mark();
             for (n, _, b) in binds {
                 self.locals.insert(n, b);
             }
@@ -5087,7 +5132,7 @@ impl<'a> FuncEmit<'a> {
                 let rel = self.ctrl_depth - (outer + 1);
                 self.fb.br(rel);
             }
-            self.locals = saved_locals;
+            self.locals.restore(mark);
             self.pop_end();
         }
         self.pop_end();
@@ -5655,7 +5700,7 @@ impl<'a> FuncEmit<'a> {
         self.fb.op(0x6A);
         self.fb.local_set(tot_loc);
 
-        let saved_var = self.locals.get(var_name).cloned();
+        let mark = self.locals.mark();
         self.emit_with_cmd_buf(|ctx, cb| {
             let rec = ctx.emit_cmd_reserve(cb, tot_loc)?;
             ctx.fb.local_get(cb);
@@ -5782,14 +5827,7 @@ impl<'a> FuncEmit<'a> {
             Ok(())
         })?;
 
-        match saved_var {
-            Some(prev) => {
-                self.locals.insert(var_name.to_owned(), prev);
-            }
-            None => {
-                self.locals.remove(var_name);
-            }
-        }
+        self.locals.restore(mark);
         self.pop_end();
         self.pop_end();
         Ok(())

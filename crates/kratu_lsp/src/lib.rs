@@ -61,9 +61,10 @@ use serde_json::{Value, json};
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
+    fmt::Write as _,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
 /// Runs the synchronous LSP message loop over `conn` until a `shutdown` request arrives.
@@ -137,21 +138,191 @@ struct Decl {
     doc: Option<String>,
 }
 
-/// Cached per-URI document buffer, line-start index, latest valid MIR, declaration table, and
-/// lazily serialized `documentSymbol` JSON payload.
+/// Fast FNV-1a 64-bit hash for declaration name indexing (zero `String` key clones).
+fn fnv1a_str(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Builds a byte-offset index of every line start in `text`.
+fn build_line_starts(text: &str) -> Vec<usize> {
+    let mut line_starts = Vec::with_capacity(text.len() / 32 + 8);
+    line_starts.push(0);
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
+    line_starts
+}
+
+/// Scans `t` once to collect non-overlapping comment and string literal exclusion spans
+/// matching [`code_context_start`] semantics exactly, enabling `O(log K)` hover/definition checks.
+fn scan_excluded_spans(t: &str) -> Vec<ByteSpan> {
+    let b = t.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let Some(rel) = b[i..]
+            .iter()
+            .position(|&c| c == b'/' || c == b'"' || c >= 0x80)
+        else {
+            break;
+        };
+        i += rel;
+        if b[i..].starts_with(b"//") {
+            let start = i;
+            if let Some(rel_nl) = b[i..].iter().position(|&c| c == b'\n') {
+                let end = (i + rel_nl + 1).min(b.len());
+                spans.push(start..end);
+                i = end;
+            } else {
+                // Unterminated line comment at EOF: `target <= b.len()` is inside the comment.
+                spans.push(start..(b.len() + 1));
+                break;
+            }
+        } else if b[i..].starts_with(b"/*") {
+            let start = i;
+            i += 2;
+            let mut depth = 1u32;
+            while i < b.len() && depth > 0 {
+                if b[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            spans.push(start..i);
+        } else if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += 1 + usize::from(b[i] == b'\\');
+            }
+            if i < b.len() {
+                let end = i + 1;
+                spans.push(start..end);
+                i = end;
+            } else {
+                // Unclosed string literal at EOF: `target <= b.len()` is inside the string.
+                spans.push(start..(b.len() + 1));
+                break;
+            }
+        } else if b[i] >= 0x80 {
+            i += 1;
+            while i < b.len() && (b[i] & 0xC0) == 0x80 {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// Cached per-URI parsed CST, latest valid MIR, and lazily computed IDE indices
+/// (`line_starts`, `decls`, hash index, CST fallbacks, excluded comment/string spans, and
+/// pre-built JSON caches).
+///
+/// Keeping secondary indices lazy avoids scanning or allocating them during hot `didChange`
+/// keystrokes that only publish diagnostics.
 struct DocumentState {
-    text: String,
-    line_starts: Vec<usize>,
+    parsed: kratu::ParseOutput,
+    line_starts: OnceCell<Vec<usize>>,
     mir: Option<MirModule>,
-    decls: Vec<Decl>,
-    destructured_scopes: Vec<kratu::syntax::DestructuredClosureScope>,
-    cst_fallback: kratu::syntax::CstLspFallback,
+    decls: OnceCell<Vec<Decl>>,
+    decl_index: OnceCell<Vec<(u64, u32)>>,
+    destructured_scopes: OnceCell<Vec<kratu::syntax::DestructuredClosureScope>>,
+    cst_fallback: OnceCell<kratu::syntax::CstLspFallback>,
+    excluded_spans: OnceCell<Vec<ByteSpan>>,
     symbols_json: OnceCell<Value>,
+    decl_completions: OnceCell<Vec<Value>>,
 }
 impl DocumentState {
-    /// Returns the top-level declarations cached during [`LspState::upsert`].
+    /// Returns the document's UTF-8 source text (owned inside `parsed`).
+    #[inline]
+    fn text(&self) -> &str {
+        &self.parsed.source
+    }
+    /// Returns the lazily computed byte-offset table of line starts.
+    #[inline]
+    fn line_starts(&self) -> &[usize] {
+        self.line_starts
+            .get_or_init(|| build_line_starts(self.text()))
+    }
+    /// Returns the top-level declarations, scanned lazily on first symbol/hover/completion/definition request.
+    #[inline]
     fn decls(&self) -> &[Decl] {
-        &self.decls
+        self.decls.get_or_init(|| scan_decls(self.text()))
+    }
+    /// Looks up the first declaration matching `name` in `O(log N)` using a lazy sorted FNV-1a index.
+    fn find_decl(&self, name: &str) -> Option<&Decl> {
+        let decls = self.decls();
+        if decls.len() <= 16 {
+            return decls.iter().find(|d| d.name == name);
+        }
+        let idx = self.decl_index.get_or_init(|| {
+            let mut entries: Vec<(u64, u32)> = decls
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (fnv1a_str(&d.name), i as u32))
+                .collect();
+            entries.sort_unstable();
+            entries
+        });
+        let h = fnv1a_str(name);
+        let mut pos = idx.partition_point(|&(eh, _)| eh < h);
+        while let Some(&(eh, di)) = idx.get(pos) {
+            if eh != h {
+                break;
+            }
+            if let Some(d) = decls.get(di as usize)
+                && d.name == name
+            {
+                return Some(d);
+            }
+            pos += 1;
+        }
+        None
+    }
+    /// Returns lazily extracted destructured closure scopes (`|(a, b)|`).
+    #[inline]
+    fn destructured_scopes(&self) -> &[kratu::syntax::DestructuredClosureScope] {
+        self.destructured_scopes
+            .get_or_init(|| kratu::syntax::collect_destructured_closure_scopes(&self.parsed))
+    }
+    /// Returns lazily extracted CST fallback metadata for mid-edit hover & completion.
+    #[inline]
+    fn cst_fallback(&self) -> &kratu::syntax::CstLspFallback {
+        self.cst_fallback
+            .get_or_init(|| kratu::syntax::collect_cst_lsp_fallback(&self.parsed))
+    }
+    /// Returns lazily scanned comment/string exclusion spans for `O(log K)` `code_context_start`.
+    #[inline]
+    fn excluded_spans(&self) -> &[ByteSpan] {
+        self.excluded_spans
+            .get_or_init(|| scan_excluded_spans(self.text()))
+    }
+    /// Returns cached completion items for non-`module` top-level declarations.
+    fn decl_completions(&self) -> &[Value] {
+        self.decl_completions.get_or_init(|| {
+            let decls = self.decls();
+            let mut out = Vec::with_capacity(decls.len());
+            for d in decls {
+                if d.kind != "module" {
+                    out.push(completion_item(&d.name, K::VARIABLE, d.kind));
+                }
+            }
+            out
+        })
     }
     /// Looks up a destructured closure parameter binding (`|(my_pos, my_sh)|`) enclosing `byte`.
     fn destructured_binding_at(&self, byte: usize, name: &str) -> Option<(&str, &'static str)> {
@@ -164,7 +335,7 @@ impl DocumentState {
         byte: usize,
         name: &str,
     ) -> Option<(usize, &str, &'static str)> {
-        self.destructured_scopes
+        self.destructured_scopes()
             .iter()
             .filter(|s| s.span.start <= byte && byte <= s.span.end)
             .filter_map(|s| {
@@ -177,7 +348,7 @@ impl DocumentState {
     }
     /// Looks up a local/parameter binding extracted from the CST enclosing `byte`.
     fn cst_local_at(&self, byte: usize, name: &str) -> Option<&kratu::syntax::CstLocalBinding> {
-        self.cst_fallback
+        self.cst_fallback()
             .local_bindings
             .iter()
             .rev()
@@ -190,7 +361,7 @@ impl DocumentState {
         byte: usize,
         name: &str,
     ) -> Option<&kratu::syntax::CstBindingScope> {
-        self.cst_fallback
+        self.cst_fallback()
             .binding_scopes
             .iter()
             .rev()
@@ -199,7 +370,7 @@ impl DocumentState {
     }
     /// Returns `true` when `byte` falls on an `on_enter`/`tick`/`on_exit` `FsmHook` keyword.
     fn is_fsm_hook_kw_at(&self, byte: usize) -> bool {
-        self.cst_fallback
+        self.cst_fallback()
             .fsm_hook_kw_spans
             .iter()
             .any(|sp| sp.start <= byte && byte < sp.end)
@@ -210,7 +381,7 @@ impl DocumentState {
         byte: usize,
         cursor: &str,
     ) -> Option<&kratu::syntax::CstCursorScope> {
-        self.cst_fallback
+        self.cst_fallback()
             .cursor_scopes
             .iter()
             .filter(|s| s.span.start <= byte && byte <= s.span.end && s.cursor_name == cursor)
@@ -237,7 +408,7 @@ impl DocumentState {
         byte: usize,
         binding: &str,
     ) -> Option<&(String, String, &'static str)> {
-        self.cst_fallback
+        self.cst_fallback()
             .cursor_scopes
             .iter()
             .filter(|s| s.span.start <= byte && byte <= s.span.end)
@@ -246,7 +417,7 @@ impl DocumentState {
     }
     /// Looks up CST-extracted field `(name, type)` pairs for `type_name`.
     fn cst_type_fields(&self, type_name: &str) -> Option<&[(String, String)]> {
-        self.cst_fallback
+        self.cst_fallback()
             .type_fields
             .iter()
             .find(|(n, _)| n == type_name)
@@ -254,7 +425,7 @@ impl DocumentState {
     }
     /// Looks up a field declaration or struct-literal initializer `(span, owner_ty, field_name)` enclosing `byte`.
     fn cst_field_decl_at(&self, byte: usize, name: &str) -> Option<&(ByteSpan, String, String)> {
-        self.cst_fallback
+        self.cst_fallback()
             .field_decls
             .iter()
             .find(|(sp, _, fnm)| sp.start <= byte && byte <= sp.end && fnm == name)
@@ -262,14 +433,17 @@ impl DocumentState {
     /// Returns the cached LSP `documentSymbol` JSON array, building it once from [`Self::decls`].
     fn symbols_value(&self) -> &Value {
         self.symbols_json.get_or_init(|| {
-            let mut items = Vec::with_capacity(self.decls.len());
-            for d in &self.decls {
+            let decls = self.decls();
+            let ls = self.line_starts();
+            let txt = self.text();
+            let mut items = Vec::with_capacity(decls.len());
+            for d in decls {
                 items.push(json!({
                     "name": d.name,
                     "detail": d.kind,
                     "kind": d.symbol_kind,
-                    "range": span_to_range(&self.line_starts, &self.text, &d.full_span),
-                    "selectionRange": span_to_range(&self.line_starts, &self.text, &d.name_span),
+                    "range": span_to_range(ls, txt, &d.full_span),
+                    "selectionRange": span_to_range(ls, txt, &d.name_span),
                 }));
             }
             Value::Array(items)
@@ -277,10 +451,7 @@ impl DocumentState {
     }
     /// Looks up the extracted user doc comment attached to declaration `name`, if any.
     fn user_doc(&self, name: &str) -> Option<&str> {
-        self.decls()
-            .iter()
-            .find(|d| d.name == name)
-            .and_then(|d| d.doc.as_deref())
+        self.find_decl(name).and_then(|d| d.doc.as_deref())
     }
 }
 
@@ -297,17 +468,22 @@ macro_rules! md {
 fn byte_to_position(line_starts: &[usize], text: &str, byte: usize) -> Position {
     let b = text.floor_char_boundary(byte);
     let ln = line_starts.partition_point(|&s| s <= b).saturating_sub(1);
-    Position::new(
-        ln as u32,
-        text[line_starts[ln]..b].encode_utf16().count() as u32,
-    )
+    let slice = &text[line_starts[ln]..b];
+    let col = if slice.is_ascii() {
+        slice.len() as u32
+    } else {
+        slice.encode_utf16().count() as u32
+    };
+    Position::new(ln as u32, col)
 }
 
 /// Converts a UTF-8 byte span `span` into an LSP JSON `{ "start": ..., "end": ... }` range.
 fn span_to_range(line_starts: &[usize], text: &str, span: &ByteSpan) -> Value {
+    let st = byte_to_position(line_starts, text, span.start);
+    let en = byte_to_position(line_starts, text, span.end.max(span.start));
     json!({
-        "start": byte_to_position(line_starts, text, span.start),
-        "end": byte_to_position(line_starts, text, span.end.max(span.start))
+        "start": { "line": st.line, "character": st.character },
+        "end": { "line": en.line, "character": en.character }
     })
 }
 
@@ -320,6 +496,9 @@ fn position_to_byte(line_starts: &[usize], text: &str, pos: Position) -> usize {
     let ln = (pos.line as usize).min(line_starts.len().saturating_sub(1));
     let line_end = line_starts.get(ln + 1).copied().unwrap_or(text.len());
     let sl = text[line_starts[ln]..line_end].trim_end_matches(['\n', '\r']);
+    if sl.is_ascii() {
+        return line_starts[ln] + (pos.character as usize).min(sl.len());
+    }
     let mut utf16_col = 0u32;
     for (i, ch) in sl.char_indices() {
         if utf16_col >= pos.character {
@@ -334,6 +513,7 @@ fn position_to_byte(line_starts: &[usize], text: &str, pos: Position) -> usize {
 pub struct LspState {
     schema_cache: ManifestSchemaCache,
     docs: HashMap<String, DocumentState>,
+    general_completions: OnceCell<Vec<Value>>,
 }
 
 impl Default for LspState {
@@ -350,6 +530,7 @@ impl LspState {
         Self {
             schema_cache: ManifestSchemaCache::new(),
             docs: HashMap::new(),
+            general_completions: OnceCell::new(),
         }
     }
 
@@ -380,6 +561,7 @@ impl LspState {
         }
         if !roots.is_empty() {
             self.schema_cache.set_workspace_roots(roots);
+            self.general_completions.take();
         }
     }
 
@@ -416,54 +598,58 @@ impl LspState {
     /// Re-parses and semantically analyzes `text` for `uri`, returning LSP diagnostics JSON.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn upsert(&mut self, uri: String, text: String) -> Vec<Value> {
-        self.upsert_with_probe(uri, text, true)
+        self.upsert_with_probe(&uri, &text, true)
     }
 
     /// Re-parses and analyzes `text` for `uri`, optionally re-probing missing `.kalpa/schema_manifest.json`.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
-    fn upsert_with_probe(&mut self, uri: String, text: String, reprobe_if_missing: bool) -> Vec<Value> {
-        let mut line_starts = Vec::with_capacity(text.len() / 32 + 8);
-        line_starts.push(0);
-        for (i, b) in text.as_bytes().iter().enumerate() {
-            if *b == b'\n' {
-                line_starts.push(i + 1);
-            }
+    fn upsert_with_probe(&mut self, uri: &str, text: &str, reprobe_if_missing: bool) -> Vec<Value> {
+        let prev_schema_ptr = Arc::as_ptr(self.schema_cache.active_schema());
+        let schema = Arc::clone(self.schema_cache.resolve_for_uri(uri, reprobe_if_missing));
+        if Arc::as_ptr(&schema) != prev_schema_ptr {
+            self.general_completions.take();
         }
-        let schema = Arc::clone(self.schema_cache.resolve_for_uri(&uri, reprobe_if_missing));
-        let parsed = kratu::parse(&text);
-        let destructured_scopes = kratu::syntax::collect_destructured_closure_scopes(&parsed);
-        let cst_fallback = kratu::syntax::collect_cst_lsp_fallback(&parsed);
-        let prev = self.docs.get_mut(&uri).and_then(|d| d.mir.take());
+        let mut parsed = kratu::parse(text);
+        let prev = self.docs.get_mut(uri).and_then(|d| d.mir.take());
         let (mir, raw) = match kratu::sema::analyze_with_warnings(&parsed, &schema) {
             Ok((m, w)) => {
-                let mut diags = parsed.diagnostics;
+                let mut diags = std::mem::take(&mut parsed.diagnostics);
                 if !w.is_empty() {
                     diags.extend(w);
                 }
                 (Some(m), diags)
             }
-            Err(e) => (prev, e),
+            Err(e) => {
+                parsed.diagnostics.clear();
+                (prev, e)
+            }
         };
+        let line_starts = OnceCell::new();
         let diags = if raw.is_empty() {
             Vec::new()
         } else {
+            let ls = line_starts.get_or_init(|| build_line_starts(&parsed.source));
             raw.iter()
-                .map(|d| diagnostic_to_json(&uri, &line_starts, &text, d, &schema))
+                .map(|d| diagnostic_to_json(uri, ls, &parsed.source, d, &schema))
                 .collect()
         };
-        let decls = scan_decls(&text);
-        self.docs.insert(
-            uri,
-            DocumentState {
-                text,
-                line_starts,
-                mir,
-                decls,
-                destructured_scopes,
-                cst_fallback,
-                symbols_json: OnceCell::new(),
-            },
-        );
+        let doc = DocumentState {
+            parsed,
+            line_starts,
+            mir,
+            decls: OnceCell::new(),
+            decl_index: OnceCell::new(),
+            destructured_scopes: OnceCell::new(),
+            cst_fallback: OnceCell::new(),
+            excluded_spans: OnceCell::new(),
+            symbols_json: OnceCell::new(),
+            decl_completions: OnceCell::new(),
+        };
+        if let Some(slot) = self.docs.get_mut(uri) {
+            *slot = doc;
+        } else {
+            self.docs.insert(uri.to_owned(), doc);
+        }
         diags
     }
 
@@ -474,24 +660,31 @@ impl LspState {
     /// diagnostics on `didClose`), or `None` for unhandled notifications or malformed params.
     pub fn handle_notification(&mut self, method: &str, params: &Value) -> Option<Value> {
         let uri = params["textDocument"]["uri"].as_str()?;
-        let (text, reprobe) = match method.strip_prefix("textDocument/")? {
+        let diags = match method.strip_prefix("textDocument/")? {
             "didClose" => {
                 self.docs.remove(uri);
                 return Some(json!({"uri": uri, "diagnostics": []}));
             }
-            "didOpen" => (params["textDocument"]["text"].as_str()?.into(), true),
+            "didOpen" => {
+                let text = params["textDocument"]["text"].as_str()?;
+                self.upsert_with_probe(uri, text, true)
+            }
             "didChange" => {
                 let changes = params["contentChanges"].as_array()?;
-                (changes.last()?["text"].as_str()?.into(), false)
+                let text = changes.last()?["text"].as_str()?;
+                self.upsert_with_probe(uri, text, false)
             }
             "didSave" => {
-                let cached = self.docs.get(uri).map(|d| d.text.clone());
-                let txt = params["text"].as_str().map(str::to_owned).or(cached)?;
-                (txt, true)
+                if let Some(text) = params["text"].as_str() {
+                    self.upsert_with_probe(uri, text, true)
+                } else {
+                    let cached = self.docs.get(uri).map(|d| d.text().to_owned())?;
+                    self.upsert_with_probe(uri, &cached, true)
+                }
             }
             _ => return None,
         };
-        Some(json!({"uri": uri, "diagnostics": self.upsert_with_probe(uri.into(), text, reprobe)}))
+        Some(json!({"uri": uri, "diagnostics": diags}))
     }
 
     /// Handles `textDocument/{documentSymbol, completion, hover, definition}` requests.
@@ -511,11 +704,11 @@ impl LspState {
             u32::try_from(pos_val["line"].as_u64()?).ok()?,
             u32::try_from(pos_val["character"].as_u64()?).ok()?,
         );
-        let byte = position_to_byte(&doc.line_starts, &doc.text, pos);
+        let byte = position_to_byte(doc.line_starts(), doc.text(), pos);
         if method == "completion" {
             return Some(Value::Array(self.complete(doc, byte)?));
         }
-        let tok = hover_token(&doc.text, byte)?;
+        let tok = hover_token_indexed(doc.text(), doc.excluded_spans(), byte)?;
         if method == "hover" {
             let v = hover_md(self.active_schema(), doc, &tok, byte)?;
             return Some(json!({"contents": {"kind": "markdown", "value": v}}));
@@ -538,7 +731,8 @@ impl LspState {
     ///   intrinsics, built-ins, and language keywords.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn complete(&self, doc: &DocumentState, byte: usize) -> Option<Vec<Value>> {
-        let before_cursor = doc.text.get(..byte)?;
+        let text = doc.text();
+        let before_cursor = text.get(..byte)?;
         let before_ident = before_cursor.trim_end_matches(is_ident_char);
         let mut out = Vec::new();
         if let Some(rest) = before_ident.strip_suffix('.').filter(|r| !r.ends_with('.')) {
@@ -551,7 +745,7 @@ impl LspState {
             }
         } else if before_ident.ends_with("..") {
             for d in doc.decls().iter().filter(|d| d.kind == "prefab") {
-                let sig = prefab_sig_header(&doc.text, d);
+                let sig = prefab_sig_header(text, d);
                 out.push(completion_item(&d.name, K::STRUCT, &sig));
             }
         } else if let Some(rest) = before_ident.strip_suffix("::") {
@@ -583,7 +777,7 @@ impl LspState {
                     push_csv_completions(&mut out, "IDENTITY", K::CONSTANT, "math constant")
                 }
                 prefix => {
-                    if let Some(d) = doc.decls().iter().find(|d| d.name == prefix) {
+                    if let Some(d) = doc.find_decl(prefix) {
                         out.extend(
                             d.variants
                                 .iter()
@@ -593,16 +787,17 @@ impl LspState {
                 }
             }
         } else {
-            let schema = self.active_schema();
-            let base = cached_general_static_completions(schema);
-            out.reserve(base.len() + doc.decls().len() + 8);
+            let base = self
+                .general_completions
+                .get_or_init(|| build_general_static_completions(self.active_schema()));
+            let decl_items = doc.decl_completions();
+            out.reserve(base.len() + decl_items.len() + 8);
             out.extend(base.iter().cloned());
-            let decls = doc.decls().iter().filter(|d| d.kind != "module");
-            out.extend(decls.map(|d| completion_item(&d.name, K::VARIABLE, d.kind)));
+            out.extend(decl_items.iter().cloned());
             push_local_bindings(&mut out, doc, byte, before_cursor);
             if let Some(d) = enclosing_callable(doc, byte)
                 && d.kind == "fsm"
-                && let Some(slice) = doc.text.get(d.full_span.start..byte)
+                && let Some(slice) = text.get(d.full_span.start..byte)
             {
                 let mut br = 0i32;
                 let mut in_transition = false;
@@ -650,38 +845,32 @@ impl LspState {
             || has_non_id_prefix
             || chain.first().is_some_and(|s| s.index_depth > 0);
         let schema = self.active_schema();
-        let owner_ty: Option<String> =
-            if chain.len() >= 2 || chain.first().is_some_and(|s| s.index_depth > 0) {
-                resolve_chain_owner_type(
-                    doc,
-                    schema,
-                    enclosing_name,
-                    byte,
-                    &chain,
-                    has_non_id_prefix,
-                )
-            } else if has_non_id_prefix {
-                doc.mir
-                    .as_ref()
-                    .and_then(|m| {
-                        resolve_receiver_type(
-                            m,
-                            enclosing_name,
-                            receiver,
-                            doc.innermost_binding_scope(byte, receiver)
-                                .and_then(|s| s.mir_decl_ordinal),
-                            false,
-                        )
-                    })
-                    .or_else(|| {
-                        doc.cst_query_term_at(byte, receiver)
-                            .map(|(_, ty, _)| ty.clone())
-                    })
-            } else if doc.is_cursor_at(byte, receiver).is_some() {
-                None
-            } else {
-                resolve_non_term_root(doc, enclosing_name, byte, receiver)
-            };
+        let owner_ty: Option<String> = if chain.len() >= 2
+            || chain.first().is_some_and(|s| s.index_depth > 0)
+        {
+            resolve_chain_owner_type(doc, schema, enclosing_name, byte, &chain, has_non_id_prefix)
+        } else if has_non_id_prefix {
+            doc.mir
+                .as_ref()
+                .and_then(|m| {
+                    resolve_receiver_type(
+                        m,
+                        enclosing_name,
+                        receiver,
+                        doc.innermost_binding_scope(byte, receiver)
+                            .and_then(|s| s.mir_decl_ordinal),
+                        false,
+                    )
+                })
+                .or_else(|| {
+                    doc.cst_query_term_at(byte, receiver)
+                        .map(|(_, ty, _)| ty.clone())
+                })
+        } else if doc.is_cursor_at(byte, receiver).is_some() {
+            None
+        } else {
+            resolve_non_term_root(doc, enclosing_name, byte, receiver)
+        };
 
         if let Some(ref tn) = owner_ty {
             if tn == "InputSnapshot" {
@@ -734,22 +923,20 @@ fn document_symbols_value(doc: &DocumentState) -> Value {
 /// Resolves the LSP `textDocument/definition` JSON location for `tok` in `doc`.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn definition_value(uri: &str, doc: &DocumentState, tok: &HoverToken<'_>) -> Option<Value> {
-    let q = tok.qual.map(|(s, _)| s);
     let d = doc
-        .decls()
-        .iter()
-        .find(|d| d.name == tok.word || q == Some(d.name.as_str()))?;
-    Some(json!({"uri": uri, "range": span_to_range(&doc.line_starts, &doc.text, &d.name_span)}))
+        .find_decl(tok.word)
+        .or_else(|| tok.qual.and_then(|(s, _)| doc.find_decl(s)))?;
+    Some(json!({"uri": uri, "range": span_to_range(doc.line_starts(), doc.text(), &d.name_span)}))
 }
 
 /// Returns the nearest enclosing `sys`, `on`, `fn`, `fsm`, or `prefab` declaration starting before `byte`.
 fn enclosing_callable(doc: &DocumentState, byte: usize) -> Option<&Decl> {
-    doc.decls()
+    let decls = doc.decls();
+    let end = decls.partition_point(|d| d.full_span.start <= byte);
+    decls[..end]
         .iter()
-        .filter(|d| {
-            matches!(d.kind, "sys" | "on" | "fn" | "fsm" | "prefab") && d.full_span.start <= byte
-        })
-        .max_by_key(|d| d.full_span.start)
+        .rev()
+        .find(|d| matches!(d.kind, "sys" | "on" | "fn" | "fsm" | "prefab"))
 }
 
 /// Visits query chains for `enclosing_name`, or all system/observer queries as a fallback,
@@ -826,47 +1013,15 @@ fn cached_debug_gizmo_completions() -> &'static Vec<Value> {
     })
 }
 
-fn schema_cache_key(s: &HostSchema) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for t in s
-        .components
-        .iter()
-        .chain(&s.resources)
-        .chain(&s.messages)
-        .chain(&s.events)
-    {
-        feed(t.name.as_bytes());
-        feed(&t.schema_hash.to_le_bytes());
-    }
-    for f in &s.extern_fns {
-        feed(f.path.as_bytes());
-        feed(&(f.params.len() as u64).to_le_bytes());
-    }
-    for d in &s.disabled_catalog {
-        feed(d.canonical_name.as_bytes());
-        feed(d.required_feature.as_bytes());
-    }
-    h
+#[cfg(test)]
+fn cached_general_static_completions(s: &HostSchema) -> Arc<Vec<Value>> {
+    Arc::new(build_general_static_completions(s))
 }
 
-fn cached_general_static_completions(s: &HostSchema) -> Arc<Vec<Value>> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Vec<Value>>>>> = OnceLock::new();
-    let key = schema_cache_key(s);
-    let map_lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map_lock.lock()
-        && let Some(cached) = guard.get(&key)
-    {
-        return Arc::clone(cached);
-    }
-    let mut out = Vec::with_capacity(64);
+fn build_general_static_completions(s: &HostSchema) -> Vec<Value> {
+    let mut out = Vec::with_capacity(
+        s.components.len() + s.resources.len() + s.messages.len() + s.extern_fns.len() + 48,
+    );
     let host_types = s.components.iter().chain(&s.resources).chain(&s.messages);
     out.extend(host_types.map(|t| completion_item(&t.name, K::STRUCT, "host type")));
     out.extend(
@@ -877,11 +1032,7 @@ fn cached_general_static_completions(s: &HostSchema) -> Arc<Vec<Value>> {
     push_csv_completions(&mut out, MATH_INTRINSICS, K::FUNCTION, "math intrinsic");
     push_csv_completions(&mut out, BUILTIN_SNIPPETS, K::CONSTANT, "built-in");
     push_csv_completions(&mut out, KEYWORD_ITEMS, K::KEYWORD, "keyword");
-    let arc = Arc::new(out);
-    if let Ok(mut guard) = map_lock.lock() {
-        guard.insert(key, Arc::clone(&arc));
-    }
-    arc
+    out
 }
 
 fn mir_struct_or_array_name(ty: &MirType) -> Option<String> {
@@ -1153,22 +1304,22 @@ fn push_type_field_completions(
 }
 
 /// Appends enclosing `sys`/`on`/`fn` parameter bindings, query term bindings, and `let` locals.
-fn push_local_bindings(
+fn push_local_bindings<'a>(
     out: &mut Vec<Value>,
-    doc: &DocumentState,
+    doc: &'a DocumentState,
     byte: usize,
-    before_cursor: &str,
+    before_cursor: &'a str,
 ) {
     let enclosing = enclosing_callable(doc, byte);
-    let mut seen = HashSet::<String>::new();
+    let mut seen = HashSet::<&'a str>::new();
 
     for scope in doc
-        .destructured_scopes
+        .destructured_scopes()
         .iter()
         .filter(|s| s.span.start <= byte && byte <= s.span.end)
     {
         for (bname, ty, _) in &scope.bindings {
-            if seen.insert(bname.clone()) {
+            if seen.insert(bname.as_str()) {
                 out.push(completion_item(bname, K::VARIABLE, ty));
             }
         }
@@ -1179,33 +1330,33 @@ fn push_local_bindings(
     {
         if let Some(s) = m.systems.iter().find(|s| s.name == decl.name) {
             for p in &s.params {
-                if seen.insert(p.name.clone()) {
+                if seen.insert(p.name.as_str()) {
                     out.push(completion_item(&p.name, K::VARIABLE, &p.res_name));
                 }
             }
             for t in s.queries.iter().flat_map(|q| &q.terms) {
                 if let Some(b) = &t.binding
-                    && seen.insert(b.clone())
+                    && seen.insert(b.as_str())
                 {
                     out.push(completion_item(b, K::VARIABLE, &t.comp_name));
                 }
             }
         } else if let Some(o) = m.observers.iter().find(|o| o.name == decl.name) {
             for p in &o.params {
-                if seen.insert(p.name.clone()) {
+                if seen.insert(p.name.as_str()) {
                     out.push(completion_item(&p.name, K::VARIABLE, &p.res_name));
                 }
             }
             for t in o.queries.iter().flat_map(|q| &q.terms) {
                 if let Some(b) = &t.binding
-                    && seen.insert(b.clone())
+                    && seen.insert(b.as_str())
                 {
                     out.push(completion_item(b, K::VARIABLE, &t.comp_name));
                 }
             }
         } else if let Some(f) = m.helper_fns.iter().find(|f| f.name == decl.name) {
             for (pname, pty) in &f.params {
-                if seen.insert(pname.clone()) {
+                if seen.insert(pname.as_str()) {
                     out.push(completion_item(pname, K::VARIABLE, &pty.canonical_name()));
                 }
             }
@@ -1213,12 +1364,12 @@ fn push_local_bindings(
     }
 
     let min_scope_start = enclosing.map_or(0, |d| d.full_span.start);
-    for b in doc.cst_fallback.local_bindings.iter().filter(|b| {
+    for b in doc.cst_fallback().local_bindings.iter().filter(|b| {
         b.scope_span.start >= min_scope_start
             && b.scope_span.start <= byte
             && byte <= b.scope_span.end
     }) {
-        if seen.insert(b.name.clone()) {
+        if seen.insert(b.name.as_str()) {
             let detail = if b.is_opt {
                 format!("Option<{}>", b.ty_name)
             } else if b.is_res_param {
@@ -1238,7 +1389,7 @@ fn push_local_bindings(
         && decl.kind == "prefab"
         && byte >= decl.name_span.end
     {
-        push_prefab_header_param_completions(out, &doc.text, decl, &mut seen);
+        push_prefab_header_param_completions(out, doc.text(), decl, &mut seen);
     }
 
     let scope_start = enclosing.map_or(0, |d| d.full_span.start.min(before_cursor.len()));
@@ -1260,7 +1411,11 @@ fn push_local_bindings(
     }
 }
 
-fn push_pat_binding_completions(out: &mut Vec<Value>, head: &str, seen: &mut HashSet<String>) {
+fn push_pat_binding_completions<'a>(
+    out: &mut Vec<Value>,
+    head: &'a str,
+    seen: &mut HashSet<&'a str>,
+) {
     let bytes = head.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1270,9 +1425,7 @@ fn push_pat_binding_completions(out: &mut Vec<Value>, head: &str, seen: &mut Has
                 i += 1;
             }
             let name = &head[s..i];
-            if !matches!(name, "_" | "Some" | "None" | "true" | "false")
-                && seen.insert(name.to_owned())
-            {
+            if !matches!(name, "_" | "Some" | "None" | "true" | "false") && seen.insert(name) {
                 out.push(completion_item(name, K::VARIABLE, "local"));
             }
         } else {
@@ -1647,10 +1800,18 @@ fn find_disabled_symbol<'a>(
     w: &str,
     q_ns: Option<&str>,
 ) -> Option<&'a DisabledFeatureSymbol> {
-    let full = q_ns.map(|q| format!("{q}::{w}"));
+    if schema.disabled_catalog.is_empty() {
+        return None;
+    }
     schema.disabled_catalog.iter().find(|entry| {
         entry.canonical_name == w
-            || full.as_deref() == Some(entry.canonical_name.as_str())
+            || q_ns.is_some_and(|q| {
+                entry
+                    .canonical_name
+                    .strip_prefix(q)
+                    .and_then(|r| r.strip_prefix("::"))
+                    == Some(w)
+            })
     })
 }
 
@@ -1663,15 +1824,29 @@ fn diagnostic_to_json(
     d: &kratu::Diagnostic,
     schema: &HostSchema,
 ) -> Value {
-    let lbl = (!d.label.is_empty()).then_some(d.label.as_str());
-    let disabled_hint = disabled_symbol_hint(schema, d);
-    let hlp = d
-        .help
-        .as_deref()
-        .map(|h| format!("help: {h}"))
-        .or_else(|| disabled_hint.map(|h| format!("help: {h}")));
-    let it = [&d.message[..]].into_iter().chain(lbl);
-    let ps: Vec<_> = it.chain(hlp.as_deref()).collect();
+    let disabled_hint = if d.help.is_none() {
+        disabled_symbol_hint(schema, d)
+    } else {
+        None
+    };
+    let help_str = d.help.as_deref().or(disabled_hint.as_deref());
+    let cap = d.message.len()
+        + if d.label.is_empty() {
+            0
+        } else {
+            1 + d.label.len()
+        }
+        + help_str.map_or(0, |h| 7 + h.len());
+    let mut message = String::with_capacity(cap);
+    message.push_str(&d.message);
+    if !d.label.is_empty() {
+        message.push('\n');
+        message.push_str(&d.label);
+    }
+    if let Some(h) = help_str {
+        message.push_str("\nhelp: ");
+        message.push_str(h);
+    }
     let sev = [2, 1][usize::from(d.severity == Severity::Error)];
     let mk = |(sp, m): &(ByteSpan, String)| json!([{"location": {"uri": uri, "range": span_to_range(line_starts, text, sp)}, "message": m}]);
     json!({
@@ -1679,7 +1854,7 @@ fn diagnostic_to_json(
         "severity": sev,
         "code": d.code,
         "source": "kratu",
-        "message": ps.join("\n"),
+        "message": message,
         "relatedInformation": d.secondary.as_ref().map(mk),
     })
 }
@@ -1919,9 +2094,25 @@ struct HoverToken<'a> {
 /// # Constraints & Order of Operations
 /// Calls [`code_context_start`] first so identifiers appearing inside `//` comments, `/* ... */`
 /// block comments, or `"..."` string literals never trigger misleading code hover tooltips.
-#[cfg_attr(feature = "profiling", hotpath::measure)]
+#[cfg(test)]
 fn hover_token(t: &str, byte: usize) -> Option<HoverToken<'_>> {
-    let ctx_start = code_context_start(t, byte)?;
+    let excluded = scan_excluded_spans(t);
+    hover_token_indexed(t, &excluded, byte)
+}
+
+#[cfg(test)]
+fn code_context_start(t: &str, byte: usize) -> Option<usize> {
+    let excluded = scan_excluded_spans(t);
+    code_context_start_indexed(&excluded, t.len(), byte)
+}
+
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn hover_token_indexed<'a>(
+    t: &'a str,
+    excluded: &[ByteSpan],
+    byte: usize,
+) -> Option<HoverToken<'a>> {
+    let ctx_start = code_context_start_indexed(excluded, t.len(), byte)?;
     let (b, mut st) = (t.as_bytes(), byte.min(t.len()));
     if st < b.len() && b[st] == b'@' && b.get(st + 1).is_some_and(|&c| is_ident_byte(c)) {
         st += 1;
@@ -1993,64 +2184,23 @@ fn hover_token(t: &str, byte: usize) -> Option<HoverToken<'_>> {
 }
 
 /// Returns `None` if `byte` falls inside a comment or string literal; otherwise returns
-/// the byte offset immediately after the last comment or string literal preceding `byte`.
-fn code_context_start(t: &str, byte: usize) -> Option<usize> {
-    let b = t.as_bytes();
-    let target = byte.min(b.len());
-    let (mut i, mut ctx) = (0usize, 0usize);
-    while i < target {
-        let Some(rel) = b[i..target]
-            .iter()
-            .position(|&c| c == b'/' || c == b'"' || c >= 0x80)
-        else {
-            break;
-        };
-        i += rel;
-        if b[i..].starts_with(b"//") {
-            let nl = t[i..].find('\n').map_or(b.len(), |n| i + n);
-            if target <= nl {
-                return None;
-            }
-            i = (nl + 1).min(b.len());
-            ctx = i;
-        } else if b[i..].starts_with(b"/*") {
-            i += 2;
-            let mut depth = 1u32;
-            while i < b.len() && depth > 0 {
-                if b[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if b[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if target < i {
-                return None;
-            }
-            ctx = i;
-        } else if b[i] == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += 1 + usize::from(b[i] == b'\\');
-            }
-            if target <= i {
-                return None;
-            }
-            i += 1;
-            ctx = i;
-        } else if b[i] >= 0x80 {
-            i += 1;
-            while i < b.len() && (b[i] & 0xC0) == 0x80 {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
+/// the byte offset immediately after the last comment or string literal preceding `byte`,
+/// using the lazily indexed `excluded` spans in `O(log K)` time.
+fn code_context_start_indexed(
+    excluded: &[ByteSpan],
+    text_len: usize,
+    byte: usize,
+) -> Option<usize> {
+    let target = byte.min(text_len);
+    let idx = excluded.partition_point(|sp| sp.start < target);
+    if idx == 0 {
+        return Some(0);
     }
-    Some(ctx)
+    let prev = &excluded[idx - 1];
+    if target < prev.end {
+        return None;
+    }
+    Some(prev.end)
 }
 
 /// Appends an extracted `///` user documentation comment below a horizontal rule when non-empty.
@@ -2183,7 +2333,7 @@ fn hover_md(
             .map(|(f_hdr, parent)| format!("{f_hdr}\n\n{parent}"));
     }
     // Contextual keywords in syntactic keyword position (`query(...)`, `insert(...)`, `on add<...>`, etc.).
-    let in_fsm_hook_kw = doc.is_fsm_hook_kw_at(byte);
+    let is_fsm_hook_word = matches!(w, "on_enter" | "on_exit" | "tick");
     if !tok.is_dot
         && qual.is_none()
         && is_contextual_kw_position(
@@ -2192,7 +2342,7 @@ fn hover_md(
             tok.next_delim,
             next,
             tok.in_once_parens,
-            in_fsm_hook_kw,
+            is_fsm_hook_word && doc.is_fsm_hook_kw_at(byte),
         )
         && let Some(ck) = contextual_keyword_doc(w)
     {
@@ -2247,10 +2397,8 @@ fn hover_md(
                     let h = md!("{q}.{w}: {acc} {comp}");
                     let p = type_hover_md(doc, schema, comp)
                         .or_else(|| {
-                            doc.decls()
-                                .iter()
-                                .find(|d| d.name == *comp)
-                                .and_then(|d| fallback_decl_hover(d, &doc.text))
+                            doc.find_decl(comp)
+                                .and_then(|d| fallback_decl_hover(d, doc.text()))
                         })
                         .unwrap_or_default();
                     return Some(if p.is_empty() {
@@ -2398,10 +2546,8 @@ fn hover_md(
         };
         let p = type_hover_md(doc, schema, &lb.ty_name)
             .or_else(|| {
-                doc.decls()
-                    .iter()
-                    .find(|d| d.name == lb.ty_name)
-                    .and_then(|d| fallback_decl_hover(d, &doc.text))
+                doc.find_decl(&lb.ty_name)
+                    .and_then(|d| fallback_decl_hover(d, doc.text()))
             })
             .unwrap_or_default();
         return Some(if p.is_empty() {
@@ -2441,10 +2587,8 @@ fn hover_md(
             };
             let p = type_hover_md(doc, schema, &lb.ty_name)
                 .or_else(|| {
-                    doc.decls()
-                        .iter()
-                        .find(|d| d.name == lb.ty_name)
-                        .and_then(|d| fallback_decl_hover(d, &doc.text))
+                    doc.find_decl(&lb.ty_name)
+                        .and_then(|d| fallback_decl_hover(d, doc.text()))
                 })
                 .unwrap_or_default();
             return Some(if p.is_empty() {
@@ -2543,10 +2687,8 @@ fn hover_md(
         };
         let p = type_hover_md(doc, schema, &lb.ty_name)
             .or_else(|| {
-                doc.decls()
-                    .iter()
-                    .find(|d| d.name == lb.ty_name)
-                    .and_then(|d| fallback_decl_hover(d, &doc.text))
+                doc.find_decl(&lb.ty_name)
+                    .and_then(|d| fallback_decl_hover(d, doc.text()))
             })
             .unwrap_or_default();
         return Some(if p.is_empty() {
@@ -2556,10 +2698,9 @@ fn hover_md(
         });
     }
     if let Some(d) = doc
-        .decls()
-        .iter()
-        .find(|d| d.name == w || q_ns == Some(d.name.as_str()))
-        && let Some(fb) = fallback_decl_hover(d, &doc.text)
+        .find_decl(w)
+        .or_else(|| q_ns.and_then(|q| doc.find_decl(q)))
+        && let Some(fb) = fallback_decl_hover(d, doc.text())
     {
         return Some(attach_user_doc(fb, d.doc.as_deref()));
     }
@@ -2575,7 +2716,11 @@ fn hover_md(
             .unwrap_or(&disabled.required_feature);
         let hdr = format!(
             "{}\n**Disabled Feature Host Symbol** (`{}`)",
-            md!("// Requires Cargo feature `{}`\nextern {kind_lbl} {};", disabled.required_feature, disabled.canonical_name),
+            md!(
+                "// Requires Cargo feature `{}`\nextern {kind_lbl} {};",
+                disabled.required_feature,
+                disabled.canonical_name
+            ),
             disabled.required_feature
         );
         let sum = format!(
@@ -2596,7 +2741,7 @@ fn hover_md(
             tok.next_delim,
             next,
             tok.in_once_parens,
-            in_fsm_hook_kw,
+            is_fsm_hook_word && doc.is_fsm_hook_kw_at(byte),
         )
     {
         return contextual_keyword_doc(w);
@@ -2638,15 +2783,15 @@ fn find_extern_fn<'a>(
     w: &str,
     q_ns: Option<&str>,
 ) -> Option<&'a HostFnSig> {
-    let full = q_ns.map(|q| format!("{q}::{w}"));
-    let sfx = format!("::{w}");
     mir.into_iter()
         .flat_map(|m| &m.extern_fns)
         .chain(&schema.extern_fns)
         .find(|f| {
             f.path == w
-                || full.as_deref() == Some(f.path.as_str())
-                || (q_ns.is_none() && f.path.ends_with(&sfx))
+                || q_ns.is_some_and(|q| {
+                    f.path.strip_prefix(q).and_then(|r| r.strip_prefix("::")) == Some(w)
+                })
+                || (q_ns.is_none() && f.path.strip_suffix(w).is_some_and(|p| p.ends_with("::")))
         })
 }
 
@@ -2868,10 +3013,8 @@ fn lookup_field_in_type(
         let hdr = md!("{type_name}.{fname}: {fty}");
         let parent = type_hover_md(doc, schema, type_name)
             .or_else(|| {
-                doc.decls()
-                    .iter()
-                    .find(|d| d.name == type_name)
-                    .and_then(|d| fallback_decl_hover(d, &doc.text))
+                doc.find_decl(type_name)
+                    .and_then(|d| fallback_decl_hover(d, doc.text()))
             })
             .unwrap_or_default();
         return Some((hdr, parent));
@@ -2950,48 +3093,58 @@ fn lookup_field_type_name(
 
 /// Formats non-padding [`MirField`] entries as a Markdown bullet list with byte offsets and sizes.
 fn fmt_mir_fields(fields: &[MirField]) -> String {
-    let lines: Vec<_> = fields
-        .iter()
-        .filter(|f| !f.is_padding)
-        .map(|f| {
-            format!(
-                "- `{}: {}` — offset `{}`, size `{} B`, align `{} B`",
-                f.name,
-                f.ty.canonical_name(),
-                f.offset,
-                f.size,
-                f.align
-            )
-        })
-        .collect();
-    lines.join("\n")
+    let mut out = String::with_capacity(fields.len() * 64);
+    for f in fields.iter().filter(|f| !f.is_padding) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = write!(
+            out,
+            "- `{}: {}` — offset `{}`, size `{} B`, align `{} B`",
+            f.name,
+            f.ty.canonical_name(),
+            f.offset,
+            f.size,
+            f.align
+        );
+    }
+    out
 }
 
 /// Formats `#[repr(C, u8)]` tagged-union enum variants with discriminant, payload offset, and field byte offsets.
 fn fmt_tagged_variants(variants: &[MirEnumVariant]) -> String {
-    let mut lines = Vec::with_capacity(variants.len());
+    let mut out = String::with_capacity(variants.len() * 96);
     for v in variants {
-        let non_pad: Vec<_> = v.fields.iter().filter(|f| !f.is_padding).collect();
-        if non_pad.is_empty() {
-            lines.push(format!("- `{} = {}` — unit variant (tag at offset `0`)", v.name, v.discriminant));
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let has_payload = v.fields.iter().any(|f| !f.is_padding);
+        if !has_payload {
+            let _ = write!(
+                out,
+                "- `{} = {}` — unit variant (tag at offset `0`)",
+                v.name, v.discriminant
+            );
         } else {
-            lines.push(format!(
+            let _ = write!(
+                out,
                 "- `{} = {}` (payload offset `{} B`):",
                 v.name, v.discriminant, v.payload_offset
-            ));
-            for f in non_pad {
-                lines.push(format!(
-                    "  - `{}: {}` — offset `{}`, size `{} B`, align `{} B`",
+            );
+            for f in v.fields.iter().filter(|f| !f.is_padding) {
+                let _ = write!(
+                    out,
+                    "\n  - `{}: {}` — offset `{}`, size `{} B`, align `{} B`",
                     f.name,
                     f.ty.canonical_name(),
                     f.offset,
                     f.size,
                     f.align
-                ));
+                );
             }
         }
     }
-    lines.join("\n")
+    out
 }
 
 /// Produces a representative Kratu literal snippet for `ty` in synthesized hover examples.
@@ -3012,10 +3165,13 @@ fn sample_val(ty: &MirType) -> String {
         MirType::TaggedEnum { name, variants, .. } => variants.first().map_or_else(
             || "0".into(),
             |v| {
-                let first_field = v.fields.iter().find(|f| !f.is_padding).map_or_else(
-                    String::new,
-                    |f| format!(" {{ {}: {} }}", f.name, sample_val(&f.ty)),
-                );
+                let first_field = v
+                    .fields
+                    .iter()
+                    .find(|f| !f.is_padding)
+                    .map_or_else(String::new, |f| {
+                        format!(" {{ {}: {} }}", f.name, sample_val(&f.ty))
+                    });
                 format!("{name}::{}{first_field}", v.name)
             },
         ),
@@ -3364,11 +3520,18 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
         }
 
         // 7. User `resource` (`MirModule::resources`)
-        if let Some(r) = m.resources.iter().find(|r| r.name == n && (!r.is_extern || r.is_opaque)) {
+        if let Some(r) = m
+            .resources
+            .iter()
+            .find(|r| r.name == n && (!r.is_extern || r.is_opaque))
+        {
             if r.is_opaque {
                 let hdr = format!(
                     "{}\n**Host Opaque Resource** `{}` (`Slot 4 res_ptr`)",
-                    md!("extern opaque resource {}; // non-POD borrow (&R / &mut R)", r.name),
+                    md!(
+                        "extern opaque resource {}; // non-POD borrow (&R / &mut R)",
+                        r.name
+                    ),
                     r.name
                 );
                 let ex = format!(
@@ -3451,6 +3614,103 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
     }
 
     // 9. Kalpa Host / Custom ECS Types (`HostSchema`: `Transform`, `SurfaceParams`, `SpatialWorld`, etc.)
+    host_type_hover_md(s, n)
+}
+
+/// Cached formatted Markdown hover cards for built-in [`HostSchema`] types (keyed by type name).
+fn cached_default_host_type_hover(s: &HostSchema, n: &str) -> Option<&'static str> {
+    if !schema::is_default_cached_schema(s) {
+        return None;
+    }
+    static CACHE: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        let base = schema::cached_host_schema();
+        let mut m = HashMap::with_capacity(
+            base.components.len() + base.resources.len() + base.messages.len() + base.events.len(),
+        );
+        for (k, list) in [
+            ("component", &base.components),
+            ("resource", &base.resources),
+            ("message", &base.messages),
+            ("event", &base.events),
+        ] {
+            for h in list {
+                m.insert(h.name.as_str(), render_host_type_hover_card(k, h));
+            }
+        }
+        m
+    });
+    map.get(n).map(String::as_str)
+}
+
+fn render_host_type_hover_card(k: &str, h: &HostTypeSchema) -> String {
+    if h.is_opaque() {
+        let feat_note = h
+            .required_feature
+            .as_deref()
+            .map_or_else(String::new, |f| format!(" (feature `{f}`)"));
+        let rust_note = if h.rust_import_path.is_empty() {
+            String::new()
+        } else {
+            format!("\n- Rust type: `{}`", h.rust_import_path)
+        };
+        let layout_hdr = format!(
+            "{}\n**Host Opaque Resource** `{}`{feat_note}{rust_note}",
+            md!(
+                "extern opaque resource {}; // non-POD borrow via Slot 4 res_ptr",
+                h.name
+            ),
+            h.name
+        );
+        return if let Some((sum, ex)) = host_type_extra(&h.name) {
+            fmt_card(&layout_hdr, sum, ex)
+        } else {
+            fmt_card(
+                &layout_hdr,
+                "Non-POD opaque host Bevy resource borrowed via `&R` / `&mut R` (`Slot 4 res_ptr`) and forwarded to direct-linked `extern fn` helpers.",
+                &format!(
+                    "extern opaque resource {};\n\nsys step(w: &{}) {{\n    // borrow `w` for extern leaf calls\n}}",
+                    h.name, h.name
+                ),
+            )
+        };
+    }
+    let kw = match h.kind {
+        HostItemKind::EntityEvent => "entity event",
+        _ => k,
+    };
+    let ro = ["", " [readonly]"][usize::from(h.readonly)];
+    let mut layout_hdr = String::with_capacity(96 + h.fields.len() * 64);
+    let _ = write!(
+        layout_hdr,
+        "```kratu\n#[repr(C)] extern {kw} {}{ro} // size: {} B, align: {} B, hash: 0x{:016x}\n```\n",
+        h.name, h.size, h.align, h.schema_hash
+    );
+    for (idx, f) in h.fields.iter().enumerate() {
+        if idx > 0 {
+            layout_hdr.push('\n');
+        }
+        let _ = write!(
+            layout_hdr,
+            "- `{}: {}` — offset `{}`, size `{} B`, align `{} B`",
+            f.name,
+            f.ty.canonical_name(),
+            f.offset,
+            f.size,
+            f.align
+        );
+    }
+    if let Some((sum, ex)) = host_type_extra(&h.name) {
+        fmt_card(&layout_hdr, sum, ex)
+    } else {
+        layout_hdr
+    }
+}
+
+fn host_type_hover_md(s: &HostSchema, n: &str) -> Option<String> {
+    if let Some(cached) = cached_default_host_type_hover(s, n) {
+        return Some(cached.to_owned());
+    }
     let groups = [
         ("component", &s.components),
         ("resource", &s.resources),
@@ -3459,66 +3719,7 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
     ];
     for (k, list) in groups {
         if let Some(h) = list.iter().find(|h| h.name == n) {
-            if h.is_opaque() {
-                let feat_note = h
-                    .required_feature
-                    .as_deref()
-                    .map_or_else(String::new, |f| format!(" (feature `{f}`)") );
-                let rust_note = if h.rust_import_path.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n- Rust type: `{}`", h.rust_import_path)
-                };
-                let layout_hdr = format!(
-                    "{}\n**Host Opaque Resource** `{}`{feat_note}{rust_note}",
-                    md!("extern opaque resource {}; // non-POD borrow via Slot 4 res_ptr", h.name),
-                    h.name
-                );
-                let card = if let Some((sum, ex)) = host_type_extra(&h.name) {
-                    fmt_card(&layout_hdr, sum, ex)
-                } else {
-                    fmt_card(
-                        &layout_hdr,
-                        "Non-POD opaque host Bevy resource borrowed via `&R` / `&mut R` (`Slot 4 res_ptr`) and forwarded to direct-linked `extern fn` helpers.",
-                        &format!("extern opaque resource {};\n\nsys step(w: &{}) {{\n    // borrow `w` for extern leaf calls\n}}", h.name, h.name),
-                    )
-                };
-                return Some(card);
-            }
-            let kw = match h.kind {
-                HostItemKind::EntityEvent => "entity event",
-                _ => k,
-            };
-            let ro = ["", " [readonly]"][usize::from(h.readonly)];
-            let fs: Vec<_> = h
-                .fields
-                .iter()
-                .map(|f| {
-                    format!(
-                        "- `{}: {}` — offset `{}`, size `{} B`, align `{} B`",
-                        f.name,
-                        f.ty.canonical_name(),
-                        f.offset,
-                        f.size,
-                        f.align
-                    )
-                })
-                .collect();
-            let layout_hdr = format!(
-                "{}\n{}",
-                md!(
-                    "#[repr(C)] extern {kw} {}{ro} // size: {} B, align: {} B, hash: 0x{:016x}",
-                    h.name,
-                    h.size,
-                    h.align,
-                    h.schema_hash
-                ),
-                fs.join("\n")
-            );
-            if let Some((sum, ex)) = host_type_extra(&h.name) {
-                return Some(fmt_card(&layout_hdr, sum, ex));
-            }
-            return Some(layout_hdr);
+            return Some(render_host_type_hover_card(k, h));
         }
     }
     None
@@ -3565,28 +3766,47 @@ fn prefab_sig_header(text: &str, d: &Decl) -> String {
 }
 
 /// Parses `param: Type` bindings from a `prefab` header so completions survive early CST recovery breaks.
-fn push_prefab_header_param_completions(
+fn push_prefab_header_param_completions<'a>(
     out: &mut Vec<Value>,
-    text: &str,
+    text: &'a str,
     d: &Decl,
-    seen: &mut HashSet<String>,
+    seen: &mut HashSet<&'a str>,
 ) {
-    let sig = prefab_sig_header(text, d);
-    let Some(open) = sig.find('(') else {
+    let tail = text.get(d.name_span.start..).unwrap_or("");
+    let after_name_off = d.name_span.len().min(tail.len());
+    let after_name = &tail[after_name_off..];
+    let ws_len = after_name.len() - after_name.trim_start().len();
+    let Some(from_open) = after_name[ws_len..].strip_prefix('(') else {
         return;
     };
-    let inner = sig[open + 1..].trim_end();
-    let inner = inner.strip_suffix(')').unwrap_or(inner);
+    let mut depth = 1i32;
+    let mut sig_end = None;
+    for (i, ch) in from_open.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth <= 0 {
+                    sig_end = Some(i);
+                    break;
+                }
+            }
+            '{' | '}' | ';' if depth <= 1 => {
+                sig_end = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end = sig_end.unwrap_or_else(|| from_open.find('\n').unwrap_or(from_open.len()));
+    let inner = from_open[..end].trim();
     let mut start = 0usize;
-    let mut depth = 0i32;
-    let push_part = |part: &str, out: &mut Vec<Value>, seen: &mut HashSet<String>| {
+    let mut pdepth = 0i32;
+    let push_part = |part: &'a str, out: &mut Vec<Value>, seen: &mut HashSet<&'a str>| {
         if let Some((pname, pty)) = part.split_once(':') {
             let pname = pname.trim();
             let pty = pty.trim();
-            if !pname.is_empty()
-                && pname.bytes().all(is_ident_byte)
-                && seen.insert(pname.to_owned())
-            {
+            if !pname.is_empty() && pname.bytes().all(is_ident_byte) && seen.insert(pname) {
                 let detail = if pty.is_empty() { "param" } else { pty };
                 out.push(completion_item(pname, K::VARIABLE, detail));
             }
@@ -3594,9 +3814,9 @@ fn push_prefab_header_param_completions(
     };
     for (i, ch) in inner.char_indices() {
         match ch {
-            '(' | '[' | '<' => depth += 1,
-            ')' | ']' | '>' => depth = (depth - 1).max(0),
-            ',' if depth == 0 => {
+            '(' | '[' | '<' => pdepth += 1,
+            ')' | ']' | '>' => pdepth = (pdepth - 1).max(0),
+            ',' if pdepth == 0 => {
                 push_part(&inner[start..i], out, seen);
                 start = i + 1;
             }
@@ -3813,6 +4033,89 @@ impl<'a> TokenCursor<'a> {
         }
         self.peeked.as_ref().map(|(w, _)| *w)
     }
+
+    /// Fast byte-level scan skipping a non-enum declaration body until a top-level `;` or
+    /// balanced closing `}` (avoiding per-identifier tokenization inside `sys`/`fn` bodies).
+    fn skip_non_enum_decl_body(&mut self, fallback_end: usize) -> usize {
+        let mut br = 0i32;
+        if let Some((x, xsp)) = self.peeked.take() {
+            br += i32::from(x == "{") - i32::from(x == "}");
+            if br == 0 && (x == ";" || x == "}") {
+                return xsp.end;
+            }
+        }
+        let b = self.text.as_bytes();
+        let mut i = self.pos;
+        while i < b.len() {
+            let Some(rel) = b[i..]
+                .iter()
+                .position(|&c| matches!(c, b'{' | b'}' | b';' | b'/' | b'"'))
+            else {
+                self.pos = b.len();
+                return fallback_end;
+            };
+            i += rel;
+            match b[i] {
+                b'{' => {
+                    br += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    br -= 1;
+                    i += 1;
+                    if br == 0 {
+                        self.pos = i;
+                        return i;
+                    }
+                }
+                b';' => {
+                    i += 1;
+                    if br == 0 {
+                        self.pos = i;
+                        return i;
+                    }
+                }
+                b'/' => {
+                    if b.get(i + 1) == Some(&b'/') {
+                        i = b[i + 2..]
+                            .iter()
+                            .position(|&c| c == b'\n')
+                            .map_or(b.len(), |n| i + 2 + n);
+                    } else if b.get(i + 1) == Some(&b'*') {
+                        let mut depth = 1u32;
+                        i += 2;
+                        while i < b.len() && depth > 0 {
+                            if b[i..].starts_with(b"/*") {
+                                depth += 1;
+                                i += 2;
+                            } else if b[i..].starts_with(b"*/") {
+                                depth -= 1;
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < b.len() && b[i] != b'"' {
+                        if b[i] == b'\\' && i + 1 < b.len() {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    i = (i + 1).min(b.len());
+                }
+                _ => i += 1,
+            }
+        }
+        self.pos = b.len();
+        fallback_end
+    }
 }
 
 /// Scans raw Kratu source `t` into top-level [`Decl`] records for document symbols,
@@ -3884,29 +4187,34 @@ fn scan_decls(t: &str) -> Vec<Decl> {
                 let _ = cur.next_tok();
             }
             let is_en = matches!(k, "state" | "substate" | "fsm" | "enum");
-            let (mut br, mut en, mut def) = (0i32, is_en, false);
-            let mut end_byte = sp.end;
-            while let Some((x, xsp)) = cur.next_tok() {
-                br += i32::from(x == "{") - i32::from(x == "}");
-                if br == 0 && (x == ";" || x == "}") {
-                    end_byte = xsp.end;
-                    break;
-                } else if br == 1 && en && x == "transition" {
-                    en = false;
-                } else if br == 1 && en && x == "@" {
-                    def = skip_attr_after_at(&mut cur);
-                } else if br == 1
-                    && en
-                    && x.as_bytes()
-                        .first()
-                        .is_some_and(|c| c.is_ascii_alphabetic())
-                {
-                    if let Some(d) = out.last_mut() {
-                        d.variants.push((x.into(), def));
+            let end_byte = if !is_en {
+                cur.skip_non_enum_decl_body(sp.end)
+            } else {
+                let (mut br, mut en, mut def) = (0i32, true, false);
+                let mut end_b = sp.end;
+                while let Some((x, xsp)) = cur.next_tok() {
+                    br += i32::from(x == "{") - i32::from(x == "}");
+                    if br == 0 && (x == ";" || x == "}") {
+                        end_b = xsp.end;
+                        break;
+                    } else if br == 1 && en && x == "transition" {
+                        en = false;
+                    } else if br == 1 && en && x == "@" {
+                        def = skip_attr_after_at(&mut cur);
+                    } else if br == 1
+                        && en
+                        && x.as_bytes()
+                            .first()
+                            .is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        if let Some(d) = out.last_mut() {
+                            d.variants.push((x.into(), def));
+                        }
+                        def = false;
                     }
-                    def = false;
                 }
-            }
+                end_b
+            };
             out[st..]
                 .iter_mut()
                 .for_each(|d| d.full_span.end = end_byte.max(d.full_span.end));
@@ -3920,20 +4228,34 @@ fn scan_decls(t: &str) -> Vec<Decl> {
 /// Maps a declaration keyword (`w`, plus lookahead `nxt` for `entity event`) to its display
 /// label and LSP `SymbolKind` numeric discriminant.
 fn decl_kind(w: &str, nxt: Option<&str>) -> Option<(&'static str, u8)> {
-    const SYMBOL_KINDS: [u8; 10] = [2, 23, 20, 19, 10, 11, 24, 14, 12, 3];
-    if w == "entity" && nxt == Some("event") {
-        return Some(("entity event", 24));
+    match w {
+        "module" => Some(("module", 2)),
+        "component" => Some(("component", 23)),
+        "tag" => Some(("tag", 20)),
+        "resource" => Some(("resource", 19)),
+        "state" => Some(("state", 10)),
+        "substate" => Some(("substate", 10)),
+        "fsm" => Some(("fsm", 10)),
+        "relation" => Some(("relation", 11)),
+        "event" => Some(("event", 24)),
+        "entity" if nxt == Some("event") => Some(("entity event", 24)),
+        "message" => Some(("message", 23)),
+        "struct" => Some(("struct", 23)),
+        "enum" => Some(("enum", 10)),
+        "const" => Some(("const", 14)),
+        "sys" => Some(("sys", 12)),
+        "on" => Some(("on", 24)),
+        "schedule" => Some(("schedule", 3)),
+        "fn" => Some(("fn", 12)),
+        "prefab" => Some(("prefab", 23)),
+        _ => None,
     }
-    let e = DECL_KINDS.split(',').find(|s| &s[1..] == w)?;
-    Some((&e[1..], SYMBOL_KINDS[(e.as_bytes()[0] - b'0') as usize]))
 }
 
 /// Comma-separated `MouseButton::*` variants offered after `MouseButton::`.
 const MOUSE_BUTTON_VARIANTS: &str = "Left,Right,Middle,Back,Forward";
 /// Comma-separated `debug::*` gizmo helpers offered after `debug::`.
 const DEBUG_GIZMO_FNS: &str = "gizmo_line,gizmo_sphere,gizmo_aabb";
-/// Indexed table of Kratu declaration keywords (`"<SymbolKindIdx><keyword>"`) for [`decl_kind`].
-const DECL_KINDS: &str = "0module,1component,2tag,3resource,4state,4substate,4fsm,5relation,6event,1message,1struct,4enum,7const,8sys,6on,9schedule,8fn,1prefab";
 /// Semicolon-delimited `"<label>\t<detail>"` fluent query methods offered after `.`.
 const FLUENT_METHODS: &str = "with<T>()\tPresence filter;without<T>()\tExclusion filter;changed<T>()\tChange-tick filter;added<T>()\tAdded-tick filter;related_from<Rel>(target)\tTarget-side relation filter;children_of(parent)\tDirect ChildOf filter;entity(e)\tSingle-entity Slot 5 lookup;named(\"name\")\tEntityName filter;filter(|c| )\tRow predicate filter;probe(\"label\")\tDev telemetry probe;update(|c| { })\tMutable chunk sink;for_each(|c| { })\tRead-only command sink;spawn(|c| { })\tBatch spawn sink;despawn()\tDespawn entities;trigger(|c| )\tTrigger event sink;send(|c| )\tSend message sink;reduce(init, |acc, c| )\tFold over rows;count()\tCount matched rows;any(|c| )\tShort-circuit predicate";
 /// Comma-separated built-in math intrinsics offered in general expression completion.

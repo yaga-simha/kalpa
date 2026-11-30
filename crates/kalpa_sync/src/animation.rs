@@ -9,13 +9,18 @@ use bevy_animation::{
     transition::AnimationTransitions,
 };
 use bevy_asset::Assets;
+use bevy_ecs::change_detection::ContiguousRef;
 use bevy_ecs::prelude::*;
+use bevy_ecs::system::SystemParam;
+
+use crate::sync_util::{mutate_contiguous_at, table_has_changes};
 
 /// Animation clip playback state (`16 B`, align `4`, zero implicit padding).
 ///
 /// Synced in `PostUpdate` to Bevy's [`AnimationPlayer`] and [`AnimationTransitions`].
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct AnimPlayback {
     /// Zero-based index of the clip node inside the attached [`AnimationGraph`].
     pub clip_index: u32,
@@ -84,73 +89,100 @@ type AnimSyncQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static AnimPlayback,
+        Ref<'static, AnimPlayback>,
         Option<&'static mut AnimationPlayer>,
         Option<&'static mut AnimationTransitions>,
         Option<&'static AnimationGraphHandle>,
     ),
-    Changed<AnimPlayback>,
 >;
 
-/// Synchronizes changed [`AnimPlayback`] components into [`AnimationPlayer`] and [`AnimationTransitions`].
-pub(crate) fn sync_animations(
-    mut commands: Commands,
-    graphs: Option<Res<Assets<AnimationGraph>>>,
-    mut query: AnimSyncQuery,
-) {
-    if query.is_empty() {
-        return;
-    }
-    let graphs_ref = graphs.as_deref();
+/// Bundled `SystemParam` for animation playback synchronization.
+#[derive(SystemParam)]
+pub(crate) struct AnimSyncParams<'w, 's> {
+    graphs: Option<Res<'w, Assets<AnimationGraph>>>,
+    query: AnimSyncQuery<'w, 's>,
+}
 
-    for (entity, ap, player_opt, transitions_opt, graph_handle) in &mut query {
-        let node = resolve_clip_node(ap.clip_index, graph_handle, graphs_ref);
-        let repeat = if ap.repeat != 0 {
-            RepeatAnimation::Forever
-        } else {
-            RepeatAnimation::Never
+impl AnimSyncParams<'_, '_> {
+    #[inline]
+    pub(crate) fn sync(&mut self, commands: &mut Commands) {
+        let Ok(iter) = self.query.contiguous_iter_mut() else {
+            return;
         };
-        let transition_dur = safe_transition_duration(ap.transition_secs);
+        let graphs_ref = self.graphs.as_deref();
 
-        match (player_opt, transitions_opt) {
-            (Some(mut player), Some(mut transitions)) => {
-                let is_different_main = transitions.get_main_animation() != Some(node);
-                let active = if is_different_main {
-                    transitions.play(&mut player, node, transition_dur)
+        for (entities, ap_ref, mut player_opt, mut transitions_opt, graph_opt) in iter {
+            let (aps, ticks) = ContiguousRef::split(ap_ref);
+            if !table_has_changes(&ticks) {
+                continue;
+            }
+            let changed = ticks.changed();
+            let last_run = ticks.last_run();
+            let this_run = ticks.this_run();
+
+            for i in 0..aps.len() {
+                if !changed[i].is_newer_than(last_run, this_run) {
+                    continue;
+                }
+                let entity = entities[i];
+                let ap = &aps[i];
+                let graph_handle = graph_opt.map(|g| &g[i]);
+                let node = resolve_clip_node(ap.clip_index, graph_handle, graphs_ref);
+                let repeat = if ap.repeat != 0 {
+                    RepeatAnimation::Forever
                 } else {
-                    player.play(node)
+                    RepeatAnimation::Never
                 };
-                active.set_speed(ap.speed).set_repeat(repeat);
-                if ap.playing != 0 {
-                    active.resume();
-                } else {
-                    active.pause();
+                let transition_dur = safe_transition_duration(ap.transition_secs);
+
+                match (&mut player_opt, &mut transitions_opt) {
+                    (Some(players), Some(transitions)) => {
+                        mutate_contiguous_at(players, i, |player| {
+                            mutate_contiguous_at(transitions, i, |trans| {
+                                let is_different_main = trans.get_main_animation() != Some(node);
+                                let active = if is_different_main {
+                                    trans.play(player, node, transition_dur)
+                                } else {
+                                    player.play(node)
+                                };
+                                active.set_speed(ap.speed).set_repeat(repeat);
+                                if ap.playing != 0 {
+                                    active.resume();
+                                } else {
+                                    active.pause();
+                                }
+                            });
+                        });
+                    }
+                    (Some(players), None) => {
+                        let mut trans = AnimationTransitions::new();
+                        mutate_contiguous_at(players, i, |player| {
+                            let active = trans.play(player, node, transition_dur);
+                            active.set_speed(ap.speed).set_repeat(repeat);
+                            if ap.playing != 0 {
+                                active.resume();
+                            } else {
+                                active.pause();
+                            }
+                        });
+                        commands.entity(entity).insert(trans);
+                    }
+                    (None, existing_transitions) => {
+                        let mut player = AnimationPlayer::default();
+                        let mut trans = existing_transitions
+                            .as_ref()
+                            .map(|ts| ts[i].clone())
+                            .unwrap_or_default();
+                        let active = trans.play(&mut player, node, transition_dur);
+                        active.set_speed(ap.speed).set_repeat(repeat);
+                        if ap.playing != 0 {
+                            active.resume();
+                        } else {
+                            active.pause();
+                        }
+                        commands.entity(entity).insert((player, trans));
+                    }
                 }
-            }
-            (Some(mut player), None) => {
-                let mut transitions = AnimationTransitions::new();
-                let active = transitions.play(&mut player, node, transition_dur);
-                active.set_speed(ap.speed).set_repeat(repeat);
-                if ap.playing != 0 {
-                    active.resume();
-                } else {
-                    active.pause();
-                }
-                commands.entity(entity).insert(transitions);
-            }
-            (None, existing_transitions) => {
-                let mut player = AnimationPlayer::default();
-                let mut transitions = existing_transitions
-                    .map(|t| t.clone())
-                    .unwrap_or_default();
-                let active = transitions.play(&mut player, node, transition_dur);
-                active.set_speed(ap.speed).set_repeat(repeat);
-                if ap.playing != 0 {
-                    active.resume();
-                } else {
-                    active.pause();
-                }
-                commands.entity(entity).insert((player, transitions));
             }
         }
     }

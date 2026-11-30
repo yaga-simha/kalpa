@@ -2,19 +2,23 @@
 #![forbid(unsafe_code)]
 
 use bevy_core_pipeline::tonemapping::Tonemapping;
+use bevy_ecs::change_detection::{ContiguousMut, ContiguousRef};
 use bevy_ecs::prelude::*;
+use bevy_ecs::system::SystemParam;
 #[cfg(feature = "bevy_pbr")]
 use bevy_pbr::{DistanceFog, FogFalloff};
 use bevy_post_process::bloom::{Bloom, BloomPrefilter};
 
 #[cfg(feature = "bevy_pbr")]
 use crate::linear_rgba_color;
+use crate::sync_util::{mutate_contiguous_at, table_has_changes};
 
 /// Camera post-processing & distance fog parameters (`40 B`, align `4`, zero implicit padding).
 ///
 /// Synced in `PostUpdate` to [`Bloom`], [`Tonemapping`], and [`DistanceFog`].
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct PostProcessParams {
     /// Bloom scatter intensity in `0.0..=1.0` (default `0.15`).
     pub bloom_intensity: f32,
@@ -117,12 +121,11 @@ type PostProcessQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static PostProcessParams,
+        Ref<'static, PostProcessParams>,
         Option<&'static mut Bloom>,
         Option<&'static mut Tonemapping>,
         Option<&'static mut DistanceFog>,
     ),
-    Changed<PostProcessParams>,
 >;
 
 #[cfg(not(feature = "bevy_pbr"))]
@@ -131,60 +134,103 @@ type PostProcessQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static PostProcessParams,
+        Ref<'static, PostProcessParams>,
         Option<&'static mut Bloom>,
         Option<&'static mut Tonemapping>,
     ),
-    Changed<PostProcessParams>,
 >;
 
-/// Synchronizes changed [`PostProcessParams`] into [`Bloom`], [`Tonemapping`], and (when
-/// `bevy_pbr` is enabled) [`DistanceFog`].
-pub(crate) fn sync_post_process(mut commands: Commands, mut query: PostProcessQuery) {
-    if query.is_empty() {
-        return;
-    }
-    #[cfg(feature = "bevy_pbr")]
-    for (entity, pp, bloom, tonemapping, fog) in &mut query {
-        sync_bloom_and_tonemapping(&mut commands, entity, pp, bloom, tonemapping);
+/// Bundled `SystemParam` for camera post-processing and distance fog synchronization.
+#[derive(SystemParam)]
+pub(crate) struct PostProcessSyncParams<'w, 's> {
+    query: PostProcessQuery<'w, 's>,
+}
 
-        if let Some(target_fog) = pp.fog_bevy() {
-            if let Some(mut f) = fog {
-                *f = target_fog;
-            } else {
-                commands.entity(entity).insert(target_fog);
+impl PostProcessSyncParams<'_, '_> {
+    #[inline]
+    pub(crate) fn sync(&mut self, commands: &mut Commands) {
+        let Ok(iter) = self.query.contiguous_iter_mut() else {
+            return;
+        };
+
+        #[cfg(feature = "bevy_pbr")]
+        for (entities, pp_ref, mut bloom_opt, mut tm_opt, mut fog_opt) in iter {
+            let (pps, ticks) = ContiguousRef::split(pp_ref);
+            if !table_has_changes(&ticks) {
+                continue;
             }
-        } else if fog.is_some() {
-            commands.entity(entity).try_remove::<DistanceFog>();
+            let changed = ticks.changed();
+            let last_run = ticks.last_run();
+            let this_run = ticks.this_run();
+            for i in 0..pps.len() {
+                if !changed[i].is_newer_than(last_run, this_run) {
+                    continue;
+                }
+                let entity = entities[i];
+                let pp = &pps[i];
+                sync_bloom_and_tonemapping(commands, entity, pp, &mut bloom_opt, &mut tm_opt, i);
+
+                if let Some(target_fog) = pp.fog_bevy() {
+                    if let Some(ref mut fogs) = fog_opt {
+                        mutate_contiguous_at(fogs, i, |f| *f = target_fog);
+                    } else {
+                        commands.entity(entity).insert(target_fog);
+                    }
+                } else if fog_opt.is_some() {
+                    commands.entity(entity).try_remove::<DistanceFog>();
+                }
+            }
         }
-    }
-    #[cfg(not(feature = "bevy_pbr"))]
-    for (entity, pp, bloom, tonemapping) in &mut query {
-        sync_bloom_and_tonemapping(&mut commands, entity, pp, bloom, tonemapping);
+
+        #[cfg(not(feature = "bevy_pbr"))]
+        for (entities, pp_ref, mut bloom_opt, mut tm_opt) in iter {
+            let (pps, ticks) = ContiguousRef::split(pp_ref);
+            if !table_has_changes(&ticks) {
+                continue;
+            }
+            let changed = ticks.changed();
+            let last_run = ticks.last_run();
+            let this_run = ticks.this_run();
+            for i in 0..pps.len() {
+                if !changed[i].is_newer_than(last_run, this_run) {
+                    continue;
+                }
+                sync_bloom_and_tonemapping(
+                    commands,
+                    entities[i],
+                    &pps[i],
+                    &mut bloom_opt,
+                    &mut tm_opt,
+                    i,
+                );
+            }
+        }
     }
 }
 
+#[inline]
 fn sync_bloom_and_tonemapping(
     commands: &mut Commands,
     entity: Entity,
     pp: &PostProcessParams,
-    bloom: Option<Mut<'_, Bloom>>,
-    tonemapping: Option<Mut<'_, Tonemapping>>,
+    bloom_opt: &mut Option<ContiguousMut<'_, Bloom>>,
+    tm_opt: &mut Option<ContiguousMut<'_, Tonemapping>>,
+    idx: usize,
 ) {
     if pp.bloom_enabled != 0 {
         let target = pp.bloom_bevy();
-        if let Some(mut b) = bloom {
-            *b = target;
+        if let Some(blooms) = bloom_opt {
+            mutate_contiguous_at(blooms, idx, |b| *b = target);
         } else {
             commands.entity(entity).insert(target);
         }
-    } else if bloom.is_some() {
+    } else if bloom_opt.is_some() {
         commands.entity(entity).try_remove::<Bloom>();
     }
 
     let target_tm = pp.tonemapping_bevy();
-    if let Some(mut tm) = tonemapping {
-        *tm = target_tm;
+    if let Some(tms) = tm_opt {
+        mutate_contiguous_at(tms, idx, |tm| *tm = target_tm);
     } else {
         commands.entity(entity).insert(target_tm);
     }

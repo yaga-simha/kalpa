@@ -166,7 +166,10 @@ pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
             "host_frame_time_wrapped_secs",
             host_frame_time_wrapped_secs as *const u8,
         ),
-        ("host_ease_cubic_in_out", host_ease_cubic_in_out as *const u8),
+        (
+            "host_ease_cubic_in_out",
+            host_ease_cubic_in_out as *const u8,
+        ),
         ("host_ease_quad_in_out", host_ease_quad_in_out as *const u8),
         ("host_ease_smoothstep", host_ease_smoothstep as *const u8),
         ("host_ease_elastic_out", host_ease_elastic_out as *const u8),
@@ -375,7 +378,9 @@ fn parse_mir_type(raw: &str, known_structs: &[HostTypeSchema]) -> MirType {
         "mat4" | "Mat4" => MirType::Mat4,
         "Entity" | "entity" => MirType::Entity,
         _ => {
-            if let Some(inner) = s.strip_prefix("InlineStr<").and_then(|r| r.strip_suffix('>'))
+            if let Some(inner) = s
+                .strip_prefix("InlineStr<")
+                .and_then(|r| r.strip_suffix('>'))
                 && let Ok(cap) = inner.trim().parse::<u32>()
             {
                 return MirType::InlineStr(cap);
@@ -613,8 +618,16 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                 name: entry.name.clone(),
                 kind: item_kind,
                 schema_hash: entry.schema_hash,
-                size: if meta.is_opaque_res { 0 } else { entry.size as u32 },
-                align: if meta.is_opaque_res { 1 } else { entry.align as u32 },
+                size: if meta.is_opaque_res {
+                    0
+                } else {
+                    entry.size as u32
+                },
+                align: if meta.is_opaque_res {
+                    1
+                } else {
+                    entry.align as u32
+                },
                 readonly: meta.readonly,
                 is_sparse: meta.is_sparse,
                 fields: meta
@@ -693,7 +706,10 @@ pub fn build_host_schema(world: &World) -> HostSchema {
         }
     }
     for (sym_name, kind, required_feature) in runtime_disabled_sync_catalog() {
-        if !disabled_catalog.iter().any(|d| d.canonical_name == sym_name) {
+        if !disabled_catalog
+            .iter()
+            .any(|d| d.canonical_name == sym_name)
+        {
             disabled_catalog.push(DisabledFeatureSymbol {
                 canonical_name: sym_name.to_owned(),
                 kind: match kind {

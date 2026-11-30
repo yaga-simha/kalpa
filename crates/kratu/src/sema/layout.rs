@@ -808,7 +808,9 @@ impl SemaCtx<'_> {
             self.err(
                 "E0104",
                 owner_span,
-                format!("tagged enum size ({total_size} bytes) exceeds maximum of {MAX_POD_BYTES} bytes"),
+                format!(
+                    "tagged enum size ({total_size} bytes) exceeds maximum of {MAX_POD_BYTES} bytes"
+                ),
                 "POD size exceeds compile-time limit",
             );
             return (1, 1, mir_variants, Vec::new());

@@ -86,8 +86,8 @@ use super::types::{
 };
 use crate::mir::{
     BinOp, ExternParamMode, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind,
-    IntrinsicKind, MirConst, MirExpr, MirLValue, MirType, OptionLayout, OptionMethodKind,
-    UnaryOp, align_up,
+    IntrinsicKind, MirConst, MirExpr, MirLValue, MirType, OptionLayout, OptionMethodKind, UnaryOp,
+    align_up,
 };
 
 /// Native byte-order flags required by Cranelift's `bitcast` across differing vector lane counts.
@@ -196,7 +196,40 @@ pub(crate) fn emit_mem_zero(
     dst: Value,
     size: u32,
 ) {
+    if size == 0 {
+        return;
+    }
     let flags = MemFlagsData::new();
+    if size <= 64 {
+        let mut off = 0u32;
+        if size >= 16 {
+            let cid = builder
+                .func
+                .dfg
+                .constants
+                .insert(ir::ConstantData::from(&[0u8; 16][..]));
+            let zero16 = builder.ins().vconst(ir::types::I8X16, cid);
+            while size - off >= 16 {
+                builder.ins().store(flags, zero16, dst, off as i32);
+                off += 16;
+            }
+        }
+        let mut rem = size - off;
+        for (width, cty) in [
+            (8u32, ir::types::I64),
+            (4, ir::types::I32),
+            (2, ir::types::I16),
+            (1, ir::types::I8),
+        ] {
+            if rem >= width {
+                let z = builder.ins().iconst(cty, 0);
+                builder.ins().store(flags, z, dst, off as i32);
+                off += width;
+                rem -= width;
+            }
+        }
+        return;
+    }
     let zero64 = builder.ins().iconst(ir::types::I64, 0);
     emit_byte_blocks(
         builder,
@@ -221,7 +254,33 @@ pub(crate) fn emit_mem_copy(
     src: Value,
     size: u32,
 ) {
+    if size == 0 {
+        return;
+    }
     let flags = MemFlagsData::new();
+    if size <= 64 {
+        let mut off = 0u32;
+        while size - off >= 16 {
+            let v = builder.ins().load(ir::types::I8X16, flags, src, off as i32);
+            builder.ins().store(flags, v, dst, off as i32);
+            off += 16;
+        }
+        let mut rem = size - off;
+        for (width, cty) in [
+            (8u32, ir::types::I64),
+            (4, ir::types::I32),
+            (2, ir::types::I16),
+            (1, ir::types::I8),
+        ] {
+            if rem >= width {
+                let v = builder.ins().load(cty, flags, src, off as i32);
+                builder.ins().store(flags, v, dst, off as i32);
+                off += width;
+                rem -= width;
+            }
+        }
+        return;
+    }
     emit_byte_blocks(
         builder,
         ptr_ty,
@@ -323,6 +382,31 @@ impl FnEmitCtx<'_, '_> {
             .constants
             .insert(ir::ConstantData::from(&bytes[..]));
         self.builder.ins().vconst(ir::types::I32X4, cid)
+    }
+
+    /// Materializes a constant `[u8; 16]` vector as an `I8X16` SIMD register via `vconst`.
+    pub(crate) fn i8x16_const(&mut self, lanes: [u8; 16]) -> Value {
+        let cid = self
+            .builder
+            .func
+            .dfg
+            .constants
+            .insert(ir::ConstantData::from(&lanes[..]));
+        self.builder.ins().vconst(ir::types::I8X16, cid)
+    }
+
+    /// Emits fused `a * b + c` (`fma`) on `aarch64` (hardware `FMADD`/`FMLA.4S`), or
+    /// `fadd(fmul(a, b), c)` on targets without guaranteed hardware FMA.
+    pub(crate) fn fma_or_mul_add(&mut self, a: Value, b: Value, c: Value) -> Value {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.builder.ins().fma(a, b, c)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let p = self.builder.ins().fmul(a, b);
+            self.builder.ins().fadd(p, c)
+        }
     }
 
     /// Returns a zeroed `F32X4` register `[0.0, 0.0, 0.0, 0.0]`.
@@ -632,8 +716,7 @@ impl FnEmitCtx<'_, '_> {
                     self.splat_f32x4(ts)
                 };
                 let d = self.builder.ins().fsub(b, a);
-                let s = self.builder.ins().fmul(d, t);
-                Ok(self.builder.ins().fadd(a, s))
+                Ok(self.fma_or_mul_add(d, t, a))
             }
             IntrinsicKind::Cross => {
                 let (a, b) = (self.eval_vec_simd(&args[0])?, self.eval_vec_simd(&args[1])?);
@@ -758,6 +841,12 @@ impl FnEmitCtx<'_, '_> {
                 base, indices, ty, ..
             } => {
                 if indices.len() == 1 {
+                    if let MirExpr::Local { name, .. } = base.as_ref()
+                        && let Some(LocalBinding::SimdVec { var, .. }) = self.locals.get(name)
+                    {
+                        let bv = self.builder.use_var(*var);
+                        return Ok(self.builder.ins().extractlane(bv, indices[0]));
+                    }
                     if matches!(
                         base.as_ref(),
                         MirExpr::Local { .. }
@@ -803,7 +892,7 @@ impl FnEmitCtx<'_, '_> {
             } => {
                 let (sz, al) = ty.layout();
                 let dst = self.alloc_stack_buf(sz, al);
-                self.init_bytes_into(dst, sz, default_bytes);
+                self.init_bytes_into(dst, sz, default_bytes)?;
                 for (off, ex) in field_writes {
                     let target_ty = field_type_at_offset(ty, *off);
                     let fptr = self.ptr_add(dst, i64::from(*off));
@@ -851,11 +940,11 @@ impl FnEmitCtx<'_, '_> {
                 let sz = sz.max(*size);
                 let dst = self.alloc_stack_buf(sz, al);
                 if default_bytes.is_empty() {
-                    emit_mem_zero(&mut self.builder, self.ptr_ty, dst, sz);
+                    self.mem_zero(dst, sz)?;
                     let disc = self.i8(i64::from(*discriminant));
                     self.store(disc, dst, 0);
                 } else {
-                    self.init_bytes_into(dst, sz, default_bytes);
+                    self.init_bytes_into(dst, sz, default_bytes)?;
                 }
                 for (off, ex) in field_writes {
                     let fptr = self.ptr_add(dst, i64::from(*off));
@@ -875,10 +964,7 @@ impl FnEmitCtx<'_, '_> {
                     .builder
                     .ins()
                     .fcmp(FloatCC::GreaterThan, p_f64, zero_f64);
-                let lt_inf = self
-                    .builder
-                    .ins()
-                    .fcmp(FloatCC::LessThan, p_f64, inf_f64);
+                let lt_inf = self.builder.ins().fcmp(FloatCC::LessThan, p_f64, inf_f64);
                 let valid_p = self.builder.ins().band(gt_zero, lt_inf);
                 let ok = self.builder.ins().band(non_null, valid_p);
                 Ok(self.emit_branch(
@@ -973,25 +1059,25 @@ impl FnEmitCtx<'_, '_> {
         Ok(dst)
     }
 
-    /// Lowers `[e0, e1, ...]` or `[val; N]` (counted loop for `N > 8` so `[0_u8; 65536]` stays tiny).
-    fn eval_construct_array(
+    /// Lowers `[e0, e1, ...]` or `[val; N]` directly into destination memory `dst`.
+    fn eval_construct_array_into(
         &mut self,
+        dst: Value,
         elem_ty: &MirType,
         elems: &[MirExpr],
         repeat: Option<u32>,
-    ) -> Result<Value, KratuError> {
+    ) -> Result<(), KratuError> {
         let count = repeat.unwrap_or(elems.len() as u32);
-        let (esz, eal) = elem_ty.layout();
+        let (esz, _) = elem_ty.layout();
         let total = esz.saturating_mul(count);
-        let dst = self.alloc_stack_buf(total, eal);
         if let Some(rep) = repeat {
             if let Some(first) = elems.first() {
-                let v = self.eval_expr_for_type(first, elem_ty)?;
                 if esz > 0 && rep > 0 {
+                    let v = self.eval_expr_for_type(first, elem_ty)?;
                     if rep <= 8 {
                         for i in 0..rep {
                             let p = self.ptr_add(dst, i64::from(i.saturating_mul(esz)));
-                            store_val_to_mem(&mut self.builder, self.ptr_ty, p, elem_ty, v);
+                            self.store_val_into(p, elem_ty, v)?;
                         }
                     } else {
                         let (start, limit, ptr_ty) = (
@@ -1005,9 +1091,11 @@ impl FnEmitCtx<'_, '_> {
                             store_val_to_mem(b, ptr_ty, p, elem_ty, v);
                         });
                     }
+                } else {
+                    let _ = self.eval_expr_for_type(first, elem_ty)?;
                 }
             } else if total > 0 {
-                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, total);
+                self.mem_zero(dst, total)?;
             }
         } else {
             for (i, e) in elems.iter().enumerate() {
@@ -1019,6 +1107,21 @@ impl FnEmitCtx<'_, '_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Lowers `[e0, e1, ...]` or `[val; N]` (counted loop for `N > 8` so `[0_u8; 65536]` stays tiny).
+    fn eval_construct_array(
+        &mut self,
+        elem_ty: &MirType,
+        elems: &[MirExpr],
+        repeat: Option<u32>,
+    ) -> Result<Value, KratuError> {
+        let count = repeat.unwrap_or(elems.len() as u32);
+        let (esz, eal) = elem_ty.layout();
+        let total = esz.saturating_mul(count);
+        let dst = self.alloc_stack_buf(total, eal);
+        self.eval_construct_array_into(dst, elem_ty, elems, repeat)?;
         Ok(dst)
     }
 
@@ -1057,7 +1160,7 @@ impl FnEmitCtx<'_, '_> {
         if let MirType::InlineStr(dst_cap) = expected_ty {
             if let MirExpr::Literal(MirConst::Str(s)) = expr {
                 let dst = self.alloc_stack_buf(4 + *dst_cap, 4);
-                self.write_str_literal_to_inline(dst, s, *dst_cap);
+                self.write_str_literal_to_inline(dst, s, *dst_cap)?;
                 return Ok(dst);
             }
             let val = self.eval_expr(expr)?;
@@ -1065,7 +1168,7 @@ impl FnEmitCtx<'_, '_> {
                 && src_cap != *dst_cap
             {
                 let dst = self.alloc_stack_buf(4 + *dst_cap, 4);
-                self.copy_inline_str(dst, *dst_cap, val, src_cap);
+                self.copy_inline_str(dst, *dst_cap, val, src_cap)?;
                 return Ok(dst);
             }
             return Ok(val);
@@ -1118,8 +1221,57 @@ impl FnEmitCtx<'_, '_> {
         if let MirExpr::Literal(MirConst::Str(s)) = expr
             && let Some(MirType::InlineStr(cap)) = expected_ty
         {
-            self.write_str_literal_to_inline(dst, s, *cap);
+            self.write_str_literal_to_inline(dst, s, *cap)?;
             return Ok(());
+        }
+        match expr {
+            MirExpr::ConstructArray {
+                elem_ty,
+                elems,
+                repeat,
+            } => {
+                self.eval_construct_array_into(dst, elem_ty, elems, *repeat)?;
+                return Ok(());
+            }
+            MirExpr::ConstructStruct {
+                ty,
+                default_bytes,
+                field_writes,
+            } => {
+                let (sz, _) = ty.layout();
+                self.init_bytes_into(dst, sz, default_bytes)?;
+                for (off, ex) in field_writes {
+                    let target_ty = field_type_at_offset(ty, *off);
+                    let fptr = self.ptr_add(dst, i64::from(*off));
+                    self.eval_into_mem(ex, fptr, target_ty.as_ref())?;
+                }
+                return Ok(());
+            }
+            MirExpr::TaggedEnumLit {
+                ty,
+                size,
+                discriminant,
+                default_bytes,
+                field_writes,
+                ..
+            } => {
+                let (sz, _) = ty.layout();
+                let sz = sz.max(*size);
+                if default_bytes.is_empty() {
+                    self.mem_zero(dst, sz)?;
+                    let disc = self.i8(i64::from(*discriminant));
+                    self.store(disc, dst, 0);
+                } else {
+                    self.init_bytes_into(dst, sz, default_bytes)?;
+                }
+                for (off, ex) in field_writes {
+                    let fptr = self.ptr_add(dst, i64::from(*off));
+                    let fty = ex.ty();
+                    self.eval_into_mem(ex, fptr, Some(&fty))?;
+                }
+                return Ok(());
+            }
+            _ => {}
         }
         let ty = expr.ty();
         if let MirExpr::ConstructVec { elems, .. } = expr
@@ -1143,16 +1295,21 @@ impl FnEmitCtx<'_, '_> {
         if let (Some(MirType::InlineStr(dst_cap)), MirType::InlineStr(src_cap)) = (expected_ty, &ty)
             && dst_cap != src_cap
         {
-            self.copy_inline_str(dst, *dst_cap, val, *src_cap);
+            self.copy_inline_str(dst, *dst_cap, val, *src_cap)?;
             return Ok(());
         }
-        store_val_to_mem(&mut self.builder, self.ptr_ty, dst, &ty, val);
-        Ok(())
+        self.store_val_into(dst, &ty, val)
     }
 
     /// Zero-pads `dst` (`4 + dst_cap` bytes) and copies `min(src.len, dst_cap, src_cap)` bytes.
-    pub(crate) fn copy_inline_str(&mut self, dst: Value, dst_cap: u32, src: Value, src_cap: u32) {
-        emit_mem_zero(&mut self.builder, self.ptr_ty, dst, 4 + dst_cap);
+    pub(crate) fn copy_inline_str(
+        &mut self,
+        dst: Value,
+        dst_cap: u32,
+        src: Value,
+        src_cap: u32,
+    ) -> Result<(), KratuError> {
+        self.mem_zero(dst, 4 + dst_cap)?;
         let raw_len = self.load(ir::types::I32, src, 0);
         let max_c = self.i32(i64::from(dst_cap.min(src_cap)));
         let clen = self.builder.ins().umin(raw_len, max_c);
@@ -1166,33 +1323,49 @@ impl FnEmitCtx<'_, '_> {
             let byte = b.ins().load(ir::types::I8, flags, sp, 4);
             b.ins().store(flags, byte, dp, 4);
         });
+        Ok(())
     }
 
     /// Writes a UTF-8 literal into `InlineStr<cap>` at `dst`, clamping on a char boundary.
-    pub(crate) fn write_str_literal_to_inline(&mut self, dst: Value, s: &str, cap: u32) {
-        emit_mem_zero(&mut self.builder, self.ptr_ty, dst, 4 + cap);
+    pub(crate) fn write_str_literal_to_inline(
+        &mut self,
+        dst: Value,
+        s: &str,
+        cap: u32,
+    ) -> Result<(), KratuError> {
         let mut end = s.len().min(cap as usize);
         while end > 0 && !s.is_char_boundary(end) {
             end -= 1;
         }
+        if end == 0 {
+            return self.mem_zero(dst, 4 + cap);
+        }
         let len_c = self.i32(end as i64);
         self.store(len_c, dst, 0);
-        if end > 0 {
-            let (src, _) = self.intern_str_ptr_len(&s[..end]);
-            let dp = self.ptr_add(dst, 4);
-            emit_mem_copy(&mut self.builder, self.ptr_ty, dp, src, end as u32);
+        let (src, _) = self.intern_str_ptr_len(&s[..end]);
+        let dp = self.ptr_add(dst, 4);
+        self.mem_copy(dp, src, end as u32)?;
+        let tail_len = cap.saturating_sub(end as u32);
+        if tail_len > 0 {
+            let tail_p = self.ptr_add(dst, 4 + end as i64);
+            self.mem_zero(tail_p, tail_len)?;
         }
+        Ok(())
     }
 
     /// Copies a POD struct/component's `default_bytes` image from `__kalpa_defaults` into `dst`
     /// and zero-fills any remaining tail bytes up to `size`.
-    pub(crate) fn init_bytes_into(&mut self, dst: Value, size: u32, default_bytes: &[u8]) {
+    pub(crate) fn init_bytes_into(
+        &mut self,
+        dst: Value,
+        size: u32,
+        default_bytes: &[u8],
+    ) -> Result<(), KratuError> {
         if size == 0 {
-            return;
+            return Ok(());
         }
-        if default_bytes.is_empty() {
-            emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
-            return;
+        if default_bytes.is_empty() || default_bytes.iter().all(|&b| b == 0) {
+            return self.mem_zero(dst, size);
         }
         let copy_len = (default_bytes.len() as u32).min(size);
         if let (Some(dgv), Some(&doff)) = (
@@ -1201,7 +1374,7 @@ impl FnEmitCtx<'_, '_> {
         ) {
             let dbase = self.builder.ins().symbol_value(self.ptr_ty, dgv);
             let src = self.ptr_add(dbase, i64::from(doff));
-            emit_mem_copy(&mut self.builder, self.ptr_ty, dst, src, copy_len);
+            self.mem_copy(dst, src, copy_len)?;
         } else {
             for (i, &b) in default_bytes[..copy_len as usize].iter().enumerate() {
                 let bv = self.i8(i64::from(b));
@@ -1210,8 +1383,9 @@ impl FnEmitCtx<'_, '_> {
         }
         if copy_len < size {
             let tail = self.ptr_add(dst, i64::from(copy_len));
-            emit_mem_zero(&mut self.builder, self.ptr_ty, tail, size - copy_len);
+            self.mem_zero(tail, size - copy_len)?;
         }
+        Ok(())
     }
 
     /// Evaluates a constant [`MirConst`] (stack-allocating vector/matrix/string literals).
@@ -1243,7 +1417,7 @@ impl FnEmitCtx<'_, '_> {
             MirConst::Str(s) => {
                 let cap = target_str_cap.unwrap_or_else(|| align_up(s.len().max(4) as u32, 4));
                 let dst = self.alloc_stack_buf(4 + cap, 4);
-                self.write_str_literal_to_inline(dst, s, cap);
+                self.write_str_literal_to_inline(dst, s, cap)?;
                 dst
             }
         })
@@ -1615,6 +1789,30 @@ impl FnEmitCtx<'_, '_> {
             let (lv, rv) = (self.eval_vec_simd(lhs)?, self.eval_vec_simd(rhs)?);
             return Ok(self.emit_vec_eq_simd(op, lv, rv, lanes));
         }
+        if op == BinOp::Mul && *ty == MirType::F32 {
+            let pair = match (lhs, rhs) {
+                (other, MirExpr::Literal(MirConst::F32(c)))
+                | (MirExpr::Literal(MirConst::F32(c)), other) => Some((other, *c)),
+                _ => None,
+            };
+            if let Some((other, c)) = pair {
+                let ov = self.eval_expr_for_type(other, &MirType::F32)?;
+                let bits = c.to_bits();
+                if let Some(blk) = self.builder.current_block() {
+                    if let Some(&(_, _, _, cached)) = self
+                        .f32_mul_const_cache
+                        .iter()
+                        .find(|&&(b, v, k, _)| b == blk && v == ov && k == bits)
+                    {
+                        return Ok(cached);
+                    }
+                    let cv = self.builder.ins().f32const(c);
+                    let prod = self.builder.ins().fmul(ov, cv);
+                    self.f32_mul_const_cache.push((blk, ov, bits, prod));
+                    return Ok(prod);
+                }
+            }
+        }
         let (lv, rv) = (
             self.eval_expr_for_type(lhs, &lty)?,
             self.eval_expr_for_type(rhs, &rty)?,
@@ -1942,24 +2140,21 @@ impl FnEmitCtx<'_, '_> {
     /// Rotates a `vec3` by a unit quaternion in `F32X4`:
     /// `t = 2 * cross(q.xyz, v); v + q.w * t + cross(q.xyz, t)`.
     fn emit_quat_mul_vec3_simd(&mut self, q: Value, v: Value) -> Value {
-        let two = self.f32x4_const([2.0; 4]);
         let q_yzx = self.shuffle_f32x4(q, q, [1, 2, 0, 3]);
         let q_zxy = self.shuffle_f32x4(q, q, [2, 0, 1, 3]);
+        let neg_q_zxy = self.builder.ins().fneg(q_zxy);
         let v_zxy = self.shuffle_f32x4(v, v, [2, 0, 1, 3]);
         let v_yzx = self.shuffle_f32x4(v, v, [1, 2, 0, 3]);
         let c1_p0 = self.builder.ins().fmul(q_yzx, v_zxy);
-        let c1_p1 = self.builder.ins().fmul(q_zxy, v_yzx);
-        let c1 = self.builder.ins().fsub(c1_p0, c1_p1);
-        let t = self.builder.ins().fmul(two, c1);
+        let c1 = self.fma_or_mul_add(neg_q_zxy, v_yzx, c1_p0);
+        let t = self.builder.ins().fadd(c1, c1);
         let t_zxy = self.shuffle_f32x4(t, t, [2, 0, 1, 3]);
         let t_yzx = self.shuffle_f32x4(t, t, [1, 2, 0, 3]);
         let c2_p0 = self.builder.ins().fmul(q_yzx, t_zxy);
-        let c2_p1 = self.builder.ins().fmul(q_zxy, t_yzx);
-        let c2 = self.builder.ins().fsub(c2_p0, c2_p1);
+        let c2 = self.fma_or_mul_add(neg_q_zxy, t_yzx, c2_p0);
         let qw = self.builder.ins().extractlane(q, 3);
         let qw_s = self.splat_f32x4(qw);
-        let wt = self.builder.ins().fmul(qw_s, t);
-        let s = self.builder.ins().fadd(v, wt);
+        let s = self.fma_or_mul_add(qw_s, t, v);
         self.builder.ins().fadd(s, c2)
     }
 
@@ -1972,8 +2167,7 @@ impl FnEmitCtx<'_, '_> {
             let col = self.load(ir::types::F32X4, m, c * 16);
             let vc = self.builder.ins().extractlane(v, c as u8);
             let vs = self.splat_f32x4(vc);
-            let prod = self.builder.ins().fmul(col, vs);
-            acc = self.builder.ins().fadd(acc, prod);
+            acc = self.fma_or_mul_add(col, vs, acc);
         }
         acc
     }
@@ -1990,8 +2184,7 @@ impl FnEmitCtx<'_, '_> {
             for (k, &a_col) in a_cols.iter().enumerate().skip(1) {
                 let bk = self.builder.ins().extractlane(b_col, k as u8);
                 let bks = self.splat_f32x4(bk);
-                let prod = self.builder.ins().fmul(a_col, bks);
-                sum = self.builder.ins().fadd(sum, prod);
+                sum = self.fma_or_mul_add(a_col, bks, sum);
             }
             self.store(sum, dst, c * 16);
         }
@@ -2202,8 +2395,7 @@ impl FnEmitCtx<'_, '_> {
                 let (a, b, t) = (av[0], av[1], av[2]);
                 if ty.is_float() {
                     let d = self.builder.ins().fsub(b, a);
-                    let s = self.builder.ins().fmul(d, t);
-                    Ok(self.builder.ins().fadd(a, s))
+                    Ok(self.fma_or_mul_add(d, t, a))
                 } else {
                     Err(KratuError::Codegen(format!("invalid Mix type {ty:?}")))
                 }
@@ -2219,22 +2411,30 @@ impl FnEmitCtx<'_, '_> {
 
     /// Branchless, trap-free inline minimax polynomial `sin(x)` / `cos(x)` (`f32`) with
     /// 3-step Cody-Waite `pi/2` range reduction to `[-pi/4, pi/4]` (`max abs err < 2e-7`).
+    /// Caches `(sin(x), cos(x))` per `(block, x)` so paired `sin(x)`/`cos(x)` share one evaluation.
     fn emit_sin_cos_minimax(&mut self, x: Value, is_cos: bool) -> Value {
+        let cur_blk = self.builder.current_block();
+        if let Some(blk) = cur_blk
+            && let Some(&(_, _, cached_sin, cached_cos)) = self
+                .sincos_cache
+                .iter()
+                .find(|&&(b, v, _, _)| b == blk && v == x)
+        {
+            return if is_cos { cached_cos } else { cached_sin };
+        }
+
         let inv_pi_2 = self.builder.ins().f32const(core::f32::consts::FRAC_2_PI);
         let scaled = self.builder.ins().fmul(x, inv_pi_2);
         let q_f = self.builder.ins().nearest(scaled);
 
-        // 3-step Cody-Waite split of PI/2 (12-bit masked mantissas for exact integer products).
-        let p1 = self.builder.ins().f32const(f32::from_bits(0x3fc9_0000));
-        let p2 = self.builder.ins().f32const(f32::from_bits(0x39fd_a000));
-        let p3 = self.builder.ins().f32const(f32::from_bits(0x33a2_2169));
+        // 3-step Cody-Waite split of -PI/2 (12-bit masked mantissas for exact integer products).
+        let neg_p1 = self.builder.ins().f32const(-f32::from_bits(0x3fc9_0000));
+        let neg_p2 = self.builder.ins().f32const(-f32::from_bits(0x39fd_a000));
+        let neg_p3 = self.builder.ins().f32const(-f32::from_bits(0x33a2_2169));
 
-        let q_p1 = self.builder.ins().fmul(q_f, p1);
-        let r1 = self.builder.ins().fsub(x, q_p1);
-        let q_p2 = self.builder.ins().fmul(q_f, p2);
-        let r2_rem = self.builder.ins().fsub(r1, q_p2);
-        let q_p3 = self.builder.ins().fmul(q_f, p3);
-        let r = self.builder.ins().fsub(r2_rem, q_p3);
+        let r1 = self.fma_or_mul_add(q_f, neg_p1, x);
+        let r2_rem = self.fma_or_mul_add(q_f, neg_p2, r1);
+        let r = self.fma_or_mul_add(q_f, neg_p3, r2_rem);
 
         let r2 = self.builder.ins().fmul(r, r);
         let r3 = self.builder.ins().fmul(r, r2);
@@ -2244,49 +2444,57 @@ impl FnEmitCtx<'_, '_> {
         let s1 = self.builder.ins().f32const(-1.666_665_5e-1);
         let s2 = self.builder.ins().f32const(8.332_161e-3);
         let s3 = self.builder.ins().f32const(-1.951_529_6e-4);
-        let s_t0 = self.builder.ins().fmul(r2, s3);
-        let s_t1 = self.builder.ins().fadd(s2, s_t0);
-        let s_t2 = self.builder.ins().fmul(r2, s_t1);
-        let s_t3 = self.builder.ins().fadd(s1, s_t2);
-        let s_t4 = self.builder.ins().fmul(r3, s_t3);
-        let sin_r = self.builder.ins().fadd(r, s_t4);
+        let s_hi = self.fma_or_mul_add(r2, s3, s2);
+        let s_p = self.fma_or_mul_add(r2, s_hi, s1);
+        let sin_r = self.fma_or_mul_add(r3, s_p, r);
 
         // Even minimax polynomial for cos(r) on [-pi/4, pi/4]: 1 - 0.5*r^2 + r^4 * (C1 + r^2 * (C2 + r^2 * C3)).
         let one = self.builder.ins().f32const(1.0);
-        let half = self.builder.ins().f32const(0.5);
+        let neg_half = self.builder.ins().f32const(-0.5);
         let c1 = self.builder.ins().f32const(4.166_664_6e-2);
         let c2 = self.builder.ins().f32const(-1.388_731_6e-3);
         let c3 = self.builder.ins().f32const(2.443_315_7e-5);
-        let c_t0 = self.builder.ins().fmul(r2, c3);
-        let c_t1 = self.builder.ins().fadd(c2, c_t0);
-        let c_t2 = self.builder.ins().fmul(r2, c_t1);
-        let c_t3 = self.builder.ins().fadd(c1, c_t2);
-        let c_t4 = self.builder.ins().fmul(r4, c_t3);
-        let half_r2 = self.builder.ins().fmul(half, r2);
-        let cos_base = self.builder.ins().fsub(one, half_r2);
-        let cos_r = self.builder.ins().fadd(cos_base, c_t4);
+        let c_hi = self.fma_or_mul_add(r2, c3, c2);
+        let c_p = self.fma_or_mul_add(r2, c_hi, c1);
+        let cos_base = self.fma_or_mul_add(neg_half, r2, one);
+        let cos_r = self.fma_or_mul_add(r4, c_p, cos_base);
 
-        // Quadrant selection (`q_eff = q_i + is_cos`): bit 0 picks cos vs sin, bit 1 flips sign.
+        // Quadrant selection for both `sin` and `cos` (unused result is eliminated by Cranelift DCE).
         let q_i = self.builder.ins().fcvt_to_sint_sat(ir::types::I32, q_f);
-        let q_eff = if is_cos {
-            self.builder.ins().iadd_imm_s(q_i, 1)
-        } else {
-            q_i
-        };
-        let q_bit0 = self.builder.ins().band_imm_s(q_eff, 1);
+        let q_bit0 = self.builder.ins().band_imm_s(q_i, 1);
         let use_cos = self.builder.ins().icmp_imm_u(IntCC::NotEqual, q_bit0, 0);
-        let mag = self.builder.ins().select(use_cos, cos_r, sin_r);
 
-        let q_bit1 = self.builder.ins().band_imm_s(q_eff, 2);
-        let sign_bit = self.builder.ins().ishl_imm_u(q_bit1, 30);
-        let mag_bits = self
+        let sin_mag = self.builder.ins().select(use_cos, cos_r, sin_r);
+        let q_sin_bit1 = self.builder.ins().band_imm_s(q_i, 2);
+        let sign_sin = self.builder.ins().ishl_imm_u(q_sin_bit1, 30);
+        let sin_mag_bits = self
             .builder
             .ins()
-            .bitcast(ir::types::I32, BITCAST_FLAGS, mag);
-        let res_bits = self.builder.ins().bxor(mag_bits, sign_bit);
-        self.builder
+            .bitcast(ir::types::I32, BITCAST_FLAGS, sin_mag);
+        let sin_res_bits = self.builder.ins().bxor(sin_mag_bits, sign_sin);
+        let sin_res = self
+            .builder
             .ins()
-            .bitcast(ir::types::F32, BITCAST_FLAGS, res_bits)
+            .bitcast(ir::types::F32, BITCAST_FLAGS, sin_res_bits);
+
+        let cos_mag = self.builder.ins().select(use_cos, sin_r, cos_r);
+        let q_cos = self.builder.ins().iadd_imm_s(q_i, 1);
+        let q_cos_bit1 = self.builder.ins().band_imm_s(q_cos, 2);
+        let sign_cos = self.builder.ins().ishl_imm_u(q_cos_bit1, 30);
+        let cos_mag_bits = self
+            .builder
+            .ins()
+            .bitcast(ir::types::I32, BITCAST_FLAGS, cos_mag);
+        let cos_res_bits = self.builder.ins().bxor(cos_mag_bits, sign_cos);
+        let cos_res = self
+            .builder
+            .ins()
+            .bitcast(ir::types::F32, BITCAST_FLAGS, cos_res_bits);
+
+        if let Some(blk) = cur_blk {
+            self.sincos_cache.push((blk, x, sin_res, cos_res));
+        }
+        if is_cos { cos_res } else { sin_res }
     }
 
     /// Branchless, trap-free `F32X4` SIMD `(sin(v), cos(v))` pair with 3-step Cody-Waite
@@ -2296,16 +2504,13 @@ impl FnEmitCtx<'_, '_> {
         let scaled = self.builder.ins().fmul(x, inv_pi_2);
         let q_f = self.builder.ins().nearest(scaled);
 
-        let p1 = self.f32x4_const([f32::from_bits(0x3fc9_0000); 4]);
-        let p2 = self.f32x4_const([f32::from_bits(0x39fd_a000); 4]);
-        let p3 = self.f32x4_const([f32::from_bits(0x33a2_2169); 4]);
+        let neg_p1 = self.f32x4_const([-f32::from_bits(0x3fc9_0000); 4]);
+        let neg_p2 = self.f32x4_const([-f32::from_bits(0x39fd_a000); 4]);
+        let neg_p3 = self.f32x4_const([-f32::from_bits(0x33a2_2169); 4]);
 
-        let q_p1 = self.builder.ins().fmul(q_f, p1);
-        let r1 = self.builder.ins().fsub(x, q_p1);
-        let q_p2 = self.builder.ins().fmul(q_f, p2);
-        let r2_rem = self.builder.ins().fsub(r1, q_p2);
-        let q_p3 = self.builder.ins().fmul(q_f, p3);
-        let r = self.builder.ins().fsub(r2_rem, q_p3);
+        let r1 = self.fma_or_mul_add(q_f, neg_p1, x);
+        let r2_rem = self.fma_or_mul_add(q_f, neg_p2, r1);
+        let r = self.fma_or_mul_add(q_f, neg_p3, r2_rem);
 
         let r2 = self.builder.ins().fmul(r, r);
         let r3 = self.builder.ins().fmul(r, r2);
@@ -2314,26 +2519,19 @@ impl FnEmitCtx<'_, '_> {
         let s1 = self.f32x4_const([-1.666_665_5e-1; 4]);
         let s2 = self.f32x4_const([8.332_161e-3; 4]);
         let s3 = self.f32x4_const([-1.951_529_6e-4; 4]);
-        let s_t0 = self.builder.ins().fmul(r2, s3);
-        let s_t1 = self.builder.ins().fadd(s2, s_t0);
-        let s_t2 = self.builder.ins().fmul(r2, s_t1);
-        let s_t3 = self.builder.ins().fadd(s1, s_t2);
-        let s_t4 = self.builder.ins().fmul(r3, s_t3);
-        let sin_r = self.builder.ins().fadd(r, s_t4);
+        let s_hi = self.fma_or_mul_add(r2, s3, s2);
+        let s_p = self.fma_or_mul_add(r2, s_hi, s1);
+        let sin_r = self.fma_or_mul_add(r3, s_p, r);
 
         let one = self.f32x4_const([1.0; 4]);
-        let half = self.f32x4_const([0.5; 4]);
+        let neg_half = self.f32x4_const([-0.5; 4]);
         let c1 = self.f32x4_const([4.166_664_6e-2; 4]);
         let c2 = self.f32x4_const([-1.388_731_6e-3; 4]);
         let c3 = self.f32x4_const([2.443_315_7e-5; 4]);
-        let c_t0 = self.builder.ins().fmul(r2, c3);
-        let c_t1 = self.builder.ins().fadd(c2, c_t0);
-        let c_t2 = self.builder.ins().fmul(r2, c_t1);
-        let c_t3 = self.builder.ins().fadd(c1, c_t2);
-        let c_t4 = self.builder.ins().fmul(r4, c_t3);
-        let half_r2 = self.builder.ins().fmul(half, r2);
-        let cos_base = self.builder.ins().fsub(one, half_r2);
-        let cos_r = self.builder.ins().fadd(cos_base, c_t4);
+        let c_hi = self.fma_or_mul_add(r2, c3, c2);
+        let c_p = self.fma_or_mul_add(r2, c_hi, c1);
+        let cos_base = self.fma_or_mul_add(neg_half, r2, one);
+        let cos_r = self.fma_or_mul_add(r4, c_p, cos_base);
 
         let sin_bits_raw = self
             .builder
@@ -2381,24 +2579,39 @@ impl FnEmitCtx<'_, '_> {
     }
 
     /// Computes `glam::Quat::from_euler(EulerRot::XYZ, x, y, z)` (`qx * qy * qz`) completely in
-    /// `F32X4` registers with zero external calls and zero stack spills.
+    /// `F32X4` registers using lane `DUP`/`INS` + `FMLA` with zero `TBL` shuffles or external calls.
     fn emit_quat_from_euler_simd(&mut self, euler: Value) -> Value {
         let half = self.f32x4_const([0.5; 4]);
         let half_euler = self.builder.ins().fmul(euler, half);
         let (s, c) = self.emit_sin_cos_pair_f32x4(half_euler);
-        let a0 = self.shuffle_f32x4(s, c, [0, 4, 4, 4]);
-        let a1 = self.shuffle_f32x4(s, c, [5, 1, 5, 5]);
-        let a2 = self.shuffle_f32x4(s, c, [6, 6, 2, 6]);
-        let b0 = self.shuffle_f32x4(s, c, [4, 0, 0, 0]);
-        let b1 = self.shuffle_f32x4(s, c, [1, 5, 1, 1]);
-        let b2 = self.shuffle_f32x4(s, c, [2, 2, 6, 2]);
-        let signs = self.f32x4_const([1.0, -1.0, 1.0, -1.0]);
+
+        let sx = self.builder.ins().extractlane(s, 0);
+        let sy = self.builder.ins().extractlane(s, 1);
+        let sz = self.builder.ins().extractlane(s, 2);
+        let cx = self.builder.ins().extractlane(c, 0);
+        let cy = self.builder.ins().extractlane(c, 1);
+        let cz = self.builder.ins().extractlane(c, 2);
+        let nsz = self.builder.ins().fneg(sz);
+
+        let cx_s = self.splat_f32x4(cx);
+        let cy_s = self.splat_f32x4(cy);
+        let cz_s = self.splat_f32x4(cz);
+        let sx_s = self.splat_f32x4(sx);
+        let sy_s = self.splat_f32x4(sy);
+        let nsz_s = self.splat_f32x4(nsz);
+
+        let a0 = self.builder.ins().insertlane(cx_s, sx, 0); // [sx, cx, cx, cx]
+        let a1 = self.builder.ins().insertlane(cy_s, sy, 1); // [cy, sy, cy, cy]
+        let a2 = self.builder.ins().insertlane(cz_s, sz, 2); // [cz, cz, sz, cz]
+        let b0 = self.builder.ins().insertlane(sx_s, cx, 0); // [cx, sx, sx, sx]
+        let b1 = self.builder.ins().insertlane(sy_s, cy, 1); // [sy, cy, sy, sy]
+        let b2_0 = self.builder.ins().insertlane(nsz_s, sz, 0); // [sz, -sz, -sz, -sz]
+        let b2 = self.builder.ins().insertlane(b2_0, cz, 2); // [sz, -sz, cz, -sz]
+
         let a01 = self.builder.ins().fmul(a0, a1);
         let term_a = self.builder.ins().fmul(a01, a2);
-        let b0s = self.builder.ins().fmul(b0, signs);
-        let b01 = self.builder.ins().fmul(b0s, b1);
-        let term_b = self.builder.ins().fmul(b01, b2);
-        self.builder.ins().fadd(term_a, term_b)
+        let b01 = self.builder.ins().fmul(b0, b1);
+        self.fma_or_mul_add(b01, b2, term_a)
     }
 
     fn emit_dot_simd(&mut self, a: Value, b: Value, lanes: i32) -> Value {
@@ -2452,7 +2665,10 @@ impl FnEmitCtx<'_, '_> {
         let mut scalar_writebacks: Vec<(Value, Variable, ir::Type)> = Vec::new();
         let mut dirty_marks: Vec<(u32, u32, Option<Value>)> = Vec::new();
         for (i, (p_ty, arg_expr)) in params.iter().zip(args.iter()).enumerate() {
-            let mode = param_modes.get(i).copied().unwrap_or(ExternParamMode::Value);
+            let mode = param_modes
+                .get(i)
+                .copied()
+                .unwrap_or(ExternParamMode::Value);
             if matches!(p_ty, MirType::OpaqueResource(_)) {
                 let ptr = self.eval_expr(arg_expr)?;
                 let arg64 = if self.ptr_ty == ir::types::I64 {
@@ -2752,8 +2968,16 @@ impl FnEmitCtx<'_, '_> {
             MirLValue::Res { res_idx, .. } => Ok((self.call_res_ptr(*res_idx, true)?, None)),
             MirLValue::Field { base, offset, .. } => {
                 let (bp, qinfo) = self.eval_lvalue_addr(base)?;
+                if *offset == 0 {
+                    return Ok((bp, qinfo));
+                }
                 let shifted = self.ptr_add(bp, i64::from(*offset));
-                Ok((self.preserve_null_ptr(bp, shifted), qinfo))
+                let addr = if self.lvalue_guaranteed_non_null(base) {
+                    shifted
+                } else {
+                    self.preserve_null_ptr(bp, shifted)
+                };
+                Ok((addr, qinfo))
             }
             MirLValue::Index {
                 base,
@@ -2773,7 +2997,12 @@ impl FnEmitCtx<'_, '_> {
                     .ins()
                     .imul_imm_s(clamped, i64::from(*elem_size));
                 let p = self.builder.ins().iadd(bp, off);
-                Ok((self.preserve_null_ptr(bp, p), qinfo))
+                let addr = if self.lvalue_guaranteed_non_null(base) {
+                    p
+                } else {
+                    self.preserve_null_ptr(bp, p)
+                };
+                Ok((addr, qinfo))
             }
         }
     }
@@ -2940,13 +3169,11 @@ impl FnEmitCtx<'_, '_> {
                 let merge_b = ctx.builder.create_block();
                 ctx.builder.append_block_param(merge_b, ir::types::I8);
                 for v in variants {
-                    let (arm_b, next_b) =
-                        (ctx.builder.create_block(), ctx.builder.create_block());
-                    let hit = ctx.builder.ins().icmp_imm_u(
-                        IntCC::Equal,
-                        da,
-                        i64::from(v.discriminant),
-                    );
+                    let (arm_b, next_b) = (ctx.builder.create_block(), ctx.builder.create_block());
+                    let hit =
+                        ctx.builder
+                            .ins()
+                            .icmp_imm_u(IntCC::Equal, da, i64::from(v.discriminant));
                     ctx.builder.ins().brif(hit, arm_b, &[], next_b, &[]);
                     ctx.builder.switch_to_block(arm_b);
                     ctx.builder.seal_block(arm_b);
@@ -3000,16 +3227,16 @@ impl FnEmitCtx<'_, '_> {
         }
         let conv = LeafCallConv::plan(params, ret)?;
         let mut abi_params = Vec::with_capacity(conv.abi_params.len());
-        let has_custom_ref = params
-            .iter()
-            .zip(param_modes.iter())
-            .any(|(p, m)| {
-                !matches!(p, MirType::OpaqueResource(_))
-                    && matches!(m, ExternParamMode::Ref | ExternParamMode::RefMut)
-            });
+        let has_custom_ref = params.iter().zip(param_modes.iter()).any(|(p, m)| {
+            !matches!(p, MirType::OpaqueResource(_))
+                && matches!(m, ExternParamMode::Ref | ExternParamMode::RefMut)
+        });
         if has_custom_ref {
             for (i, p) in params.iter().enumerate() {
-                let mode = param_modes.get(i).copied().unwrap_or(ExternParamMode::Value);
+                let mode = param_modes
+                    .get(i)
+                    .copied()
+                    .unwrap_or(ExternParamMode::Value);
                 if matches!(p, MirType::OpaqueResource(_)) {
                     abi_params.push(ir::types::I64);
                 } else if matches!(mode, ExternParamMode::Ref | ExternParamMode::RefMut) {

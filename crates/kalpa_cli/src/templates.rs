@@ -82,9 +82,8 @@ const GITIGNORE_TEMPLATE: &str = "\
 **/*.rs.bk
 ";
 
-/// Escapes a string value for inclusion inside a TOML basic string `"..."`.
-fn escape_toml_str(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// Appends a TOML-escaped string value into `out` without allocating an intermediate `String`.
+fn write_toml_escaped(out: &mut String, raw: &str) {
     for ch in raw.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -95,19 +94,42 @@ fn escape_toml_str(raw: &str) -> String {
             other => out.push(other),
         }
     }
+}
+
+/// Escapes a string value for inclusion inside a TOML basic string `"..."`.
+#[cfg(test)]
+fn escape_toml_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    write_toml_escaped(&mut out, raw);
     out
 }
 
-/// Formats one Kalpa crate dependency line for `Cargo.toml`.
-fn format_kalpa_dep_line(crate_name: &str, dep_source: &KalpaDepSource) -> String {
+/// Appends one Kalpa crate dependency line for `Cargo.toml` directly into `out`.
+fn write_kalpa_dep_line(out: &mut String, crate_name: &str, dep_source: &KalpaDepSource) {
     match dep_source {
         KalpaDepSource::Path(root) => {
-            let crate_dir = root.join("crates").join(crate_name);
-            let display = crate_dir.to_string_lossy().replace('\\', "/");
-            format!(
-                "{crate_name} = {{ path = \"{}\" }}",
-                escape_toml_str(&display)
-            )
+            out.push_str(crate_name);
+            out.push_str(" = { path = \"");
+            let root_lossy = root.to_string_lossy();
+            for ch in root_lossy.chars() {
+                if ch == '\\' {
+                    out.push('/');
+                } else {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        other => out.push(other),
+                    }
+                }
+            }
+            if !root_lossy.ends_with('/') && !root_lossy.ends_with('\\') && !root_lossy.is_empty() {
+                out.push('/');
+            }
+            out.push_str("crates/");
+            out.push_str(crate_name);
+            out.push_str("\" }");
         }
         KalpaDepSource::Git {
             url,
@@ -115,154 +137,137 @@ fn format_kalpa_dep_line(crate_name: &str, dep_source: &KalpaDepSource) -> Strin
             rev,
             tag,
         } => {
-            let mut parts = format!("git = \"{}\"", escape_toml_str(url));
+            out.push_str(crate_name);
+            out.push_str(" = { git = \"");
+            write_toml_escaped(out, url);
+            out.push('"');
             if let Some(b) = branch {
-                let _ = write!(parts, ", branch = \"{}\"", escape_toml_str(b));
+                out.push_str(", branch = \"");
+                write_toml_escaped(out, b);
+                out.push('"');
             }
             if let Some(r) = rev {
-                let _ = write!(parts, ", rev = \"{}\"", escape_toml_str(r));
+                out.push_str(", rev = \"");
+                write_toml_escaped(out, r);
+                out.push('"');
             }
             if let Some(t) = tag {
-                let _ = write!(parts, ", tag = \"{}\"", escape_toml_str(t));
+                out.push_str(", tag = \"");
+                write_toml_escaped(out, t);
+                out.push('"');
             }
-            format!("{crate_name} = {{ {parts} }}")
+            out.push_str(" }");
         }
     }
 }
 
-fn render_cargo_toml(opts: &ScaffoldOptions) -> String {
-    let name = escape_toml_str(&opts.name);
-    let description = escape_toml_str(opts.template.description());
+/// Formats one Kalpa crate dependency line for `Cargo.toml`.
+#[cfg(test)]
+fn format_kalpa_dep_line(crate_name: &str, dep_source: &KalpaDepSource) -> String {
+    let mut out = String::with_capacity(96);
+    write_kalpa_dep_line(&mut out, crate_name, dep_source);
+    out
+}
 
-    let mut bevy_features: Vec<&str> = match opts.template {
-        TemplateKind::ThreeD => vec![
-            "std",
-            "async_executor",
-            "bevy_asset",
-            "bevy_camera",
-            "bevy_color",
-            "bevy_core_pipeline",
-            "bevy_gizmos",
-            "bevy_gizmos_render",
-            "bevy_image",
-            "bevy_light",
-            "bevy_log",
-            "bevy_material",
-            "bevy_mesh",
-            "bevy_pbr",
-            "bevy_render",
-            "bevy_shader",
-            "bevy_state",
-            "bevy_window",
-            "bevy_winit",
-            "png",
-            "tonemapping_luts",
-            "zstd_rust",
-        ],
-        TemplateKind::Hud => vec![
-            "std",
-            "async_executor",
-            "bevy_asset",
-            "bevy_camera",
-            "bevy_color",
-            "bevy_core_pipeline",
-            "bevy_gizmos",
-            "bevy_gizmos_render",
-            "bevy_image",
-            "bevy_light",
-            "bevy_log",
-            "bevy_material",
-            "bevy_mesh",
-            "bevy_pbr",
-            "bevy_render",
-            "bevy_shader",
-            "bevy_state",
-            "bevy_window",
-            "bevy_winit",
-            "png",
-            "tonemapping_luts",
-            "zstd_rust",
-            "bevy_feathers",
-            "bevy_scene",
-            "bevy_ui",
-            "bevy_ui_render",
-            "bevy_ui_widgets",
-            "bevy_text",
-            "default_font",
-            "bevy_picking",
-            "ui_picking",
-            "custom_cursor",
-        ],
-        TemplateKind::Headless => vec![
-            "std",
-            "async_executor",
-            "bevy_asset",
-            "bevy_log",
-            "bevy_state",
-        ],
+const BEVY_FEATURES_3D: &[&str] = &[
+    "std",
+    "async_executor",
+    "bevy_asset",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_gizmos",
+    "bevy_gizmos_render",
+    "bevy_image",
+    "bevy_light",
+    "bevy_log",
+    "bevy_material",
+    "bevy_mesh",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_shader",
+    "bevy_state",
+    "bevy_window",
+    "bevy_winit",
+    "png",
+    "tonemapping_luts",
+    "zstd_rust",
+];
+
+const BEVY_FEATURES_HUD: &[&str] = &[
+    "std",
+    "async_executor",
+    "bevy_asset",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_gizmos",
+    "bevy_gizmos_render",
+    "bevy_image",
+    "bevy_light",
+    "bevy_log",
+    "bevy_material",
+    "bevy_mesh",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_shader",
+    "bevy_state",
+    "bevy_window",
+    "bevy_winit",
+    "png",
+    "tonemapping_luts",
+    "zstd_rust",
+    "bevy_feathers",
+    "bevy_scene",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_ui_widgets",
+    "bevy_text",
+    "default_font",
+    "bevy_picking",
+    "ui_picking",
+    "custom_cursor",
+];
+
+const BEVY_FEATURES_HEADLESS: &[&str] = &[
+    "std",
+    "async_executor",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_state",
+];
+
+fn render_cargo_toml(opts: &ScaffoldOptions) -> String {
+    let bevy_features: &[&str] = match opts.template {
+        TemplateKind::ThreeD => BEVY_FEATURES_3D,
+        TemplateKind::Hud => BEVY_FEATURES_HUD,
+        TemplateKind::Headless => BEVY_FEATURES_HEADLESS,
     };
 
     let mut out = String::with_capacity(1536);
-    let _ = writeln!(out, "[package]");
-    let _ = writeln!(out, "name = \"{name}\"");
-    let _ = writeln!(out, "version = \"0.1.0\"");
-    let _ = writeln!(out, "edition = \"2024\"");
-    let _ = writeln!(out, "rust-version = \"1.97\"");
-    let _ = writeln!(out, "publish = false");
-    let _ = writeln!(out, "description = \"{description}\"");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "[features]");
-    let _ = writeln!(out, "default = [\"kratu-jit\"]");
-    let _ = writeln!(out, "kratu-jit = [\"kalpa_runtime/kratu-jit\"]");
-    let _ = writeln!(out, "dev-dylib = [\"bevy/dynamic_linking\"]");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "[dependencies]");
-    let _ = writeln!(
-        out,
-        "bevy = {{ version = \"0.20.1\", default-features = false, features = ["
+    out.push_str("[package]\nname = \"");
+    write_toml_escaped(&mut out, &opts.name);
+    out.push_str("\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.97\"\npublish = false\ndescription = \"");
+    write_toml_escaped(&mut out, opts.template.description());
+    out.push_str(
+        "\"\n\n[features]\ndefault = [\"kratu-jit\"]\nkratu-jit = [\"kalpa_runtime/kratu-jit\"]\ndev-dylib = [\"bevy/dynamic_linking\"]\n\n[dependencies]\nbevy = { version = \"0.20.1\", default-features = false, features = [\n",
     );
-    for feat in bevy_features.drain(..) {
-        let _ = writeln!(out, "    \"{feat}\",");
+    for &feat in bevy_features {
+        out.push_str("    \"");
+        out.push_str(feat);
+        out.push_str("\",\n");
     }
-    let _ = writeln!(out, "] }}");
-    let _ = writeln!(
-        out,
-        "{}",
-        format_kalpa_dep_line("kalpa_abi", &opts.dep_source)
-    );
+    out.push_str("] }\n");
+    write_kalpa_dep_line(&mut out, "kalpa_abi", &opts.dep_source);
+    out.push('\n');
     if matches!(opts.template, TemplateKind::ThreeD | TemplateKind::Hud) {
-        let _ = writeln!(
-            out,
-            "{}",
-            format_kalpa_dep_line("kalpa_sync", &opts.dep_source)
-        );
+        write_kalpa_dep_line(&mut out, "kalpa_sync", &opts.dep_source);
+        out.push('\n');
     }
-    let _ = writeln!(
-        out,
-        "{}",
-        format_kalpa_dep_line("kalpa_runtime", &opts.dep_source)
+    write_kalpa_dep_line(&mut out, "kalpa_runtime", &opts.dep_source);
+    out.push_str(
+        "\n\n[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\nbevy = { version = \"0.20.1\", default-features = false, features = [\"multi_threaded\", \"file_watcher\"] }\n\n# Keep dependency debug info stripped for fast incremental builds and smaller target/.\n[profile.dev]\nopt-level = 1\ndebug = \"line-tables-only\"\n\n[profile.dev.package.\"*\"]\nopt-level = 2\ndebug = false\n",
     );
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]"
-    );
-    let _ = writeln!(
-        out,
-        "bevy = {{ version = \"0.20.1\", default-features = false, features = [\"multi_threaded\", \"file_watcher\"] }}"
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "# Keep dependency debug info stripped for fast incremental builds and smaller target/."
-    );
-    let _ = writeln!(out, "[profile.dev]");
-    let _ = writeln!(out, "opt-level = 1");
-    let _ = writeln!(out, "debug = \"line-tables-only\"");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "[profile.dev.package.\"*\"]");
-    let _ = writeln!(out, "opt-level = 2");
-    let _ = writeln!(out, "debug = false");
     out
 }
 

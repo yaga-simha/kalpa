@@ -2062,21 +2062,36 @@ schedule Update { step }
     ] {
         let doc_s = lsp.docs.get("file:///if_scrut.kratu").unwrap();
         let ib = scrut_src.find(marker).unwrap() + marker.find("p.").unwrap();
-        let imd =
-            crate::hover_md(lsp.active_schema(), doc_s, &hover_token(scrut_src, ib).unwrap(), ib).unwrap();
+        let imd = crate::hover_md(
+            lsp.active_schema(),
+            doc_s,
+            &hover_token(scrut_src, ib).unwrap(),
+            ib,
+        )
+        .unwrap();
         assert!(
             imd.contains("p: Pos") && !imd.contains("p: i32"),
             "{marker} hover failed:\n{imd}"
         );
 
         let fb = ib + 2;
-        let fmd =
-            crate::hover_md(lsp.active_schema(), doc_s, &hover_token(scrut_src, fb).unwrap(), fb).unwrap();
+        let fmd = crate::hover_md(
+            lsp.active_schema(),
+            doc_s,
+            &hover_token(scrut_src, fb).unwrap(),
+            fb,
+        )
+        .unwrap();
         assert!(fmd.contains("Pos."), "{marker} field hover failed:\n{fmd}");
 
         let ob = scrut_src.find(outer_marker).unwrap() + outer_marker.find("p +").unwrap();
-        let omd =
-            crate::hover_md(lsp.active_schema(), doc_s, &hover_token(scrut_src, ob).unwrap(), ob).unwrap();
+        let omd = crate::hover_md(
+            lsp.active_schema(),
+            doc_s,
+            &hover_token(scrut_src, ob).unwrap(),
+            ob,
+        )
+        .unwrap();
         assert!(
             omd.contains("p: i32") && !omd.contains("Pos"),
             "{outer_marker} hover failed:\n{omd}"
@@ -2388,12 +2403,12 @@ schedule Update {
     let doc = lsp.docs.get(uri).unwrap();
     let optcol_start = noncst_src.find("sys optcol_then_noncst_iflet").unwrap();
     assert!(
-        !doc.cst_fallback
+        !doc.cst_fallback()
             .local_bindings
             .iter()
             .any(|lb| lb.name == "p" && lb.scope_span.start < optcol_start),
         "expected zero CST local_bindings for non-CST `p`, got: {:?}",
-        doc.cst_fallback
+        doc.cst_fallback()
             .local_bindings
             .iter()
             .filter(|lb| lb.name == "p" && lb.scope_span.start < optcol_start)
@@ -3033,7 +3048,13 @@ schedule Startup { spawner, prior_sys }
 
     // 2. Hover on `prefab` keyword & `Bullet` spread site & prefab param `pos`
     let kw_b = src.find("prefab Bullet").unwrap();
-    let kw_md = crate::hover_md(lsp.active_schema(), doc, &hover_token(src, kw_b).unwrap(), kw_b).unwrap();
+    let kw_md = crate::hover_md(
+        lsp.active_schema(),
+        doc,
+        &hover_token(src, kw_b).unwrap(),
+        kw_b,
+    )
+    .unwrap();
     assert!(kw_md.contains("Prefab"), "got:\n{kw_md}");
 
     let spread_b = src.find("..Bullet(").unwrap() + 2;
@@ -3502,8 +3523,13 @@ schedule FixedUpdate { GuardAi, tick }
         ("on_exit |(_, _, ai)|", "FSM State Exit Hook"),
     ] {
         let pos = src.find(needle).expect(needle) + 1;
-        let md = crate::hover_md(lsp.active_schema(), doc, &hover_token(src, pos).unwrap(), pos)
-            .unwrap_or_else(|| panic!("missing hover for {needle}"));
+        let md = crate::hover_md(
+            lsp.active_schema(),
+            doc,
+            &hover_token(src, pos).unwrap(),
+            pos,
+        )
+        .unwrap_or_else(|| panic!("missing hover for {needle}"));
         assert!(md.contains(expected), "{needle} -> {md}");
     }
     let sys_tick_pos = src.find("sys tick {").unwrap() + 4;
@@ -3796,8 +3822,13 @@ schedule FixedUpdate { Machine, tick }
             0
         };
         let pos = valid_src.find(needle).expect(needle) + off;
-        let md = crate::hover_md(lsp.active_schema(), doc, &hover_token(valid_src, pos).unwrap(), pos)
-            .unwrap_or_else(|| panic!("missing hover for `{needle}`"));
+        let md = crate::hover_md(
+            lsp.active_schema(),
+            doc,
+            &hover_token(valid_src, pos).unwrap(),
+            pos,
+        )
+        .unwrap_or_else(|| panic!("missing hover for `{needle}`"));
         assert!(
             md.contains(expected),
             "{needle} -> expected `{expected}`, got:\n{md}"
@@ -3947,10 +3978,17 @@ fn manifest_discovery_mtime_cache_and_fallback() {
     let did_open_params = json!({
         "textDocument": { "uri": script_uri, "languageId": "kratu", "version": 1, "text": src }
     });
-    let pub_open = lsp.handle_notification("textDocument/didOpen", &did_open_params).unwrap();
+    let pub_open = lsp
+        .handle_notification("textDocument/didOpen", &did_open_params)
+        .unwrap();
     assert_eq!(pub_open["diagnostics"].as_array().unwrap().len(), 0);
     assert_eq!(lsp.manifest_load_count(), 1);
-    assert!(lsp.active_schema().components.iter().any(|c| c.name == "BodyCollider"));
+    assert!(
+        lsp.active_schema()
+            .components
+            .iter()
+            .any(|c| c.name == "BodyCollider")
+    );
 
     // didChange with unchanged mtime must NOT re-parse JSON.
     for v in 2..=6 {
@@ -3958,10 +3996,16 @@ fn manifest_discovery_mtime_cache_and_fallback() {
             "textDocument": { "uri": script_uri, "version": v },
             "contentChanges": [{ "text": src }]
         });
-        let pub_chg = lsp.handle_notification("textDocument/didChange", &chg_params).unwrap();
+        let pub_chg = lsp
+            .handle_notification("textDocument/didChange", &chg_params)
+            .unwrap();
         assert_eq!(pub_chg["diagnostics"].as_array().unwrap().len(), 0);
     }
-    assert_eq!(lsp.manifest_load_count(), 1, "didChange must hit mtime cache");
+    assert_eq!(
+        lsp.manifest_load_count(),
+        1,
+        "didChange must hit mtime cache"
+    );
 
     // Touching manifest with a newer mtime triggers reload once.
     thread::sleep(Duration::from_millis(20));
@@ -3970,8 +4014,14 @@ fn manifest_discovery_mtime_cache_and_fallback() {
         "textDocument": { "uri": script_uri, "version": 7 },
         "contentChanges": [{ "text": src }]
     });
-    let _ = lsp.handle_notification("textDocument/didChange", &chg_params).unwrap();
-    assert_eq!(lsp.manifest_load_count(), 2, "updated mtime should reload manifest");
+    let _ = lsp
+        .handle_notification("textDocument/didChange", &chg_params)
+        .unwrap();
+    assert_eq!(
+        lsp.manifest_load_count(),
+        2,
+        "updated mtime should reload manifest"
+    );
 
     // Hovering opaque resource & disabled symbol renders expected cards.
     let doc = lsp.docs.get(&script_uri).unwrap();
@@ -3989,7 +4039,10 @@ fn manifest_discovery_mtime_cache_and_fallback() {
         sw_pos,
     )
     .expect("opaque resource hover");
-    assert!(sw_md.contains("extern opaque resource SpatialWorld"), "{sw_md}");
+    assert!(
+        sw_md.contains("extern opaque resource SpatialWorld"),
+        "{sw_md}"
+    );
     assert!(sw_md.contains("kalpa/avian3d"), "{sw_md}");
 
     // E0101 diagnostic for disabled_catalog symbol includes feature quick-hint.
@@ -4005,7 +4058,10 @@ fn manifest_discovery_mtime_cache_and_fallback() {
     let bad_diags = bad_open["diagnostics"].as_array().unwrap();
     assert!(!bad_diags.is_empty());
     let msg = bad_diags[0]["message"].as_str().unwrap();
-    assert!(msg.contains("kalpa/bevy_sprite"), "expected disabled-feature hint in: {msg}");
+    assert!(
+        msg.contains("kalpa/bevy_sprite"),
+        "expected disabled-feature hint in: {msg}"
+    );
 
     // Hovering disabled symbol directly also returns a quick-hint card.
     let sp_pos = bad_src.find("SpriteParams").unwrap() + 2;
@@ -4056,7 +4112,9 @@ fn layout_sidecar_roundtrip_and_missing() {
         },
     );
     write_layout_sidecar(&sidecar_path, &sidecar).unwrap();
-    let reloaded = read_layout_sidecar(&sidecar_path).unwrap().expect("sidecar present");
+    let reloaded = read_layout_sidecar(&sidecar_path)
+        .unwrap()
+        .expect("sidecar present");
     assert_eq!(reloaded, sidecar);
     assert_eq!(reloaded.get_pos("setup_scene"), Some([40.0, 120.0]));
 
@@ -4065,9 +4123,7 @@ fn layout_sidecar_roundtrip_and_missing() {
 
 #[test]
 fn tagged_enum_and_tagged_fsm_hover_cards() {
-    use kratu::mir::{
-        MirComponent, MirEnumVariant, MirField, MirModule, MirType,
-    };
+    use kratu::mir::{MirComponent, MirEnumVariant, MirField, MirModule, MirType};
 
     let tagged_variants = vec![
         MirEnumVariant {
@@ -4192,7 +4248,12 @@ fn manifest_cache_handles_corruption_and_deletion_without_disk_thrash() {
     assert_eq!(open["diagnostics"].as_array().unwrap().len(), 0);
     assert_eq!(lsp.manifest_load_count(), 1);
     assert_eq!(lsp.manifest_read_attempts(), 1);
-    assert!(lsp.active_schema().components.iter().any(|c| c.name == "CustomCollider"));
+    assert!(
+        lsp.active_schema()
+            .components
+            .iter()
+            .any(|c| c.name == "CustomCollider")
+    );
 
     // Corrupt the manifest with a newer mtime: must retain LKG active_schema and advance mtime
     // so subsequent didChange keystrokes do NOT re-read/re-parse disk.
@@ -4210,7 +4271,10 @@ fn manifest_cache_handles_corruption_and_deletion_without_disk_thrash() {
     assert_eq!(lsp.manifest_load_count(), 1);
     assert_eq!(lsp.manifest_read_attempts(), 2);
     assert!(
-        lsp.active_schema().components.iter().any(|c| c.name == "CustomCollider"),
+        lsp.active_schema()
+            .components
+            .iter()
+            .any(|c| c.name == "CustomCollider"),
         "corrupt manifest must retain LKG schema"
     );
 
@@ -4258,7 +4322,10 @@ fn manifest_cache_handles_corruption_and_deletion_without_disk_thrash() {
         )
         .unwrap();
     assert!(
-        !lsp.active_schema().components.iter().any(|c| c.name == "CustomCollider"),
+        !lsp.active_schema()
+            .components
+            .iter()
+            .any(|c| c.name == "CustomCollider"),
         "deleted manifest must reset active_schema to default_schema"
     );
     let attempts_after_delete = lsp.manifest_read_attempts();

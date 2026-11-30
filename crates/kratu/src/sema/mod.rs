@@ -584,7 +584,8 @@ pub(crate) struct SemaCtx<'a> {
     pub(crate) candidate_host_imports: HashMap<String, MirHostImport>,
     deferred_tagged_enums: HashMap<String, Vec<(String, u8, SyntaxNode)>>,
     #[allow(clippy::type_complexity)]
-    deferred_tagged_fsms: HashMap<String, (SyntaxNode, Range<usize>, Vec<(String, u8, SyntaxNode)>, u32)>,
+    deferred_tagged_fsms:
+        HashMap<String, (SyntaxNode, Range<usize>, Vec<(String, u8, SyntaxNode)>, u32)>,
     // Side-tables keyed by CST SpanKey / token range for zero-recomputation MIR lowering.
     pub(crate) expr_types: HashMap<SpanKey, MirType>,
     pub(crate) token_types: HashMap<(u32, u32), MirType>,
@@ -680,6 +681,8 @@ enum VisitState {
 impl<'a> SemaCtx<'a> {
     /// Initializes an empty `SemaCtx` and pre-seeds Bevy's built-in read-only `ChildOf` component.
     fn new(schema: &'a HostSchema, source: &'a str) -> Self {
+        let est_exprs = (source.len() / 16).clamp(32, 4096);
+        let est_toks = (source.len() / 64).clamp(16, 1024);
         let mut ctx = Self {
             schema,
             source,
@@ -688,11 +691,11 @@ impl<'a> SemaCtx<'a> {
             imports: Vec::new(),
             has_prelude: false,
             prelude_items: HashSet::new(),
-            top_names: HashMap::new(),
-            components: HashMap::new(),
-            comp_order: Vec::new(),
-            resources: HashMap::new(),
-            res_order: Vec::new(),
+            top_names: HashMap::with_capacity(32),
+            components: HashMap::with_capacity(24),
+            comp_order: Vec::with_capacity(24),
+            resources: HashMap::with_capacity(12),
+            res_order: Vec::with_capacity(12),
             structs: HashMap::new(),
             struct_defaults: HashMap::new(),
             enums: HashMap::new(),
@@ -709,11 +712,11 @@ impl<'a> SemaCtx<'a> {
             extern_fns: HashMap::new(),
             extern_systems: HashSet::new(),
             extern_sets: HashSet::new(),
-            local_systems: HashMap::new(),
+            local_systems: HashMap::with_capacity(16),
             fsms: HashMap::new(),
             prefabs: HashMap::new(),
-            used_items: HashSet::new(),
-            scheduled_systems: HashSet::new(),
+            used_items: HashSet::with_capacity(32),
+            scheduled_systems: HashSet::with_capacity(16),
             schedule_sets: HashSet::new(),
             opaque_resources: HashSet::new(),
             tagged_enums: HashMap::new(),
@@ -725,13 +728,13 @@ impl<'a> SemaCtx<'a> {
             candidate_host_imports: HashMap::new(),
             deferred_tagged_enums: HashMap::new(),
             deferred_tagged_fsms: HashMap::new(),
-            expr_types: HashMap::new(),
-            token_types: HashMap::new(),
+            expr_types: HashMap::with_capacity(est_exprs),
+            token_types: HashMap::with_capacity(est_toks),
             expr_consts: HashMap::new(),
-            call_targets: HashMap::new(),
+            call_targets: HashMap::with_capacity(est_toks / 2),
             method_targets: HashMap::new(),
             query_opt_aliases: HashMap::new(),
-            res_access_indices: HashMap::new(),
+            res_access_indices: HashMap::with_capacity(32),
             swizzle_lvalues: HashSet::new(),
         };
 
@@ -986,7 +989,14 @@ impl<'a> SemaCtx<'a> {
                 let inner: Vec<_> = attr
                     .descendants_with_tokens()
                     .filter_map(rowan::NodeOrToken::into_token)
-                    .filter(|t| !matches!(t.kind(), SyntaxKind::Whitespace | SyntaxKind::LineComment | SyntaxKind::BlockComment))
+                    .filter(|t| {
+                        !matches!(
+                            t.kind(),
+                            SyntaxKind::Whitespace
+                                | SyntaxKind::LineComment
+                                | SyntaxKind::BlockComment
+                        )
+                    })
                     .skip_while(|t| t.kind() != SyntaxKind::LParen)
                     .skip(1)
                     .take_while(|t| t.kind() != SyntaxKind::RParen)
@@ -1153,7 +1163,7 @@ impl<'a> SemaCtx<'a> {
             return;
         }
         self.has_prelude = true;
-        let std_schema = crate::mir::standard_host_schema();
+        let std_schema = crate::mir::schema::cached_standard_host_schema();
         for std_c in &std_schema.components {
             if std_c.name == "ChildOf" {
                 // `ChildOf` is pre-seeded in `SemaCtx::new` with `record_order = false`.
@@ -1357,7 +1367,11 @@ impl<'a> SemaCtx<'a> {
                         }
                     }
                 } else {
-                    let expected_kind = if is_sys { None } else { Some(MirHostItemKind::Set) };
+                    let expected_kind = if is_sys {
+                        None
+                    } else {
+                        Some(MirHostItemKind::Set)
+                    };
                     self.emit_missing_host_item_err(
                         sp,
                         format!("unknown `extern {kind_kw} {name}`"),
@@ -1485,7 +1499,9 @@ impl<'a> SemaCtx<'a> {
                 .iter()
                 .zip(params.iter())
                 .all(|(a, b)| mir_type_structurally_matches(a, b));
-        if !params_match || sig_modes != param_modes || !mir_type_structurally_matches(&sig.ret, &ret)
+        if !params_match
+            || sig_modes != param_modes
+            || !mir_type_structurally_matches(&sig.ret, &ret)
         {
             let msg = format!("`extern fn {path}` signature does not match `HostSchema`");
             let help = "align parameter and return types with the registered `HostFnSig`";
@@ -1602,7 +1618,11 @@ impl<'a> SemaCtx<'a> {
             align: if is_opaque { 1 } else { ht.align },
             flags,
             schema_hash: ht.schema_hash,
-            fields: if is_opaque { Vec::new() } else { fields.clone() },
+            fields: if is_opaque {
+                Vec::new()
+            } else {
+                fields.clone()
+            },
             default_bytes: if is_opaque {
                 Vec::new()
             } else {
@@ -1636,8 +1656,10 @@ impl<'a> SemaCtx<'a> {
             }
             SemaHostItemKind::OpaqueResource => {
                 self.opaque_resources.insert(ht.name.clone());
-                self.resources
-                    .insert(ht.name.clone(), make_info(COMP_FLAG_OPAQUE_RES, ht.readonly));
+                self.resources.insert(
+                    ht.name.clone(),
+                    make_info(COMP_FLAG_OPAQUE_RES, ht.readonly),
+                );
                 (&mut self.res_order, ht.name.clone())
             }
             SemaHostItemKind::Event { is_entity } => {
@@ -1686,8 +1708,7 @@ impl<'a> SemaCtx<'a> {
             return;
         }
         let mut variant_nodes = Vec::new();
-        let (mut seen_disc, mut seen_names, mut next_disc) =
-            (HashSet::new(), HashSet::new(), 0u16);
+        let (mut seen_disc, mut seen_names, mut next_disc) = (HashSet::new(), HashSet::new(), 0u16);
         let mut has_payload = false;
 
         for v in children_of(node, SyntaxKind::EnumVariant) {
@@ -2069,8 +2090,7 @@ impl<'a> SemaCtx<'a> {
             first_idx.entry(name.clone()).or_insert(idx);
             items.push(LayoutDeclItem::TaggedEnum(name));
         }
-        let mut tagged_fsm_names: Vec<String> =
-            self.deferred_tagged_fsms.keys().cloned().collect();
+        let mut tagged_fsm_names: Vec<String> = self.deferred_tagged_fsms.keys().cloned().collect();
         tagged_fsm_names.sort();
         for name in tagged_fsm_names {
             let idx = items.len();
@@ -2078,19 +2098,20 @@ impl<'a> SemaCtx<'a> {
             items.push(LayoutDeclItem::TaggedFsm(name));
         }
 
-        let collect_fb_deps =
-            |fb: &SyntaxNode, first_idx: &HashMap<String, usize>, out: &mut Vec<(usize, Range<usize>)>| {
-                for fd in children_of(fb, SyntaxKind::FieldDecl) {
-                    if let Some(ty) = first_child(&fd, SyntaxKind::Type) {
-                        for p in ty.descendants().filter(|d| d.kind() == SyntaxKind::Path) {
-                            let dep_name = path_text(&p);
-                            if let Some(&dep_i) = first_idx.get(&dep_name) {
-                                out.push((dep_i, span_of(&p)));
-                            }
+        let collect_fb_deps = |fb: &SyntaxNode,
+                               first_idx: &HashMap<String, usize>,
+                               out: &mut Vec<(usize, Range<usize>)>| {
+            for fd in children_of(fb, SyntaxKind::FieldDecl) {
+                if let Some(ty) = first_child(&fd, SyntaxKind::Type) {
+                    for p in ty.descendants().filter(|d| d.kind() == SyntaxKind::Path) {
+                        let dep_name = path_text(&p);
+                        if let Some(&dep_i) = first_idx.get(&dep_name) {
+                            out.push((dep_i, span_of(&p)));
                         }
                     }
                 }
-            };
+            }
+        };
 
         let mut deps: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(); items.len()];
         for (i, item) in items.iter().enumerate() {
@@ -2176,8 +2197,7 @@ impl<'a> SemaCtx<'a> {
             return;
         };
         let sp = self.top_names.get(name).cloned().unwrap_or(0..0);
-        let (size, align, variants, var_defaults) =
-            self.solve_tagged_enum_variants(sp, &specs);
+        let (size, align, variants, var_defaults) = self.solve_tagged_enum_variants(sp, &specs);
         self.record_tagged_variant_defaults(name, &var_defaults);
         let default_bytes =
             Self::build_tagged_enum_default_bytes(size, &variants, &var_defaults, 0);
@@ -3129,11 +3149,7 @@ mod tests {
             .filter(|d| d.severity == Severity::Error)
             .cloned()
             .collect();
-        if errs.is_empty() {
-            Ok(ctx)
-        } else {
-            Err(errs)
-        }
+        if errs.is_empty() { Ok(ctx) } else { Err(errs) }
     }
 
     #[test]
@@ -3236,7 +3252,11 @@ mod tests {
         "#;
         let ctx = run_sema(ok, &schema).expect("valid opaque resource calls");
         assert!(ctx.opaque_resources.contains("SpatialWorld"));
-        assert!(ctx.mir_resources().iter().any(|r| r.name == "SpatialWorld" && r.is_opaque));
+        assert!(
+            ctx.mir_resources()
+                .iter()
+                .any(|r| r.name == "SpatialWorld" && r.is_opaque)
+        );
 
         for bad in [
             "module b;\nextern opaque resource SpatialWorld;\nsys s(w: &SpatialWorld) { let _x = w; }\nschedule Update { s }\n",
@@ -3245,7 +3265,10 @@ mod tests {
             "module b;\nextern opaque resource SpatialWorld;\ncomponent Bad { w: SpatialWorld }\n",
             "module b;\nextern opaque resource SpatialWorld;\nextern fn avian::step(w: &mut SpatialWorld, dt: f32);\nsys s(w: &SpatialWorld) { avian::step(&mut w, 0.1); }\nschedule Update { s }\n",
         ] {
-            assert!(run_sema(bad, &schema).is_err(), "expected failure for:\n{bad}");
+            assert!(
+                run_sema(bad, &schema).is_err(),
+                "expected failure for:\n{bad}"
+            );
         }
     }
 
@@ -3280,7 +3303,10 @@ mod tests {
         let ctx = run_sema(ok, &def_schema).expect("tagged enum & fsm");
         // #[repr(C, u8)] for Hit { flag: bool (1/1 @0), dist: f32 (4/4 @4) } inside union:
         // inner size=8, align=4 -> payload_offset = align_up(1, 4) = 4, total_size = align_up(4+8, 4) = 12.
-        let pkt_ty = ctx.tagged_enums.get("Packet").expect("Packet in tagged_enums");
+        let pkt_ty = ctx
+            .tagged_enums
+            .get("Packet")
+            .expect("Packet in tagged_enums");
         assert_eq!(pkt_ty.size(), 12);
         assert_eq!(pkt_ty.align(), 4);
         assert_eq!(

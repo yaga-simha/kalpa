@@ -49,8 +49,8 @@ use super::query::{QueryScope, check_fsm};
 use super::{RepeatCountEval, SemaCtx, SemaTy};
 use crate::mir::types::{MirField, MirType};
 use crate::syntax::{
-    SyntaxKind, SyntaxNode, SyntaxNodePtr, children_of, first_child, has_token, path_text,
-    span_of, tokens_non_trivia,
+    SyntaxKind, SyntaxNode, SyntaxNodePtr, children_of, first_child, has_token, path_text, span_of,
+    tokens_non_trivia,
 };
 
 /// Lexical variable binding tracked inside [`BodyChecker::vars`].
@@ -120,8 +120,10 @@ pub(super) struct BodyChecker<'a, 'b> {
     pub(super) has_par_attr: bool,
     /// Explicit header resource parameters: `(binding_name, resource_name, is_mut, decl_span)`.
     pub(super) res_params: Vec<(String, String, bool, Range<usize>)>,
-    /// Stack of lexical local-variable scopes (innermost last); popping emits `W0102`.
-    pub(super) vars: Vec<HashMap<String, VarInfo>>,
+    /// Flat lexical local-variable stack `(scope_depth, name, VarInfo)` avoiding per-block `HashMap` allocs.
+    pub(super) vars: Vec<(usize, String, VarInfo)>,
+    /// Start index in `vars` for each open lexical scope; popping emits `W0102`.
+    pub(super) var_scope_marks: Vec<usize>,
     /// Stack of active fluent `query(...)` / `messages<M>()` / `fsm` cursor scopes.
     pub(super) query_scopes: Vec<QueryScope>,
     /// Bound observer payload `(name, struct_ty)` inside `on Event(ev) { ... }`.
@@ -390,7 +392,11 @@ fn check_obs(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             );
         }
     }
-    let fuel_limit = ctx.obs_fuel_limits.get(&key_of(node)).copied().unwrap_or(65_536);
+    let fuel_limit = ctx
+        .obs_fuel_limits
+        .get(&key_of(node))
+        .copied()
+        .unwrap_or(65_536);
     let mut bc = BodyChecker::new(ctx, false, false, res_params, MirType::Unit);
     bc.fuel_limit = fuel_limit;
     bc.event_payload = ev_bind;
@@ -739,7 +745,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             in_pure_fn,
             has_par_attr,
             res_params,
-            vars: Vec::new(),
+            vars: Vec::with_capacity(16),
+            var_scope_marks: Vec::with_capacity(8),
             query_scopes: Vec::new(),
             event_payload: None,
             event_target: None,
@@ -1025,16 +1032,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
     /// Opens a new innermost lexical variable scope.
     pub(super) fn push_scope(&mut self) {
-        self.vars.push(HashMap::new());
+        self.var_scope_marks.push(self.vars.len());
     }
 
     /// Pops the innermost lexical scope, emitting `W0102` for non-`_` unread local bindings.
     pub(super) fn pop_scope(&mut self) {
-        let Some(scope) = self.vars.pop() else { return };
-        let mut unused: Vec<_> = scope
-            .into_iter()
-            .filter(|(k, v)| !v.used && !v.is_param && !k.starts_with('_'))
-            .collect();
+        let Some(mark) = self.var_scope_marks.pop() else {
+            return;
+        };
+        let mut unused: Vec<(String, VarInfo)> = Vec::new();
+        for (_, k, v) in self.vars.drain(mark..) {
+            if !v.used && !v.is_param && !k.starts_with('_') {
+                unused.push((k, v));
+            }
+        }
         unused.sort_by_key(|(_, v)| v.decl_span.start);
         for (name, info) in unused {
             self.ctx.warn(
@@ -1078,6 +1089,18 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         self.insert_var_with_int(name, ty, iv, mutable, decl_span, is_param, opt_col);
     }
 
+    fn insert_var_entry(&mut self, name: String, info: VarInfo) {
+        let Some(&mark) = self.var_scope_marks.last() else {
+            return;
+        };
+        let depth = self.var_scope_marks.len() - 1;
+        if let Some(slot) = self.vars[mark..].iter_mut().find(|(_, n, _)| *n == name) {
+            slot.2 = info;
+        } else {
+            self.vars.push((depth, name, info));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_var_query(
         &mut self,
@@ -1089,21 +1112,19 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         opt_col: Option<OptColInfo>,
         destructured_col: Option<(usize, usize)>,
     ) {
-        if let Some(scope) = self.vars.last_mut() {
-            scope.insert(
-                name,
-                VarInfo {
-                    ty,
-                    int_var: None,
-                    mutable,
-                    used: false,
-                    decl_span,
-                    is_param,
-                    opt_col,
-                    destructured_col,
-                },
-            );
-        }
+        self.insert_var_entry(
+            name,
+            VarInfo {
+                ty,
+                int_var: None,
+                mutable,
+                used: false,
+                decl_span,
+                is_param,
+                opt_col,
+                destructured_col,
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1117,40 +1138,46 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         is_param: bool,
         opt_col: Option<OptColInfo>,
     ) {
-        if let Some(scope) = self.vars.last_mut() {
-            scope.insert(
-                name,
-                VarInfo {
-                    ty,
-                    int_var,
-                    mutable,
-                    used: false,
-                    decl_span,
-                    is_param,
-                    opt_col,
-                    destructured_col: None,
-                },
-            );
-        }
+        self.insert_var_entry(
+            name,
+            VarInfo {
+                ty,
+                int_var,
+                mutable,
+                used: false,
+                decl_span,
+                is_param,
+                opt_col,
+                destructured_col: None,
+            },
+        );
     }
 
     /// Resolves `name` from innermost to outermost lexical scope (read-only).
     pub(super) fn lookup_var(&self, name: &str) -> Option<&VarInfo> {
-        self.vars.iter().rev().find_map(|s| s.get(name))
+        self.vars
+            .iter()
+            .rev()
+            .find(|(_, n, _)| n == name)
+            .map(|(_, _, v)| v)
     }
 
     /// Resolves `name` from innermost to outermost lexical scope along with its stack depth.
     pub(super) fn lookup_var_with_depth(&self, name: &str) -> Option<(usize, &VarInfo)> {
         self.vars
             .iter()
-            .enumerate()
             .rev()
-            .find_map(|(d, s)| s.get(name).map(|v| (d, v)))
+            .find(|(_, n, _)| n == name)
+            .map(|(d, _, v)| (*d, v))
     }
 
     /// Resolves `name` from innermost to outermost lexical scope for read/write tracking.
     pub(super) fn lookup_var_mut(&mut self, name: &str) -> Option<&mut VarInfo> {
-        self.vars.iter_mut().rev().find_map(|s| s.get_mut(name))
+        self.vars
+            .iter_mut()
+            .rev()
+            .find(|(_, n, _)| n == name)
+            .map(|(_, _, v)| v)
     }
 
     /// Evaluates `[elem; N]` repeat counts while treating any in-scope local, resource, observer,
@@ -1164,7 +1191,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             &self.query_scopes,
         );
         let is_local = |name: &str| {
-            vars.iter().rev().any(|s| s.contains_key(name))
+            vars.iter().rev().any(|(_, n, _)| n == name)
                 || ev_p.as_ref().is_some_and(|(n, _)| n == name)
                 || ev_t.as_deref() == Some(name)
                 || res.iter().any(|(b, _, _, _)| b == name)
@@ -1409,7 +1436,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             self.ctx.err(
                                 "E0302",
                                 span_of(&p),
-                                format!("cannot `remove` read-only component or relation `{cname}`"),
+                                format!(
+                                    "cannot `remove` read-only component or relation `{cname}`"
+                                ),
                                 "read-only component or relation",
                             );
                         } else {
@@ -1572,7 +1601,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     let event_payload = &self.event_payload;
                     let event_target = &self.event_target;
                     let is_local = |name: &str| {
-                        vars.iter().rev().any(|s| s.contains_key(name))
+                        vars.iter().rev().any(|(_, n, _)| n == name)
                             || res_params.iter().any(|(b, _, _, _)| b == name)
                             || query_scopes.iter().any(|q| q.cursor_name == name)
                             || event_payload.as_ref().is_some_and(|(n, _)| n == name)
@@ -1604,9 +1633,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                         "reduce loop bounds or add `@fuel(N)` to the enclosing `sys`/`on`/`fsm`",
                                     );
                                 }
-                            } else if !early_exit
-                                && let Ok(trips_u32) = u32::try_from(trips)
-                            {
+                            } else if !early_exit && let Ok(trips_u32) = u32::try_from(trips) {
                                 self.ctx
                                     .static_for_trips
                                     .insert(SyntaxNodePtr::new(stmt), trips_u32);

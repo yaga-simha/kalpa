@@ -88,9 +88,8 @@ use crate::ffi::{
 use crate::states::{DynamicStates, kalpa_state_transition_system};
 use crate::types::{
     EntityName, ExternalSetRegistry, FrameTime, InputSnapshot, KalpaAppExt, KalpaDynamicSet,
-    KalpaHostItemKind,
-    KalpaInputSet, KalpaLeafParam, KalpaPlugin, KalpaSchemaFieldInput, LogRingBuffer,
-    ModLifecycleFlush, OncePhase, ScheduleControl, SimTransport, TransformLayoutRes,
+    KalpaHostItemKind, KalpaInputSet, KalpaLeafParam, KalpaPlugin, KalpaSchemaFieldInput,
+    LogRingBuffer, ModLifecycleFlush, OncePhase, ScheduleControl, SimTransport, TransformLayoutRes,
 };
 
 /// Drains queued [`kalpa_sync::PendingPointerEvents`] into Kratu `entity event` observers.

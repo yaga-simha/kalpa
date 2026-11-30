@@ -13,7 +13,10 @@ fn main() -> ExitCode {
     match kalpa::dump_schema_manifest(&path) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("kalpa-dump-schemas: failed to write `{}`: {err}", path.display());
+            eprintln!(
+                "kalpa-dump-schemas: failed to write `{}`: {err}",
+                path.display()
+            );
             ExitCode::FAILURE
         }
     }

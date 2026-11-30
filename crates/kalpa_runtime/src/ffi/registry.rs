@@ -793,6 +793,12 @@ impl KalpaHostRegistry {
         Arc::clone(&self.exported_snapshot)
     }
 
+    /// Borrows the immutable Slot 11 dispatch table directly with zero atomic refcount overhead.
+    #[inline]
+    pub(crate) fn exported_slice(&self) -> &[Option<ExportedEntryFn>] {
+        &self.exported_snapshot
+    }
+
     /// Pure validation of `ComponentDesc` entries before mutating any world/registry state.
     ///
     /// Validates layout invariants, existing schema compatibility (for components, relations,
@@ -1662,22 +1668,38 @@ pub(crate) struct MessageCursorKey {
     pub(crate) msg_schema_hash: u64,
 }
 
+/// Dense handle threshold for O(1) slice-indexed message channels before falling back to a map.
+const DENSE_MSG_CHANNEL_CAP: usize = 4096;
+
 /// Host resource storing all contiguous POD message queues and persistent reader cursors.
 #[derive(Resource, Default, Debug)]
 pub(crate) struct DynamicMessageQueues {
-    channels: HashMap<HandleId, MessageChannel>,
+    channels: Vec<Option<MessageChannel>>,
+    overflow_channels: HashMap<HandleId, MessageChannel>,
     cursors: HashMap<String, HashMap<String, HashMap<u64, usize>>>,
 }
 
 impl DynamicMessageQueues {
     /// Creates a [`MessageChannel`] for `handle` if one does not already exist.
+    #[inline]
     pub(crate) fn ensure_channel(&mut self, handle: HandleId, elem_size: usize, _schema_hash: u64) {
-        self.channels
-            .entry(handle)
-            .or_insert_with(|| MessageChannel::new(elem_size));
+        let idx = handle.0 as usize;
+        if idx < DENSE_MSG_CHANNEL_CAP {
+            if self.channels.len() <= idx {
+                self.channels.resize_with(idx + 1, || None);
+            }
+            if self.channels[idx].is_none() {
+                self.channels[idx] = Some(MessageChannel::new(elem_size));
+            }
+        } else {
+            self.overflow_channels
+                .entry(handle)
+                .or_insert_with(|| MessageChannel::new(elem_size));
+        }
     }
 
     /// Appends one message payload to `handle`, lazily initializing its channel if needed.
+    #[inline]
     pub(crate) fn push(
         &mut self,
         handle: HandleId,
@@ -1686,14 +1708,12 @@ impl DynamicMessageQueues {
         bytes: &[u8],
     ) -> Result<(), KalpaResult> {
         self.ensure_channel(handle, elem_size, schema_hash);
-        let ch = self
-            .channels
-            .get_mut(&handle)
-            .ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        let ch = self.channel_mut(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
         ch.push(bytes)
     }
 
     /// Returns the last read message index for `(mod_name, sys_name, msg_schema_hash)` with zero allocation.
+    #[inline]
     pub(crate) fn cursor_for(&self, mod_name: &str, sys_name: &str, msg_schema_hash: u64) -> usize {
         self.cursors
             .get(mod_name)
@@ -1705,6 +1725,7 @@ impl DynamicMessageQueues {
 
     /// Persists the updated message cursor for `(mod_name, sys_name, msg_schema_hash)` with zero
     /// allocation once the cursor slot already exists.
+    #[inline]
     pub(crate) fn set_cursor_for(
         &mut self,
         mod_name: &str,
@@ -1734,13 +1755,22 @@ impl DynamicMessageQueues {
     }
 
     /// Mutably borrows the [`MessageChannel`] for `handle`, if registered.
+    #[inline]
     pub(crate) fn channel_mut(&mut self, handle: HandleId) -> Option<&mut MessageChannel> {
-        self.channels.get_mut(&handle)
+        let idx = handle.0 as usize;
+        if idx < DENSE_MSG_CHANNEL_CAP {
+            self.channels.get_mut(idx).and_then(Option::as_mut)
+        } else {
+            self.overflow_channels.get_mut(&handle)
+        }
     }
 
     /// Rotates every registered message channel's double buffer in `Last`.
     pub(crate) fn swap_all(&mut self) {
-        for ch in self.channels.values_mut() {
+        for ch in self.channels.iter_mut().flatten() {
+            ch.swap_buffers();
+        }
+        for ch in self.overflow_channels.values_mut() {
             ch.swap_buffers();
         }
     }
@@ -1757,6 +1787,12 @@ pub(crate) struct RelationEdges {
 }
 
 impl RelationEdges {
+    /// Returns `true` when no custom relation edges are currently tracked.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
     /// Records a directed relation edge `(source, rel, target)`.
     pub(crate) fn add(&mut self, source: Entity, rel: HandleId, target: Entity) {
         if self.edges.insert((source, rel, target)) {
@@ -1766,8 +1802,14 @@ impl RelationEdges {
                 .entry((rel, dst_bits))
                 .or_default()
                 .push(src_bits);
-            self.outgoing.entry(src_bits).or_default().push((rel, dst_bits));
-            self.incoming.entry(dst_bits).or_default().push((rel, src_bits));
+            self.outgoing
+                .entry(src_bits)
+                .or_default()
+                .push((rel, dst_bits));
+            self.incoming
+                .entry(dst_bits)
+                .or_default()
+                .push((rel, src_bits));
         }
     }
 
@@ -2851,7 +2893,9 @@ impl ManifestMirType {
             "mat4" | "Mat4" => Self::Mat4,
             "Entity" | "entity" => Self::Entity,
             _ => {
-                if let Some(inner) = s.strip_prefix("InlineStr<").and_then(|r| r.strip_suffix('>'))
+                if let Some(inner) = s
+                    .strip_prefix("InlineStr<")
+                    .and_then(|r| r.strip_suffix('>'))
                     && let Ok(cap) = inner.trim().parse::<u32>()
                 {
                     return Self::InlineStr(cap);
@@ -3082,8 +3126,22 @@ impl ManifestHostSchema {
                 "bevy::prelude::Transform",
                 None,
                 vec![
-                    manifest_field("translation", Vec3, offset_of!(Transform, translation), 12, 4, false),
-                    manifest_field("rotation", Quat, offset_of!(Transform, rotation), 16, 16, false),
+                    manifest_field(
+                        "translation",
+                        Vec3,
+                        offset_of!(Transform, translation),
+                        12,
+                        4,
+                        false,
+                    ),
+                    manifest_field(
+                        "rotation",
+                        Quat,
+                        offset_of!(Transform, rotation),
+                        16,
+                        16,
+                        false,
+                    ),
                     manifest_field("scale", Vec3, offset_of!(Transform, scale), 12, 4, false),
                 ],
             ),
@@ -3113,8 +3171,22 @@ impl ManifestHostSchema {
                 "bevy::state::state_scoped::DespawnOnExit",
                 None,
                 vec![
-                    manifest_field("state", U32, offset_of!(KalpaDespawnOnExit, state), 4, 4, false),
-                    manifest_field("variant", U32, offset_of!(KalpaDespawnOnExit, variant), 4, 4, false),
+                    manifest_field(
+                        "state",
+                        U32,
+                        offset_of!(KalpaDespawnOnExit, state),
+                        4,
+                        4,
+                        false,
+                    ),
+                    manifest_field(
+                        "variant",
+                        U32,
+                        offset_of!(KalpaDespawnOnExit, variant),
+                        4,
+                        4,
+                        false,
+                    ),
                 ],
             ),
             manifest_builtin_type::<ChildOf>(
@@ -3151,18 +3223,102 @@ impl ManifestHostSchema {
                 "",
                 None,
                 vec![
-                    manifest_field("keys_down", Array(Box::new(U64), 4), offset_of!(InputSnapshot, keys_down), 32, 8, true),
-                    manifest_field("keys_just_pressed", Array(Box::new(U64), 4), offset_of!(InputSnapshot, keys_just_pressed), 32, 8, true),
-                    manifest_field("mouse_buttons", U32, offset_of!(InputSnapshot, mouse_buttons), 4, 4, true),
-                    manifest_field("cursor_pos", Vec2, offset_of!(InputSnapshot, cursor_pos), 8, 4, true),
-                    manifest_field("cursor_delta", Vec2, offset_of!(InputSnapshot, cursor_delta), 8, 4, true),
-                    manifest_field("scroll_delta", Vec2, offset_of!(InputSnapshot, scroll_delta), 8, 4, true),
-                    manifest_field("gamepad_left_stick", Vec2, offset_of!(InputSnapshot, gamepad_left_stick), 8, 4, true),
-                    manifest_field("gamepad_right_stick", Vec2, offset_of!(InputSnapshot, gamepad_right_stick), 8, 4, true),
-                    manifest_field("gamepad_left_trigger", F32, offset_of!(InputSnapshot, gamepad_left_trigger), 4, 4, true),
-                    manifest_field("gamepad_right_trigger", F32, offset_of!(InputSnapshot, gamepad_right_trigger), 4, 4, true),
-                    manifest_field("gamepad_buttons", U32, offset_of!(InputSnapshot, gamepad_buttons), 4, 4, true),
-                    manifest_field("gamepad_just_pressed", U32, offset_of!(InputSnapshot, gamepad_just_pressed), 4, 4, true),
+                    manifest_field(
+                        "keys_down",
+                        Array(Box::new(U64), 4),
+                        offset_of!(InputSnapshot, keys_down),
+                        32,
+                        8,
+                        true,
+                    ),
+                    manifest_field(
+                        "keys_just_pressed",
+                        Array(Box::new(U64), 4),
+                        offset_of!(InputSnapshot, keys_just_pressed),
+                        32,
+                        8,
+                        true,
+                    ),
+                    manifest_field(
+                        "mouse_buttons",
+                        U32,
+                        offset_of!(InputSnapshot, mouse_buttons),
+                        4,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "cursor_pos",
+                        Vec2,
+                        offset_of!(InputSnapshot, cursor_pos),
+                        8,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "cursor_delta",
+                        Vec2,
+                        offset_of!(InputSnapshot, cursor_delta),
+                        8,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "scroll_delta",
+                        Vec2,
+                        offset_of!(InputSnapshot, scroll_delta),
+                        8,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "gamepad_left_stick",
+                        Vec2,
+                        offset_of!(InputSnapshot, gamepad_left_stick),
+                        8,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "gamepad_right_stick",
+                        Vec2,
+                        offset_of!(InputSnapshot, gamepad_right_stick),
+                        8,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "gamepad_left_trigger",
+                        F32,
+                        offset_of!(InputSnapshot, gamepad_left_trigger),
+                        4,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "gamepad_right_trigger",
+                        F32,
+                        offset_of!(InputSnapshot, gamepad_right_trigger),
+                        4,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "gamepad_buttons",
+                        U32,
+                        offset_of!(InputSnapshot, gamepad_buttons),
+                        4,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "gamepad_just_pressed",
+                        U32,
+                        offset_of!(InputSnapshot, gamepad_just_pressed),
+                        4,
+                        4,
+                        true,
+                    ),
                 ],
             ),
             manifest_builtin_type::<TransformLayout>(
@@ -3175,9 +3331,30 @@ impl ManifestHostSchema {
                 vec![
                     manifest_field("size", U32, offset_of!(TransformLayout, size), 4, 4, true),
                     manifest_field("align", U32, offset_of!(TransformLayout, align), 4, 4, true),
-                    manifest_field("translation_offset", U32, offset_of!(TransformLayout, translation_offset), 4, 4, true),
-                    manifest_field("rotation_offset", U32, offset_of!(TransformLayout, rotation_offset), 4, 4, true),
-                    manifest_field("scale_offset", U32, offset_of!(TransformLayout, scale_offset), 4, 4, true),
+                    manifest_field(
+                        "translation_offset",
+                        U32,
+                        offset_of!(TransformLayout, translation_offset),
+                        4,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "rotation_offset",
+                        U32,
+                        offset_of!(TransformLayout, rotation_offset),
+                        4,
+                        4,
+                        true,
+                    ),
+                    manifest_field(
+                        "scale_offset",
+                        U32,
+                        offset_of!(TransformLayout, scale_offset),
+                        4,
+                        4,
+                        true,
+                    ),
                     manifest_field("pad", U32, offset_of!(TransformLayout, _pad), 4, 4, true),
                 ],
             ),
@@ -3270,8 +3447,16 @@ impl ManifestHostSchema {
                 name: entry.name.clone(),
                 kind: item_kind,
                 schema_hash: entry.schema_hash,
-                size: if meta.is_opaque_res { 0 } else { entry.size as u32 },
-                align: if meta.is_opaque_res { 1 } else { entry.align as u32 },
+                size: if meta.is_opaque_res {
+                    0
+                } else {
+                    entry.size as u32
+                },
+                align: if meta.is_opaque_res {
+                    1
+                } else {
+                    entry.align as u32
+                },
                 readonly: meta.readonly,
                 is_sparse: meta.is_sparse,
                 fields: meta
@@ -3366,7 +3551,10 @@ impl ManifestHostSchema {
             })
             .collect();
         for (sym_name, kind, required_feature) in runtime_disabled_sync_catalog() {
-            if !disabled_catalog.iter().any(|d| d.canonical_name == sym_name) {
+            if !disabled_catalog
+                .iter()
+                .any(|d| d.canonical_name == sym_name)
+            {
                 disabled_catalog.push(ManifestDisabledFeatureSymbol {
                     canonical_name: sym_name.to_owned(),
                     kind,

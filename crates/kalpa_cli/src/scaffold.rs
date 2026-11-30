@@ -338,7 +338,9 @@ pub fn scaffold_project(opts: &ScaffoldOptions) -> Result<Vec<PathBuf>, String> 
     let mut written = Vec::with_capacity(planned.len());
     for file in &planned {
         let dest = opts.target_dir.join(&file.rel_path);
-        if let Some(parent) = dest.parent() {
+        if let Some(parent) = dest.parent()
+            && parent != opts.target_dir.as_path()
+        {
             fs::create_dir_all(parent).map_err(|err| {
                 format!("failed to create directory `{}`: {err}", parent.display())
             })?;

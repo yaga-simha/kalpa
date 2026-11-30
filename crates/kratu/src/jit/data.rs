@@ -1398,14 +1398,10 @@ fn walk_spawn_exprs(sp: &MirSpawn, cb: &mut dyn FnMut(WalkItem<'_>)) {
 
 /// Visits expressions inside a `MirQueryChain` (targets, filter, and sink bodies).
 fn walk_query(q: &MirQueryChain, cb: &mut dyn FnMut(WalkItem<'_>)) {
-    for opt in [
-        &q.named_target,
-        &q.entity_target,
-        &q.filter,
-    ]
-    .into_iter()
-    .flatten()
-    .chain(q.relation_target.as_ref().map(|rt| &rt.target_expr))
+    for opt in [&q.named_target, &q.entity_target, &q.filter]
+        .into_iter()
+        .flatten()
+        .chain(q.relation_target.as_ref().map(|rt| &rt.target_expr))
     {
         walk_expr(opt, cb);
     }

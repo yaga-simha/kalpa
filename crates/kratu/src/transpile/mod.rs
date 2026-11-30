@@ -83,7 +83,7 @@
 //! ```
 
 use crate::backend_types::{JIT_LOOP_FUEL, KratuError};
-use crate::mir::schema::standard_host_schema;
+use crate::mir::schema::cached_standard_host_schema;
 use crate::mir::types::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -401,7 +401,7 @@ pub fn transpile_rust(mir: &MirModule) -> Result<String, KratuError> {
 pub fn transpile_rust_unformatted(mir: &MirModule) -> Result<String, KratuError> {
     let mut c = TranspileCtx {
         mir,
-        out: String::with_capacity(4096),
+        out: String::with_capacity(16_384),
         ind: 0,
         qs: &[],
         pset: HashMap::new(),
@@ -420,7 +420,8 @@ pub fn transpile_rust_unformatted(mir: &MirModule) -> Result<String, KratuError>
         u: ProcUsage::default(),
     };
     c.emit_all();
-    let mut h = String::from(
+    let mut h = String::with_capacity(c.out.len() + 256);
+    h.push_str(
         "#![forbid(unsafe_code)]\n#![allow(dead_code, missing_docs)]\nuse bevy::prelude::*;\n",
     );
     on! {c.istr && (c.out.contains("InlineStr<") || c.out.contains("InlineStr::")), h.push_str("use kalpa_abi::InlineStr;\n")};
@@ -442,7 +443,7 @@ pub fn transpile_rust_unformatted(mir: &MirModule) -> Result<String, KratuError>
 impl<'a> TranspileCtx<'a> {
     /// Captures everything written to `self.out` during `f(self)` into a separate `String`.
     fn sub(&mut self, f: impl FnOnce(&mut Self)) -> String {
-        let o = mem::take(&mut self.out);
+        let o = mem::replace(&mut self.out, String::with_capacity(256));
         f(self);
         mem::replace(&mut self.out, o)
     }
@@ -471,18 +472,18 @@ impl<'a> TranspileCtx<'a> {
     }
 
     /// Looks up `(rust_import_path, rust_plugin_path)` for host symbol `n` via `MirModule::host_imports`
-    /// with `standard_host_schema()` fallback when `host_imports` is empty/unpopulated.
-    fn lookup_host_paths(&self, n: &str) -> Option<(String, Option<String>)> {
-        if let Some(hi) = self
-            .mir
-            .host_imports
-            .iter()
-            .find(|h| h.canonical_name == n && (!h.rust_import_path.is_empty() || h.rust_plugin_path.is_some()))
-        {
-            return Some((hi.rust_import_path.clone(), hi.rust_plugin_path.clone()));
+    /// with `cached_standard_host_schema()` fallback when `host_imports` is empty/unpopulated.
+    fn lookup_host_paths(&self, n: &str) -> Option<(&'a str, Option<&'a str>)> {
+        if let Some(hi) = self.mir.host_imports.iter().find(|h| {
+            h.canonical_name == n
+                && (!h.rust_import_path.is_empty() || h.rust_plugin_path.is_some())
+        }) {
+            return Some((hi.rust_import_path.as_str(), hi.rust_plugin_path.as_deref()));
         }
-        if self.mir.host_imports.is_empty() || self.mir.host_imports.iter().all(|h| h.canonical_name != n) {
-            let std_schema = standard_host_schema();
+        if self.mir.host_imports.is_empty()
+            || self.mir.host_imports.iter().all(|h| h.canonical_name != n)
+        {
+            let std_schema = cached_standard_host_schema();
             for t in std_schema
                 .components
                 .iter()
@@ -491,13 +492,13 @@ impl<'a> TranspileCtx<'a> {
                 .chain(std_schema.messages.iter())
             {
                 if t.name == n && (!t.rust_import_path.is_empty() || t.rust_plugin_path.is_some()) {
-                    return Some((t.rust_import_path.clone(), t.rust_plugin_path.clone()));
+                    return Some((t.rust_import_path.as_str(), t.rust_plugin_path.as_deref()));
                 }
             }
             if let Some(f) = std_schema.extern_fns.iter().find(|f| f.path == n)
                 && let Some(rp) = &f.rust_import_path
             {
-                return Some((rp.clone(), None));
+                return Some((rp.as_str(), None));
             }
         }
         None
@@ -541,7 +542,7 @@ impl<'a> TranspileCtx<'a> {
     /// Records table-driven host imports and plugin registrations for host type/symbol `n`.
     fn note_n(&mut self, n: &str) {
         if let Some((ip, pp)) = self.lookup_host_paths(n) {
-            self.record_import_paths(&ip, pp.as_deref());
+            self.record_import_paths(ip, pp);
         }
     }
 
@@ -922,7 +923,12 @@ impl<'a> TranspileCtx<'a> {
                 .unwrap_or_else(|| ident(&o.name));
             self.note_n(&o.target_name);
             let fuel_limit = o.fuel_limit.unwrap_or(JIT_LOOP_FUEL);
-            self.emit_proc(&fn_name, &o.name, fuel_limit, (&o.params, &o.queries, &o.body, Some(o)));
+            self.emit_proc(
+                &fn_name,
+                &o.name,
+                fuel_limit,
+                (&o.params, &o.queries, &o.body, Some(o)),
+            );
         }
         self.emit_math_helpers();
         self.emit_plugin();
@@ -973,7 +979,11 @@ impl<'a> TranspileCtx<'a> {
             }
         }
         w! {self, "}}"};
-        if let Some(dv) = vars.iter().find(|v| v.discriminant == def).or_else(|| vars.first()) {
+        if let Some(dv) = vars
+            .iter()
+            .find(|v| v.discriminant == def)
+            .or_else(|| vars.first())
+        {
             let dvn = ident(&dv.name);
             let fields: Vec<&MirField> = dv.fields.iter().filter(|f| !f.is_padding).collect();
             let body = if fields.is_empty() {
@@ -1063,7 +1073,13 @@ impl<'a> TranspileCtx<'a> {
     }
 
     /// Emits one Bevy system or observer with human-readable signatures and inline `Query` types.
-    fn emit_proc(&mut self, fn_name: &str, raw_name: &str, fuel_limit: u32, (res, qs, body, obs): ProcIn<'a>) {
+    fn emit_proc(
+        &mut self,
+        fn_name: &str,
+        raw_name: &str,
+        fuel_limit: u32,
+        (res, qs, body, obs): ProcIn<'a>,
+    ) {
         (self.qs, self.ind) = (qs, 1);
         self.pset.clear();
         self.pset_groups.clear();
@@ -1085,8 +1101,7 @@ impl<'a> TranspileCtx<'a> {
         let once = obs.is_none() && self.once.contains(raw_name);
         self.init_proc_scope(res, qs, body, obs, once);
         self.u.fuel_limit = fuel_limit;
-        let need_outer_fuel =
-            has_dynamic_for_or_fuel_helper(body, &self.fuel_helpers, true);
+        let need_outer_fuel = has_dynamic_for_or_fuel_helper(body, &self.fuel_helpers, true);
         if need_outer_fuel {
             self.u.fuel_var = Some(self.u.scope.alloc("__kratu_fuel"));
         }
@@ -1475,6 +1490,25 @@ impl<'a> TranspileCtx<'a> {
             }
             cases! { &q.sink;
                 MirSink::Count if cond.is_none() && et.is_none() && rt_info.is_none() => w! {c, "{ip}{src_r}.count()"},
+                MirSink::Count
+                    if et.is_none()
+                        && rt_info.is_none()
+                        && !q.is_message
+                        && !q_mut(q)
+                        && !par_needs_fuel
+                        && q.filter.as_ref().is_none_or(|f| !scan_expr_returns(f, false).0)
+                        && q.named_target.as_ref().is_none_or(|n| !scan_expr_returns(n, false).0) =>
+                {
+                    let pat = c.q_pat(q);
+                    if let Some(cd) = &cond {
+                        let mut tmp = Vec::new();
+                        let acc_v = c.u.scope.alloc_row("count", &mut tmp);
+                        w! {c, "{ip}{src_r}.fold(0_usize, |{acc_v}, {pat}| {acc_v} + usize::from({}))", unp(cd)};
+                        c.u.scope.release(&tmp);
+                    } else {
+                        w! {c, "{ip}{src_r}.count()"};
+                    }
+                },
                 MirSink::Any { expr } => {
                     let (e, pat) = (unp(&c.ex(expr)).to_owned(), c.q_pat(q));
                     let pred = cond.as_ref().map_or(e.clone(), |cd| f! {"{} && {}", unp(cd), unp(&e)});
@@ -1518,6 +1552,15 @@ impl<'a> TranspileCtx<'a> {
                         let guarded = cond.as_ref().map_or_else(|| step.clone(), |cd| f! {"if {} {{ {step} }}", unp(cd)});
                         w! {c, "{ip}let mut {an} = {};\n{ip}if let Ok({rel_v}) = {rq_v}.get({tgt_e}) {{\n{ip}    let mut {it_v} = {qv}.{iter_m}({rel_v}.iter()).matched();\n{ip}    while let Some({pat}) = {it_v}.fetch_next() {{\n{ip}        {guarded}\n{ip}    }}\n{ip}}}\n{ip}{an}", unp(&iv)};
                         c.u.scope.release(&tmp);
+                    } else if et.is_none()
+                        && !q.is_message
+                        && !q_mut(q)
+                        && !scan_expr_returns(expr, false).0
+                        && q.filter.as_ref().is_none_or(|f| !scan_expr_returns(f, false).0)
+                        && q.named_target.as_ref().is_none_or(|n| !scan_expr_returns(n, false).0)
+                    {
+                        let body_line = cond.as_ref().map_or_else(|| step.clone(), |cd| f! {"if {} {{ {step} }}", unp(cd)});
+                        w! {c, "{ip}{src_r}.fold({}, |mut {an}, {pat}| {{\n{ip}    {body_line}\n{ip}    {an}\n{ip}}})", unp(&iv)};
                     } else {
                         let iter_src = et.as_ref().map_or_else(|| f! {"for {pat} in {}", iff! {q.is_message, src_r, f! {"&{qv}"}}}, |t| f! {"if let Ok({pat}) = {qv}.{gf}({})", unp(t)});
                         w! {c, "{ip}let mut {an} = {};\n{ip}{iter_src} {{\n{ip}    {}\n{ip}}}\n{ip}{an}", unp(&iv), cond.as_ref().map_or_else(|| step.clone(), |cd| f! {"if {} {{ {step} }}", unp(cd)})};
@@ -2484,13 +2527,10 @@ impl<'a> TranspileCtx<'a> {
             return f! {"{}({tgt})", ident(n)};
         }
         if is_tuple_newtype_host(n) {
-            return ws
-                .iter()
-                .rfind(|(o, _)| *o == 0)
-                .map_or_else(
-                    || f! {"{}::default()", ident(n)},
-                    |(_, e)| f! {"{}({})", ident(n), unp(&self.ex(e))},
-                );
+            return ws.iter().rfind(|(o, _)| *o == 0).map_or_else(
+                || f! {"{}::default()", ident(n)},
+                |(_, e)| f! {"{}({})", ident(n), unp(&self.ex(e))},
+            );
         }
         on! {ws.is_empty() && ext.is_none() && db.is_empty(), return f! {"{}::default()", ident(n)}};
         let (mut ps, mut nd) = (Vec::new(), db.is_empty() && self.is_sync_comp(n));
@@ -2890,7 +2930,7 @@ impl<'a> TranspileCtx<'a> {
                     }
                 } else {
                     let call_path = if let Some((ip, pp)) = self.lookup_host_paths(path) {
-                        self.record_import_paths(&ip, pp.as_deref());
+                        self.record_import_paths(ip, pp);
                         ip.rsplit("::").next().unwrap_or(path.as_str()).to_owned()
                     } else {
                         path.clone()
@@ -3981,18 +4021,20 @@ fn collect_struct_defs<'a>(mir: &'a MirModule) -> HashMap<&'a str, &'a [u8]> {
     each! {&mir.helper_fns, h => each! {&h.body, x => ws(x, &mut m)}};
     each! {&mir.systems, s => each! {&s.body, x => ws(x, &mut m)}};
     each! {&mir.observers, o => each! {&o.body, x => ws(x, &mut m)}};
-    let mut add = |fs: &'a [MirField], db: &'a [u8]| each! {fs, f => on! {!f.is_padding, match &f.ty {
-        MirType::Struct { name, size, .. } if db.len() >= (f.offset + *size) as usize => {
-            m.entry(name.as_str()).or_insert(&db[f.offset as usize..(f.offset + *size) as usize]);
-        }
-        MirType::TaggedEnum { name, size, .. }
-            if db.len() >= (f.offset + *size) as usize
-                && db.get(f.offset as usize).copied() == Some(0) =>
-        {
-            m.entry(name.as_str()).or_insert(&db[f.offset as usize..(f.offset + *size) as usize]);
-        }
-        _ => {}
-    }}};
+    let mut add = |fs: &'a [MirField], db: &'a [u8]| {
+        each! {fs, f => on! {!f.is_padding, match &f.ty {
+            MirType::Struct { name, size, .. } if db.len() >= (f.offset + *size) as usize => {
+                m.entry(name.as_str()).or_insert(&db[f.offset as usize..(f.offset + *size) as usize]);
+            }
+            MirType::TaggedEnum { name, size, .. }
+                if db.len() >= (f.offset + *size) as usize
+                    && db.get(f.offset as usize).copied() == Some(0) =>
+            {
+                m.entry(name.as_str()).or_insert(&db[f.offset as usize..(f.offset + *size) as usize]);
+            }
+            _ => {}
+        }}}
+    };
     each! {&mir.components, c => add(&c.fields, &c.default_bytes)};
     each! {&mir.resources, r => add(&r.fields, &r.default_bytes)};
     m
@@ -6193,80 +6235,92 @@ fn scan_local_use_full(
 /// Scans a query callback body for `MirStmt::Return` (stopping at nested `QueryChain`/`QueryExpr`)
 /// and reports `(has_return, needs_block_label)` where `needs_block_label` is `true` if any
 /// `return` occurs inside a nested `ForRange` loop.
+fn scan_expr_returns(e: &MirExpr, in_loop: bool) -> (bool, bool) {
+    fn or((a, b): (bool, bool), (c, d): (bool, bool)) -> (bool, bool) {
+        (a || c, b || d)
+    }
+    match e {
+        MirExpr::Unary { expr, .. }
+        | MirExpr::Cast { expr, .. }
+        | MirExpr::Field { base: expr, .. }
+        | MirExpr::Swizzle { base: expr, .. }
+        | MirExpr::OptionSome { expr, .. }
+        | MirExpr::InlineStrMethod { expr, .. }
+        | MirExpr::GlobalTransformMethod { expr, .. }
+        | MirExpr::FrameTimeWrappedSecs { period: expr, .. } => scan_expr_returns(expr, in_loop),
+        MirExpr::Binary { lhs, rhs, .. }
+        | MirExpr::Index {
+            base: lhs,
+            index: rhs,
+            ..
+        } => or(
+            scan_expr_returns(lhs, in_loop),
+            scan_expr_returns(rhs, in_loop),
+        ),
+        MirExpr::ConstructVec { elems, .. }
+        | MirExpr::ConstructMat { elems }
+        | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
+        | MirExpr::MathIntrinsic { args: elems, .. }
+        | MirExpr::ExternFnCall { args: elems, .. }
+        | MirExpr::HelperFnCall { args: elems, .. } => {
+            elems.iter().fold((false, false), |acc, a| {
+                or(acc, scan_expr_returns(a, in_loop))
+            })
+        }
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
+            field_writes.iter().fold((false, false), |acc, (_, v)| {
+                or(acc, scan_expr_returns(v, in_loop))
+            })
+        }
+        MirExpr::OptionMethod { expr, default, .. } => or(
+            scan_expr_returns(expr, in_loop),
+            default
+                .as_deref()
+                .map_or((false, false), |d| scan_expr_returns(d, in_loop)),
+        ),
+        MirExpr::IfExpr {
+            cond,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ..
+        } => {
+            let mut r = scan_expr_returns(cond, in_loop);
+            r = or(r, scan_callback_returns(then_body, in_loop));
+            if let Some(v) = then_val {
+                r = or(r, scan_expr_returns(v, in_loop));
+            }
+            r = or(r, scan_callback_returns(else_body, in_loop));
+            if let Some(v) = else_val {
+                r = or(r, scan_expr_returns(v, in_loop));
+            }
+            r
+        }
+        MirExpr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            let mut r = scan_expr_returns(scrutinee, in_loop);
+            for (_, b, v) in arms {
+                r = or(r, scan_callback_returns(b, in_loop));
+                if let Some(x) = v {
+                    r = or(r, scan_expr_returns(x, in_loop));
+                }
+            }
+            r
+        }
+        MirExpr::QueryExpr(_) => (false, false),
+        _ => (false, false),
+    }
+}
+
 fn scan_callback_returns(ss: &[MirStmt], in_loop: bool) -> (bool, bool) {
     fn or((a, b): (bool, bool), (c, d): (bool, bool)) -> (bool, bool) {
         (a || c, b || d)
     }
-    fn scan_e(e: &MirExpr, in_loop: bool) -> (bool, bool) {
-        match e {
-            MirExpr::Unary { expr, .. }
-            | MirExpr::Cast { expr, .. }
-            | MirExpr::Field { base: expr, .. }
-            | MirExpr::Swizzle { base: expr, .. }
-            | MirExpr::OptionSome { expr, .. }
-            | MirExpr::InlineStrMethod { expr, .. }
-            | MirExpr::GlobalTransformMethod { expr, .. }
-            | MirExpr::FrameTimeWrappedSecs { period: expr, .. } => scan_e(expr, in_loop),
-            MirExpr::Binary { lhs, rhs, .. }
-            | MirExpr::Index {
-                base: lhs,
-                index: rhs,
-                ..
-            } => or(scan_e(lhs, in_loop), scan_e(rhs, in_loop)),
-            MirExpr::ConstructVec { elems, .. }
-            | MirExpr::ConstructMat { elems }
-            | MirExpr::ConstructArray { elems, .. }
-            | MirExpr::ConstructTuple { elems, .. }
-            | MirExpr::MathIntrinsic { args: elems, .. }
-            | MirExpr::ExternFnCall { args: elems, .. }
-            | MirExpr::HelperFnCall { args: elems, .. } => elems
-                .iter()
-                .fold((false, false), |acc, a| or(acc, scan_e(a, in_loop))),
-            MirExpr::ConstructStruct { field_writes, .. }
-            | MirExpr::TaggedEnumLit { field_writes, .. } => field_writes
-                .iter()
-                .fold((false, false), |acc, (_, v)| or(acc, scan_e(v, in_loop))),
-            MirExpr::OptionMethod { expr, default, .. } => or(
-                scan_e(expr, in_loop),
-                default
-                    .as_deref()
-                    .map_or((false, false), |d| scan_e(d, in_loop)),
-            ),
-            MirExpr::IfExpr {
-                cond,
-                then_body,
-                then_val,
-                else_body,
-                else_val,
-                ..
-            } => {
-                let mut r = scan_e(cond, in_loop);
-                r = or(r, scan_callback_returns(then_body, in_loop));
-                if let Some(v) = then_val {
-                    r = or(r, scan_e(v, in_loop));
-                }
-                r = or(r, scan_callback_returns(else_body, in_loop));
-                if let Some(v) = else_val {
-                    r = or(r, scan_e(v, in_loop));
-                }
-                r
-            }
-            MirExpr::MatchExpr {
-                scrutinee, arms, ..
-            } => {
-                let mut r = scan_e(scrutinee, in_loop);
-                for (_, b, v) in arms {
-                    r = or(r, scan_callback_returns(b, in_loop));
-                    if let Some(x) = v {
-                        r = or(r, scan_e(x, in_loop));
-                    }
-                }
-                r
-            }
-            MirExpr::QueryExpr(_) => (false, false),
-            _ => (false, false),
-        }
-    }
+    let scan_e = scan_expr_returns;
     let mut acc = (false, false);
     for s in ss {
         let cur = match s {
@@ -6948,11 +7002,7 @@ fn compute_fuel_helpers(mir: &MirModule) -> HashSet<String> {
 }
 
 fn expr_uses_fuel(expr: &MirExpr, fuel_helpers: &HashSet<String>) -> bool {
-    has_dynamic_for_or_fuel_helper(
-        &[MirStmt::Return(Some(expr.clone()))],
-        fuel_helpers,
-        true,
-    )
+    has_dynamic_for_or_fuel_helper(&[MirStmt::Return(Some(expr.clone()))], fuel_helpers, true)
 }
 
 fn has_dynamic_for_or_fuel_helper(
@@ -6968,7 +7018,9 @@ fn has_dynamic_for_or_fuel_helper(
     }
     fn in_query(q: &MirQueryChain, fh: &HashSet<String>, seq_q: bool) -> bool {
         let is_par = query_is_par_in_rust(q);
-        if q.entity_target.as_ref().is_some_and(|e| in_expr(e, fh, seq_q))
+        if q.entity_target
+            .as_ref()
+            .is_some_and(|e| in_expr(e, fh, seq_q))
             || q.relation_target
                 .as_ref()
                 .is_some_and(|rt| in_expr(&rt.target_expr, fh, seq_q))
@@ -6977,7 +7029,10 @@ fn has_dynamic_for_or_fuel_helper(
         }
         if seq_q
             && !is_par
-            && (q.named_target.as_ref().is_some_and(|e| in_expr(e, fh, seq_q))
+            && (q
+                .named_target
+                .as_ref()
+                .is_some_and(|e| in_expr(e, fh, seq_q))
                 || q.filter.as_ref().is_some_and(|e| in_expr(e, fh, seq_q)))
         {
             return true;
@@ -7098,9 +7153,9 @@ fn has_dynamic_for_or_fuel_helper(
             scrutinee, arms, ..
         } => {
             in_expr(scrutinee, fuel_helpers, include_seq_queries)
-                || arms
-                    .iter()
-                    .any(|(_, b)| has_dynamic_for_or_fuel_helper(b, fuel_helpers, include_seq_queries))
+                || arms.iter().any(|(_, b)| {
+                    has_dynamic_for_or_fuel_helper(b, fuel_helpers, include_seq_queries)
+                })
         }
         MirStmt::Let { expr, .. } | MirStmt::Return(Some(expr)) => {
             in_expr(expr, fuel_helpers, include_seq_queries)
@@ -8304,12 +8359,7 @@ schedule Update { tick }
                             (
                                 MirPattern::VariantStruct {
                                     discriminant: 1,
-                                    bindings: vec![(
-                                        "dist".into(),
-                                        "dist".into(),
-                                        4,
-                                        MirType::F32,
-                                    )],
+                                    bindings: vec![("dist".into(), "dist".into(), 4, MirType::F32)],
                                 },
                                 vec![MirStmt::Log {
                                     level: 2,

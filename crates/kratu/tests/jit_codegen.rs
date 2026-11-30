@@ -1414,9 +1414,10 @@ mod coverage {
             sys_sec.contains("icmp eq") && sys_sec.contains("-1"),
             "expected diff == -1 guard in SpawnBatch:\n{sys_sec}"
         );
+        let fmt_f64_sec = clif_fn_section(&clif, "__kalpa_fmt_f64");
         assert!(
-            sys_sec.contains("icmp uge") && sys_sec.contains("1000"),
-            "expected f_int >= 1000 carry check in append_log_f64:\n{sys_sec}"
+            fmt_f64_sec.contains("icmp uge") && fmt_f64_sec.contains("1000"),
+            "expected f_int >= 1000 carry check in __kalpa_fmt_f64:\n{fmt_f64_sec}"
         );
     }
 }

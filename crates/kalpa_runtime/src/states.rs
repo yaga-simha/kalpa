@@ -89,8 +89,16 @@ struct TransitionLog {
 
 impl TransitionLog {
     /// Returns `true` when neither exits nor entries occurred in this tick.
+    #[inline]
     fn is_empty(&self) -> bool {
         self.exited.is_empty() && self.entered.is_empty()
+    }
+
+    /// Clears recorded transitions while retaining allocated `Vec` capacity for reuse.
+    #[inline]
+    fn clear(&mut self) {
+        self.exited.clear();
+        self.entered.clear();
     }
 }
 
@@ -160,6 +168,8 @@ pub struct DynamicStates {
     entries: HashMap<HandleId, StateEntry>,
     sorted_handles: Vec<HandleId>,
     has_pending: bool,
+    has_substates: bool,
+    transition_log: TransitionLog,
     despawn_scratch: Vec<Entity>,
     despawn_query: DespawnQueryCache,
 }
@@ -179,6 +189,9 @@ impl DynamicStates {
         default_variant: u32,
     ) {
         let parent_cond = parent.map(|(state, variant)| ParentCondition { state, variant });
+        if parent_cond.is_some() {
+            self.has_substates = true;
+        }
         if let Some(existing) = self.entries.get_mut(&handle) {
             existing.parent = parent_cond;
             existing.variant_count = variant_count;
@@ -269,6 +282,9 @@ impl DynamicStates {
         if entry.variant_count > 0 && next_variant >= entry.variant_count {
             return;
         }
+        if !forced && entry.pending.is_none() && entry.current_variant == Some(next_variant) {
+            return;
+        }
         entry.pending = Some(PendingTransition {
             variant: next_variant,
             forced,
@@ -298,10 +314,12 @@ impl DynamicStates {
             .map(|e| (&*e.pod_slot) as *const u32)
     }
 
-    /// Applies root transitions first, then cascades substates until reaching a fixed point.
+    /// Applies root transitions first, then cascades substates until reaching a fixed point,
+    /// reusing the internal [`TransitionLog`] scratch vectors to avoid per-tick heap churn.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn apply_transitions(&mut self) -> TransitionLog {
-        let mut log = TransitionLog::default();
+        let mut log = core::mem::take(&mut self.transition_log);
+        log.clear();
         if !self.has_pending || self.sorted_handles.is_empty() {
             return log;
         }
@@ -316,17 +334,19 @@ impl DynamicStates {
             }
         }
 
-        // Pass 2: Fixed-point cascade across nested substates (bounded by `sorted_handles.len() + 1`
-        // iterations so even a malformed parent cycle always terminates).
-        let max_iters = self.sorted_handles.len();
-        for _ in 0..=max_iters {
-            let mut progress = false;
-            for i in 0..self.sorted_handles.len() {
-                let handle = self.sorted_handles[i];
-                progress |= self.step_substate(handle, &mut log);
-            }
-            if !progress {
-                break;
+        // Pass 2: Fixed-point cascade across nested substates (skipped completely when no
+        // substates are registered; bounded by `sorted_handles.len() + 1` iterations otherwise).
+        if self.has_substates {
+            let max_iters = self.sorted_handles.len();
+            for _ in 0..=max_iters {
+                let mut progress = false;
+                for i in 0..self.sorted_handles.len() {
+                    let handle = self.sorted_handles[i];
+                    progress |= self.step_substate(handle, &mut log);
+                }
+                if !progress {
+                    break;
+                }
             }
         }
 
@@ -378,12 +398,13 @@ impl DynamicStates {
 /// 3. Dispatches registered dynamic `OnExit` and `OnEnter` guest systems.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn kalpa_state_transition_system(world: &mut World) {
-    let (log, cached_qs, mut scratch) = {
+    let (mut log, cached_qs, mut scratch) = {
         let Some(mut states) = world.get_resource_mut::<DynamicStates>() else {
             return;
         };
         let log = states.apply_transitions();
         if log.is_empty() {
+            states.transition_log = log;
             return;
         }
         let qs = if log.exited.is_empty() {
@@ -429,6 +450,11 @@ pub fn kalpa_state_transition_system(world: &mut World) {
 
     if !log.is_empty() {
         crate::ffi::dispatch_state_transition_systems(world, &log.exited, &log.entered);
+    }
+
+    log.clear();
+    if let Some(mut states) = world.get_resource_mut::<DynamicStates>() {
+        states.transition_log = log;
     }
 }
 

@@ -36,7 +36,7 @@ use bevy_render::render_resource::{
 use bevy_shader::{Shader, ShaderDefVal};
 
 use crate::cache::WeakAssetCache;
-use crate::{MeshKind, MeshSource, SurfaceMaterialKey, norm_f32_bits};
+use crate::{MeshKind, MeshSource, SurfaceMaterialKey, SurfaceParams, norm_f32_bits};
 
 /// Single-struct extended PBR material combining [`StandardMaterial`] with [`KalpaShaderExt`].
 pub type AbstractMaterial = ExtendedMaterial<StandardMaterial, KalpaShaderExt>;
@@ -195,10 +195,58 @@ pub(crate) fn cull_mode_from_u8(cull_mode: u8) -> Option<Face> {
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnedMaterialHandle;
 
+/// Compact 56-byte deduplication key for [`SurfaceParams`]-only entities (no `ShaderUniforms`
+/// and no `SurfaceAssets`), avoiding the 984-byte [`SurfaceMaterialKey`] stack footprint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SurfaceOnlyKey {
+    base_color: [u32; 4],
+    emissive: [u32; 4],
+    metallic: u32,
+    roughness: u32,
+    flags: [u8; 4],
+    shader_defs: u32,
+    uv_scale: [u32; 2],
+    uv_offset: [u32; 2],
+}
+
+impl SurfaceOnlyKey {
+    #[inline]
+    pub(crate) fn from_surface(surface: &SurfaceParams) -> Self {
+        Self {
+            base_color: surface.base_color.map(norm_f32_bits),
+            emissive: surface.emissive.map(norm_f32_bits),
+            metallic: norm_f32_bits(surface.metallic),
+            roughness: norm_f32_bits(surface.roughness),
+            flags: [surface.unlit, surface.alpha_mode, surface.cull_mode, 0],
+            shader_defs: surface.shader_defs,
+            uv_scale: surface.uv_scale.map(norm_f32_bits),
+            uv_offset: surface.uv_offset.map(norm_f32_bits),
+        }
+    }
+
+    #[inline]
+    fn from_full_key(key: &SurfaceMaterialKey) -> Self {
+        Self {
+            base_color: key.base_color,
+            emissive: key.emissive,
+            metallic: key.metallic,
+            roughness: key.roughness,
+            flags: key.flags,
+            shader_defs: key.shader_defs,
+            uv_scale: key.uv_scale,
+            uv_offset: key.uv_offset,
+        }
+    }
+}
+
 /// Weak-reference deduplication cache for static/shared [`AbstractMaterial`] handles.
+///
+/// Splits compact `SurfaceParams`-only keys (`56 B`) from full shader/asset keys (`Box`-indirected)
+/// and upgrades live handles via `Weak<StrongHandle>` with zero heap allocations on cache hits.
 #[derive(Resource, Default, Debug)]
 pub struct SurfaceMaterialCache {
-    inner: WeakAssetCache<SurfaceMaterialKey, AbstractMaterial>,
+    surface_only: WeakAssetCache<SurfaceOnlyKey, AbstractMaterial>,
+    full: WeakAssetCache<Box<SurfaceMaterialKey>, AbstractMaterial>,
 }
 
 impl SurfaceMaterialCache {
@@ -210,11 +258,17 @@ impl SurfaceMaterialCache {
         assets: &mut Assets<AbstractMaterial>,
         build: impl FnOnce() -> AbstractMaterial,
     ) -> Handle<AbstractMaterial> {
-        if let Some(handle) = self.inner.get_handle(&key, assets) {
+        if key.params.is_none() && key.assets.is_none() {
+            let short = SurfaceOnlyKey::from_full_key(&key);
+            return self
+                .surface_only
+                .get_or_insert_by_ref(&short, assets, || short, build);
+        }
+        if let Some(handle) = self.full.get_handle(&key, assets) {
             return handle;
         }
         let handle = assets.add(build());
-        self.inner.insert_id(key, handle.id(), assets);
+        self.full.insert_handle(Box::new(key), &handle, assets);
         handle
     }
 
@@ -227,8 +281,28 @@ impl SurfaceMaterialCache {
         assets: &mut Assets<AbstractMaterial>,
         build: impl FnOnce() -> AbstractMaterial,
     ) -> Handle<AbstractMaterial> {
-        self.inner
-            .get_or_insert_by_ref(key, assets, || key.clone(), build)
+        if key.params.is_none() && key.assets.is_none() {
+            let short = SurfaceOnlyKey::from_full_key(key);
+            return self
+                .surface_only
+                .get_or_insert_by_ref(&short, assets, || short, build);
+        }
+        self.full
+            .get_or_insert_by_ref(key, assets, || Box::new(key.clone()), build)
+    }
+
+    /// Fast-path lookup/insert for `SurfaceParams`-only entities without building a 984-byte
+    /// [`SurfaceMaterialKey`].
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    #[cfg_attr(not(feature = "profiling"), inline)]
+    pub(crate) fn get_or_insert_surface_only(
+        &mut self,
+        key: &SurfaceOnlyKey,
+        assets: &mut Assets<AbstractMaterial>,
+        build: impl FnOnce() -> AbstractMaterial,
+    ) -> Handle<AbstractMaterial> {
+        self.surface_only
+            .get_or_insert_by_ref(key, assets, || *key, build)
     }
 
     /// Returns `true` if `key` maps to the exact same `AssetId` as `handle`.
@@ -238,23 +312,38 @@ impl SurfaceMaterialCache {
         key: &SurfaceMaterialKey,
         handle: &Handle<AbstractMaterial>,
     ) -> bool {
-        self.inner.matches_id(key, handle.id())
+        if key.params.is_none() && key.assets.is_none() {
+            let short = SurfaceOnlyKey::from_full_key(key);
+            self.surface_only.matches_id(&short, handle.id())
+        } else {
+            self.full.matches_id(key, handle.id())
+        }
+    }
+
+    /// Fast-path match check for `SurfaceParams`-only entities.
+    #[inline]
+    pub(crate) fn matches_surface_only(
+        &self,
+        key: &SurfaceOnlyKey,
+        handle: &Handle<AbstractMaterial>,
+    ) -> bool {
+        self.surface_only.matches_id(key, handle.id())
     }
 
     /// Removes all cached entries whose underlying asset has already been dropped; returns how many were pruned.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn prune_stale(&mut self, assets: &Assets<AbstractMaterial>) -> usize {
-        self.inner.prune_stale(assets)
+        self.surface_only.prune_stale(assets) + self.full.prune_stale(assets)
     }
 
     /// Number of keys currently tracked by the cache.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.surface_only.len() + self.full.len()
     }
 
     /// Returns `true` when the cache holds no keys.
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.surface_only.is_empty() && self.full.is_empty()
     }
 }
 
@@ -614,9 +703,7 @@ mod tests {
         })
         .expect("cuboid key");
 
-        let h1 = cache.get_or_insert(k_cube, &mut meshes, || {
-            CuboidMeshBuilder::default().build()
-        });
+        let h1 = cache.get_or_insert(k_cube, &mut meshes, || CuboidMeshBuilder::default().build());
         let h2 = cache.get_or_insert(k_cube, &mut meshes, || {
             panic!("should hit cached cuboid handle")
         });

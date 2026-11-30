@@ -827,7 +827,10 @@ struct FilterExclude;
 /// `&mut` aliasing UB under Miri, including across reallocation.
 #[test]
 fn miri_slot6_cmd_flush_or_grow_chunk_view_no_aliasing() {
-    unsafe extern "C" fn grow_from_chunk_cb(chunk: *const ChunkView, user_data: *mut c_void) -> u64 {
+    unsafe extern "C" fn grow_from_chunk_cb(
+        chunk: *const ChunkView,
+        user_data: *mut c_void,
+    ) -> u64 {
         // SAFETY: `chunk` is a valid host `ChunkView` and `user_data` points to `HandleId`.
         unsafe {
             let c = &*chunk;
@@ -1135,7 +1138,9 @@ fn miri_slot1_resolve_handle_after_slot0_register_module() {
         _pad: 0,
     };
     // SAFETY: `load_data` and `&md` are valid aligned stack structs.
-    let rc = unsafe { (HOST_API.register_module.expect("slot 0"))(ptr::from_mut(&mut load_data).cast(), &md) };
+    let rc = unsafe {
+        (HOST_API.register_module.expect("slot 0"))(ptr::from_mut(&mut load_data).cast(), &md)
+    };
     assert_eq!(rc, KalpaResult::ERR_NOT_FOUND);
 }
 
@@ -1160,8 +1165,9 @@ fn miri_sparse_archetype_boundaries_and_ticks() {
             for i in 0..c.len {
                 let ent = *c.entities.add(i);
                 let pos = ptr::read_unaligned(cols[0].ptr.add(i * 4).cast::<f32>());
-                let sp_ptr =
-                    ptr::read_unaligned(cols[1].ptr.add(i * size_of::<*mut u8>()).cast::<*mut u8>());
+                let sp_ptr = ptr::read_unaligned(
+                    cols[1].ptr.add(i * size_of::<*mut u8>()).cast::<*mut u8>(),
+                );
                 assert!(
                     !sp_ptr.is_null(),
                     "non-optional @sparse column must never contain null pointers"
@@ -1352,8 +1358,9 @@ fn miri_nested_for_each_chunk_preserves_outer_scratch() {
             assert_eq!(rc, KalpaResult::OK);
             // Outer `cols[0].ptr` (sparse gather) and `changed_ticks` MUST still be live and uncorrupted!
             for i in 0..c.len {
-                let p =
-                    ptr::read_unaligned(cols[0].ptr.add(i * size_of::<*mut u8>()).cast::<*mut u8>());
+                let p = ptr::read_unaligned(
+                    cols[0].ptr.add(i * size_of::<*mut u8>()).cast::<*mut u8>(),
+                );
                 state.1.push(ptr::read_unaligned(p.cast::<u32>()));
                 *cols[0].changed_ticks.add(i) = c.this_run_tick;
             }
@@ -1585,10 +1592,16 @@ fn miri_reentrant_message_for_each_chunk_rejected_without_aliasing() {
     {
         let mut queues = world.resource_mut::<DynamicMessageQueues>();
         queues.ensure_channel(h1, 4, 0x1111);
-        queues.push(h1, 4, 0x1111, &10u32.to_ne_bytes()).expect("push h1 10");
-        queues.push(h1, 4, 0x1111, &20u32.to_ne_bytes()).expect("push h1 20");
+        queues
+            .push(h1, 4, 0x1111, &10u32.to_ne_bytes())
+            .expect("push h1 10");
+        queues
+            .push(h1, 4, 0x1111, &20u32.to_ne_bytes())
+            .expect("push h1 20");
         queues.ensure_channel(h2, 4, 0x2222);
-        queues.push(h2, 4, 0x2222, &99u32.to_ne_bytes()).expect("push h2 99");
+        queues
+            .push(h2, 4, 0x2222, &99u32.to_ne_bytes())
+            .expect("push h2 99");
     }
 
     let queries = [
@@ -1698,7 +1711,9 @@ fn miri_parallel_worker_rejects_nested_message_and_writable_for_each_chunk() {
     {
         let mut queues = world.resource_mut::<DynamicMessageQueues>();
         queues.ensure_channel(msg_h, 4, 0x3333);
-        queues.push(msg_h, 4, 0x3333, &7u32.to_ne_bytes()).expect("push msg");
+        queues
+            .push(msg_h, 4, 0x3333, &7u32.to_ne_bytes())
+            .expect("push msg");
     }
 
     let queries = [

@@ -17,9 +17,9 @@ use std::io;
 use std::path::Path;
 
 use bevy::app::{PluginGroup, PluginGroupBuilder};
+use kalpa_runtime::KalpaWorldExt;
 #[cfg(not(feature = "avian3d"))]
 use kalpa_runtime::{KalpaAppExt, KalpaHostItemKind};
-use kalpa_runtime::KalpaWorldExt;
 
 pub use bevy;
 pub use kalpa_abi as abi;
@@ -121,7 +121,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!(
             "kalpa_dump_schema_test_{}_{}.json",
             std::process::id(),
-            if cfg!(feature = "avian3d") { "avian" } else { "no_avian" }
+            if cfg!(feature = "avian3d") {
+                "avian"
+            } else {
+                "no_avian"
+            }
         ));
         let _ = std::fs::remove_file(&tmp);
         dump_schema_manifest(&tmp).expect("dump_schema_manifest");
@@ -135,7 +139,12 @@ mod tests {
 
         #[cfg(feature = "avian3d")]
         {
-            for sym in ["BodyCollider", "SpatialWorld", "CollisionHit", "avian::raycast"] {
+            for sym in [
+                "BodyCollider",
+                "SpatialWorld",
+                "CollisionHit",
+                "avian::raycast",
+            ] {
                 assert!(
                     !disabled_section.contains(&format!("\"{sym}\"")),
                     "expected `{sym}` NOT in disabled_catalog when avian3d is on"

@@ -99,6 +99,15 @@ pub fn cached_host_schema_arc() -> Arc<HostSchema> {
     Arc::clone(DEFAULT_HOST_SCHEMA_ARC.get_or_init(|| Arc::new(cached_host_schema().clone())))
 }
 
+/// Returns `true` when `schema` is pointer-identical to the cached built-in fallback [`HostSchema`].
+#[inline]
+pub(crate) fn is_default_cached_schema(schema: &HostSchema) -> bool {
+    std::ptr::eq(schema, cached_host_schema())
+        || DEFAULT_HOST_SCHEMA_ARC
+            .get()
+            .is_some_and(|arc| std::ptr::eq(schema, Arc::as_ptr(arc)))
+}
+
 /// Returns a cloned copy of the cached built-in Kalpa [`HostSchema`] for Kratu host types and
 /// extern fns.
 ///
@@ -131,7 +140,10 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let decoded = String::from_utf8(bytes).ok()?;
     // Handle Windows-style `file:///C:/foo` -> `C:/foo` when present.
     let normalized = if decoded.starts_with('/')
-        && decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && decoded
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
         && decoded.as_bytes().get(2) == Some(&b':')
     {
         &decoded[1..]
@@ -181,6 +193,7 @@ pub struct ManifestSchemaCache {
     manifest_mtime: Option<SystemTime>,
     last_failed: Option<(PathBuf, SystemTime)>,
     dir_probe_cache: HashMap<PathBuf, Option<PathBuf>>,
+    uri_probe_cache: HashMap<String, Option<PathBuf>>,
     load_count: u64,
     read_attempts: u64,
 }
@@ -203,6 +216,7 @@ impl ManifestSchemaCache {
             manifest_mtime: None,
             last_failed: None,
             dir_probe_cache: HashMap::new(),
+            uri_probe_cache: HashMap::new(),
             load_count: 0,
             read_attempts: 0,
         }
@@ -212,6 +226,7 @@ impl ManifestSchemaCache {
     pub fn set_workspace_roots(&mut self, roots: Vec<PathBuf>) {
         self.workspace_roots = roots;
         self.dir_probe_cache.clear();
+        self.uri_probe_cache.clear();
     }
 
     /// Returns the currently active [`HostSchema`].
@@ -240,31 +255,51 @@ impl ManifestSchemaCache {
     /// with no manifest return the cached fallback immediately without walking parent directories.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn resolve_for_uri(&mut self, uri: &str, reprobe_if_missing: bool) -> &Arc<HostSchema> {
-        let doc_dir = uri_to_path(uri).map(|p| {
-            if p.is_dir() {
-                p
-            } else {
-                p.parent().map_or_else(|| p.clone(), Path::to_path_buf)
-            }
-        });
-        let probe_key = doc_dir.or_else(|| self.workspace_roots.first().cloned());
-
-        let discovered = if let Some(dir) = probe_key {
-            if !reprobe_if_missing
-                && let Some(cached) = self.dir_probe_cache.get(&dir)
-            {
-                cached.clone()
-            } else {
-                let found = discover_manifest_from(&dir).or_else(|| {
-                    self.workspace_roots
-                        .iter()
-                        .find_map(|root| discover_manifest_from(root))
-                });
-                self.dir_probe_cache.insert(dir, found.clone());
-                found
+        let discovered = if !reprobe_if_missing && let Some(cached) = self.uri_probe_cache.get(uri)
+        {
+            match cached {
+                None => {
+                    if self.manifest_path.is_some() || self.last_failed.is_some() {
+                        self.active_schema = Arc::clone(&self.default_schema);
+                        self.manifest_path = None;
+                        self.manifest_mtime = None;
+                        self.last_failed = None;
+                    }
+                    return &self.active_schema;
+                }
+                Some(path) => Some(path.clone()),
             }
         } else {
-            None
+            let doc_dir = uri_to_path(uri).map(|p| {
+                if p.is_dir() {
+                    p
+                } else {
+                    p.parent().map_or_else(|| p.clone(), Path::to_path_buf)
+                }
+            });
+            let probe_key = doc_dir.or_else(|| self.workspace_roots.first().cloned());
+
+            let found = if let Some(dir) = probe_key {
+                if !reprobe_if_missing && let Some(cached) = self.dir_probe_cache.get(&dir) {
+                    cached.clone()
+                } else {
+                    let discovered = discover_manifest_from(&dir).or_else(|| {
+                        self.workspace_roots
+                            .iter()
+                            .find_map(|root| discover_manifest_from(root))
+                    });
+                    self.dir_probe_cache.insert(dir, discovered.clone());
+                    discovered
+                }
+            } else {
+                None
+            };
+            if let Some(slot) = self.uri_probe_cache.get_mut(uri) {
+                *slot = found.clone();
+            } else {
+                self.uri_probe_cache.insert(uri.to_owned(), found.clone());
+            }
+            found
         };
 
         if let Some(path) = discovered {
@@ -273,7 +308,11 @@ impl ManifestSchemaCache {
                 if self.manifest_path.as_ref() == Some(&path) && self.manifest_mtime == Some(ts) {
                     return &self.active_schema;
                 }
-                if self.last_failed.as_ref() == Some(&(path.clone(), ts)) {
+                if self
+                    .last_failed
+                    .as_ref()
+                    .is_some_and(|(p, t)| p == &path && *t == ts)
+                {
                     return &self.active_schema;
                 }
             }
@@ -301,6 +340,7 @@ impl ManifestSchemaCache {
                     } else {
                         // Manifest deleted or unreadable: clear probe cache and reset to default.
                         self.dir_probe_cache.clear();
+                        self.uri_probe_cache.clear();
                         self.active_schema = Arc::clone(&self.default_schema);
                         self.manifest_path = None;
                         self.manifest_mtime = None;
@@ -320,9 +360,9 @@ impl ManifestSchemaCache {
 }
 
 fn build_default_host_schema() -> HostSchema {
+    use MirType::*;
     #[allow(unused_imports)]
     use core::f32::consts::FRAC_PI_4;
-    use MirType::*;
     let ef = HostFnSig {
         path: "math::quat_from_euler".into(),
         symbol: "host_quat_from_euler".into(),

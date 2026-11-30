@@ -134,28 +134,30 @@ impl WasmModuleBuilder {
 
     /// Serializes the module to a valid WebAssembly 2.0 binary byte vector.
     pub(crate) fn finish(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4096);
+        let code_est: usize = self.codes.iter().map(|b| b.len() + 5).sum();
+        let mut out = Vec::with_capacity(code_est + self.data_bytes.len() + 512);
         out.extend_from_slice(b"\0asm\x01\0\0\0");
+        let mut sec = Vec::with_capacity(code_est.max(self.data_bytes.len() + 16).max(256));
 
         // Custom section "dylink.0" (section id 0) advertising mem_size/table_size.
         {
-            let mut dylink = Vec::new();
-            push_name(&mut dylink, "dylink.0");
+            sec.clear();
+            push_name(&mut sec, "dylink.0");
             // WASM_DYLINK_MEM_INFO = 1
-            dylink.push(1);
-            let mut info = Vec::new();
+            sec.push(1);
+            let mut info = Vec::with_capacity(16);
             push_uleb128(&mut info, u64::from(self.dylink_mem_size));
             push_uleb128(&mut info, 4); // alignment log2 (16 B)
             push_uleb128(&mut info, u64::from(self.dylink_table_size));
             push_uleb128(&mut info, 0); // table alignment log2
-            push_uleb128(&mut dylink, info.len() as u64);
-            dylink.extend_from_slice(&info);
-            push_section(&mut out, 0, &dylink);
+            push_uleb128(&mut sec, info.len() as u64);
+            sec.extend_from_slice(&info);
+            push_section(&mut out, 0, &sec);
         }
 
         // Section 1: Type
         if !self.types.is_empty() {
-            let mut sec = Vec::new();
+            sec.clear();
             push_uleb128(&mut sec, self.types.len() as u64);
             for t in &self.types {
                 sec.push(0x60);
@@ -173,7 +175,7 @@ impl WasmModuleBuilder {
 
         // Section 2: Import
         if !self.imports.is_empty() {
-            let mut sec = Vec::new();
+            sec.clear();
             push_uleb128(&mut sec, self.imports.len() as u64);
             for imp in &self.imports {
                 match imp {
@@ -229,7 +231,7 @@ impl WasmModuleBuilder {
 
         // Section 3: Function
         if !self.func_type_indices.is_empty() {
-            let mut sec = Vec::new();
+            sec.clear();
             push_uleb128(&mut sec, self.func_type_indices.len() as u64);
             for &tidx in &self.func_type_indices {
                 push_uleb128(&mut sec, u64::from(tidx));
@@ -239,7 +241,7 @@ impl WasmModuleBuilder {
 
         // Section 7: Export
         if !self.exports.is_empty() {
-            let mut sec = Vec::new();
+            sec.clear();
             push_uleb128(&mut sec, self.exports.len() as u64);
             for (name, kind, idx) in &self.exports {
                 push_name(&mut sec, name);
@@ -251,7 +253,7 @@ impl WasmModuleBuilder {
 
         // Section 9: Element (active segment initializing table slots at global.get $__table_base)
         if !self.elem_func_indices.is_empty() {
-            let mut sec = Vec::new();
+            sec.clear();
             push_uleb128(&mut sec, 1); // 1 active element segment
             sec.push(0x00); // table 0, active, funcidx vec
             sec.push(0x23); // global.get
@@ -266,7 +268,7 @@ impl WasmModuleBuilder {
 
         // Section 10: Code
         if !self.codes.is_empty() {
-            let mut sec = Vec::new();
+            sec.clear();
             push_uleb128(&mut sec, self.codes.len() as u64);
             for body in &self.codes {
                 push_uleb128(&mut sec, body.len() as u64);
@@ -277,7 +279,7 @@ impl WasmModuleBuilder {
 
         // Section 11: Data (1 active segment placed at global.get $__memory_base)
         if !self.data_bytes.is_empty() {
-            let mut sec = Vec::new();
+            sec.clear();
             push_uleb128(&mut sec, 1);
             sec.push(0x00); // active, memory 0
             sec.push(0x23); // global.get
@@ -303,8 +305,8 @@ impl FuncBody {
     pub(crate) fn new(param_count: u32) -> Self {
         Self {
             param_count,
-            locals: Vec::new(),
-            code: Vec::new(),
+            locals: Vec::with_capacity(16),
+            code: Vec::with_capacity(256),
         }
     }
 

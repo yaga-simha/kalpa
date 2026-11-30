@@ -134,15 +134,20 @@ pub(crate) fn clear_drawer_body(
 /// Spawns the collapsed corner pill, top floating transport pill, right translucent drawer,
 /// automatic `LKG Active` banner, and transient toast / clipboard fallback widgets.
 fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
-    let open_vis = if state.open {
-        Visibility::Visible
+    let (open_vis, open_display, collapsed_vis, collapsed_display) = if state.open {
+        (
+            Visibility::Visible,
+            Display::Flex,
+            Visibility::Hidden,
+            Display::None,
+        )
     } else {
-        Visibility::Hidden
-    };
-    let collapsed_vis = if state.open {
-        Visibility::Hidden
-    } else {
-        Visibility::Visible
+        (
+            Visibility::Hidden,
+            Display::None,
+            Visibility::Visible,
+            Display::Flex,
+        )
     };
 
     // 1. Collapsed Corner Pill (`120 FPS · F12` — clickable to expand VEd)
@@ -153,6 +158,7 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
             UiWidgetButton,
             collapsed_vis,
             Node {
+                display: collapsed_display,
                 position_type: PositionType::Absolute,
                 top: px(10),
                 right: px(12),
@@ -184,6 +190,7 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
             VedTopPill,
             open_vis,
             Node {
+                display: open_display,
                 position_type: PositionType::Absolute,
                 top: px(10),
                 left: px(12),
@@ -335,6 +342,7 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
             VedDrawerRoot,
             open_vis,
             Node {
+                display: open_display,
                 position_type: PositionType::Absolute,
                 top: px(10),
                 right: px(10),
@@ -495,6 +503,7 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
             VedLkgBanner,
             Visibility::Hidden,
             Node {
+                display: Display::None,
                 position_type: PositionType::Absolute,
                 bottom: px(12),
                 left: px(12),
@@ -555,6 +564,7 @@ fn setup_ved_overlay(mut commands: Commands, state: Res<VedState>) {
         VedToastPill,
         Visibility::Hidden,
         Node {
+            display: Display::None,
             position_type: PositionType::Absolute,
             bottom: px(12),
             right: px(326),
@@ -631,7 +641,9 @@ type VedVisQuery<'w, 's> = Query<
         Option<&'static VedTopPill>,
         Option<&'static VedDrawerRoot>,
         &'static mut Visibility,
+        &'static mut Node,
     ),
+    Or<(With<VedCornerPill>, With<VedTopPill>, With<VedDrawerRoot>)>,
 >;
 
 type VedTextQuery<'w, 's> = Query<
@@ -644,6 +656,25 @@ type VedTextQuery<'w, 's> = Query<
         Option<&'static VedDetachBtnText>,
         Option<&'static VedLkgText>,
         &'static mut Text,
+    ),
+    Or<(
+        With<VedCornerText>,
+        With<VedTopFpsText>,
+        With<VedPlayBtnText>,
+        With<VedDetachBtnText>,
+        With<VedLkgText>,
+    )>,
+>;
+
+type VedFilterBarQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Node,
+    (
+        With<VedEntityFilterBar>,
+        Without<VedCornerPill>,
+        Without<VedTopPill>,
+        Without<VedDrawerRoot>,
     ),
 >;
 
@@ -658,7 +689,7 @@ fn ved_hotkeys_and_visibility(
     mut commands: Commands,
     mut vis_q: VedVisQuery,
     mut tab_btns: Query<(&VedTabBtn, &mut BackgroundColor)>,
-    mut filter_bar_q: Query<&mut Node, With<VedEntityFilterBar>>,
+    mut filter_bar_q: VedFilterBarQuery,
     mut last_visual: Local<Option<(bool, VedTab)>>,
 ) {
     if keys.just_pressed(KeyCode::F12) || keys.just_pressed(KeyCode::Backquote) {
@@ -694,21 +725,34 @@ fn ved_hotkeys_and_visibility(
     *last_visual = Some(cur_visual);
 
     if prev.is_none_or(|(was_open, _)| was_open != state.open) {
-        let (open_vis, collapsed_vis) = if state.open {
-            (Visibility::Visible, Visibility::Hidden)
+        let (open_vis, open_display, collapsed_vis, collapsed_display) = if state.open {
+            (
+                Visibility::Visible,
+                Display::Flex,
+                Visibility::Hidden,
+                Display::None,
+            )
         } else {
-            (Visibility::Hidden, Visibility::Visible)
+            (
+                Visibility::Hidden,
+                Display::None,
+                Visibility::Visible,
+                Display::Flex,
+            )
         };
-        for (corner, top, drawer, mut vis) in &mut vis_q {
-            let target = if corner.is_some() {
-                collapsed_vis
+        for (corner, top, drawer, mut vis, mut node) in &mut vis_q {
+            let (target_vis, target_disp) = if corner.is_some() {
+                (collapsed_vis, collapsed_display)
             } else if top.is_some() || drawer.is_some() {
-                open_vis
+                (open_vis, open_display)
             } else {
                 continue;
             };
-            if *vis != target {
-                *vis = target;
+            if *vis != target_vis {
+                *vis = target_vis;
+            }
+            if node.display != target_disp {
+                node.display = target_disp;
             }
         }
     }
@@ -758,8 +802,9 @@ fn ved_refresh_10hz(
     mut telemetry: ResMut<VedTelemetry>,
     mut lkg_target: ResMut<VedLatestLkgTarget>,
     mut text_q: VedTextQuery,
-    mut lkg_banner: Query<&mut Visibility, With<VedLkgBanner>>,
+    mut lkg_banner: Query<(&mut Visibility, &mut Node), With<VedLkgBanner>>,
     mut scratch: Local<Refresh10HzScratch>,
+    mut lkg_shown: Local<bool>,
 ) {
     let dt = time.delta_secs();
     if dt > 0.0 {
@@ -872,14 +917,20 @@ fn ved_refresh_10hz(
         }
     }
 
-    let lkg_vis = if has_lkg_failure {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
-    };
-    for mut v in &mut lkg_banner {
-        if *v != lkg_vis {
-            *v = lkg_vis;
+    if *lkg_shown != has_lkg_failure {
+        *lkg_shown = has_lkg_failure;
+        let (lkg_vis, lkg_disp) = if has_lkg_failure {
+            (Visibility::Visible, Display::Flex)
+        } else {
+            (Visibility::Hidden, Display::None)
+        };
+        for (mut v, mut n) in &mut lkg_banner {
+            if *v != lkg_vis {
+                *v = lkg_vis;
+            }
+            if n.display != lkg_disp {
+                n.display = lkg_disp;
+            }
         }
     }
 }
@@ -890,40 +941,79 @@ fn ved_update_toasts_and_clipboard(
     time: Res<Time>,
     mut commands: Commands,
     mut state: ResMut<VedState>,
-    mut toast_vis: Query<&mut Visibility, With<VedToastPill>>,
+    mut toast_vis: Query<(&mut Visibility, &mut Node), With<VedToastPill>>,
     mut toast_text: Query<&mut Text, With<VedToastText>>,
     clipboard_modals: Query<Entity, With<VedClipboardModal>>,
+    mut toast_shown: Local<bool>,
 ) {
-    if let Some((msg, rem)) = state.last_toast.as_mut() {
-        *rem -= time.delta_secs();
-        if *rem <= 0.0 {
-            state.last_toast = None;
-            for mut v in &mut toast_vis {
+    // Fast path: read via `Deref` first so idle frames never trigger `VedState` change detection.
+    if state.last_toast.is_none() && state.clipboard_fallback.is_none() {
+        if *toast_shown {
+            *toast_shown = false;
+            for (mut v, mut n) in &mut toast_vis {
                 if *v != Visibility::Hidden {
                     *v = Visibility::Hidden;
                 }
-            }
-        } else {
-            for mut t in &mut toast_text {
-                if t.0 != *msg {
-                    t.0.clone_from(msg);
-                }
-            }
-            for mut v in &mut toast_vis {
-                if *v != Visibility::Visible {
-                    *v = Visibility::Visible;
+                if n.display != Display::None {
+                    n.display = Display::None;
                 }
             }
         }
-    } else {
-        for mut v in &mut toast_vis {
+        return;
+    }
+
+    if state.last_toast.is_some() {
+        let mut expired = false;
+        if let Some((msg, rem)) = state.last_toast.as_mut() {
+            *rem -= time.delta_secs();
+            if *rem <= 0.0 {
+                expired = true;
+            } else {
+                for mut t in &mut toast_text {
+                    if t.0 != *msg {
+                        t.0.clone_from(msg);
+                    }
+                }
+                if !*toast_shown {
+                    *toast_shown = true;
+                    for (mut v, mut n) in &mut toast_vis {
+                        if *v != Visibility::Visible {
+                            *v = Visibility::Visible;
+                        }
+                        if n.display != Display::Flex {
+                            n.display = Display::Flex;
+                        }
+                    }
+                }
+            }
+        }
+        if expired {
+            state.last_toast = None;
+            *toast_shown = false;
+            for (mut v, mut n) in &mut toast_vis {
+                if *v != Visibility::Hidden {
+                    *v = Visibility::Hidden;
+                }
+                if n.display != Display::None {
+                    n.display = Display::None;
+                }
+            }
+        }
+    } else if *toast_shown {
+        *toast_shown = false;
+        for (mut v, mut n) in &mut toast_vis {
             if *v != Visibility::Hidden {
                 *v = Visibility::Hidden;
+            }
+            if n.display != Display::None {
+                n.display = Display::None;
             }
         }
     }
 
-    if let Some(snippet) = state.clipboard_fallback.take() {
+    if state.clipboard_fallback.is_some()
+        && let Some(snippet) = state.clipboard_fallback.take()
+    {
         for e in &clipboard_modals {
             commands.entity(e).despawn();
         }

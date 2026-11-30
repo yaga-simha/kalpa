@@ -790,7 +790,11 @@ schedule Update { emit_fifo }
     }
     let root = find_named_entity(&mut app, "fifo_root").expect("fifo_root");
     let row = get_component::<ShaderUniforms>(&app, root).params[0];
-    assert_eq!(row, [1.0, 2.0, 3.0, 0.0], "observers must run in strict FIFO order");
+    assert_eq!(
+        row,
+        [1.0, 2.0, 3.0, 0.0],
+        "observers must run in strict FIFO order"
+    );
 }
 
 /// Verifies `@fuel(N)` per-row/per-invocation loop fuel exhaustion breaks cleanly without trapping.
@@ -875,7 +879,10 @@ fn clamped_index_and_guarded_int_div_zero_parity() {
     let rb = find_named_entity(&mut b, "sem_root").expect("rust sem_root");
     let pa = get_component::<ShaderUniforms>(&a, ra).params;
     let pb = get_component::<ShaderUniforms>(&b, rb).params;
-    assert_eq!(pa[2], pb[2], "clamped arr[i] & guarded int div/rem parity mismatch");
+    assert_eq!(
+        pa[2], pb[2],
+        "clamped arr[i] & guarded int div/rem parity mismatch"
+    );
     assert_eq!(pa[2], [0.0, 1.0, 0.0, 11.0]);
 }
 
@@ -919,6 +926,9 @@ fn cow_skip_fork_on_identical_key_parity() {
         .expect("e1 mat after")
         .0
         .id();
-    assert_eq!(h1_after, h2, "identical SurfaceMaterialKey must skip COW fork");
+    assert_eq!(
+        h1_after, h2,
+        "identical SurfaceMaterialKey must skip COW fork"
+    );
     assert!(app.world().get::<OwnedMaterialHandle>(e1).is_none());
 }

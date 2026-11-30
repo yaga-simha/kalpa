@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 use bevy_asset::{AssetServer, Assets, Handle};
+use bevy_ecs::change_detection::ContiguousRef;
 use bevy_ecs::prelude::*;
+use bevy_ecs::system::SystemParam;
 use bevy_image::{Image, TextureAtlas, TextureAtlasLayout};
 use bevy_math::{Rect, UVec2, Vec2};
 use bevy_sprite::{Sprite, SpriteAlphaMode};
@@ -10,13 +12,14 @@ use kalpa_abi::InlineStr;
 
 use crate::cache::WeakAssetCache;
 use crate::linear_rgba_color;
-use crate::sync_util::{DeferredInserts, load_opt_asset};
+use crate::sync_util::{DeferredInserts, load_opt_asset, mutate_contiguous_at, table_has_changes};
 
 /// HOT per-frame 2D sprite parameters (`48 B`, align `4`, zero implicit padding).
 ///
 /// Synced in `PostUpdate` to [`Sprite`].
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct SpriteParams {
     /// Linear RGBA tint color (default `[1.0, 1.0, 1.0, 1.0]`).
     pub color: [f32; 4],
@@ -88,6 +91,7 @@ impl SpriteParams {
 /// COLD 2D sprite texture path & grid atlas layout descriptor (`144 B`, align `4`, zero padding).
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[component(summary_tick)]
 pub struct SpriteAssets {
     /// Image asset path.
     pub path: InlineStr<128>,
@@ -228,59 +232,87 @@ type SpriteSyncQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        Option<&'static SpriteParams>,
+        Option<Ref<'static, SpriteParams>>,
         Option<Ref<'static, SpriteAssets>>,
         Option<&'static mut Sprite>,
     ),
-    Or<(Changed<SpriteParams>, Changed<SpriteAssets>)>,
+    Or<(With<SpriteParams>, With<SpriteAssets>)>,
 >;
 
-/// Synchronizes changed [`SpriteParams`] and [`SpriteAssets`] into [`Sprite`].
-pub(crate) fn sync_sprites(
-    mut commands: Commands,
-    mut atlas_cache: ResMut<AtlasLayoutCache>,
-    mut atlas_layouts: Option<ResMut<Assets<TextureAtlasLayout>>>,
-    asset_server: Option<Res<AssetServer>>,
-    mut query: SpriteSyncQuery,
-) {
-    if query.is_empty() {
-        return;
-    }
-    let server = asset_server.as_deref();
-    let default_params = SpriteParams::default();
-    let mut new_sprites = DeferredInserts::<Sprite>::default();
+/// Bundled `SystemParam` for 2D sprite synchronization.
+#[derive(SystemParam)]
+pub(crate) struct SpriteSyncParams<'w, 's> {
+    atlas_cache: ResMut<'w, AtlasLayoutCache>,
+    atlas_layouts: Option<ResMut<'w, Assets<TextureAtlasLayout>>>,
+    query: SpriteSyncQuery<'w, 's>,
+}
 
-    for (entity, params_opt, assets_ref, existing) in &mut query {
-        let params = params_opt.unwrap_or(&default_params);
-        let assets_val = assets_ref.as_deref();
-        let reload_assets = existing.is_none() || assets_ref.as_ref().is_some_and(Ref::is_changed);
+impl SpriteSyncParams<'_, '_> {
+    #[inline]
+    pub(crate) fn sync(&mut self, commands: &mut Commands, server: Option<&AssetServer>) {
+        let Ok(iter) = self.query.contiguous_iter_mut() else {
+            return;
+        };
+        let default_params = SpriteParams::default();
+        let mut new_sprites = DeferredInserts::<Sprite>::default();
 
-        if let Some(mut sprite) = existing {
-            apply_sprite_fields(
-                &mut sprite,
-                params,
-                assets_val,
-                reload_assets,
-                server,
-                &mut atlas_cache,
-                atlas_layouts.as_deref_mut(),
-            );
-        } else {
-            let mut sprite = Sprite::default();
-            apply_sprite_fields(
-                &mut sprite,
-                params,
-                assets_val,
-                true,
-                server,
-                &mut atlas_cache,
-                atlas_layouts.as_deref_mut(),
-            );
-            new_sprites.push(entity, sprite);
+        for (entities, params_opt, assets_opt, mut existing_opt) in iter {
+            let p_parts = params_opt.map(ContiguousRef::split);
+            let a_parts = assets_opt.map(ContiguousRef::split);
+            let p_changed = p_parts.as_ref().is_some_and(|(_, t)| table_has_changes(t));
+            let a_changed = a_parts.as_ref().is_some_and(|(_, t)| table_has_changes(t));
+            if !p_changed && !a_changed {
+                continue;
+            }
+            let len = entities.len();
+            if existing_opt.is_none() {
+                new_sprites.set_capacity_hint(len);
+            }
+            for i in 0..len {
+                let pc = p_changed
+                    && p_parts.as_ref().is_some_and(|(_, t)| {
+                        t.changed()[i].is_newer_than(t.last_run(), t.this_run())
+                    });
+                let ac = a_changed
+                    && a_parts.as_ref().is_some_and(|(_, t)| {
+                        t.changed()[i].is_newer_than(t.last_run(), t.this_run())
+                    });
+                if !pc && !ac {
+                    continue;
+                }
+                let params = p_parts.as_ref().map_or(&default_params, |(p, _)| &p[i]);
+                let assets_val = a_parts.as_ref().map(|(a, _)| &a[i]);
+
+                if let Some(ref mut sprites) = existing_opt {
+                    mutate_contiguous_at(sprites, i, |sprite| {
+                        apply_sprite_fields(
+                            sprite,
+                            params,
+                            assets_val,
+                            ac,
+                            server,
+                            &mut self.atlas_cache,
+                            self.atlas_layouts.as_deref_mut(),
+                        );
+                    });
+                } else {
+                    let mut sprite = Sprite::default();
+                    apply_sprite_fields(
+                        &mut sprite,
+                        params,
+                        assets_val,
+                        true,
+                        server,
+                        &mut self.atlas_cache,
+                        self.atlas_layouts.as_deref_mut(),
+                    );
+                    new_sprites.push(entities[i], sprite);
+                }
+            }
         }
-    }
 
-    new_sprites.flush(&mut commands);
+        new_sprites.flush(commands);
+    }
 }
 
 const _: () = {

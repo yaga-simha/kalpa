@@ -1920,8 +1920,8 @@ fn infer_cst_token_ty(tok: &SyntaxToken) -> Option<(CstValTy, bool)> {
                 ]
             } else {
                 &[
-                    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
-                    "f32", "f64",
+                    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
+                    "f64",
                 ]
             };
             for suf in bare_suffixes {
@@ -2522,9 +2522,8 @@ sys check() {
 
     #[test]
     fn lexer_distinguishes_ranges_bare_dots_and_radix_suffixes() {
-        let (toks, diags) = lexer::tokenize(
-            "0..16 0xdead_beef 0x10_u32 16u32 0.5f32 0xffu32 0xff_u8 0x10f32",
-        );
+        let (toks, diags) =
+            lexer::tokenize("0..16 0xdead_beef 0x10_u32 16u32 0.5f32 0xffu32 0xff_u8 0x10f32");
         assert!(diags.is_empty(), "{diags:?}");
         let kinds: Vec<SyntaxKind> = toks
             .into_iter()

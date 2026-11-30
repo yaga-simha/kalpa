@@ -245,6 +245,25 @@ impl LogRingBuffer {
         &self.entries
     }
 
+    /// Moves all buffered entries into `dst` in oldest-first order without cloning strings.
+    pub(crate) fn drain_into(&mut self, dst: &mut Self) {
+        if dst.capacity == 0 {
+            self.entries.clear();
+            return;
+        }
+        if self.entries.len() >= dst.capacity {
+            dst.entries.clear();
+            let skip = self.entries.len() - dst.capacity;
+            dst.entries.extend(self.entries.drain(..).skip(skip));
+            return;
+        }
+        let overflow = (dst.entries.len() + self.entries.len()).saturating_sub(dst.capacity);
+        if overflow > 0 {
+            dst.entries.drain(..overflow);
+        }
+        dst.entries.extend(self.entries.drain(..));
+    }
+
     /// Clears all buffered log entries while retaining allocated backing storage.
     pub fn clear(&mut self) {
         self.entries.clear();

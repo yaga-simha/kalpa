@@ -4,13 +4,47 @@
 //! Give Kalpa + Kratu project authors one unified `kalpa` CLI for running their live-reloading
 //! Bevy app and formatting, linting, or graduating `.kratu` scripts into standalone Bevy Rust.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use kratu::lint::{ALL_LINTS, LintConfig, LintLevel, find_lint_rule, lint_kratu};
 use kratu::{HostSchema, Severity};
+
+fn cached_schema(no_std_schema: bool) -> &'static HostSchema {
+    static EMPTY: OnceLock<HostSchema> = OnceLock::new();
+    static STANDARD: OnceLock<HostSchema> = OnceLock::new();
+    if no_std_schema {
+        EMPTY.get_or_init(HostSchema::default)
+    } else {
+        STANDARD.get_or_init(HostSchema::standard)
+    }
+}
+
+fn batch_worker_count(item_count: usize) -> usize {
+    // Only amortize OS thread spawn + allocator contention on large multi-dozen script batches.
+    if item_count < 24 {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    cpus.min(item_count / 8).min(4)
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 /// Usage text for `kalpa run`.
 const RUN_HELP: &str = "\
@@ -270,14 +304,53 @@ pub fn cmd_fmt(args: Vec<String>) -> Result<(), u8> {
     let mut had_error = false;
     let mut needs_formatting = false;
 
-    for input in &resolved {
-        match process_fmt_input(input, mode) {
-            Ok(changed) => {
-                if changed {
-                    needs_formatting = true;
+    let has_stdin = resolved.iter().any(|r| matches!(r, InputSource::Stdin));
+    let workers = if has_stdin || matches!(mode, FmtMode::Stdout | FmtMode::Diff) {
+        1
+    } else {
+        batch_worker_count(resolved.len())
+    };
+    if workers <= 1 {
+        for input in &resolved {
+            match process_fmt_input(input, mode) {
+                Ok(changed) => {
+                    if changed {
+                        needs_formatting = true;
+                    }
+                }
+                Err(()) => had_error = true,
+            }
+        }
+    } else {
+        let chunk_size = resolved.len().div_ceil(workers);
+        let chunk_results: Vec<Vec<Result<bool, ()>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = resolved
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|input| process_fmt_input(input, mode))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| vec![Err(())]))
+                .collect()
+        });
+        for chunk in chunk_results {
+            for res in chunk {
+                match res {
+                    Ok(changed) => {
+                        if changed {
+                            needs_formatting = true;
+                        }
+                    }
+                    Err(()) => had_error = true,
                 }
             }
-            Err(()) => had_error = true,
         }
     }
 
@@ -412,17 +485,45 @@ pub fn cmd_lint(args: Vec<String>) -> Result<(), u8> {
     }
 
     let resolved = resolve_inputs(&inputs, "lint")?;
-    let schema = if no_std_schema {
-        HostSchema::default()
-    } else {
-        HostSchema::standard()
-    };
+    let schema = cached_schema(no_std_schema);
 
     let mut had_error = false;
-    for input in &resolved {
-        if process_lint_input(input, &config, &schema, quiet).is_err() {
-            had_error = true;
+    let has_stdin = resolved.iter().any(|r| matches!(r, InputSource::Stdin));
+    let workers = if has_stdin {
+        1
+    } else {
+        batch_worker_count(resolved.len())
+    };
+    if workers <= 1 {
+        for input in &resolved {
+            if process_lint_input(input, &config, schema, quiet).is_err() {
+                had_error = true;
+            }
         }
+    } else {
+        let chunk_size = resolved.len().div_ceil(workers);
+        let config_ref = &config;
+        let chunk_results: Vec<bool> = std::thread::scope(|s| {
+            let handles: Vec<_> = resolved
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut err = false;
+                        for input in chunk {
+                            if process_lint_input(input, config_ref, schema, quiet).is_err() {
+                                err = true;
+                            }
+                        }
+                        err
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(true))
+                .collect()
+        });
+        had_error = chunk_results.into_iter().any(|e| e);
     }
 
     if had_error { Err(1) } else { Ok(()) }
@@ -574,33 +675,89 @@ pub fn cmd_transpile(args: Vec<String>) -> Result<(), u8> {
         return Err(1);
     }
 
-    let schema = if no_std_schema {
-        HostSchema::default()
-    } else {
-        HostSchema::standard()
-    };
+    let schema = cached_schema(no_std_schema);
 
     let mut had_error = false;
-    let mut batch_out_paths = Vec::new();
-    for input in &resolved {
-        match process_transpile_input(
-            input,
-            output.as_deref(),
-            out_dir.as_deref(),
-            check,
-            deny_warnings,
-            quiet,
-            no_fmt,
-            &schema,
-        ) {
-            Ok(Some(written_path)) => batch_out_paths.push(written_path),
-            Ok(None) => {}
-            Err(()) => had_error = true,
+    let mut batch_outputs: Vec<(PathBuf, String)> = Vec::new();
+    let has_stdin = resolved.iter().any(|r| matches!(r, InputSource::Stdin));
+    let can_parallel = !has_stdin && (check || out_dir.is_some());
+    let workers = if can_parallel {
+        batch_worker_count(resolved.len())
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        for input in &resolved {
+            match process_transpile_input(
+                input,
+                output.as_deref(),
+                out_dir.as_deref(),
+                check,
+                deny_warnings,
+                quiet,
+                no_fmt,
+                schema,
+            ) {
+                Ok(Some(item)) => batch_outputs.push(item),
+                Ok(None) => {}
+                Err(()) => had_error = true,
+            }
+        }
+    } else {
+        let chunk_size = resolved.len().div_ceil(workers);
+        let out_ref = output.as_deref();
+        let out_dir_ref = out_dir.as_deref();
+        let chunk_results: Vec<(Vec<(PathBuf, String)>, bool)> = std::thread::scope(|s| {
+            let handles: Vec<_> = resolved
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut items = Vec::new();
+                        let mut err = false;
+                        for input in chunk {
+                            match process_transpile_input(
+                                input,
+                                out_ref,
+                                out_dir_ref,
+                                check,
+                                deny_warnings,
+                                quiet,
+                                no_fmt,
+                                schema,
+                            ) {
+                                Ok(Some(item)) => items.push(item),
+                                Ok(None) => {}
+                                Err(()) => err = true,
+                            }
+                        }
+                        (items, err)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| (Vec::new(), true)))
+                .collect()
+        });
+        for (items, err) in chunk_results {
+            if err {
+                had_error = true;
+            }
+            batch_outputs.extend(items);
         }
     }
 
-    if !check && !no_fmt && out_dir.is_some() && !batch_out_paths.is_empty() {
-        format_rust_batch(&batch_out_paths);
+    if !check && !batch_outputs.is_empty() {
+        if no_fmt {
+            for (path, content) in &batch_outputs {
+                if write_output_file_if_changed(path, content, output.is_some()).is_err() {
+                    had_error = true;
+                }
+            }
+        } else if format_rust_batch(&batch_outputs, output.is_some()).is_err() {
+            had_error = true;
+        }
     }
 
     if had_error { Err(1) } else { Ok(()) }
@@ -625,26 +782,27 @@ pub fn collect_kratu_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), u8>
                 return Err(1);
             }
         };
-        let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
             Err(err) => {
-                eprintln!("error: failed to inspect `{}`: {err}", path.display());
+                eprintln!(
+                    "error: failed to inspect `{}`: {err}",
+                    entry.path().display()
+                );
                 return Err(1);
             }
         };
+        let fname = entry.file_name();
         if file_type.is_dir() {
-            let skip = path
-                .file_name()
-                .and_then(|s| s.to_str())
+            let skip = fname
+                .to_str()
                 .is_some_and(|name| name == "target" || name == ".git");
             if !skip {
-                collect_kratu_files(&path, out)?;
+                collect_kratu_files(&entry.path(), out)?;
             }
-        } else if file_type.is_file()
-            && path.extension().and_then(|ext| ext.to_str()) == Some("kratu")
+        } else if file_type.is_file() && fname.to_str().is_some_and(|name| name.ends_with(".kratu"))
         {
-            out.push(path);
+            out.push(entry.path());
         }
     }
 
@@ -695,7 +853,14 @@ fn resolve_inputs(inputs: &[String], cmd_name: &str) -> Result<Vec<InputSource>,
     Ok(resolved)
 }
 
-fn read_input_source(input: &InputSource) -> Result<(String, String), ()> {
+fn input_label(input: &InputSource) -> Cow<'_, str> {
+    match input {
+        InputSource::Stdin => Cow::Borrowed("<stdin>"),
+        InputSource::File(path) => path.to_string_lossy(),
+    }
+}
+
+fn read_input_content(input: &InputSource) -> Result<String, ()> {
     match input {
         InputSource::Stdin => {
             let mut buf = String::new();
@@ -703,10 +868,10 @@ fn read_input_source(input: &InputSource) -> Result<(String, String), ()> {
                 eprintln!("error: failed to read stdin: {err}");
                 return Err(());
             }
-            Ok(("<stdin>".to_string(), buf))
+            Ok(buf)
         }
         InputSource::File(path) => match fs::read_to_string(path) {
-            Ok(content) => Ok((path.display().to_string(), content)),
+            Ok(content) => Ok(content),
             Err(err) => {
                 eprintln!("error: failed to read `{}`: {err}", path.display());
                 Err(())
@@ -717,10 +882,11 @@ fn read_input_source(input: &InputSource) -> Result<(String, String), ()> {
 
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn process_fmt_input(input: &InputSource, mode: FmtMode) -> Result<bool, ()> {
-    let (label, source) = read_input_source(input)?;
+    let source = read_input_content(input)?;
     let formatted = match kratu::fmt::format_kratu(&source) {
         Ok(out) => out,
         Err(diagnostics) => {
+            let label = input_label(input);
             for diag in &diagnostics {
                 eprint!("{}", diag.render(&label, &source));
             }
@@ -732,6 +898,7 @@ fn process_fmt_input(input: &InputSource, mode: FmtMode) -> Result<bool, ()> {
     match mode {
         FmtMode::Check => {
             if changed {
+                let label = input_label(input);
                 let mut stdout = io::stdout().lock();
                 if let Err(err) = writeln!(stdout, "{label}") {
                     eprintln!("error: failed to write to stdout: {err}");
@@ -748,6 +915,7 @@ fn process_fmt_input(input: &InputSource, mode: FmtMode) -> Result<bool, ()> {
         }
         FmtMode::Diff => {
             if changed {
+                let label = input_label(input);
                 let diff_text = render_unified_diff(&label, &source, &formatted);
                 let mut stdout = io::stdout().lock();
                 if let Err(err) = stdout.write_all(diff_text.as_bytes()) {
@@ -779,14 +947,10 @@ fn render_unified_diff(label: &str, original: &str, formatted: &str) -> String {
     let old_lines: Vec<&str> = original.lines().collect();
     let new_lines: Vec<&str> = formatted.lines().collect();
 
-    let mut out = String::new();
-    out.push_str(&format!("--- {label}\n"));
-    out.push_str(&format!("+++ {label} (formatted)\n"));
-    out.push_str(&format!(
-        "@@ -1,{} +1,{} @@\n",
-        old_lines.len(),
-        new_lines.len()
-    ));
+    let mut out = String::with_capacity(original.len().max(formatted.len()) + 128);
+    let _ = writeln!(out, "--- {label}");
+    let _ = writeln!(out, "+++ {label} (formatted)");
+    let _ = writeln!(out, "@@ -1,{} +1,{} @@", old_lines.len(), new_lines.len());
 
     let max_len = old_lines.len().max(new_lines.len());
     for i in 0..max_len {
@@ -850,14 +1014,17 @@ fn process_lint_input(
     schema: &HostSchema,
     quiet: bool,
 ) -> Result<(), ()> {
-    let (label, source) = read_input_source(input)?;
+    let source = read_input_content(input)?;
     let report = lint_kratu(&source, schema, config);
 
-    for diag in &report.diagnostics {
-        if quiet && diag.severity == Severity::Warning {
-            continue;
+    if !report.diagnostics.is_empty() {
+        let label = input_label(input);
+        for diag in &report.diagnostics {
+            if quiet && diag.severity == Severity::Warning {
+                continue;
+            }
+            eprint!("{}", diag.render(&label, &source));
         }
-        eprint!("{}", diag.render(&label, &source));
     }
 
     if report.error_count > 0 {
@@ -878,8 +1045,8 @@ fn process_transpile_input(
     quiet: bool,
     no_fmt: bool,
     schema: &HostSchema,
-) -> Result<Option<PathBuf>, ()> {
-    let (label, source) = read_input_source(input)?;
+) -> Result<Option<(PathBuf, String)>, ()> {
+    let source = read_input_content(input)?;
     let parsed = kratu::parse(&source);
     let mut warnings: Vec<kratu::Diagnostic> = if parsed.diagnostics.is_empty() {
         Vec::new()
@@ -900,6 +1067,7 @@ fn process_transpile_input(
             mir
         }
         Err(diagnostics) => {
+            let label = input_label(input);
             for diag in &diagnostics {
                 eprint!("{}", diag.render(&label, &source));
             }
@@ -908,23 +1076,27 @@ fn process_transpile_input(
     };
 
     if !warnings.is_empty() && !quiet {
+        let label = input_label(input);
         for warn in &warnings {
             eprint!("{}", warn.render(&label, &source));
         }
     }
 
-    // `--check` discards generated source, and `--out-dir` batches one `rustfmt` call after all
-    // files are written, so skip per-file `rustfmt` subprocesses in both modes.
-    let generated = if check || no_fmt || out_dir.is_some() {
+    // `--check` discards generated source, and file outputs (`-o` / `--out-dir`) batch & cache
+    // `rustfmt` cleanly in `format_rust_batch`, so only stdout formatting calls `transpile_rust`.
+    let needs_file_output = output.is_some() || out_dir.is_some();
+    let generated = if check || no_fmt || needs_file_output {
         kratu::transpile::transpile_rust_unformatted(&mir)
     } else {
         kratu::transpile_rust(&mir)
     }
     .map_err(|err| {
+        let label = input_label(input);
         eprintln!("error: `{label}`: {err}");
     })?;
 
     if deny_warnings && !warnings.is_empty() {
+        let label = input_label(input);
         eprintln!(
             "error: `{label}`: aborting due to {} warning(s) (`--deny-warnings`)",
             warnings.len()
@@ -937,8 +1109,7 @@ fn process_transpile_input(
     }
 
     if let Some(out_path) = output {
-        write_output_file(out_path, &generated)?;
-        Ok(None)
+        Ok(Some((out_path.to_path_buf(), generated)))
     } else if let Some(dir) = out_dir {
         let out_path = match input {
             InputSource::File(in_path) => match in_path.file_stem().and_then(|s| s.to_str()) {
@@ -953,8 +1124,7 @@ fn process_transpile_input(
             },
             InputSource::Stdin => dir.join("stdin.rs"),
         };
-        write_output_file(&out_path, &generated)?;
-        Ok(Some(out_path))
+        Ok(Some((out_path, generated)))
     } else {
         let mut stdout = io::stdout().lock();
         if let Err(err) = stdout.write_all(generated.as_bytes()) {
@@ -965,21 +1135,133 @@ fn process_transpile_input(
     }
 }
 
-/// Formats a batch of generated `.rs` files in a single `rustfmt` subprocess, falling back
-/// cleanly to the already-written unformatted files if `rustfmt` is unavailable or fails.
+fn has_custom_rustfmt_config(path: &Path) -> bool {
+    let start = path.parent().unwrap_or(path);
+    for dir in start.ancestors().take(32) {
+        if dir.join("rustfmt.toml").is_file() || dir.join(".rustfmt.toml").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bounded in-process cache mapping `fnv1a(unformatted) -> (unformatted, formatted)` for default
+/// `rustfmt --edition 2024` runs (bypassed whenever a custom `rustfmt.toml` is detected).
+fn rustfmt_cache() -> &'static Mutex<HashMap<u64, (String, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, (String, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Formats and writes a batch of generated `.rs` files, deduplicating identical unformatted
+/// outputs, reusing cached `rustfmt --edition 2024` results when no custom `rustfmt.toml` is
+/// active, skipping disk writes when the target file is already identical, and falling back
+/// cleanly to unformatted output if `rustfmt` is unavailable.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
-fn format_rust_batch(paths: &[PathBuf]) {
-    let _ = Command::new("rustfmt")
+fn format_rust_batch(items: &[(PathBuf, String)], ensure_parent: bool) -> Result<(), ()> {
+    let custom_cfg = items
+        .first()
+        .is_some_and(|(p, _)| has_custom_rustfmt_config(p));
+    if custom_cfg {
+        let mut paths = Vec::with_capacity(items.len());
+        for (path, content) in items {
+            write_output_file_if_changed(path, content, ensure_parent)?;
+            paths.push(path);
+        }
+        let _ = Command::new("rustfmt")
+            .args(["--edition", "2024"])
+            .args(&paths)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return Ok(());
+    }
+
+    // Separate cache hits from unique cache misses.
+    let mut resolved_formatted: Vec<Option<String>> = vec![None; items.len()];
+    let mut miss_groups: Vec<(u64, usize, Vec<usize>)> = Vec::new();
+    {
+        if let Ok(cache) = rustfmt_cache().lock() {
+            for (idx, (_, raw)) in items.iter().enumerate() {
+                let h = fnv1a_bytes(raw.as_bytes());
+                if let Some((cached_raw, cached_fmt)) = cache.get(&h)
+                    && cached_raw == raw
+                {
+                    resolved_formatted[idx] = Some(cached_fmt.clone());
+                    continue;
+                }
+                if let Some(group) = miss_groups
+                    .iter_mut()
+                    .find(|(gh, rep, _)| *gh == h && items[*rep].1 == *raw)
+                {
+                    group.2.push(idx);
+                } else {
+                    miss_groups.push((h, idx, vec![idx]));
+                }
+            }
+        } else {
+            for (idx, (_, raw)) in items.iter().enumerate() {
+                miss_groups.push((fnv1a_bytes(raw.as_bytes()), idx, vec![idx]));
+            }
+        }
+    }
+
+    // Write cache hits directly (skipping disk I/O if target file already matches byte-for-byte).
+    for (idx, formatted_opt) in resolved_formatted.iter().enumerate() {
+        if let Some(formatted) = formatted_opt {
+            write_output_file_if_changed(&items[idx].0, formatted, ensure_parent)?;
+        }
+    }
+
+    if miss_groups.is_empty() {
+        return Ok(());
+    }
+
+    // Write only the representative file for each unique unformatted body, then format all
+    // unique representatives in a single `rustfmt` subprocess.
+    let mut fmt_paths: Vec<&Path> = Vec::with_capacity(miss_groups.len());
+    for (_, rep_idx, _) in &miss_groups {
+        let (path, raw) = &items[*rep_idx];
+        write_output_file_if_changed(path, raw, ensure_parent)?;
+        fmt_paths.push(path.as_path());
+    }
+
+    let ok = Command::new("rustfmt")
         .args(["--edition", "2024"])
-        .args(paths)
+        .args(&fmt_paths)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|s| s.success());
+
+    for (h, rep_idx, indices) in miss_groups {
+        let (rep_path, raw) = &items[rep_idx];
+        let final_text = if ok {
+            fs::read_to_string(rep_path).ok()
+        } else {
+            None
+        };
+        let text_to_copy = final_text.as_deref().unwrap_or(raw.as_str());
+        for &dup_idx in &indices[1..] {
+            write_output_file_if_changed(&items[dup_idx].0, text_to_copy, ensure_parent)?;
+        }
+        if let Some(formatted) = final_text
+            && let Ok(mut cache) = rustfmt_cache().lock()
+        {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(h, (raw.clone(), formatted));
+        }
+    }
+
+    Ok(())
 }
 
-fn write_output_file(path: &Path, content: &str) -> Result<(), ()> {
-    if let Some(parent) = path.parent()
+fn write_output_file_if_changed(path: &Path, content: &str, ensure_parent: bool) -> Result<(), ()> {
+    if ensure_parent
+        && let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && let Err(err) = fs::create_dir_all(parent)
     {
@@ -988,6 +1270,13 @@ fn write_output_file(path: &Path, content: &str) -> Result<(), ()> {
             parent.display()
         );
         return Err(());
+    }
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() == content.len() as u64
+        && let Ok(existing) = fs::read(path)
+        && existing.as_slice() == content.as_bytes()
+    {
+        return Ok(());
     }
     if let Err(err) = fs::write(path, content) {
         eprintln!("error: failed to write `{}`: {err}", path.display());

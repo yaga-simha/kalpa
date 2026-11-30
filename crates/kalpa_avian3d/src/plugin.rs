@@ -9,10 +9,14 @@ use avian3d::prelude::{
 use bevy_app::{App, FixedPostUpdate, Plugin, PostUpdate, PreUpdate};
 use bevy_ecs::prelude::{IntoScheduleConfigs, Resource};
 use bevy_transform::TransformSystems;
-use kalpa_abi::{FIELD_TYPE_F32, FIELD_TYPE_I8, FIELD_TYPE_U8, FIELD_TYPE_U64, FIELD_TYPE_VEC3, FIELD_TYPE_VEC4};
+use kalpa_abi::{
+    FIELD_TYPE_F32, FIELD_TYPE_I8, FIELD_TYPE_U8, FIELD_TYPE_U64, FIELD_TYPE_VEC3, FIELD_TYPE_VEC4,
+};
 use kalpa_runtime::{KalpaAppExt, KalpaLeafParam, KalpaSchemaFieldInput};
 
-use crate::spatial::{SpatialWorld, avian_raycast, avian_shapecast, refresh_spatial_world, sync_ray_probes};
+use crate::spatial::{
+    SpatialWorld, avian_raycast, avian_shapecast, refresh_spatial_world, sync_ray_probes,
+};
 use crate::sync::{
     on_collider_added, on_collision_end, on_collision_start, sync_body_colliders,
     sync_external_forces,

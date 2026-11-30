@@ -127,8 +127,7 @@ mod bench_impl {
                             app.update();
                             for (idx, &e) in entities.iter().enumerate() {
                                 if idx % 10 == 0
-                                    && let Some(mut s) =
-                                        app.world_mut().get_mut::<SurfaceParams>(e)
+                                    && let Some(mut s) = app.world_mut().get_mut::<SurfaceParams>(e)
                                 {
                                     s.roughness = 0.25;
                                 }
@@ -397,7 +396,7 @@ mod bench_impl {
         group.finish();
     }
 
-    pub fn run_all(c: &mut Criterion) {
+    pub(crate) fn run_all(c: &mut Criterion) {
         bench_surface_material_key(c);
         bench_sync_surface_materials(c);
         bench_scene_sync_1000(c);

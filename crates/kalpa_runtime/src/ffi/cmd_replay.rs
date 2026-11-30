@@ -81,7 +81,7 @@ use kalpa_abi::{
     OBS_FLAG_ON_REMOVE,
 };
 
-use super::chunk_push::{OwnedCmdSlab, SharedSysData};
+use super::chunk_push::{OwnedCmdSlab, SharedSysData, WorkerScratch};
 use super::lifecycle_ffi::{CompiledObserver, KalpaRuntimeState};
 use super::registry::{
     AlignedPodBuf, DynamicMessageQueues, HandleKind, KalpaHostRegistry, MAX_POD_STACK_ALIGN,
@@ -89,7 +89,7 @@ use super::registry::{
     write_live_resource_bytes,
 };
 use crate::states::DynamicStates;
-use crate::types::ModId;
+use crate::types::{KalpaRegistryRevision, ModId};
 
 /// Maximum re-entrant synchronous observer cascade depth before aborting nested replay.
 pub(crate) const MAX_OBSERVER_DEPTH: usize = 16;
@@ -482,10 +482,19 @@ struct BatchColumnPlan {
     data: BatchColData,
 }
 
+/// Host resource caching a reusable [`ReplayContext`] across `apply_deferred` / one-shot replays
+/// so metadata LUTs (`comp_cache`, `msg_cache`, `event_cache`) and scratch buffers stay warm with
+/// zero per-frame heap allocations.
+#[derive(Resource, Default)]
+pub(crate) struct CachedReplayContext(Option<ReplayContext>);
+
 /// Replay-pass cache and reusable scratch buffers eliminating per-command heap allocations.
 struct ReplayContext {
+    cached_registry_revision: u64,
+    cached_registry_len: usize,
     comp_cache: Vec<Option<CachedCompMeta>>,
     msg_cache: Vec<Option<CachedMsgMeta>>,
+    event_cache: Vec<Option<usize>>,
     entity_name_handle: HandleId,
     app_exit_handle: HandleId,
     #[cfg_attr(not(feature = "bevy_audio"), allow(dead_code))]
@@ -494,77 +503,123 @@ struct ReplayContext {
     exported: Arc<Vec<Option<ExportedEntryFn>>>,
     has_on_add: bool,
     has_on_remove: bool,
+    has_entity_observers: bool,
+    has_relation_edges: bool,
     current_mod_id: Option<ModId>,
     temp_slots: TempSlots,
     raw_comps: Vec<RawCompRange>,
     prepared: Vec<PreparedItem>,
     comp_ids: Vec<ComponentId>,
     ptr_slots: Vec<NonNull<u8>>,
+    fast_batch_cols: Vec<(NonNull<u8>, usize)>,
     aligned_bufs: Vec<AlignedPodBuf>,
     batch_cols: Vec<BatchColumnPlan>,
     despawn_handles: Vec<HandleId>,
-    matched_obs: Vec<CompiledObserver>,
+    matched_obs: Vec<Arc<CompiledObserver>>,
     observer_cmd_slab: OwnedCmdSlab,
+    observer_worker_scratch: WorkerScratch,
     observer_slabs: Vec<OwnedCmdSlab>,
+    wave_vec_pool: Vec<Vec<OwnedCmdSlab>>,
     wave_queue: VecDeque<(Vec<OwnedCmdSlab>, usize)>,
 }
 
+// SAFETY: Transient raw pointers (`ptr_slots`, `fast_batch_cols`, `aligned_bufs`, `batch_cols`)
+// are always cleared before `ReplayContext` is stored back into `CachedReplayContext`; only
+// owned buffers (`Vec` capacities, `OwnedCmdSlab`, `Arc` snapshots) persist across ticks.
+unsafe impl Send for ReplayContext {}
+// SAFETY: Accessed exclusively through `&mut CachedReplayContext` on `&mut World`.
+unsafe impl Sync for ReplayContext {}
+
 impl ReplayContext {
     fn new(world: &World) -> Self {
-        let (entity_name_handle, app_exit_handle, play_sound_handle, child_of_handle, exported) =
-            world.get_resource::<KalpaHostRegistry>().map_or_else(
-                || {
-                    (
-                        HandleId::INVALID,
-                        HandleId::INVALID,
-                        HandleId::INVALID,
-                        HandleId::INVALID,
-                        Arc::default(),
-                    )
-                },
-                |reg| {
-                    (
-                        reg.entity_name_handle,
-                        reg.app_exit_handle,
-                        reg.play_sound_handle,
-                        reg.child_of_handle,
-                        reg.exported_snapshot(),
-                    )
-                },
-            );
-        let (has_on_add, has_on_remove) =
-            world
-                .get_resource::<KalpaRuntimeState>()
-                .map_or((false, false), |rt| {
-                    (
-                        rt.has_lifecycle_observers(OBS_FLAG_ON_ADD),
-                        rt.has_lifecycle_observers(OBS_FLAG_ON_REMOVE),
-                    )
-                });
-        Self {
+        let mut ctx = Self {
+            cached_registry_revision: u64::MAX,
+            cached_registry_len: usize::MAX,
             comp_cache: Vec::new(),
             msg_cache: Vec::new(),
-            entity_name_handle,
-            app_exit_handle,
-            play_sound_handle,
-            child_of_handle,
-            exported,
-            has_on_add,
-            has_on_remove,
+            event_cache: Vec::new(),
+            entity_name_handle: HandleId::INVALID,
+            app_exit_handle: HandleId::INVALID,
+            play_sound_handle: HandleId::INVALID,
+            child_of_handle: HandleId::INVALID,
+            exported: Arc::default(),
+            has_on_add: false,
+            has_on_remove: false,
+            has_entity_observers: false,
+            has_relation_edges: false,
             current_mod_id: None,
             temp_slots: TempSlots::default(),
             raw_comps: Vec::new(),
             prepared: Vec::new(),
             comp_ids: Vec::new(),
             ptr_slots: Vec::new(),
+            fast_batch_cols: Vec::new(),
             aligned_bufs: Vec::new(),
             batch_cols: Vec::new(),
             despawn_handles: Vec::new(),
             matched_obs: Vec::new(),
             observer_cmd_slab: OwnedCmdSlab::empty(),
+            observer_worker_scratch: WorkerScratch::default(),
             observer_slabs: Vec::new(),
+            wave_vec_pool: Vec::new(),
             wave_queue: VecDeque::new(),
+        };
+        ctx.sync_with_world(world);
+        ctx
+    }
+
+    /// Synchronizes cached handles and observer/relation fast-path flags with `world`, preserving
+    /// all metadata LUT entries whenever the host registry has not changed.
+    #[inline]
+    fn sync_with_world(&mut self, world: &World) {
+        let rev = world
+            .get_resource::<KalpaRegistryRevision>()
+            .map_or(u64::MAX - 1, |r| r.0);
+        let reg = world.get_resource::<KalpaHostRegistry>();
+        let reg_len = reg.map_or(0, |r| r.entries().len());
+        if self.cached_registry_revision != rev || self.cached_registry_len != reg_len {
+            self.cached_registry_revision = rev;
+            self.cached_registry_len = reg_len;
+            self.comp_cache.clear();
+            self.msg_cache.clear();
+            self.event_cache.clear();
+            self.observer_worker_scratch.clear_query_cache();
+            if let Some(reg) = reg {
+                self.entity_name_handle = reg.entity_name_handle;
+                self.app_exit_handle = reg.app_exit_handle;
+                self.play_sound_handle = reg.play_sound_handle;
+                self.child_of_handle = reg.child_of_handle;
+                self.exported = reg.exported_snapshot();
+            } else {
+                self.entity_name_handle = HandleId::INVALID;
+                self.app_exit_handle = HandleId::INVALID;
+                self.play_sound_handle = HandleId::INVALID;
+                self.child_of_handle = HandleId::INVALID;
+                self.exported = Arc::default();
+            }
         }
+        self.refresh_observer_flags(world);
+        self.has_relation_edges = world
+            .get_resource::<RelationEdges>()
+            .is_some_and(|e| !e.is_empty());
+    }
+
+    /// Clears transient pointer/slab scratch vectors before caching `self` back on `World`.
+    #[inline]
+    fn clear_transient(&mut self) {
+        self.current_mod_id = None;
+        self.temp_slots.clear();
+        self.raw_comps.clear();
+        self.prepared.clear();
+        self.comp_ids.clear();
+        self.ptr_slots.clear();
+        self.fast_batch_cols.clear();
+        self.aligned_bufs.clear();
+        self.batch_cols.clear();
+        self.despawn_handles.clear();
+        self.matched_obs.clear();
+        self.observer_slabs.clear();
+        self.wave_queue.clear();
     }
 
     #[inline]
@@ -572,7 +627,31 @@ impl ReplayContext {
         if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
             self.has_on_add = rt.has_lifecycle_observers(OBS_FLAG_ON_ADD);
             self.has_on_remove = rt.has_lifecycle_observers(OBS_FLAG_ON_REMOVE);
+            self.has_entity_observers = rt.has_entity_observers();
+        } else {
+            self.has_on_add = false;
+            self.has_on_remove = false;
+            self.has_entity_observers = false;
         }
+    }
+
+    /// Resolves and caches expected payload byte size for event `handle`.
+    #[inline]
+    fn event_size(&mut self, world: &World, handle: HandleId) -> Option<usize> {
+        let idx = handle.0 as usize;
+        if let Some(Some(sz)) = self.event_cache.get(idx) {
+            return Some(*sz);
+        }
+        let reg = world.get_resource::<KalpaHostRegistry>()?;
+        let sz = reg
+            .get(handle)
+            .filter(|e| e.kind == HandleKind::Event)
+            .map(|e| e.size)?;
+        if self.event_cache.len() <= idx {
+            self.event_cache.resize(idx + 1, None);
+        }
+        self.event_cache[idx] = Some(sz);
+        Some(sz)
     }
 
     /// Resolves and caches component metadata for `handle` once per replay pass.
@@ -873,6 +952,30 @@ impl NonNullExt for NonNull<u8> {
 // Top-Level Replay Entry Points & Per-Opcode Handlers
 // ---------------------------------------------------------------------------
 
+/// Borrows or creates the cached [`ReplayContext`] on `world` and synchronizes its fast-path flags.
+#[inline]
+fn take_replay_ctx(world: &mut World) -> ReplayContext {
+    let existing = world
+        .get_resource_mut::<CachedReplayContext>()
+        .and_then(|mut cache| cache.0.take());
+    match existing {
+        Some(mut ctx) => {
+            ctx.sync_with_world(world);
+            ctx
+        }
+        None => ReplayContext::new(world),
+    }
+}
+
+/// Clears transient pointers and returns `ctx` to [`CachedReplayContext`] for steady-state reuse.
+#[inline]
+fn restore_replay_ctx(world: &mut World, mut ctx: ReplayContext) {
+    ctx.clear_transient();
+    if let Some(mut cache) = world.get_resource_mut::<CachedReplayContext>() {
+        cache.0 = Some(ctx);
+    }
+}
+
 /// Replays one or more owned worker `CmdBuf` slabs with FIFO breadth-first observer waves
 /// capped at `MAX_OBSERVER_DEPTH = 16`.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -888,9 +991,10 @@ pub(crate) fn replay_cmd_slabs(world: &mut World, slabs: Vec<OwnedCmdSlab>, dept
         );
         return;
     }
-    let mut ctx = ReplayContext::new(world);
+    let mut ctx = take_replay_ctx(world);
     ctx.wave_queue.push_back((slabs, depth));
     drain_wave_queue(world, &mut ctx);
+    restore_replay_ctx(world, ctx);
 }
 
 /// Replays a slice of worker `CmdBuf` slabs without taking ownership of the caller's slab storage,
@@ -909,9 +1013,10 @@ pub(crate) fn replay_cmd_slabs_slice(world: &mut World, slabs: &[OwnedCmdSlab], 
         return;
     }
 
-    let mut ctx = ReplayContext::new(world);
+    let mut ctx = take_replay_ctx(world);
     replay_slab_slice_at_depth(world, &mut ctx, slabs, depth);
     drain_wave_queue(world, &mut ctx);
+    restore_replay_ctx(world, ctx);
 }
 
 /// Replays a single wave of slabs at `depth`, pushing any triggered observer slabs into `ctx.wave_queue`
@@ -942,7 +1047,7 @@ fn replay_slab_slice_at_depth(
 
 /// Drains `ctx.wave_queue` in strict FIFO breadth-first order up to `MAX_OBSERVER_DEPTH`.
 fn drain_wave_queue(world: &mut World, ctx: &mut ReplayContext) {
-    while let Some((wave_slabs, wave_depth)) = ctx.wave_queue.pop_front() {
+    while let Some((mut wave_slabs, wave_depth)) = ctx.wave_queue.pop_front() {
         if wave_depth > MAX_OBSERVER_DEPTH {
             tracing::error!(
                 depth = wave_depth,
@@ -952,11 +1057,14 @@ fn drain_wave_queue(world: &mut World, ctx: &mut ReplayContext) {
         } else {
             replay_slab_slice_at_depth(world, ctx, &wave_slabs, wave_depth);
         }
-        for mut slab in wave_slabs {
+        for mut slab in wave_slabs.drain(..) {
             slab.clear_keep_cap();
             if slab.cap() > ctx.observer_cmd_slab.cap() {
                 ctx.observer_cmd_slab = slab;
             }
+        }
+        if ctx.wave_vec_pool.len() < 8 {
+            ctx.wave_vec_pool.push(wave_slabs);
         }
     }
 }
@@ -984,11 +1092,12 @@ pub(crate) fn trigger_kalpa_entity_event_impl<T: Copy + Send + Sync + 'static>(
     };
 
     let target_bits = EntityBits(target.to_bits());
-    let mut ctx = ReplayContext::new(world);
+    let mut ctx = take_replay_ctx(world);
     if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
         rt.matching_observers_into(event_handle, 0, target_bits, &mut ctx.matched_obs);
     }
     if ctx.matched_obs.is_empty() {
+        restore_replay_ctx(world, ctx);
         return;
     }
 
@@ -1003,6 +1112,7 @@ pub(crate) fn trigger_kalpa_entity_event_impl<T: Copy + Send + Sync + 'static>(
         run_matched_observers_raw(world, &mut ctx, target_bits, ev_ptr, size_of::<T>(), 0);
     }
     drain_wave_queue(world, &mut ctx);
+    restore_replay_ctx(world, ctx);
 }
 
 /// Dispatches one decoded `CmdOpcode` record against `world` and `ctx`.
@@ -1184,9 +1294,73 @@ fn replay_spawn_batch(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]
 
     ctx.comp_ids.clear();
     let mut has_entity_name = false;
+    let mut all_fast = true;
     for col in &ctx.batch_cols {
         ctx.comp_ids.push(col.comp_id);
         has_entity_name |= col.is_entity_name;
+        if let BatchColData::Column { zero_copy, .. } = col.data
+            && !zero_copy
+        {
+            all_fast = false;
+        }
+    }
+
+    // Fast path: all columns are zero-copy (align <= 16) or cached defaults, with no `EntityName`
+    // mirroring and no `on add` lifecycle observers. Pre-compute `(base_ptr, stride)` once so the
+    // `0..count` loop avoids per-row `Vec` clearing, slice bounds checks, and enum matching.
+    if all_fast && !has_entity_name && !ctx.has_on_add {
+        if ctx.comp_ids.len() > 1 {
+            let _ = world.register_dynamic_bundle(&ctx.comp_ids);
+        }
+        ctx.fast_batch_cols.clear();
+        for col in &mut ctx.batch_cols {
+            match &mut col.data {
+                BatchColData::Column { start, stride, .. } => {
+                    let base = if *stride == 0 {
+                        NonNull::<u8>::dangling()
+                    } else {
+                        // SAFETY: `raw.start + count * stride <= payload.len()` was validated above
+                        // and `zero_copy` proved `payload.as_ptr().add(start)` is aligned to `col.align`.
+                        unsafe { NonNull::new_unchecked(payload.as_ptr().add(*start).cast_mut()) }
+                    };
+                    ctx.fast_batch_cols.push((base, *stride));
+                }
+                BatchColData::Default(def_buf) => {
+                    let base = NonNull::from_ptr_nonnull(def_buf.owning_ptr().as_ptr());
+                    ctx.fast_batch_cols.push((base, 0));
+                }
+            }
+        }
+        if ctx.comp_ids.len() == 1 {
+            let cid = ctx.comp_ids[0];
+            let (base, stride) = ctx.fast_batch_cols[0];
+            for row in 0..count {
+                let mut em = world.spawn_empty();
+                // SAFETY: `row < count`, so `row * stride < raw.len`, `base + row * stride` is
+                // aligned to `col.align` and valid for `stride` POD bytes (`drop = None`).
+                let ptr = unsafe { NonNull::new_unchecked(base.as_ptr().add(row * stride)) };
+                // SAFETY: `cid` is registered in `world` and `ptr` holds valid POD bytes.
+                unsafe { em.insert_by_id(cid, OwningPtr::new(ptr)) };
+            }
+        } else {
+            let comp_ids = &ctx.comp_ids;
+            let fast_cols = &ctx.fast_batch_cols;
+            for row in 0..count {
+                let mut em = world.spawn_empty();
+                // SAFETY: Every `ComponentId` in `comp_ids` is registered in `world`, and every
+                // `base + row * stride` points to valid, aligned POD bytes (`drop = None`).
+                unsafe {
+                    em.insert_by_ids(
+                        comp_ids,
+                        fast_cols.iter().map(|&(base, stride)| {
+                            OwningPtr::new(NonNull::new_unchecked(base.as_ptr().add(row * stride)))
+                        }),
+                    );
+                }
+            }
+        }
+        ctx.fast_batch_cols.clear();
+        return;
     }
 
     let mut batch_cols = core::mem::take(&mut ctx.batch_cols);
@@ -1283,13 +1457,20 @@ fn replay_despawn(
         return;
     };
     if !ctx.has_on_remove {
-        if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
+        if ctx.has_relation_edges
+            && let Some(mut edges) = world.get_resource_mut::<RelationEdges>()
+        {
             edges.remove_entity(entity);
+            ctx.has_relation_edges = !edges.is_empty();
         }
-        if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
-            rt.prune_entity_observers(EntityBits(entity.to_bits()));
+        if ctx.has_entity_observers {
+            let pruned = world
+                .get_resource_mut::<KalpaRuntimeState>()
+                .is_some_and(|mut rt| rt.prune_entity_observers(EntityBits(entity.to_bits())));
+            if pruned {
+                ctx.refresh_observer_flags(world);
+            }
         }
-        ctx.refresh_observer_flags(world);
         let _ = world.despawn(entity);
         return;
     }
@@ -1324,13 +1505,20 @@ fn replay_despawn(
         let h = ctx.despawn_handles[i];
         fire_lifecycle_observers(world, ctx, h, OBS_FLAG_ON_REMOVE, entity, depth);
     }
-    if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
+    if ctx.has_relation_edges
+        && let Some(mut edges) = world.get_resource_mut::<RelationEdges>()
+    {
         edges.remove_entity(entity);
+        ctx.has_relation_edges = !edges.is_empty();
     }
-    if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
-        rt.prune_entity_observers(EntityBits(entity.to_bits()));
+    if ctx.has_entity_observers {
+        let pruned = world
+            .get_resource_mut::<KalpaRuntimeState>()
+            .is_some_and(|mut rt| rt.prune_entity_observers(EntityBits(entity.to_bits())));
+        if pruned {
+            ctx.refresh_observer_flags(world);
+        }
     }
-    ctx.refresh_observer_flags(world);
     if world.entities().contains(entity) {
         world.despawn(entity);
     }
@@ -1375,21 +1563,17 @@ fn replay_insert(
             let comp_id = meta.comp_id;
             let need_owned = align > MAX_POD_STACK_ALIGN
                 || (!bytes.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(align));
-            let mut owned_buf = if need_owned {
-                let Ok(b) = AlignedPodBuf::from_slice(bytes, align) else {
-                    return;
-                };
-                Some(b)
-            } else {
-                None
-            };
-            let ptr = if let Some(b) = owned_buf.as_mut() {
-                b.owning_ptr()
-            } else {
-                // SAFETY: `bytes` is aligned to `align` and valid for `meta.size` POD bytes (`drop = None`).
-                unsafe { pod_slice_owning_ptr(bytes) }
-            };
-            if let Ok(mut em) = world.get_entity_mut(entity) {
+            if !need_owned {
+                if let Ok(mut em) = world.get_entity_mut(entity) {
+                    // SAFETY: `bytes` is aligned to `align` and valid for `meta.size` POD bytes (`drop = None`).
+                    let ptr = unsafe { pod_slice_owning_ptr(bytes) };
+                    // SAFETY: `comp_id` is registered in `world` and `ptr` owns matching POD bytes.
+                    unsafe { em.insert_by_id(comp_id, ptr) };
+                }
+            } else if let Ok(mut owned_buf) = AlignedPodBuf::from_slice(bytes, align)
+                && let Ok(mut em) = world.get_entity_mut(entity)
+            {
+                let ptr = owned_buf.owning_ptr();
                 // SAFETY: `comp_id` is registered in `world` and `ptr` owns matching POD bytes.
                 unsafe { em.insert_by_id(comp_id, ptr) };
             }
@@ -1574,12 +1758,7 @@ fn replay_trigger(
         return;
     }
     let event_handle = HandleId(event_raw);
-    let Some(expected_size) = world
-        .get_resource::<KalpaHostRegistry>()
-        .and_then(|reg| reg.get(event_handle))
-        .filter(|e| e.kind == HandleKind::Event)
-        .map(|e| e.size)
-    else {
+    let Some(expected_size) = ctx.event_size(world, event_handle) else {
         return;
     };
     if event_bytes.len() != expected_size {
@@ -1688,27 +1867,36 @@ unsafe fn run_matched_observers_raw(
             faulted: &obs.faulted,
             worker_cmds: parking_lot::Mutex::new(Vec::new()),
         };
-        let initial_slab = core::mem::replace(&mut ctx.observer_cmd_slab, OwnedCmdSlab::empty());
         ctx.observer_slabs.clear();
-        shared.exec_with_reused_worker(initial_slab, &mut ctx.observer_slabs, |sys_ctx_ptr| {
-            // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation, and
-            // `ev_ptr` satisfies caller preconditions for `ev_len` readable bytes.
-            unsafe { (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, ev_len) };
-        });
+        shared.exec_with_reused_worker(
+            &mut ctx.observer_cmd_slab,
+            &mut ctx.observer_worker_scratch,
+            &mut ctx.observer_slabs,
+            |sys_ctx_ptr| {
+                // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation, and
+                // `ev_ptr` satisfies caller preconditions for `ev_len` readable bytes.
+                unsafe { (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, ev_len) };
+            },
+        );
 
-        let mut next_wave = Vec::new();
-        for mut slab in ctx.observer_slabs.drain(..) {
-            if slab.cursor > 0 {
-                next_wave.push(slab);
-            } else {
-                slab.clear_keep_cap();
-                if slab.cap() > ctx.observer_cmd_slab.cap() {
-                    ctx.observer_cmd_slab = slab;
+        if !ctx.observer_slabs.is_empty() {
+            let mut next_wave = ctx.wave_vec_pool.pop().unwrap_or_default();
+            next_wave.clear();
+            for mut slab in ctx.observer_slabs.drain(..) {
+                if slab.cursor > 0 {
+                    next_wave.push(slab);
+                } else {
+                    slab.clear_keep_cap();
+                    if slab.cap() > ctx.observer_cmd_slab.cap() {
+                        ctx.observer_cmd_slab = slab;
+                    }
                 }
             }
-        }
-        if !next_wave.is_empty() {
-            ctx.wave_queue.push_back((next_wave, depth + 1));
+            if !next_wave.is_empty() {
+                ctx.wave_queue.push_back((next_wave, depth + 1));
+            } else if ctx.wave_vec_pool.len() < 8 {
+                ctx.wave_vec_pool.push(next_wave);
+            }
         }
     }
     ctx.matched_obs = observers;
@@ -1860,7 +2048,7 @@ fn replay_observe(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]) {
 
 /// Replays `CmdOpcode::AddRelation` / `RemoveRelation`: updates Bevy `ChildOf` or custom relation
 /// components and `RelationEdges` (strictly after validating handles and entity liveness).
-fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: bool) {
+fn replay_relation(world: &mut World, ctx: &mut ReplayContext, payload: &[u8], add: bool) {
     let mut r = CmdReader::new(payload);
     let (Some(src_ref), Some(dst_ref), Some(rel_raw)) = (r.read_u64(), r.read_u64(), r.read_u32())
     else {
@@ -1933,6 +2121,7 @@ fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: 
                     edges.remove(src, rel_h, old_dst);
                 }
                 edges.add(src, rel_h, dst);
+                ctx.has_relation_edges = !edges.is_empty();
             }
         } else {
             let mut removed = false;
@@ -1949,6 +2138,7 @@ fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: 
             }
             if removed && let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
                 edges.remove(src, rel_h, dst);
+                ctx.has_relation_edges = !edges.is_empty();
             }
         }
     }

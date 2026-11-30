@@ -579,11 +579,20 @@ mod tests {
     fn formats_opaque_resource_tagged_variants_fuel_traversal_and_field_pats() {
         let src = "module demo::p2;\nextern opaque resource SpatialWorld;\nextern fn step(w:&mut SpatialWorld);\nenum E{Unit,Hit{dist:f32}}\n@fuel(2048)\nsys tick(w:&mut SpatialWorld){\nstep(&mut w);\nlet _m=match E::Unit{E::Unit=>0.0,E::Hit{dist,..}=>dist};\nlet _n=query(e:Entity)\n.children_of(e)\n.count();\n}\nschedule Update{tick}\n";
         let formatted = format_kratu(src).expect("formats cleanly");
-        assert!(formatted.contains("extern opaque resource SpatialWorld;\n"), "{formatted}");
-        assert!(formatted.contains("extern fn step(w: &mut SpatialWorld);\n"), "{formatted}");
+        assert!(
+            formatted.contains("extern opaque resource SpatialWorld;\n"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("extern fn step(w: &mut SpatialWorld);\n"),
+            "{formatted}"
+        );
         assert!(formatted.contains("@fuel(2048)\n"), "{formatted}");
         assert!(formatted.contains("step(&mut w);\n"), "{formatted}");
-        assert!(formatted.contains("E::Hit { dist, .. } => dist"), "{formatted}");
+        assert!(
+            formatted.contains("E::Hit { dist, .. } => dist"),
+            "{formatted}"
+        );
         assert!(formatted.contains(".children_of(e)\n"), "{formatted}");
         let twice = format_kratu(&formatted).expect("re-format must succeed");
         assert_eq!(formatted, twice);

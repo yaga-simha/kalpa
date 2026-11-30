@@ -1470,9 +1470,12 @@ fn ved_refresh_systems_world_10hz(
     state: Res<VedState>,
     mut commands: Commands,
 ) {
+    if !state.open || state.active_tab == VedTab::Entity {
+        return;
+    }
     let t = timer.get_or_insert_with(|| Timer::from_seconds(0.1, TimerMode::Repeating));
     t.tick(time.delta());
-    if !t.just_finished() || !state.open {
+    if !t.just_finished() {
         return;
     }
 
@@ -1523,14 +1526,18 @@ fn refresh_world_tab_10hz(world: &mut World) {
         let formatted = format_frame_time(&ft);
         let mut q = world.query_filtered::<&mut Text, With<FrameTimeTelemetryText>>();
         for mut t in q.iter_mut(world) {
-            t.0.clone_from(&formatted);
+            if t.0 != formatted {
+                t.0.clone_from(&formatted);
+            }
         }
     }
     if let Some(snap) = world.get_resource::<InputSnapshot>().copied() {
         let formatted = format_input_snapshot(&snap);
         let mut q = world.query_filtered::<&mut Text, With<InputSnapshotTelemetryText>>();
         for mut t in q.iter_mut(world) {
-            t.0.clone_from(&formatted);
+            if t.0 != formatted {
+                t.0.clone_from(&formatted);
+            }
         }
     }
 
@@ -1539,7 +1546,9 @@ fn refresh_world_tab_10hz(world: &mut World) {
         let footer = format_world_stats(tel);
         let mut q = world.query_filtered::<&mut Text, With<WorldStatsFooterText>>();
         for mut t in q.iter_mut(world) {
-            t.0.clone_from(&footer);
+            if t.0 != footer {
+                t.0.clone_from(&footer);
+            }
         }
     }
 
@@ -1562,11 +1571,16 @@ fn refresh_world_tab_10hz(world: &mut World) {
         }
     }
     for (btn_ent, bg, fg, child_vec) in state_btns {
-        if let Some(mut bg_comp) = world.get_mut::<BackgroundColor>(btn_ent) {
+        if world
+            .get::<BackgroundColor>(btn_ent)
+            .is_some_and(|c| c.0 != bg)
+            && let Some(mut bg_comp) = world.get_mut::<BackgroundColor>(btn_ent)
+        {
             bg_comp.0 = bg;
         }
         for child in child_vec {
             if world.get::<StateVariantButtonText>(child).is_some()
+                && world.get::<TextColor>(child).is_some_and(|c| c.0 != fg)
                 && let Some(mut tc) = world.get_mut::<TextColor>(child)
             {
                 tc.0 = fg;
