@@ -101,7 +101,13 @@ mod tests;
 #[cfg(feature = "kratu-jit")]
 pub use jit_loader::build_host_schema;
 #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
-pub use jit_loader::host_api_syms;
+pub use jit_loader::{host_api_syms, host_api_syms_for_world};
+
+pub(crate) use registry::{
+    register_host_entity_event, register_host_external_set, register_host_leaf_fn,
+    register_host_message, register_host_opaque_resource, register_host_pod_component,
+    register_host_pod_resource, register_host_readonly_component, register_host_sparse_component,
+};
 
 #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
 pub(crate) use jit_loader::discard_compiled_kratu;
@@ -116,7 +122,7 @@ pub use wasm_loader::kalpa_hot_patch_kratu;
 
 use std::path::Path;
 
-use bevy::prelude::{App, World};
+use bevy::prelude::{App, Entity, World};
 use kalpa_abi::{HandleId, SystemEntryFn};
 #[cfg(not(target_arch = "wasm32"))]
 use kalpa_abi::{HostCtx, KalpaHostApi, KalpaResult, LoadCtx, ModCtx};
@@ -194,6 +200,19 @@ impl KalpaWorldExt for World {
 
     fn trigger_once_systems(&mut self) -> usize {
         lifecycle_ffi::trigger_once_systems_impl(self)
+    }
+
+    fn trigger_kalpa_entity_event<T: Copy + Send + Sync + 'static>(
+        &mut self,
+        event_name: &str,
+        target: Entity,
+        payload: &T,
+    ) {
+        cmd_replay::trigger_kalpa_entity_event_impl(self, event_name, target, payload);
+    }
+
+    fn write_schema_manifest(&self, path: &Path) -> std::io::Result<()> {
+        registry::write_schema_manifest_impl(self, path)
     }
 }
 

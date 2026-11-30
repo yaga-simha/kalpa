@@ -15,7 +15,7 @@ use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
 use bevy::time::{Fixed, TimeUpdateStrategy};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use kalpa_runtime::{
+use kalpa::runtime::{
     DEFAULT_MOD_HEAP_LIMIT, KalpaPlugin, KalpaWorldExt, build_host_schema, host_api_syms,
 };
 
@@ -141,8 +141,8 @@ fn press_enter_once(app: &mut App) {
 #[allow(unreachable_pub)]
 mod native_orbit_cube {
     use bevy::prelude::*;
-    use kalpa_abi::InlineStr;
-    use kalpa_sync::{KalpaSyncPlugin, LightParams, MeshSource, SurfaceAssets, SurfaceParams};
+    use kalpa::abi::InlineStr;
+    use kalpa::sync::{KalpaSyncPlugin, LightParams, MeshSource, SurfaceAssets, SurfaceParams};
 
     const COLOR_CYAN: Vec4 = Vec4::new(0.18, 0.76, 1.0, 1.0);
     const COLOR_MAGENTA: Vec4 = Vec4::new(0.96, 0.34, 0.74, 1.0);
@@ -626,7 +626,7 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
         assert_eq!(
             cube_jit
                 .world_mut()
-                .query_filtered::<Entity, With<kalpa_runtime::SurfaceParams>>()
+                .query_filtered::<Entity, With<kalpa::runtime::SurfaceParams>>()
                 .iter(cube_jit.world())
                 .count(),
             13
@@ -746,7 +746,7 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
         let (match_h, wave_h) = {
             let states = arena_jit
                 .world()
-                .resource::<kalpa_runtime::DynamicStates>()
+                .resource::<kalpa::runtime::DynamicStates>()
                 .list_states();
             (
                 states
@@ -762,12 +762,12 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
             )
         };
         let check_arena_jit = |app: &mut App| {
-            let ds = app.world().resource::<kalpa_runtime::DynamicStates>();
+            let ds = app.world().resource::<kalpa::runtime::DynamicStates>();
             assert_eq!(ds.current_variant(match_h), Some(1));
             assert_eq!(ds.current_variant(wave_h), Some(0));
             let scoped = app
                 .world_mut()
-                .query_filtered::<Entity, With<kalpa_runtime::KalpaDespawnOnExit>>()
+                .query_filtered::<Entity, With<kalpa::runtime::KalpaDespawnOnExit>>()
                 .iter(app.world())
                 .count();
             assert_eq!(scoped, 5); // 1 boss + 4 raiders
@@ -775,7 +775,7 @@ fn bench_native_vs_transpiled_vs_jit_10_ticks(c: &mut Criterion) {
         check_arena_jit(&mut arena_jit);
         let reset_arena_jit = |app: &mut App| {
             app.world_mut()
-                .resource_mut::<kalpa_runtime::DynamicStates>()
+                .resource_mut::<kalpa::runtime::DynamicStates>()
                 .set_next_state(match_h, 0, false);
             app.update();
             press_enter_once(app);

@@ -12,7 +12,7 @@ default = []
 # Opt-in fast local relinking via Bevy dynamic_linking (never enable in release builds).
 dev-dylib = ["bevy/dynamic_linking"]
 # Enables live .kratu scripting via Cranelift JIT inside the sandbox.
-kratu-jit = ["kalpa_runtime/kratu-jit"]
+kratu-jit = ["kalpa/kratu-jit"]
 # Opt-in hotpath profiling (ZERO compile cost in normal builds).
 profiling = ["dep:hotpath", "hotpath/hotpath"]
 profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
@@ -32,9 +32,7 @@ bevy = { workspace = true, features = [
     "ui_picking",
     "custom_cursor",
 ] }
-kalpa_abi.workspace = true
-kalpa_runtime.workspace = true
-kalpa_sync.workspace = true
+kalpa = { workspace = true, features = ["3d", "2d", "audio", "avian3d"] }
 ved.workspace = true
 hotpath = { workspace = true, optional = true }
 
@@ -48,7 +46,11 @@ bevy = { workspace = true, features = ["webgpu"] }
 kratu.workspace = true
 
 [dev-dependencies]
+avian3d.workspace = true
 criterion.workspace = true
+kalpa_abi.workspace = true
+kalpa_avian3d.workspace = true
+kalpa_sync.workspace = true
 kratu.workspace = true
 
 [lints]

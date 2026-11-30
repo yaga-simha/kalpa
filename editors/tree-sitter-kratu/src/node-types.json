@@ -88,6 +88,10 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
           "type": "unary_expression",
           "named": true
         },
@@ -187,6 +191,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -281,6 +289,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -368,11 +380,19 @@
           "named": true
         },
         {
+          "type": "sparse_array_entry",
+          "named": true
+        },
+        {
           "type": "string_literal",
           "named": true
         },
         {
           "type": "struct_expression",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -505,6 +525,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -622,6 +646,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -769,6 +797,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -833,6 +865,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -865,6 +901,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -873,7 +921,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -897,6 +953,14 @@
             "named": false
           },
           {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          },
+          {
             "type": "transition",
             "named": false
           },
@@ -915,6 +979,10 @@
       "multiple": false,
       "required": false,
       "types": [
+        {
+          "type": "int_literal",
+          "named": true
+        },
         {
           "type": "meta_kv_list",
           "named": true
@@ -1048,6 +1116,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1241,6 +1313,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -1353,6 +1429,10 @@
         },
         {
           "type": "string_literal",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -1527,6 +1607,10 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
           "type": "unary_expression",
           "named": true
         },
@@ -1661,6 +1745,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1838,6 +1926,10 @@
         },
         {
           "type": "struct_expression",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -2038,6 +2130,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -2137,6 +2233,14 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
+          "type": "tuple_type",
+          "named": true
+        },
+        {
           "type": "unit_literal",
           "named": true
         },
@@ -2165,6 +2269,10 @@
         },
         {
           "type": "query_source",
+          "named": true
+        },
+        {
+          "type": "single_source",
           "named": true
         }
       ]
@@ -2256,6 +2364,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -2383,6 +2495,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -2406,6 +2522,10 @@
           },
           {
             "type": "changed",
+            "named": false
+          },
+          {
+            "type": "children_of",
             "named": false
           },
           {
@@ -2438,6 +2558,10 @@
           },
           {
             "type": "reduce",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -2515,6 +2639,14 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
+            "type": "closure_tuple_param",
+            "named": true
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -2547,6 +2679,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -2555,7 +2699,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -2579,6 +2731,14 @@
             "named": false
           },
           {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          },
+          {
             "type": "transition",
             "named": false
           },
@@ -2589,6 +2749,16 @@
           {
             "type": "when",
             "named": false
+          }
+        ]
+      },
+      "relation": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "path",
+            "named": true
           }
         ]
       }
@@ -2698,6 +2868,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -2756,6 +2930,14 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
+            "type": "closure_tuple_param",
+            "named": true
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -2788,6 +2970,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -2796,7 +2990,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -2820,6 +3022,14 @@
             "named": false
           },
           {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          },
+          {
             "type": "transition",
             "named": false
           },
@@ -2833,6 +3043,21 @@
           }
         ]
       }
+    }
+  },
+  {
+    "type": "closure_tuple_param",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "identifier",
+          "named": true
+        }
+      ]
     }
   },
   {
@@ -2898,6 +3123,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -2930,6 +3159,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -2938,7 +3179,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -2959,6 +3208,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -3070,6 +3327,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -3102,6 +3363,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -3110,7 +3383,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -3131,6 +3412,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -3242,6 +3531,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -3347,6 +3640,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -3411,6 +3708,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -3443,6 +3744,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -3451,7 +3764,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -3472,6 +3793,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -3504,6 +3833,16 @@
     "type": "enum_variant",
     "named": true,
     "fields": {
+      "body": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "field_block",
+            "named": true
+          }
+        ]
+      },
       "name": {
         "multiple": false,
         "required": true,
@@ -3553,6 +3892,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -3585,6 +3928,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -3593,7 +3948,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -3614,6 +3977,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -3715,6 +4086,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -3747,6 +4122,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -3755,7 +4142,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -3776,6 +4171,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -3883,6 +4286,10 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
           "type": "unary_expression",
           "named": true
         },
@@ -3915,6 +4322,10 @@
           },
           {
             "type": "message",
+            "named": false
+          },
+          {
+            "type": "opaque",
             "named": false
           },
           {
@@ -4077,6 +4488,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -4135,6 +4550,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -4167,6 +4586,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -4175,7 +4606,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -4196,6 +4635,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -4302,6 +4749,10 @@
           },
           {
             "type": "children",
+            "named": false
+          },
+          {
+            "type": "children_of",
             "named": false
           },
           {
@@ -4421,7 +4872,19 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
             "type": "once",
+            "named": false
+          },
+          {
+            "type": "opaque",
             "named": false
           },
           {
@@ -4433,7 +4896,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -4477,6 +4948,10 @@
             "named": false
           },
           {
+            "type": "single",
+            "named": false
+          },
+          {
             "type": "spawn",
             "named": false
           },
@@ -4502,6 +4977,10 @@
           },
           {
             "type": "tag",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -4689,6 +5168,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -4780,6 +5263,10 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
           "type": "unit_literal",
           "named": true
         }
@@ -4839,6 +5326,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -4871,6 +5362,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -4879,7 +5382,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -4900,6 +5411,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -5001,6 +5520,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -5025,6 +5548,180 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "field_pattern",
+    "named": true,
+    "fields": {
+      "field": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "Entity",
+            "named": false
+          },
+          {
+            "type": "InlineStr",
+            "named": false
+          },
+          {
+            "type": "None",
+            "named": false
+          },
+          {
+            "type": "Option",
+            "named": false
+          },
+          {
+            "type": "Some",
+            "named": false
+          },
+          {
+            "type": "add",
+            "named": false
+          },
+          {
+            "type": "add_relation",
+            "named": false
+          },
+          {
+            "type": "after",
+            "named": false
+          },
+          {
+            "type": "before",
+            "named": false
+          },
+          {
+            "type": "chain",
+            "named": false
+          },
+          {
+            "type": "children",
+            "named": false
+          },
+          {
+            "type": "children_of",
+            "named": false
+          },
+          {
+            "type": "despawn",
+            "named": false
+          },
+          {
+            "type": "do",
+            "named": false
+          },
+          {
+            "type": "entity",
+            "named": false
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "in_state",
+            "named": false
+          },
+          {
+            "type": "insert",
+            "named": false
+          },
+          {
+            "type": "messages",
+            "named": false
+          },
+          {
+            "type": "of",
+            "named": false
+          },
+          {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
+            "type": "post",
+            "named": false
+          },
+          {
+            "type": "pre",
+            "named": false
+          },
+          {
+            "type": "prefab",
+            "named": false
+          },
+          {
+            "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
+            "named": false
+          },
+          {
+            "type": "remove",
+            "named": false
+          },
+          {
+            "type": "remove_relation",
+            "named": false
+          },
+          {
+            "type": "require",
+            "named": false
+          },
+          {
+            "type": "send",
+            "named": false
+          },
+          {
+            "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          },
+          {
+            "type": "transition",
+            "named": false
+          },
+          {
+            "type": "trigger",
+            "named": false
+          },
+          {
+            "type": "when",
+            "named": false
+          }
+        ]
+      },
+      "pattern": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "pattern",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -5090,6 +5787,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -5122,6 +5823,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -5130,7 +5843,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -5151,6 +5872,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -5252,6 +5981,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -5284,6 +6017,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -5292,7 +6037,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -5313,6 +6066,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -5417,6 +6178,10 @@
           },
           {
             "type": "string_literal",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -5592,6 +6357,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -5684,6 +6453,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -5716,6 +6489,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -5724,7 +6509,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -5745,6 +6538,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -5793,6 +6594,44 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "fsm_hook",
+    "named": true,
+    "fields": {
+      "closure": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "block",
+            "named": true
+          },
+          {
+            "type": "closure",
+            "named": true
+          }
+        ]
+      },
+      "kind": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          }
+        ]
+      }
     }
   },
   {
@@ -5900,6 +6739,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -5909,6 +6752,10 @@
           },
           {
             "type": "|",
+            "named": false
+          },
+          {
+            "type": "||",
             "named": false
           }
         ]
@@ -5972,6 +6819,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -6004,6 +6855,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -6012,7 +6875,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -6033,6 +6904,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -6152,6 +7031,14 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
+            "type": "closure_tuple_param",
+            "named": true
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -6184,6 +7071,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -6192,7 +7091,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -6213,6 +7120,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -6288,6 +7203,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -6320,6 +7239,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -6328,7 +7259,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -6349,6 +7288,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -6393,6 +7340,21 @@
           }
         ]
       }
+    }
+  },
+  {
+    "type": "fsm_variant_body",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "fsm_hook",
+          "named": true
+        }
+      ]
     }
   },
   {
@@ -6501,6 +7463,10 @@
           },
           {
             "type": "string_literal",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -6698,6 +7664,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -6841,6 +7811,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -6992,6 +7966,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -7084,6 +8062,10 @@
         },
         {
           "type": "struct_expression",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -7202,6 +8184,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -7227,9 +8213,19 @@
     "type": "let_statement",
     "named": true,
     "fields": {
+      "else_block": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "block",
+            "named": true
+          }
+        ]
+      },
       "name": {
         "multiple": false,
-        "required": true,
+        "required": false,
         "types": [
           {
             "type": "Entity",
@@ -7276,6 +8272,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -7308,6 +8308,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -7316,7 +8328,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -7340,6 +8360,14 @@
             "named": false
           },
           {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          },
+          {
             "type": "transition",
             "named": false
           },
@@ -7350,6 +8378,16 @@
           {
             "type": "when",
             "named": false
+          }
+        ]
+      },
+      "pattern": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "pattern",
+            "named": true
           }
         ]
       },
@@ -7445,6 +8483,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -7585,6 +8627,10 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
           "type": "unary_expression",
           "named": true
         },
@@ -7697,6 +8743,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -7900,6 +8950,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -7984,6 +9038,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -8016,6 +9074,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -8024,7 +9094,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -8045,6 +9123,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -8159,6 +9245,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -8191,6 +9281,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -8199,7 +9301,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -8220,6 +9330,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -8387,6 +9505,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -8419,6 +9541,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -8427,7 +9561,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -8448,6 +9590,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -8547,6 +9697,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -8579,6 +9733,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -8587,7 +9753,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -8608,6 +9782,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -8695,6 +9877,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -8727,6 +9913,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -8735,7 +9933,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -8756,6 +9962,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -8888,6 +10102,10 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
           "type": "unary_expression",
           "named": true
         },
@@ -8916,13 +10134,28 @@
   {
     "type": "pattern",
     "named": true,
-    "fields": {},
+    "fields": {
+      "name": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "path",
+            "named": true
+          }
+        ]
+      }
+    },
     "children": {
-      "multiple": false,
+      "multiple": true,
       "required": false,
       "types": [
         {
           "type": "boolean_literal",
+          "named": true
+        },
+        {
+          "type": "identifier",
           "named": true
         },
         {
@@ -8939,6 +10172,224 @@
         },
         {
           "type": "some_pattern",
+          "named": true
+        },
+        {
+          "type": "struct_pattern",
+          "named": true
+        },
+        {
+          "type": "tuple_pattern",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "prefab_declaration",
+    "named": true,
+    "fields": {
+      "body": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "spawn_body",
+            "named": true
+          }
+        ]
+      },
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "Entity",
+            "named": false
+          },
+          {
+            "type": "InlineStr",
+            "named": false
+          },
+          {
+            "type": "None",
+            "named": false
+          },
+          {
+            "type": "Option",
+            "named": false
+          },
+          {
+            "type": "Some",
+            "named": false
+          },
+          {
+            "type": "add",
+            "named": false
+          },
+          {
+            "type": "add_relation",
+            "named": false
+          },
+          {
+            "type": "after",
+            "named": false
+          },
+          {
+            "type": "before",
+            "named": false
+          },
+          {
+            "type": "chain",
+            "named": false
+          },
+          {
+            "type": "children",
+            "named": false
+          },
+          {
+            "type": "children_of",
+            "named": false
+          },
+          {
+            "type": "despawn",
+            "named": false
+          },
+          {
+            "type": "do",
+            "named": false
+          },
+          {
+            "type": "entity",
+            "named": false
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "in_state",
+            "named": false
+          },
+          {
+            "type": "insert",
+            "named": false
+          },
+          {
+            "type": "messages",
+            "named": false
+          },
+          {
+            "type": "of",
+            "named": false
+          },
+          {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
+            "type": "post",
+            "named": false
+          },
+          {
+            "type": "pre",
+            "named": false
+          },
+          {
+            "type": "prefab",
+            "named": false
+          },
+          {
+            "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
+            "named": false
+          },
+          {
+            "type": "remove",
+            "named": false
+          },
+          {
+            "type": "remove_relation",
+            "named": false
+          },
+          {
+            "type": "require",
+            "named": false
+          },
+          {
+            "type": "send",
+            "named": false
+          },
+          {
+            "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          },
+          {
+            "type": "transition",
+            "named": false
+          },
+          {
+            "type": "trigger",
+            "named": false
+          },
+          {
+            "type": "when",
+            "named": false
+          }
+        ]
+      },
+      "parameters": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "parameter_list",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "prefab_spread_entry",
+    "named": true,
+    "fields": {
+      "prefab": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "path",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "argument_list",
           "named": true
         }
       ]
@@ -9022,6 +10473,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -9054,6 +10509,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -9062,7 +10529,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -9083,6 +10558,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -9154,6 +10637,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -9186,6 +10673,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -9194,7 +10693,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -9215,6 +10722,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -9332,6 +10847,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -9423,6 +10942,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -9526,6 +11049,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -9625,6 +11152,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -9657,6 +11188,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -9665,7 +11208,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -9686,6 +11237,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -9790,6 +11349,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -9901,6 +11464,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -9933,6 +11500,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -9941,7 +11520,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -9962,6 +11549,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -10086,6 +11681,10 @@
           },
           {
             "type": "string_literal",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -10339,6 +11938,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -10371,6 +11974,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -10379,7 +11994,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -10400,6 +12023,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -10507,6 +12138,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -10532,6 +12167,21 @@
           }
         ]
       }
+    }
+  },
+  {
+    "type": "single_source",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "query_term",
+          "named": true
+        }
+      ]
     }
   },
   {
@@ -10623,6 +12273,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -10711,6 +12365,10 @@
           "named": true
         },
         {
+          "type": "prefab_declaration",
+          "named": true
+        },
+        {
           "type": "relation_declaration",
           "named": true
         },
@@ -10747,6 +12405,208 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "sparse_array_entry",
+    "named": true,
+    "fields": {
+      "index": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "array_expression",
+            "named": true
+          },
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "block",
+            "named": true
+          },
+          {
+            "type": "boolean_literal",
+            "named": true
+          },
+          {
+            "type": "call_expression",
+            "named": true
+          },
+          {
+            "type": "cast_expression",
+            "named": true
+          },
+          {
+            "type": "chain_expression",
+            "named": true
+          },
+          {
+            "type": "field_expression",
+            "named": true
+          },
+          {
+            "type": "float_literal",
+            "named": true
+          },
+          {
+            "type": "if_expression",
+            "named": true
+          },
+          {
+            "type": "in_state_expression",
+            "named": true
+          },
+          {
+            "type": "index_expression",
+            "named": true
+          },
+          {
+            "type": "int_literal",
+            "named": true
+          },
+          {
+            "type": "match_expression",
+            "named": true
+          },
+          {
+            "type": "none_expression",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "path",
+            "named": true
+          },
+          {
+            "type": "some_expression",
+            "named": true
+          },
+          {
+            "type": "string_literal",
+            "named": true
+          },
+          {
+            "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
+            "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "unit_literal",
+            "named": true
+          }
+        ]
+      },
+      "value": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "array_expression",
+            "named": true
+          },
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "block",
+            "named": true
+          },
+          {
+            "type": "boolean_literal",
+            "named": true
+          },
+          {
+            "type": "call_expression",
+            "named": true
+          },
+          {
+            "type": "cast_expression",
+            "named": true
+          },
+          {
+            "type": "chain_expression",
+            "named": true
+          },
+          {
+            "type": "field_expression",
+            "named": true
+          },
+          {
+            "type": "float_literal",
+            "named": true
+          },
+          {
+            "type": "if_expression",
+            "named": true
+          },
+          {
+            "type": "in_state_expression",
+            "named": true
+          },
+          {
+            "type": "index_expression",
+            "named": true
+          },
+          {
+            "type": "int_literal",
+            "named": true
+          },
+          {
+            "type": "match_expression",
+            "named": true
+          },
+          {
+            "type": "none_expression",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "path",
+            "named": true
+          },
+          {
+            "type": "some_expression",
+            "named": true
+          },
+          {
+            "type": "string_literal",
+            "named": true
+          },
+          {
+            "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
+            "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "unit_literal",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -10848,6 +12708,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -10920,6 +12784,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -10952,6 +12820,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -10960,7 +12840,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -10981,6 +12869,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -11082,6 +12978,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -11107,6 +13007,10 @@
         },
         {
           "type": "component_init_entry",
+          "named": true
+        },
+        {
+          "type": "prefab_spread_entry",
           "named": true
         }
       ]
@@ -11181,6 +13085,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -11213,6 +13121,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -11221,7 +13141,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -11242,6 +13170,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -11274,6 +13210,30 @@
     "type": "state_variant",
     "named": true,
     "fields": {
+      "body": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "field_block",
+            "named": true
+          },
+          {
+            "type": "fsm_variant_body",
+            "named": true
+          }
+        ]
+      },
+      "fields": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "field_block",
+            "named": true
+          }
+        ]
+      },
       "name": {
         "multiple": false,
         "required": true,
@@ -11323,6 +13283,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -11355,6 +13319,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -11363,7 +13339,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -11384,6 +13368,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -11490,6 +13482,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -11522,6 +13518,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -11530,7 +13538,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -11551,6 +13567,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -11593,6 +13617,200 @@
           }
         ]
       }
+    }
+  },
+  {
+    "type": "struct_pattern",
+    "named": true,
+    "fields": {
+      "field": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "Entity",
+            "named": false
+          },
+          {
+            "type": "InlineStr",
+            "named": false
+          },
+          {
+            "type": "None",
+            "named": false
+          },
+          {
+            "type": "Option",
+            "named": false
+          },
+          {
+            "type": "Some",
+            "named": false
+          },
+          {
+            "type": "add",
+            "named": false
+          },
+          {
+            "type": "add_relation",
+            "named": false
+          },
+          {
+            "type": "after",
+            "named": false
+          },
+          {
+            "type": "before",
+            "named": false
+          },
+          {
+            "type": "chain",
+            "named": false
+          },
+          {
+            "type": "children",
+            "named": false
+          },
+          {
+            "type": "children_of",
+            "named": false
+          },
+          {
+            "type": "despawn",
+            "named": false
+          },
+          {
+            "type": "do",
+            "named": false
+          },
+          {
+            "type": "entity",
+            "named": false
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "in_state",
+            "named": false
+          },
+          {
+            "type": "insert",
+            "named": false
+          },
+          {
+            "type": "messages",
+            "named": false
+          },
+          {
+            "type": "of",
+            "named": false
+          },
+          {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
+            "type": "post",
+            "named": false
+          },
+          {
+            "type": "pre",
+            "named": false
+          },
+          {
+            "type": "prefab",
+            "named": false
+          },
+          {
+            "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
+            "named": false
+          },
+          {
+            "type": "remove",
+            "named": false
+          },
+          {
+            "type": "remove_relation",
+            "named": false
+          },
+          {
+            "type": "require",
+            "named": false
+          },
+          {
+            "type": "send",
+            "named": false
+          },
+          {
+            "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
+            "named": false
+          },
+          {
+            "type": "transition",
+            "named": false
+          },
+          {
+            "type": "trigger",
+            "named": false
+          },
+          {
+            "type": "when",
+            "named": false
+          }
+        ]
+      },
+      "name": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "path",
+            "named": true
+          }
+        ]
+      },
+      "pattern": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "pattern",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "field_pattern",
+          "named": true
+        }
+      ]
     }
   },
   {
@@ -11648,6 +13866,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -11680,6 +13902,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -11688,7 +13922,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -11709,6 +13951,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -11810,6 +14060,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -11842,6 +14096,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -11850,7 +14116,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -11871,6 +14145,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -11952,6 +14234,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -11984,6 +14270,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -11992,7 +14290,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -12013,6 +14319,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -12109,6 +14423,10 @@
             "named": false
           },
           {
+            "type": "children_of",
+            "named": false
+          },
+          {
             "type": "despawn",
             "named": false
           },
@@ -12141,6 +14459,18 @@
             "named": false
           },
           {
+            "type": "on_enter",
+            "named": false
+          },
+          {
+            "type": "on_exit",
+            "named": false
+          },
+          {
+            "type": "opaque",
+            "named": false
+          },
+          {
             "type": "post",
             "named": false
           },
@@ -12149,7 +14479,15 @@
             "named": false
           },
           {
+            "type": "prefab",
+            "named": false
+          },
+          {
             "type": "query",
+            "named": false
+          },
+          {
+            "type": "related_from",
             "named": false
           },
           {
@@ -12170,6 +14508,14 @@
           },
           {
             "type": "set",
+            "named": false
+          },
+          {
+            "type": "single",
+            "named": false
+          },
+          {
+            "type": "tick",
             "named": false
           },
           {
@@ -12277,6 +14623,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -12371,6 +14721,10 @@
             "named": true
           },
           {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
             "type": "unary_expression",
             "named": true
           },
@@ -12380,6 +14734,139 @@
           }
         ]
       }
+    }
+  },
+  {
+    "type": "tuple_expression",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "array_expression",
+          "named": true
+        },
+        {
+          "type": "binary_expression",
+          "named": true
+        },
+        {
+          "type": "block",
+          "named": true
+        },
+        {
+          "type": "boolean_literal",
+          "named": true
+        },
+        {
+          "type": "call_expression",
+          "named": true
+        },
+        {
+          "type": "cast_expression",
+          "named": true
+        },
+        {
+          "type": "chain_expression",
+          "named": true
+        },
+        {
+          "type": "field_expression",
+          "named": true
+        },
+        {
+          "type": "float_literal",
+          "named": true
+        },
+        {
+          "type": "if_expression",
+          "named": true
+        },
+        {
+          "type": "in_state_expression",
+          "named": true
+        },
+        {
+          "type": "index_expression",
+          "named": true
+        },
+        {
+          "type": "int_literal",
+          "named": true
+        },
+        {
+          "type": "match_expression",
+          "named": true
+        },
+        {
+          "type": "none_expression",
+          "named": true
+        },
+        {
+          "type": "parenthesized_expression",
+          "named": true
+        },
+        {
+          "type": "path",
+          "named": true
+        },
+        {
+          "type": "some_expression",
+          "named": true
+        },
+        {
+          "type": "string_literal",
+          "named": true
+        },
+        {
+          "type": "struct_expression",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
+          "type": "unary_expression",
+          "named": true
+        },
+        {
+          "type": "unit_literal",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "tuple_pattern",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "pattern",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "tuple_type",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "type",
+          "named": true
+        }
+      ]
     }
   },
   {
@@ -12404,6 +14891,10 @@
         },
         {
           "type": "path",
+          "named": true
+        },
+        {
+          "type": "tuple_type",
           "named": true
         },
         {
@@ -12549,6 +15040,10 @@
           },
           {
             "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -12703,6 +15198,10 @@
           "named": true
         },
         {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
           "type": "unit_literal",
           "named": true
         }
@@ -12837,6 +15336,10 @@
           },
           {
             "type": "string_literal",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -13203,6 +15706,10 @@
     "named": false
   },
   {
+    "type": "children_of",
+    "named": false
+  },
+  {
     "type": "component",
     "named": false
   },
@@ -13360,7 +15867,19 @@
     "named": false
   },
   {
+    "type": "on_enter",
+    "named": false
+  },
+  {
+    "type": "on_exit",
+    "named": false
+  },
+  {
     "type": "once",
+    "named": false
+  },
+  {
+    "type": "opaque",
     "named": false
   },
   {
@@ -13369,6 +15888,10 @@
   },
   {
     "type": "pre",
+    "named": false
+  },
+  {
+    "type": "prefab",
     "named": false
   },
   {
@@ -13381,6 +15904,10 @@
   },
   {
     "type": "reduce",
+    "named": false
+  },
+  {
+    "type": "related_from",
     "named": false
   },
   {
@@ -13424,6 +15951,10 @@
     "named": false
   },
   {
+    "type": "single",
+    "named": false
+  },
+  {
     "type": "spawn",
     "named": false
   },
@@ -13449,6 +15980,10 @@
   },
   {
     "type": "tag",
+    "named": false
+  },
+  {
+    "type": "tick",
     "named": false
   },
   {

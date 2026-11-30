@@ -56,11 +56,12 @@
 //! ```
 
 use bevy::prelude::*;
-use kalpa_abi::InlineStr;
+use kalpa::KalpaDefaultPlugins;
+use kalpa::abi::InlineStr;
 #[cfg(feature = "kratu-jit")]
-use kalpa_runtime::KalpaModuleAsset;
-use kalpa_runtime::{
-    CameraParams, EntityName, KalpaPlugin, LightParams, MeshSource, ShaderUniforms, SurfaceAssets,
+use kalpa::runtime::KalpaModuleAsset;
+use kalpa::runtime::{
+    CameraParams, EntityName, LightParams, MeshSource, ShaderUniforms, SurfaceAssets,
     SurfaceParams, sim_should_run,
 };
 use ved::{VedInputFocus, VedPlugin, VedState};
@@ -135,7 +136,7 @@ fn main() {
         ..default()
     };
     #[cfg(target_arch = "wasm32")]
-    let plugins = DefaultPlugins
+    let plugins = KalpaDefaultPlugins
         .set(log_plugin)
         .set(AssetPlugin {
             meta_check: bevy::asset::AssetMetaCheck::Never,
@@ -150,10 +151,9 @@ fn main() {
             ..default()
         });
     #[cfg(not(target_arch = "wasm32"))]
-    let plugins = DefaultPlugins.set(log_plugin);
+    let plugins = KalpaDefaultPlugins.set(log_plugin);
     app.add_plugins((
         plugins,
-        KalpaPlugin::default(),
         VedPlugin {
             assets_root: resolve_assets_dir(),
             ..Default::default()
@@ -359,7 +359,7 @@ fn reset_sandbox(commands: &mut Commands, cubes: &mut CubeQuery<CubeSurfaceRow>)
         });
         // If a broken reload despawned or failed to spawn "hero_cube", force a full script reload.
         if !found_hero {
-            commands.queue(|world: &mut World| kalpa_runtime::reload_kratu_assets(world));
+            commands.queue(|world: &mut World| kalpa::runtime::reload_kratu_assets(world));
         }
     }
 

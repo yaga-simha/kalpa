@@ -118,6 +118,7 @@ use kalpa_abi::{
     FIELD_TYPE_U8, FIELD_TYPE_U16, FIELD_TYPE_U32, FIELD_TYPE_U64, FIELD_TYPE_VEC2,
     FIELD_TYPE_VEC3, FIELD_TYPE_VEC4,
 };
+use serde::{Deserialize, Serialize};
 
 /// Standard 64-bit FNV-1a offset basis (`0xcbf29ce484222325`).
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -279,6 +280,25 @@ pub fn kratu_mouse_button_bit(name: &str) -> Option<u32> {
     }
 }
 
+/// Maps a Kratu `GamepadButton::*` variant name to its bit index in `InputSnapshot::gamepad_buttons`.
+pub fn kratu_gamepad_button_bit(name: &str) -> Option<u32> {
+    match name {
+        "South" => Some(0),
+        "East" => Some(1),
+        "West" => Some(2),
+        "North" => Some(3),
+        "LeftTrigger" | "L1" => Some(4),
+        "RightTrigger" | "R1" => Some(5),
+        "DPadUp" => Some(6),
+        "DPadDown" => Some(7),
+        "DPadLeft" => Some(8),
+        "DPadRight" => Some(9),
+        "Start" => Some(10),
+        "Select" => Some(11),
+        _ => None,
+    }
+}
+
 /// Pipe-delimited Bevy `KeyCode::*` names ordered strictly by `kratu_key_bit` index (`0..=81`).
 const BEVY_KEY_CODES: &str = "KeyCode::KeyA|KeyCode::KeyB|KeyCode::KeyC|KeyCode::KeyD|KeyCode::KeyE|KeyCode::KeyF|KeyCode::KeyG|KeyCode::KeyH|KeyCode::KeyI|KeyCode::KeyJ|KeyCode::KeyK|KeyCode::KeyL|KeyCode::KeyM|KeyCode::KeyN|KeyCode::KeyO|KeyCode::KeyP|KeyCode::KeyQ|KeyCode::KeyR|KeyCode::KeyS|KeyCode::KeyT|KeyCode::KeyU|KeyCode::KeyV|KeyCode::KeyW|KeyCode::KeyX|KeyCode::KeyY|KeyCode::KeyZ|KeyCode::Digit0|KeyCode::Digit1|KeyCode::Digit2|KeyCode::Digit3|KeyCode::Digit4|KeyCode::Digit5|KeyCode::Digit6|KeyCode::Digit7|KeyCode::Digit8|KeyCode::Digit9|KeyCode::ArrowUp|KeyCode::ArrowDown|KeyCode::ArrowLeft|KeyCode::ArrowRight|KeyCode::Space|KeyCode::Enter|KeyCode::Escape|KeyCode::Backspace|KeyCode::Tab|KeyCode::ShiftLeft|KeyCode::ShiftRight|KeyCode::ControlLeft|KeyCode::ControlRight|KeyCode::AltLeft|KeyCode::AltRight|KeyCode::SuperLeft|KeyCode::SuperRight|KeyCode::F1|KeyCode::F2|KeyCode::F3|KeyCode::F4|KeyCode::F5|KeyCode::F6|KeyCode::F7|KeyCode::F8|KeyCode::F9|KeyCode::F10|KeyCode::F11|KeyCode::F12|KeyCode::Minus|KeyCode::Equal|KeyCode::BracketLeft|KeyCode::BracketRight|KeyCode::Backslash|KeyCode::Semicolon|KeyCode::Quote|KeyCode::Backquote|KeyCode::Comma|KeyCode::Period|KeyCode::Slash|KeyCode::Delete|KeyCode::Home|KeyCode::End|KeyCode::PageUp|KeyCode::PageDown|KeyCode::CapsLock";
 /// Pipe-delimited Bevy `MouseButton::*` names ordered strictly by `kratu_mouse_button_bit` (`0..=4`).
@@ -292,46 +312,135 @@ pub fn kratu_mouse_button_bit_to_bevy(bit: u32) -> Option<&'static str> {
     BEVY_MOUSE_BUTTONS.split('|').nth(bit as usize)
 }
 
-/// Host-provided schema registry passed to [`crate::analyze`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HostSchema {
-    /// Host components (`Transform`, `GlobalTransform`, `SurfaceParams`, `DespawnOnExit`, `ChildOf`, etc.).
-    pub components: Vec<HostTypeSchema>,
-    /// Host resources (`FrameTime`, `InputSnapshot`, `TransformLayout`).
-    pub resources: Vec<HostTypeSchema>,
-    /// Host events (`extern event` / `extern entity event`).
-    pub events: Vec<HostTypeSchema>,
-    /// Host messages (`AppExit`, etc.).
-    pub messages: Vec<HostTypeSchema>,
-    /// Host pure leaf functions (`math::quat_from_euler`, `noise::fbm3`, etc.).
-    pub extern_fns: Vec<HostFnSig>,
-    /// Host external system paths (`host::sync_bounds`, etc.).
-    pub extern_systems: Vec<String>,
-    /// Host external `SystemSet` paths (`host::PhysicsSet`, etc.).
-    pub extern_sets: Vec<String>,
+/// Category of a host-exposed ECS item or leaf symbol inside [`HostSchema`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HostItemKind {
+    /// Dense or sparse ECS component.
+    #[default]
+    Component,
+    /// Singleton POD resource.
+    Resource,
+    /// Non-POD opaque host resource borrowed via Slot 4 `res_ptr`.
+    OpaqueResource,
+    /// Global observer event.
+    Event,
+    /// Entity-targeted observer event.
+    EntityEvent,
+    /// Double-buffered message type.
+    Message,
+    /// Host Bevy `SystemSet`.
+    Set,
+    /// Direct-linked C ABI leaf function.
+    ExternFn,
 }
 
-/// Schema descriptor for a host-provided POD component, resource, event, or message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Calling convention mode for `extern fn` parameters.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternParamMode {
+    /// Pass POD value by value (or stack pointer for >16 B aggregates).
+    #[default]
+    Value,
+    /// Pass shared reference `&T` / `&OpaqueResource`.
+    Ref,
+    /// Pass mutable reference `&mut T` / `&mut OpaqueResource`.
+    RefMut,
+}
+
+/// Catalog entry for a host symbol belonging to an unenabled Cargo feature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisabledFeatureSymbol {
+    /// Canonical Kratu symbol path (e.g. `"SpriteParams"`, `"avian::raycast"`).
+    pub canonical_name: String,
+    /// Item kind.
+    pub kind: HostItemKind,
+    /// Cargo feature required to enable it (e.g. `"kalpa/bevy_sprite"`, `"kalpa/avian3d"`).
+    pub required_feature: String,
+}
+
+/// Host-provided schema registry passed to [`crate::analyze`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSchema {
+    /// Host components (`Transform`, `GlobalTransform`, `SurfaceParams`, `DespawnOnExit`, `ChildOf`, etc.).
+    #[serde(default)]
+    pub components: Vec<HostTypeSchema>,
+    /// Host resources (`FrameTime`, `InputSnapshot`, `TransformLayout`, `SpatialWorld`, etc.).
+    #[serde(default)]
+    pub resources: Vec<HostTypeSchema>,
+    /// Host events (`extern event` / `extern entity event`).
+    #[serde(default)]
+    pub events: Vec<HostTypeSchema>,
+    /// Host messages (`AppExit`, `PlaySound`, etc.).
+    #[serde(default)]
+    pub messages: Vec<HostTypeSchema>,
+    /// Host pure leaf functions (`math::quat_from_euler`, `avian::raycast`, etc.).
+    #[serde(default)]
+    pub extern_fns: Vec<HostFnSig>,
+    /// Host external system paths (`host::sync_bounds`, etc.).
+    #[serde(default)]
+    pub extern_systems: Vec<String>,
+    /// Host external `SystemSet` paths (`host::PhysicsSet`, `avian::PhysicsSystems`, etc.).
+    #[serde(default)]
+    pub extern_sets: Vec<String>,
+    /// Catalog of known feature-gated symbols that are disabled in the current build.
+    #[serde(default)]
+    pub disabled_catalog: Vec<DisabledFeatureSymbol>,
+}
+
+/// Schema descriptor for a host-provided POD component, resource, opaque resource, event, or message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostTypeSchema {
-    /// Canonical type name as referenced in Kratu source (e.g. `"Transform"`).
+    /// Canonical type name as referenced in Kratu source (e.g. `"Transform"`, `"SpriteParams"`).
+    #[serde(alias = "canonical_name")]
     pub name: String,
+    /// Host item category.
+    #[serde(default)]
+    pub kind: HostItemKind,
     /// 64-bit FNV-1a schema hash (`0` skips hash check during `resolve_handle`).
+    #[serde(default)]
     pub schema_hash: u64,
-    /// Total byte size.
+    /// Total byte size (`0` for tags and opaque resources).
+    #[serde(default)]
     pub size: u32,
-    /// Byte alignment.
+    /// Byte alignment (`1` for tags and opaque resources).
+    #[serde(default)]
     pub align: u32,
     /// True for read-only host types (`GlobalTransform`, `FrameTime`, `InputSnapshot`, `TransformLayout`, `ChildOf`).
+    #[serde(default)]
     pub readonly: bool,
+    /// True if stored as `@sparse` (`COL_FLAG_SPARSE` / `COMP_FLAG_SPARSE`).
+    #[serde(default)]
+    pub is_sparse: bool,
     /// POD fields in declaration/layout order.
+    #[serde(default)]
     pub fields: Vec<HostFieldSchema>,
-    /// Exact default byte image (`size` bytes) for partial struct literal initialization.
+    /// Exact default byte image (`size` bytes) for partial struct literal initialization (empty for opaque resources).
+    #[serde(default)]
     pub default_bytes: Vec<u8>,
+    /// Canonical Rust import path for graduated transpilation (e.g. `"kalpa_sync::SurfaceParams"`).
+    #[serde(default)]
+    pub rust_import_path: String,
+    /// Optional Bevy plugin path required in graduated `app.add_plugins(...)`.
+    #[serde(default)]
+    pub rust_plugin_path: Option<String>,
+    /// Optional Cargo feature gate on `kalpa` (e.g. `"kalpa/bevy_sprite"`).
+    #[serde(default)]
+    pub required_feature: Option<String>,
+}
+
+impl HostTypeSchema {
+    /// Returns the canonical Kratu type name.
+    pub fn canonical_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns `true` when this entry describes an `extern opaque resource`.
+    pub fn is_opaque(&self) -> bool {
+        self.kind == HostItemKind::OpaqueResource
+    }
 }
 
 /// Field descriptor inside a [`HostTypeSchema`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFieldSchema {
     /// Field name.
     pub name: String,
@@ -344,11 +453,12 @@ pub struct HostFieldSchema {
     /// Field byte alignment.
     pub align: u32,
     /// True if field-level mutation is forbidden.
+    #[serde(default)]
     pub readonly: bool,
 }
 
 /// Canonical signature for a direct-linked C ABI pure leaf `extern fn`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFnSig {
     /// Kratu path (e.g. `"math::quat_from_euler"`).
     pub path: String,
@@ -356,8 +466,17 @@ pub struct HostFnSig {
     pub symbol: String,
     /// Canonical parameter types.
     pub params: Vec<MirType>,
+    /// Parameter passing modes (`Value`, `Ref`, `RefMut`; empty defaults to all `Value`).
+    #[serde(default)]
+    pub param_modes: Vec<ExternParamMode>,
     /// Canonical return type (`MirType::Unit` for void).
     pub ret: MirType,
+    /// Optional Rust helper path for graduated transpilation.
+    #[serde(default)]
+    pub rust_import_path: Option<String>,
+    /// Optional Cargo feature gate on `kalpa`.
+    #[serde(default)]
+    pub required_feature: Option<String>,
 }
 
 /// Physical POD ABI layout for `Option<T>` inside Kratu JIT.
@@ -376,6 +495,13 @@ pub enum OptionLayout {
     BoolNiche,
     /// `Option<Enum>`: `1 B / 1 B`, `255 = None` (`sema` rejects discriminant `255` with `E0105`).
     EnumNiche,
+    /// `#[repr(C, u8)]` tagged-union enum (`0..=254` variants, `255 = None` at byte offset `0`).
+    TaggedEnumNiche {
+        /// Total enum size in bytes (matching `TaggedEnum::size`).
+        size: u32,
+        /// Total enum alignment in bytes.
+        align: u32,
+    },
     /// `#[repr(C)] PodOption<T> { is_some: u8, _pad, value: T }` for all other POD types.
     PodTag {
         /// Total `PodOption<T>` size in bytes (padded up to `align`).
@@ -387,14 +513,28 @@ pub enum OptionLayout {
     },
 }
 
+/// Variant metadata for a `#[repr(C, u8)]` POD tagged-union enum ([`MirType::TaggedEnum`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirEnumVariant {
+    /// Variant identifier.
+    pub name: String,
+    /// `u8` discriminant stored at byte offset `0`.
+    pub discriminant: u8,
+    /// Byte offset where this variant's payload fields begin (`0` if unit variant).
+    pub payload_offset: u32,
+    /// Solved POD fields of this variant (relative to the enum base or payload; stored with absolute byte offsets from enum base).
+    pub fields: Vec<MirField>,
+}
+
 /// Kratu POD & local MIR type system (`KRATU_SPEC.md §3.2`).
 ///
-/// Every variant except [`MirType::Unit`] and [`MirType::Usize`] is a fixed-size, zero-heap
-/// Plain-Old-Data (`POD`) type that can be stored directly inside Bevy ECS archetype columns
-/// and described via a `40 B` `kalpa_abi::FieldDesc`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Every variant except [`MirType::Unit`], [`MirType::Usize`], and [`MirType::OpaqueResource`]
+/// is a fixed-size, zero-heap Plain-Old-Data (`POD`) type that can be stored directly inside
+/// Bevy ECS archetype columns and described via a `40 B` `kalpa_abi::FieldDesc`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MirType {
     /// Unit `()` (`0 B / 1 B`; expressions and void returns only).
+    #[default]
     Unit,
     /// `bool` (`1 B / 1 B`, strictly `0` or `1` across the C ABI).
     Bool,
@@ -454,11 +594,45 @@ pub enum MirType {
         /// `(variant_name, discriminant)` pairs in declaration order.
         variants: Vec<(String, u8)>,
     },
-    /// POD `Option<T>` using one of the 4 deterministic [`OptionLayout`] representations.
+    /// `#[repr(C, u8)]` POD tagged-union enum with per-variant POD payloads.
+    TaggedEnum {
+        /// Canonical enum name.
+        name: String,
+        /// Solved byte size (multiple of `align`).
+        size: u32,
+        /// Solved byte alignment (`max(1, max_variant_align)`).
+        align: u32,
+        /// Variants in declaration order with `u8` discriminants and solved POD fields.
+        variants: Vec<MirEnumVariant>,
+    },
+    /// Non-POD opaque host resource borrowed exclusively via `&R` / `&mut R` (`Slot 4 res_ptr`).
+    OpaqueResource(String),
+    /// POD `Option<T>` using one of the deterministic [`OptionLayout`] representations.
     Option(Box<MirType>),
+    /// Local transient tuple `(T0, T1, ...)` (banned from stored POD fields via `E0103`).
+    Tuple(Vec<MirType>),
 }
 
 impl MirType {
+    /// Computes deterministic `#[repr(C)]` `(total_size, max_align, elem_offsets)` for a tuple.
+    pub fn tuple_layout(elems: &[MirType]) -> (u32, u32, Vec<u32>) {
+        if elems.is_empty() {
+            return (0, 1, Vec::new());
+        }
+        let mut offset = 0u32;
+        let mut max_align = 1u32;
+        let mut offsets = Vec::with_capacity(elems.len());
+        for elem in elems {
+            let (sz, al) = elem.layout();
+            let al = al.max(1);
+            max_align = max_align.max(al);
+            offset = align_up(offset, al);
+            offsets.push(offset);
+            offset = offset.saturating_add(sz);
+        }
+        (align_up(offset, max_align), max_align, offsets)
+    }
+
     /// Returns `(size, align)` in bytes under Kratu's `#[repr(C)]` POD ABI.
     pub fn layout(&self) -> (u32, u32) {
         match self {
@@ -466,7 +640,7 @@ impl MirType {
             Self::Bool | Self::U8 | Self::I8 | Self::Enum { .. } => (1, 1),
             Self::U16 | Self::I16 => (2, 2),
             Self::U32 | Self::I32 | Self::F32 => (4, 4),
-            Self::U64 | Self::I64 | Self::F64 | Self::Entity | Self::Usize => (8, 8),
+            Self::U64 | Self::I64 | Self::F64 | Self::Entity | Self::Usize | Self::OpaqueResource(_) => (8, 8),
             Self::Vec2 => (8, 4),
             Self::Vec3 => (12, 4),
             Self::Vec4 | Self::Quat => (16, 16),
@@ -476,12 +650,17 @@ impl MirType {
                 let (es, ea) = elem.layout();
                 (es.saturating_mul(*len), ea)
             }
-            Self::Struct { size, align, .. } => (*size, *align),
+            Self::Struct { size, align, .. } | Self::TaggedEnum { size, align, .. } => (*size, *align),
             Self::Option(inner) => match Self::option_niche_layout(inner) {
                 OptionLayout::EntityNiche => (8, 8),
                 OptionLayout::BoolNiche | OptionLayout::EnumNiche => (1, 1),
-                OptionLayout::PodTag { size, align, .. } => (size, align),
+                OptionLayout::TaggedEnumNiche { size, align }
+                | OptionLayout::PodTag { size, align, .. } => (size, align),
             },
+            Self::Tuple(elems) => {
+                let (sz, al, _) = Self::tuple_layout(elems);
+                (sz, al)
+            }
         }
     }
 
@@ -512,6 +691,10 @@ impl MirType {
             Self::Entity => OptionLayout::EntityNiche,
             Self::Bool => OptionLayout::BoolNiche,
             Self::Enum { .. } => OptionLayout::EnumNiche,
+            Self::TaggedEnum { size, align, .. } => OptionLayout::TaggedEnumNiche {
+                size: *size,
+                align: *align,
+            },
             _ => {
                 let (size, align, value_offset) = Self::pod_option_layout(inner);
                 OptionLayout::PodTag {
@@ -555,9 +738,9 @@ impl MirType {
             Self::InlineStr(_) => FIELD_TYPE_INLINE_STR,
             Self::Array(_, _) => FIELD_TYPE_ARRAY,
             Self::Struct { .. } => FIELD_TYPE_STRUCT,
-            Self::Enum { .. } => FIELD_TYPE_ENUM,
+            Self::Enum { .. } | Self::TaggedEnum { .. } => FIELD_TYPE_ENUM,
             Self::Option(_) => FIELD_TYPE_OPTION,
-            Self::Unit | Self::Usize => return None,
+            Self::Unit | Self::Usize | Self::Tuple(_) | Self::OpaqueResource(_) => return None,
         })
     }
 
@@ -585,8 +768,19 @@ impl MirType {
             Self::Entity => "Entity".into(),
             Self::InlineStr(n) => format!("InlineStr<{n}>"),
             Self::Array(elem, n) => format!("[{};{n}]", elem.canonical_name()),
-            Self::Struct { name, .. } | Self::Enum { name, .. } => name.clone(),
+            Self::Struct { name, .. }
+            | Self::Enum { name, .. }
+            | Self::TaggedEnum { name, .. }
+            | Self::OpaqueResource(name) => name.clone(),
             Self::Option(inner) => format!("Option<{}>", inner.canonical_name()),
+            Self::Tuple(elems) => {
+                if elems.len() == 1 {
+                    format!("({},)", elems[0].canonical_name())
+                } else {
+                    let parts: Vec<String> = elems.iter().map(Self::canonical_name).collect();
+                    format!("({})", parts.join(", "))
+                }
+            }
         }
     }
 
@@ -629,6 +823,21 @@ pub enum BuildProfile {
     Release,
 }
 
+/// Table-driven Rust import & plugin requirement collected from [`HostSchema`] during lowering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirHostImport {
+    /// Canonical Kratu symbol name (e.g. `"SurfaceParams"`, `"BodyCollider"`, `"SpatialWorld"`).
+    pub canonical_name: String,
+    /// Host item category.
+    pub kind: HostItemKind,
+    /// Canonical Rust import path (e.g. `"kalpa_sync::SurfaceParams"`).
+    pub rust_import_path: String,
+    /// Optional Bevy plugin path (e.g. `"kalpa_sync::KalpaSyncPlugin"`).
+    pub rust_plugin_path: Option<String>,
+    /// True for host sync components/resources whose writes should emit equality guards.
+    pub is_sync_component: bool,
+}
+
 /// Complete lowered and optimized Kratu module IR.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MirModule {
@@ -636,6 +845,8 @@ pub struct MirModule {
     pub name: String,
     /// Imported `.kratu` module paths (`use a::b;`).
     pub imports: Vec<String>,
+    /// Table-driven Rust imports and plugins referenced from [`HostSchema`].
+    pub host_imports: Vec<MirHostImport>,
     /// User-declared POD `struct` types.
     pub structs: Vec<MirType>,
     /// User-declared `enum` types (excluding `fsm` component enums).
@@ -669,7 +880,7 @@ pub struct MirModule {
 }
 
 /// Solved POD field in a struct, component, resource, event, or message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirField {
     /// Field name (or `_kalpa_pad_N` for compiler padding).
     pub name: String,
@@ -710,17 +921,23 @@ pub struct MirComponent {
     pub default_bytes: Vec<u8>,
     /// Required component names (`require(...)`).
     pub required_comps: Vec<String>,
-    /// Variant `(name, discriminant)` pairs for `fsm` enum components.
+    /// Variant `(name, discriminant)` pairs for unit `fsm` enum components.
     pub enum_variants: Option<Vec<(String, u8)>>,
+    /// Full variant payload metadata for `#[repr(C, u8)]` tagged-union `fsm` components.
+    pub tagged_variants: Option<Vec<MirEnumVariant>>,
+    /// True if annotated with `@immutable` (forbids `&mut` queries; transpiles `#[component(immutable)]`).
+    pub immutable: bool,
 }
 
-/// Singleton POD resource declaration in MIR.
+/// Singleton POD or opaque resource declaration in MIR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirResource {
     /// Resource name.
     pub name: String,
-    /// True if imported via `extern resource`.
+    /// True if imported via `extern resource` / `extern opaque resource`.
     pub is_extern: bool,
+    /// True if `extern opaque resource` (`COMP_FLAG_OPAQUE_RES`).
+    pub is_opaque: bool,
     /// True if immutable (`FrameTime`, `InputSnapshot`, `TransformLayout`).
     pub readonly: bool,
     /// Total byte size.
@@ -791,11 +1008,13 @@ pub struct MirResParam {
     pub res_name: String,
     /// True for `&mut Res`, false for `&Res`.
     pub mutable: bool,
-    /// True if `extern resource`.
+    /// True if `extern resource` / `extern opaque resource`.
     pub is_extern: bool,
-    /// Resource byte size.
+    /// True if `extern opaque resource` (passed by raw pointer to `extern fn`).
+    pub is_opaque: bool,
+    /// Resource byte size (`0` for opaque resources).
     pub size: u32,
-    /// Resource byte alignment.
+    /// Resource byte alignment (`1` for opaque resources).
     pub align: u32,
     /// Resource fields for offset resolution.
     pub fields: Vec<MirField>,
@@ -808,6 +1027,8 @@ pub struct MirSystem {
     pub name: String,
     /// True if safe for `FOR_EACH_PAR` / `@par`.
     pub is_par: bool,
+    /// Optional `@fuel(N)` override for bounded loop iterations (`None` = default `65_536`).
+    pub fuel_limit: Option<u32>,
     /// Explicit header resource parameters (indexed `0..res_count` for Slot 4 `res_ptr`).
     pub params: Vec<MirResParam>,
     /// Flat list of queries used in `body`, ordered by `MirQueryChain::query_idx`.
@@ -826,6 +1047,69 @@ pub enum MirOncePhase {
     Pre,
     /// Permanent `OncePost` anchor (runs after `KalpaDynamicSet`; default for `once`).
     Post,
+}
+
+/// Composable boolean `when` run condition over `in_state(State::Variant)` predicates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirWhenCond {
+    /// Leaf state predicate `in_state(State::Variant)`.
+    InState {
+        /// State name.
+        state: String,
+        /// Target variant index.
+        variant: u32,
+    },
+    /// Logical negation `!cond`.
+    Not(Box<MirWhenCond>),
+    /// Short-circuit logical conjunction `lhs && rhs`.
+    And(Box<MirWhenCond>, Box<MirWhenCond>),
+    /// Short-circuit logical disjunction `lhs || rhs`.
+    Or(Box<MirWhenCond>, Box<MirWhenCond>),
+}
+
+impl MirWhenCond {
+    /// Converts this schedule run condition into a boolean [`MirExpr`] for JIT/Wasm entry guards.
+    pub fn to_mir_expr(&self) -> MirExpr {
+        match self {
+            Self::InState { state, variant } => MirExpr::InState {
+                state: state.clone(),
+                variant: *variant,
+            },
+            Self::Not(inner) => MirExpr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(inner.to_mir_expr()),
+                ty: MirType::Bool,
+            },
+            Self::And(lhs, rhs) => MirExpr::Binary {
+                op: BinOp::And,
+                lhs: Box::new(lhs.to_mir_expr()),
+                rhs: Box::new(rhs.to_mir_expr()),
+                ty: MirType::Bool,
+            },
+            Self::Or(lhs, rhs) => MirExpr::Binary {
+                op: BinOp::Or,
+                lhs: Box::new(lhs.to_mir_expr()),
+                rhs: Box::new(rhs.to_mir_expr()),
+                ty: MirType::Bool,
+            },
+        }
+    }
+
+    /// Appends every distinct state name referenced by this condition in deterministic order.
+    pub fn collect_in_states(&self, out: &mut Vec<String>) {
+        match self {
+            Self::InState { state, .. } => {
+                if !out.contains(state) {
+                    out.push(state.clone());
+                }
+            }
+            Self::Not(inner) => inner.collect_in_states(out),
+            Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                lhs.collect_in_states(out);
+                rhs.collect_in_states(out);
+            }
+        }
+    }
 }
 
 /// Decoupled schedule entry wiring a system into a Bevy schedule or state transition.
@@ -848,8 +1132,10 @@ pub struct MirScheduleEntry {
     pub after_set: Option<String>,
     /// Target `(state_name, variant_idx)` when `schedule` is `"OnEnter"` or `"OnExit"`.
     pub schedule_state: Option<(String, u32)>,
-    /// Optional `when in_state(State::Variant)` run condition.
+    /// Optional single positive `when in_state(State::Variant)` fast-path run condition.
     pub when_state: Option<(String, u32)>,
+    /// Optional compound/negated `when` boolean run condition (mutually exclusive with `when_state`).
+    pub when_cond: Option<MirWhenCond>,
     /// Optional `once` / `once(pre)` phase.
     pub once_phase: Option<MirOncePhase>,
 }
@@ -1036,7 +1322,7 @@ pub enum MirStmt {
         /// Match arms `(pattern, body)`.
         arms: Vec<(MirPattern, Vec<MirStmt>)>,
     },
-    /// Bounded `for var in start..[=]end` loop (fuel-guarded in JIT).
+    /// Bounded `for var in start..[=]end` loop (fuel-guarded in JIT unless `static_trip_count` is `Some`).
     ForRange {
         /// Loop variable name.
         var: String,
@@ -1046,6 +1332,8 @@ pub enum MirStmt {
         end: MirExpr,
         /// True for `..=`, false for `..`.
         inclusive: bool,
+        /// Proven compile-time constant trip count (`Some(n)` elides runtime fuel checks in JIT).
+        static_trip_count: Option<u32>,
         /// Loop body statements.
         body: Vec<MirStmt>,
     },
@@ -1055,9 +1343,33 @@ pub enum MirStmt {
     Continue,
     /// `return [expr];` from `sys`/`on`/`fn`.
     Return(Option<MirExpr>),
+    /// Pattern-destructuring `let <pat> = <expr> [else { <else_body> }];` statement.
+    LetPat {
+        /// Destructuring pattern.
+        pat: MirPattern,
+        /// Resolved scrutinee type.
+        ty: MirType,
+        /// Mutability flag for simple variable patterns.
+        mutable: bool,
+        /// Scrutinee expression.
+        expr: MirExpr,
+        /// Optional diverging `else` block (`let ... else { ... };`).
+        else_body: Option<Vec<MirStmt>>,
+    },
 }
 
-/// Fused fluent `query(...)` or `messages<M>()` pipeline.
+/// Target-side relationship traversal filter (`.related_from<Rel>(e)` / `.children_of(e)`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirRelationTarget {
+    /// Relation name (`"ChildOf"` for `.children_of(e)`, or user `relation Rel;` name).
+    pub rel_name: String,
+    /// True for built-in `ChildOf` (`.children_of(e)`).
+    pub is_builtin_child_of: bool,
+    /// Target entity expression whose incoming sources are iterated.
+    pub target_expr: MirExpr,
+}
+
+/// Fused fluent `query(...)` or `messages<M>()` cascade.
 ///
 /// Every chain executes via `KalpaHostApi` Slot 2 (`for_each_chunk`) in JIT mode, or lowers to
 /// a native Bevy `Query` / `MessageReader` loop in standalone Rust transpilation:
@@ -1079,6 +1391,8 @@ pub struct MirQueryChain {
     pub named_target: Option<MirExpr>,
     /// Optional `.entity(target)` single-entity fast-path (uses Slot 5 `entity_get` instead of Slot 2).
     pub entity_target: Option<MirExpr>,
+    /// Optional `.related_from<Rel>(target)` / `.children_of(target)` source-refinement filter (`QUERY_KIND_RELATION_TARGET`).
+    pub relation_target: Option<MirRelationTarget>,
     /// Optional `.filter(|c| expr)` predicate gating row execution and selective dirtying.
     pub filter: Option<MirExpr>,
     /// Optional `.probe("label")` dev telemetry label (stripped under [`BuildProfile::Release`]).
@@ -1203,6 +1517,11 @@ pub enum MirSink {
         /// Predicate expression.
         expr: MirExpr,
     },
+    /// `single(...)` returning `Option<T0>` (1 term) or `Option<(T0, T1, ...)>` (>=2 terms) iff count == 1.
+    Single {
+        /// Exact `Option<...>` return type.
+        result_ty: MirType,
+    },
 }
 
 impl MirSink {
@@ -1218,6 +1537,7 @@ impl MirSink {
             | Self::Count => MirType::Usize,
             Self::Reduce { init, .. } => init.ty(),
             Self::Any { .. } => MirType::Bool,
+            Self::Single { result_ty } => result_ty.clone(),
         }
     }
 }
@@ -1479,6 +1799,13 @@ pub enum MirExpr {
         /// `Some(n)` for repeat syntax `[val; N]`.
         repeat: Option<u32>,
     },
+    /// Tuple literal constructor `(a, b, ...)`.
+    ConstructTuple {
+        /// Element expressions.
+        elems: Vec<MirExpr>,
+        /// Target `MirType::Tuple`.
+        ty: MirType,
+    },
     /// POD struct or component literal initialized from `default_bytes` + `field_writes`.
     ConstructStruct {
         /// Target `Struct` type.
@@ -1499,6 +1826,26 @@ pub enum MirExpr {
     OptionNone {
         /// Inner type `T`.
         inner_ty: MirType,
+    },
+    /// POD `#[repr(C, u8)]` tagged-union variant constructor (`Enum::Variant { field: val }`).
+    TaggedEnumLit {
+        /// Target `MirType::TaggedEnum`.
+        ty: MirType,
+        /// Variant name.
+        variant: String,
+        /// `u8` discriminant stored at byte offset `0`.
+        discriminant: u8,
+        /// Pre-zeroed byte buffer length (`ty.size()`).
+        size: u32,
+        /// Explicit `(byte_offset, expr)` payload field writes.
+        field_writes: Vec<(u32, MirExpr)>,
+    },
+    /// `FrameTime::wrapped_secs(period)` computed in `f64` before narrowing to `f32`.
+    FrameTimeWrappedSecs {
+        /// Index of `FrameTime` resource parameter (`res_idx`).
+        res_idx: u32,
+        /// Period expression (`f32`).
+        period: Box<MirExpr>,
     },
     /// `Option<T>` method (`.is_some()`, `.is_none()`, `.unwrap_or(default)`).
     OptionMethod {
@@ -1537,6 +1884,8 @@ pub enum MirExpr {
         symbol: String,
         /// Parameter types.
         params: Vec<MirType>,
+        /// Parameter passing modes (`Value`, `Ref`, `RefMut`; empty defaults to all `Value`).
+        param_modes: Vec<ExternParamMode>,
         /// Return type.
         ret: MirType,
         /// Call arguments.
@@ -1612,15 +1961,17 @@ impl MirExpr {
             | Self::Binary { ty, .. }
             | Self::Cast { to: ty, .. }
             | Self::ConstructVec { ty, .. }
+            | Self::ConstructTuple { ty, .. }
             | Self::ConstructStruct { ty, .. }
+            | Self::TaggedEnumLit { ty, .. }
             | Self::MathIntrinsic { ty, .. }
             | Self::IfExpr { ty, .. }
             | Self::MatchExpr { ty, .. } => ty.clone(),
+            Self::FrameTimeWrappedSecs { .. } => MirType::F32,
             Self::StateHandle(_) => MirType::U32,
             Self::QueryEntity(_) | Self::EventTarget => MirType::Entity,
-            Self::QueryOptIsSome { .. } | Self::InState { .. } | Self::InputMethod { .. } => {
-                MirType::Bool
-            }
+            Self::QueryOptIsSome { .. } | Self::InState { .. } => MirType::Bool,
+            Self::InputMethod { kind, .. } => kind.return_type(),
             Self::Index { elem_ty, .. } => elem_ty.clone(),
             Self::ConstructMat { .. } => MirType::Mat4,
             Self::ConstructArray {
@@ -1649,17 +2000,28 @@ impl MirExpr {
     }
 }
 
-/// Pattern in `match` arms.
+/// Pattern in `match`, `if let`, and `let ... else` arms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirPattern {
     /// Wildcard `_`.
     Wildcard,
+    /// Irrefutable local variable binding `x`.
+    Binding(String),
+    /// Tuple destructuring pattern `(p0, p1, ...)`.
+    Tuple(Vec<MirPattern>),
     /// Integer literal pattern.
     Int(i64),
     /// Boolean literal pattern.
     Bool(bool),
     /// `#[repr(u8)]` enum variant discriminant.
     EnumVariant(u8),
+    /// `#[repr(C, u8)]` tagged-union variant destructuring (`Enum::Variant { field: binding, ... }`).
+    VariantStruct {
+        /// Variant discriminant (`u8` at offset `0`).
+        discriminant: u8,
+        /// Bound fields: `(field_name, local_binding_name, byte_offset, field_ty)`.
+        bindings: Vec<(String, String, u32, MirType)>,
+    },
     /// `Option::None` pattern.
     None,
     /// `Option::Some(inner)` pattern with optional local binding name.
@@ -1715,6 +2077,8 @@ pub enum MirConst {
     /// Invariant: `kratu-jit` MUST materialize string literals to the destination
     /// `InlineStr<N>` capacity (zero-padded to `N`), never reading past a shorter literal's stack slot.
     Str(String),
+    /// Sentinel `Entity::PLACEHOLDER` (`0_u64` / `EntityBits(0)`) used for default array lanes.
+    EntityPlaceholder,
     /// `#[repr(u8)]` enum variant discriminant.
     EnumVariant {
         /// Canonical enum name.
@@ -1752,6 +2116,7 @@ impl MirConst {
                 let n = align_up(s.len().max(4) as u32, 4);
                 MirType::InlineStr(n)
             }
+            Self::EntityPlaceholder => MirType::Entity,
             Self::EnumVariant { ty, .. } => ty.clone(),
         }
     }
@@ -1888,12 +2253,39 @@ pub enum InlineStrMethodKind {
 /// `InputSnapshot` method selector.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InputMethodKind {
-    /// `.is_pressed(Key::*)`
+    /// `.is_pressed(Key::*) -> bool`
     IsPressed,
-    /// `.just_pressed(Key::*)`
+    /// `.just_pressed(Key::*) -> bool`
     JustPressed,
-    /// `.mouse_pressed(MouseButton::*)`
+    /// `.mouse_pressed(MouseButton::*) -> bool`
     MousePressed,
+    /// `.gamepad_left_stick() -> vec2`
+    GamepadLeftStick,
+    /// `.gamepad_right_stick() -> vec2`
+    GamepadRightStick,
+    /// `.gamepad_left_trigger() -> f32`
+    GamepadLeftTrigger,
+    /// `.gamepad_right_trigger() -> f32`
+    GamepadRightTrigger,
+    /// `.gamepad_pressed(GamepadButton::*) -> bool`
+    GamepadPressed,
+    /// `.gamepad_just_pressed(GamepadButton::*) -> bool`
+    GamepadJustPressed,
+}
+
+impl InputMethodKind {
+    /// Returns the Kratu [`MirType`] returned by this input method.
+    pub const fn return_type(self) -> MirType {
+        match self {
+            Self::IsPressed
+            | Self::JustPressed
+            | Self::MousePressed
+            | Self::GamepadPressed
+            | Self::GamepadJustPressed => MirType::Bool,
+            Self::GamepadLeftStick | Self::GamepadRightStick => MirType::Vec2,
+            Self::GamepadLeftTrigger | Self::GamepadRightTrigger => MirType::F32,
+        }
+    }
 }
 
 /// `GlobalTransform` method selector.
@@ -1907,6 +2299,606 @@ pub enum GlobalTransformMethodKind {
     Right,
     /// `.up() -> vec3` (`+Y`)
     Up,
+}
+
+pub(crate) trait EnumVariantLookup {
+    fn enum_variants<'a>(&'a self, ty: &'a MirType) -> Option<&'a [(String, u8)]>;
+}
+
+pub(crate) fn all_cov_with<'a>(
+    sty: &MirType,
+    mut pats: impl Iterator<Item = &'a MirPattern> + Clone,
+    lookup: &dyn EnumVariantLookup,
+) -> bool {
+    if pats
+        .clone()
+        .any(|p| matches!(p, MirPattern::Wildcard | MirPattern::Binding(_)))
+    {
+        return true;
+    }
+    if *sty == MirType::Unit {
+        return pats.any(|p| matches!(p, MirPattern::Tuple(ps) if ps.is_empty()));
+    }
+    if let MirType::Tuple(elem_tys) = sty {
+        let rows: Vec<&[MirPattern]> = pats
+            .filter_map(|p| match p {
+                MirPattern::Tuple(ps) if ps.len() == elem_tys.len() => Some(ps.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let row_refs: Vec<Vec<&MirPattern>> = rows.iter().map(|r| r.iter().collect()).collect();
+        let slices: Vec<&[&MirPattern]> = row_refs.iter().map(Vec::as_slice).collect();
+        return all_cov_tuple_with(elem_tys, &slices, lookup);
+    }
+    if let MirType::Option(inner) = sty {
+        let has_none = pats.clone().any(|p| matches!(p, MirPattern::None));
+        if !has_none {
+            return false;
+        }
+        let has_catchall_some = pats.clone().any(|p| {
+            matches!(
+                p,
+                MirPattern::Some {
+                    binding: Some(_),
+                    ..
+                }
+            ) || matches!(
+                p,
+                MirPattern::Some {
+                    binding: None,
+                    inner
+                } if matches!(&**inner, MirPattern::Wildcard | MirPattern::Binding(_))
+            )
+        });
+        if has_catchall_some {
+            return true;
+        }
+        let some_inners: Vec<&MirPattern> = pats
+            .filter_map(|p| match p {
+                MirPattern::Some {
+                    binding: None,
+                    inner,
+                } => Some(&**inner),
+                _ => None,
+            })
+            .collect();
+        return all_cov_with(inner, some_inners.into_iter(), lookup);
+    }
+    if *sty == MirType::Bool {
+        return pats.clone().any(|p| matches!(p, MirPattern::Bool(true)))
+            && pats.any(|p| matches!(p, MirPattern::Bool(false)));
+    }
+    lookup.enum_variants(sty).is_some_and(|variants| {
+        !variants.is_empty()
+            && variants.iter().all(|(_, d)| {
+                pats.clone().any(|p| match p {
+                    MirPattern::EnumVariant(x) | MirPattern::VariantStruct { discriminant: x, .. } => x == d,
+                    _ => false,
+                })
+            })
+    })
+}
+
+pub(crate) fn reachable_match_arm_indices_with<'a>(
+    scrutinee_ty: &MirType,
+    pats: impl Iterator<Item = &'a MirPattern>,
+    lookup: &dyn EnumVariantLookup,
+) -> Vec<usize> {
+    let mut kept_indices = Vec::new();
+    let mut kept_pats: Vec<&MirPattern> = Vec::new();
+    for (idx, pat) in pats.enumerate() {
+        if !pat_subsumed_by_with(scrutinee_ty, pat, &kept_pats, lookup) {
+            kept_indices.push(idx);
+            kept_pats.push(pat);
+        }
+    }
+    kept_indices
+}
+
+fn pat_subsumed_by_with(
+    sty: &MirType,
+    pat: &MirPattern,
+    prev: &[&MirPattern],
+    lookup: &dyn EnumVariantLookup,
+) -> bool {
+    static WILD: MirPattern = MirPattern::Wildcard;
+    if prev.is_empty() {
+        return false;
+    }
+    if prev
+        .iter()
+        .any(|p| matches!(p, MirPattern::Wildcard | MirPattern::Binding(_)))
+    {
+        return true;
+    }
+    match pat {
+        MirPattern::Wildcard | MirPattern::Binding(_) => {
+            all_cov_with(sty, prev.iter().copied(), lookup)
+        }
+        MirPattern::Int(v) => prev
+            .iter()
+            .any(|p| matches!(p, MirPattern::Int(x) if x == v)),
+        MirPattern::Bool(b) => prev
+            .iter()
+            .any(|p| matches!(p, MirPattern::Bool(x) if x == b)),
+        MirPattern::EnumVariant(d) | MirPattern::VariantStruct { discriminant: d, .. } => {
+            prev.iter().any(|p| match p {
+                MirPattern::EnumVariant(x) | MirPattern::VariantStruct { discriminant: x, .. } => {
+                    x == d
+                }
+                _ => false,
+            })
+        }
+        MirPattern::None => prev.iter().any(|p| matches!(p, MirPattern::None)),
+        MirPattern::Some { binding, inner } => {
+            let inner_ty = match sty {
+                MirType::Option(t) => t.as_ref(),
+                _ => sty,
+            };
+            let some_prev: Vec<&MirPattern> = prev
+                .iter()
+                .filter_map(|p| match p {
+                    MirPattern::Some {
+                        binding: Some(_), ..
+                    } => Some(&WILD),
+                    MirPattern::Some {
+                        binding: None,
+                        inner: ip,
+                    } => Some(ip.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            let eff_inner = if binding.is_some() {
+                &WILD
+            } else {
+                inner.as_ref()
+            };
+            pat_subsumed_by_with(inner_ty, eff_inner, &some_prev, lookup)
+        }
+        MirPattern::Tuple(ps) => match sty {
+            MirType::Unit if ps.is_empty() => prev
+                .iter()
+                .any(|p| matches!(p, MirPattern::Tuple(qs) if qs.is_empty())),
+            MirType::Tuple(elem_tys) if ps.len() == elem_tys.len() => {
+                let target_row: Vec<&MirPattern> = ps.iter().collect();
+                let prev_rows: Vec<Vec<&MirPattern>> = prev
+                    .iter()
+                    .filter_map(|p| match p {
+                        MirPattern::Tuple(qs) if qs.len() == elem_tys.len() => {
+                            Some(qs.iter().collect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let prev_slices: Vec<&[&MirPattern]> =
+                    prev_rows.iter().map(Vec::as_slice).collect();
+                tuple_row_subsumed_by_with(elem_tys, &target_row, &prev_slices, lookup)
+            }
+            _ => false,
+        },
+    }
+}
+
+fn tuple_row_subsumed_by_with(
+    elem_tys: &[MirType],
+    target: &[&MirPattern],
+    prev_rows: &[&[&MirPattern]],
+    lookup: &dyn EnumVariantLookup,
+) -> bool {
+    static WILD: MirPattern = MirPattern::Wildcard;
+    if prev_rows.is_empty() {
+        return false;
+    }
+    if elem_tys.is_empty() {
+        return true;
+    }
+    if prev_rows.iter().any(|r| {
+        r.iter()
+            .all(|p| matches!(p, MirPattern::Wildcard | MirPattern::Binding(_)))
+    }) {
+        return true;
+    }
+    match target[0] {
+        MirPattern::Wildcard | MirPattern::Binding(_) => {
+            let wild_rows: Vec<&[&MirPattern]> = prev_rows
+                .iter()
+                .filter(|r| matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_)))
+                .map(|r| &r[1..])
+                .collect();
+            if !wild_rows.is_empty()
+                && tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &wild_rows, lookup)
+            {
+                return true;
+            }
+            let col0: Vec<&MirPattern> = prev_rows.iter().map(|r| r[0]).collect();
+            if !all_cov_with(&elem_tys[0], col0.into_iter(), lookup) {
+                return false;
+            }
+            match &elem_tys[0] {
+                MirType::Unit => {
+                    let sub: Vec<&[&MirPattern]> = prev_rows
+                        .iter()
+                        .filter(|r| {
+                            matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                                || matches!(r[0], MirPattern::Tuple(ps) if ps.is_empty())
+                        })
+                        .map(|r| &r[1..])
+                        .collect();
+                    tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+                }
+                MirType::Bool => [true, false].iter().all(|&b| {
+                    let sub: Vec<&[&MirPattern]> = prev_rows
+                        .iter()
+                        .filter(|r| {
+                            matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                                || matches!(r[0], MirPattern::Bool(v) if *v == b)
+                        })
+                        .map(|r| &r[1..])
+                        .collect();
+                    tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+                }),
+                MirType::Option(inner) => {
+                    let none_sub: Vec<&[&MirPattern]> = prev_rows
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                r[0],
+                                MirPattern::Wildcard | MirPattern::Binding(_) | MirPattern::None
+                            )
+                        })
+                        .map(|r| &r[1..])
+                        .collect();
+                    if !tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &none_sub, lookup)
+                    {
+                        return false;
+                    }
+                    let mut some_tys = Vec::with_capacity(elem_tys.len());
+                    some_tys.push((**inner).clone());
+                    some_tys.extend_from_slice(&elem_tys[1..]);
+                    let mut some_target = Vec::with_capacity(target.len());
+                    some_target.push(&WILD);
+                    some_target.extend_from_slice(&target[1..]);
+                    let some_rows: Vec<Vec<&MirPattern>> = prev_rows
+                        .iter()
+                        .filter_map(|r| match r[0] {
+                            MirPattern::Wildcard
+                            | MirPattern::Binding(_)
+                            | MirPattern::Some {
+                                binding: Some(_), ..
+                            } => {
+                                let mut v = Vec::with_capacity(r.len());
+                                v.push(&WILD);
+                                v.extend_from_slice(&r[1..]);
+                                Some(v)
+                            }
+                            MirPattern::Some {
+                                binding: None,
+                                inner: ip,
+                            } => {
+                                let mut v = Vec::with_capacity(r.len());
+                                v.push(ip.as_ref());
+                                v.extend_from_slice(&r[1..]);
+                                Some(v)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let some_slices: Vec<&[&MirPattern]> =
+                        some_rows.iter().map(Vec::as_slice).collect();
+                    tuple_row_subsumed_by_with(&some_tys, &some_target, &some_slices, lookup)
+                }
+                MirType::Tuple(sub_tys) => {
+                    let mut new_tys = Vec::with_capacity(sub_tys.len() + elem_tys.len() - 1);
+                    new_tys.extend_from_slice(sub_tys);
+                    new_tys.extend_from_slice(&elem_tys[1..]);
+                    let mut new_target = vec![&WILD; sub_tys.len()];
+                    new_target.extend_from_slice(&target[1..]);
+                    let expanded: Vec<Vec<&MirPattern>> = prev_rows
+                        .iter()
+                        .filter_map(|r| match r[0] {
+                            MirPattern::Wildcard | MirPattern::Binding(_) => {
+                                let mut v = vec![&WILD; sub_tys.len()];
+                                v.extend_from_slice(&r[1..]);
+                                Some(v)
+                            }
+                            MirPattern::Tuple(ps) if ps.len() == sub_tys.len() => {
+                                let mut v: Vec<&MirPattern> = ps.iter().collect();
+                                v.extend_from_slice(&r[1..]);
+                                Some(v)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let exp_slices: Vec<&[&MirPattern]> =
+                        expanded.iter().map(Vec::as_slice).collect();
+                    tuple_row_subsumed_by_with(&new_tys, &new_target, &exp_slices, lookup)
+                }
+                _ => lookup.enum_variants(&elem_tys[0]).is_some_and(|variants| {
+                    !variants.is_empty()
+                        && variants.iter().all(|(_, d)| {
+                            let sub: Vec<&[&MirPattern]> = prev_rows
+                                .iter()
+                                .filter(|r| {
+                                    matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                                        || matches!(r[0], MirPattern::EnumVariant(x) | MirPattern::VariantStruct { discriminant: x, .. } if x == d)
+                                })
+                                .map(|r| &r[1..])
+                                .collect();
+                            tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+                        })
+                }),
+            }
+        }
+        MirPattern::Int(v) => {
+            let sub: Vec<&[&MirPattern]> = prev_rows
+                .iter()
+                .filter(|r| {
+                    matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                        || matches!(r[0], MirPattern::Int(x) if x == v)
+                })
+                .map(|r| &r[1..])
+                .collect();
+            tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+        }
+        MirPattern::Bool(b) => {
+            let sub: Vec<&[&MirPattern]> = prev_rows
+                .iter()
+                .filter(|r| {
+                    matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                        || matches!(r[0], MirPattern::Bool(x) if x == b)
+                })
+                .map(|r| &r[1..])
+                .collect();
+            tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+        }
+        MirPattern::EnumVariant(d) | MirPattern::VariantStruct { discriminant: d, .. } => {
+            let sub: Vec<&[&MirPattern]> = prev_rows
+                .iter()
+                .filter(|r| {
+                    matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                        || matches!(r[0], MirPattern::EnumVariant(x) | MirPattern::VariantStruct { discriminant: x, .. } if x == d)
+                })
+                .map(|r| &r[1..])
+                .collect();
+            tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+        }
+        MirPattern::None => {
+            let sub: Vec<&[&MirPattern]> = prev_rows
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r[0],
+                        MirPattern::Wildcard | MirPattern::Binding(_) | MirPattern::None
+                    )
+                })
+                .map(|r| &r[1..])
+                .collect();
+            tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+        }
+        MirPattern::Some { binding, inner } => {
+            let MirType::Option(inner_ty) = &elem_tys[0] else {
+                return false;
+            };
+            let mut new_tys = Vec::with_capacity(elem_tys.len());
+            new_tys.push((**inner_ty).clone());
+            new_tys.extend_from_slice(&elem_tys[1..]);
+            let mut new_target = Vec::with_capacity(target.len());
+            new_target.push(if binding.is_some() {
+                &WILD
+            } else {
+                inner.as_ref()
+            });
+            new_target.extend_from_slice(&target[1..]);
+            let new_prev: Vec<Vec<&MirPattern>> = prev_rows
+                .iter()
+                .filter_map(|r| match r[0] {
+                    MirPattern::Wildcard
+                    | MirPattern::Binding(_)
+                    | MirPattern::Some {
+                        binding: Some(_), ..
+                    } => {
+                        let mut v = Vec::with_capacity(r.len());
+                        v.push(&WILD);
+                        v.extend_from_slice(&r[1..]);
+                        Some(v)
+                    }
+                    MirPattern::Some {
+                        binding: None,
+                        inner: ip,
+                    } => {
+                        let mut v = Vec::with_capacity(r.len());
+                        v.push(ip.as_ref());
+                        v.extend_from_slice(&r[1..]);
+                        Some(v)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let prev_slices: Vec<&[&MirPattern]> = new_prev.iter().map(Vec::as_slice).collect();
+            tuple_row_subsumed_by_with(&new_tys, &new_target, &prev_slices, lookup)
+        }
+        MirPattern::Tuple(ps) => match &elem_tys[0] {
+            MirType::Unit if ps.is_empty() => {
+                let sub: Vec<&[&MirPattern]> = prev_rows
+                    .iter()
+                    .filter(|r| {
+                        matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                            || matches!(r[0], MirPattern::Tuple(qs) if qs.is_empty())
+                    })
+                    .map(|r| &r[1..])
+                    .collect();
+                tuple_row_subsumed_by_with(&elem_tys[1..], &target[1..], &sub, lookup)
+            }
+            MirType::Tuple(sub_tys) if ps.len() == sub_tys.len() => {
+                let mut new_tys = Vec::with_capacity(sub_tys.len() + elem_tys.len() - 1);
+                new_tys.extend_from_slice(sub_tys);
+                new_tys.extend_from_slice(&elem_tys[1..]);
+                let mut new_target: Vec<&MirPattern> = ps.iter().collect();
+                new_target.extend_from_slice(&target[1..]);
+                let new_prev: Vec<Vec<&MirPattern>> = prev_rows
+                    .iter()
+                    .filter_map(|r| match r[0] {
+                        MirPattern::Wildcard | MirPattern::Binding(_) => {
+                            let mut v = vec![&WILD; sub_tys.len()];
+                            v.extend_from_slice(&r[1..]);
+                            Some(v)
+                        }
+                        MirPattern::Tuple(qs) if qs.len() == sub_tys.len() => {
+                            let mut v: Vec<&MirPattern> = qs.iter().collect();
+                            v.extend_from_slice(&r[1..]);
+                            Some(v)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let prev_slices: Vec<&[&MirPattern]> = new_prev.iter().map(Vec::as_slice).collect();
+                tuple_row_subsumed_by_with(&new_tys, &new_target, &prev_slices, lookup)
+            }
+            _ => false,
+        },
+    }
+}
+
+fn all_cov_tuple_with(
+    elem_tys: &[MirType],
+    rows: &[&[&MirPattern]],
+    lookup: &dyn EnumVariantLookup,
+) -> bool {
+    static WILD: MirPattern = MirPattern::Wildcard;
+    if rows.is_empty() {
+        return false;
+    }
+    if elem_tys.is_empty() {
+        return true;
+    }
+    if rows.iter().any(|r| {
+        r.iter()
+            .all(|p| matches!(p, MirPattern::Wildcard | MirPattern::Binding(_)))
+    }) {
+        return true;
+    }
+    let col0: Vec<&MirPattern> = rows.iter().map(|r| r[0]).collect();
+    if !all_cov_with(&elem_tys[0], col0.into_iter(), lookup) {
+        return false;
+    }
+    let wild_rows: Vec<&[&MirPattern]> = rows
+        .iter()
+        .filter(|r| matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_)))
+        .map(|r| &r[1..])
+        .collect();
+    if !wild_rows.is_empty() && all_cov_tuple_with(&elem_tys[1..], &wild_rows, lookup) {
+        return true;
+    }
+    match &elem_tys[0] {
+        MirType::Unit => {
+            let sub: Vec<&[&MirPattern]> = rows
+                .iter()
+                .filter(|r| {
+                    matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                        || matches!(r[0], MirPattern::Tuple(ps) if ps.is_empty())
+                })
+                .map(|r| &r[1..])
+                .collect();
+            all_cov_tuple_with(&elem_tys[1..], &sub, lookup)
+        }
+        MirType::Bool => [true, false].iter().all(|&b| {
+            let sub: Vec<&[&MirPattern]> = rows
+                .iter()
+                .filter(|r| {
+                    matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                        || matches!(r[0], MirPattern::Bool(v) if *v == b)
+                })
+                .map(|r| &r[1..])
+                .collect();
+            all_cov_tuple_with(&elem_tys[1..], &sub, lookup)
+        }),
+        MirType::Option(inner) => {
+            let none_sub: Vec<&[&MirPattern]> = rows
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r[0],
+                        MirPattern::Wildcard | MirPattern::Binding(_) | MirPattern::None
+                    )
+                })
+                .map(|r| &r[1..])
+                .collect();
+            if !all_cov_tuple_with(&elem_tys[1..], &none_sub, lookup) {
+                return false;
+            }
+            let mut some_tys = Vec::with_capacity(elem_tys.len());
+            some_tys.push((**inner).clone());
+            some_tys.extend_from_slice(&elem_tys[1..]);
+            let some_rows: Vec<Vec<&MirPattern>> = rows
+                .iter()
+                .filter_map(|r| match r[0] {
+                    MirPattern::Wildcard | MirPattern::Binding(_) => {
+                        let mut v = Vec::with_capacity(r.len());
+                        v.push(&WILD);
+                        v.extend_from_slice(&r[1..]);
+                        Some(v)
+                    }
+                    MirPattern::Some {
+                        binding: Some(_), ..
+                    } => {
+                        let mut v = Vec::with_capacity(r.len());
+                        v.push(&WILD);
+                        v.extend_from_slice(&r[1..]);
+                        Some(v)
+                    }
+                    MirPattern::Some {
+                        binding: None,
+                        inner: ip,
+                    } => {
+                        let mut v = Vec::with_capacity(r.len());
+                        v.push(ip.as_ref());
+                        v.extend_from_slice(&r[1..]);
+                        Some(v)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let some_slices: Vec<&[&MirPattern]> = some_rows.iter().map(Vec::as_slice).collect();
+            all_cov_tuple_with(&some_tys, &some_slices, lookup)
+        }
+        MirType::Tuple(sub_tys) => {
+            let mut new_tys = Vec::with_capacity(sub_tys.len() + elem_tys.len() - 1);
+            new_tys.extend_from_slice(sub_tys);
+            new_tys.extend_from_slice(&elem_tys[1..]);
+            let expanded: Vec<Vec<&MirPattern>> = rows
+                .iter()
+                .filter_map(|r| match r[0] {
+                    MirPattern::Wildcard | MirPattern::Binding(_) => {
+                        let mut v = vec![&WILD; sub_tys.len()];
+                        v.extend_from_slice(&r[1..]);
+                        Some(v)
+                    }
+                    MirPattern::Tuple(ps) if ps.len() == sub_tys.len() => {
+                        let mut v: Vec<&MirPattern> = ps.iter().collect();
+                        v.extend_from_slice(&r[1..]);
+                        Some(v)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let exp_slices: Vec<&[&MirPattern]> = expanded.iter().map(Vec::as_slice).collect();
+            all_cov_tuple_with(&new_tys, &exp_slices, lookup)
+        }
+        _ => lookup.enum_variants(&elem_tys[0]).is_some_and(|variants| {
+            !variants.is_empty()
+                && variants.iter().all(|(_, d)| {
+                    let sub: Vec<&[&MirPattern]> = rows
+                        .iter()
+                        .filter(|r| {
+                            matches!(r[0], MirPattern::Wildcard | MirPattern::Binding(_))
+                                || matches!(r[0], MirPattern::EnumVariant(x) | MirPattern::VariantStruct { discriminant: x, .. } if x == d)
+                        })
+                        .map(|r| &r[1..])
+                        .collect();
+                    all_cov_tuple_with(&elem_tys[1..], &sub, lookup)
+                })
+        }),
+    }
 }
 
 #[cfg(test)]

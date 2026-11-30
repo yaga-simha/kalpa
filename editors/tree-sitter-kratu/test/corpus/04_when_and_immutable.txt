@@ -1,0 +1,116 @@
+================================================================================
+Composable `when` Conditions & `@immutable` Components
+================================================================================
+
+module test::m4_syntax;
+
+@immutable
+@sparse
+@no_pad
+component Card {
+    id: u32 = 1,
+}
+
+state Match { @default Lobby, Playing, Paused }
+state Mode { @default Normal, Hard }
+
+sys step {}
+
+schedule Update when (in_state(Match::Playing) || in_state(Mode::Hard)) && !in_state(Match::Paused) {
+    set inner when !in_state(Match::Lobby) {
+        step when in_state(Match::Playing) || !in_state(Mode::Normal),
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (path
+    (identifier)
+    (identifier))
+  (attribute
+    (identifier))
+  (attribute
+    (identifier))
+  (attribute
+    (identifier))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (int_literal))))
+  (state_declaration
+    (identifier)
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier))
+    (state_variant
+      (identifier))
+    (state_variant
+      (identifier)))
+  (state_declaration
+    (identifier)
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier))
+    (state_variant
+      (identifier)))
+  (sys_declaration
+    (identifier)
+    (block))
+  (schedule_declaration
+    (schedule_ref
+      (identifier))
+    (schedule_modifier
+      (binary_expression
+        (parenthesized_expression
+          (binary_expression
+            (in_state_expression
+              (path
+                (identifier)
+                (identifier)))
+            (in_state_expression
+              (path
+                (identifier)
+                (identifier))))))
+      (binary_expression)
+      (binary_expression
+        (unary_expression)
+        (unary_expression
+          (in_state_expression
+            (path
+              (identifier)
+              (identifier))))))
+    (schedule_node
+      (schedule_group
+        (identifier)
+        (schedule_modifier
+          (unary_expression)
+          (unary_expression
+            (in_state_expression
+              (path
+                (identifier)
+                (identifier)))))
+        (schedule_node
+          (path
+            (identifier))
+          (schedule_modifier
+            (binary_expression
+              (in_state_expression
+                (path
+                  (identifier)
+                  (identifier))))
+            (binary_expression)
+            (binary_expression
+              (unary_expression)
+              (unary_expression
+                (in_state_expression
+                  (path
+                    (identifier)
+                    (identifier)))))))))))

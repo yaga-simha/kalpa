@@ -67,25 +67,46 @@ use bevy::app::{FixedFirst, FixedLast, MainScheduleOrder};
 use bevy::ecs::message::{MessageCursor, Messages};
 use bevy::ecs::schedule::{ScheduleLabel, SystemSet};
 use bevy::input::ButtonInput;
+use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::keyboard::KeyCode;
 use bevy::input::mouse::{MouseButton, MouseMotion, MouseWheel};
 use bevy::prelude::{
-    App, Changed, Commands, DetectChanges, Entity, First, Fixed, FixedUpdate, IntoScheduleConfigs,
-    Last, Local, Name, Or, Plugin, PostUpdate, PreUpdate, Query, Res, ResMut, Resource, Startup,
-    StateTransition, Time, Update, Virtual, Window, World,
+    App, Changed, Commands, Component, DetectChanges, Entity, First, Fixed, FixedUpdate,
+    IntoScheduleConfigs, Last, Local, Name, Or, Plugin, PostUpdate, PreUpdate, Query, Res, ResMut,
+    Resource, Startup, StateTransition, Time, Update, Virtual, Window, World,
 };
 use kalpa_abi::InlineStr;
 use kalpa_sync::KalpaSyncPlugin;
 
 use crate::ffi::{
-    init_ffi_resources, once_queue_non_empty, run_mod_lifecycle_flush, run_once_queue,
+    init_ffi_resources, once_queue_non_empty, register_host_entity_event,
+    register_host_external_set, register_host_leaf_fn, register_host_message,
+    register_host_opaque_resource, register_host_pod_component, register_host_pod_resource,
+    register_host_readonly_component, register_host_sparse_component, run_mod_lifecycle_flush,
+    run_once_queue,
 };
 use crate::states::{DynamicStates, kalpa_state_transition_system};
 use crate::types::{
     EntityName, ExternalSetRegistry, FrameTime, InputSnapshot, KalpaAppExt, KalpaDynamicSet,
-    KalpaInputSet, KalpaPlugin, LogRingBuffer, ModLifecycleFlush, OncePhase, ScheduleControl,
-    SimTransport, TransformLayoutRes,
+    KalpaInputSet, KalpaLeafParam, KalpaPlugin, KalpaSchemaFieldInput, LogRingBuffer,
+    ModLifecycleFlush, OncePhase, ScheduleControl, SimTransport, TransformLayoutRes,
 };
+
+/// Drains queued [`kalpa_sync::PendingPointerEvents`] into Kratu `entity event` observers.
+#[cfg(feature = "bevy_picking")]
+fn forward_picking_events(world: &mut World) {
+    let drained: Vec<kalpa_sync::KalpaPointerEvent> = world
+        .get_resource_mut::<kalpa_sync::PendingPointerEvents>()
+        .map_or_else(Vec::new, |mut pending| pending.drain().collect());
+    for ev in drained {
+        crate::types::KalpaWorldExt::trigger_kalpa_entity_event(
+            world,
+            ev.event_name,
+            ev.target,
+            &ev.payload,
+        );
+    }
+}
 
 /// Saved `Time<Virtual>` snapshot captured in `First` and restored in `FixedLast`.
 #[derive(Resource, Default, Copy, Clone)]
@@ -251,6 +272,16 @@ impl Plugin for KalpaPlugin {
             .add_systems(Last, clear_step_once)
             .configure_sets(FixedUpdate, KalpaDynamicSet.run_if(sim_should_run));
 
+        #[cfg(feature = "bevy_picking")]
+        app.add_systems(
+            PostUpdate,
+            forward_picking_events.run_if(
+                |pending: Option<Res<kalpa_sync::PendingPointerEvents>>| {
+                    pending.is_some_and(|p| !p.events.is_empty())
+                },
+            ),
+        );
+
         register_once_schedules!(
             app,
             Startup,
@@ -273,6 +304,145 @@ impl KalpaAppExt for App {
         self.world_mut()
             .get_resource_or_init::<ExternalSetRegistry>()
             .insert(schedule_name, name, set.intern());
+        register_host_external_set(self.world_mut(), name);
+        self
+    }
+
+    fn register_kalpa_pod_component<T: Component + Clone + Default + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_pod_component::<T>(
+            self.world_mut(),
+            name,
+            fields,
+            rust_import_path,
+            rust_plugin_path,
+        );
+        self
+    }
+
+    fn register_kalpa_readonly_component<T: Component + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_readonly_component::<T>(
+            self.world_mut(),
+            name,
+            fields,
+            rust_import_path,
+            rust_plugin_path,
+        );
+        self
+    }
+
+    fn register_kalpa_sparse_component<T: Component + Copy + Default + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_sparse_component::<T>(
+            self.world_mut(),
+            name,
+            fields,
+            rust_import_path,
+            rust_plugin_path,
+        );
+        self
+    }
+
+    fn register_kalpa_pod_resource<T: Resource + Copy + Default + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_pod_resource::<T>(
+            self.world_mut(),
+            name,
+            fields,
+            rust_import_path,
+            rust_plugin_path,
+        );
+        self
+    }
+
+    fn register_kalpa_opaque_resource<T: Resource + 'static>(
+        &mut self,
+        name: &'static str,
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_opaque_resource::<T>(
+            self.world_mut(),
+            name,
+            rust_import_path,
+            rust_plugin_path,
+        );
+        self
+    }
+
+    fn register_kalpa_entity_event<T: Copy + Default + Send + Sync + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_entity_event::<T>(
+            self.world_mut(),
+            name,
+            fields,
+            rust_import_path,
+            rust_plugin_path,
+        );
+        self
+    }
+
+    fn register_kalpa_message<T: Copy + Default + Send + Sync + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_message::<T>(
+            self.world_mut(),
+            name,
+            fields,
+            rust_import_path,
+            rust_plugin_path,
+        );
+        self
+    }
+
+    fn register_kalpa_leaf_fn(
+        &mut self,
+        path: &'static str,
+        symbol: &'static str,
+        ptr: *const u8,
+        params: &[KalpaLeafParam],
+        ret_type_name: &'static str,
+        rust_import_path: Option<&'static str>,
+    ) -> &mut Self {
+        register_host_leaf_fn(
+            self.world_mut(),
+            path,
+            symbol,
+            ptr,
+            params,
+            ret_type_name,
+            rust_import_path,
+        );
         self
     }
 }
@@ -360,8 +530,26 @@ fn mouse_button_bit(btn: MouseButton) -> Option<u32> {
     }
 }
 
-/// Refreshes the POD [`InputSnapshot`] once per frame in `PreUpdate` from Bevy's input resources
-/// and message queues. Missing input resources (e.g. in headless tests) degrade cleanly to zeros.
+/// Ordered ABI gamepad button bits (`0..=11`) backing [`InputSnapshot::gamepad_buttons`] and
+/// [`InputSnapshot::gamepad_just_pressed`].
+const GAMEPAD_BUTTON_BITS: [GamepadButton; 12] = [
+    GamepadButton::South,
+    GamepadButton::East,
+    GamepadButton::West,
+    GamepadButton::North,
+    GamepadButton::LeftTrigger,
+    GamepadButton::RightTrigger,
+    GamepadButton::DPadUp,
+    GamepadButton::DPadDown,
+    GamepadButton::DPadLeft,
+    GamepadButton::DPadRight,
+    GamepadButton::Start,
+    GamepadButton::Select,
+];
+
+/// Refreshes the POD [`InputSnapshot`] once per frame in `PreUpdate` from Bevy's input resources,
+/// gamepad components, and message queues. Missing input resources (e.g. in headless tests) degrade
+/// cleanly to zeros.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn refresh_input_snapshot(
@@ -369,6 +557,7 @@ fn refresh_input_snapshot(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
     windows: Query<&Window>,
+    gamepads: Query<&Gamepad>,
     motion_msgs: Option<Res<Messages<MouseMotion>>>,
     mut motion_cursor: Local<MessageCursor<MouseMotion>>,
     wheel_msgs: Option<Res<Messages<MouseWheel>>>,
@@ -403,6 +592,38 @@ fn refresh_input_snapshot(
             .read(&msgs)
             .fold([0.0f32; 2], |[sx, sy], ev| [sx + ev.x, sy + ev.y])
     });
+
+    if let Some(gp) = gamepads.iter().next() {
+        snapshot.gamepad_left_stick = [
+            gp.get(GamepadAxis::LeftStickX).unwrap_or(0.0),
+            gp.get(GamepadAxis::LeftStickY).unwrap_or(0.0),
+        ];
+        snapshot.gamepad_right_stick = [
+            gp.get(GamepadAxis::RightStickX).unwrap_or(0.0),
+            gp.get(GamepadAxis::RightStickY).unwrap_or(0.0),
+        ];
+        snapshot.gamepad_left_trigger = gp.get(GamepadButton::LeftTrigger2).unwrap_or(0.0);
+        snapshot.gamepad_right_trigger = gp.get(GamepadButton::RightTrigger2).unwrap_or(0.0);
+        let mut down = 0u32;
+        let mut just = 0u32;
+        for (bit, &btn) in GAMEPAD_BUTTON_BITS.iter().enumerate() {
+            if gp.pressed(btn) {
+                down |= 1u32 << bit;
+            }
+            if gp.just_pressed(btn) {
+                just |= 1u32 << bit;
+            }
+        }
+        snapshot.gamepad_buttons = down;
+        snapshot.gamepad_just_pressed = just;
+    } else {
+        snapshot.gamepad_left_stick = [0.0; 2];
+        snapshot.gamepad_right_stick = [0.0; 2];
+        snapshot.gamepad_left_trigger = 0.0;
+        snapshot.gamepad_right_trigger = 0.0;
+        snapshot.gamepad_buttons = 0;
+        snapshot.gamepad_just_pressed = 0;
+    }
 }
 
 /// Bidirectionally synchronizes Kalpa's POD [`EntityName`] and Bevy's [`Name`] in `PostUpdate`.
@@ -682,5 +903,47 @@ mod tests {
         let snap2 = *app.world().resource::<InputSnapshot>();
         assert_eq!(snap2.cursor_delta, [0.0, 0.0]);
         assert_eq!(snap2.scroll_delta, [0.0, 0.0]);
+    }
+
+    /// Verifies `FrameTime::wrapped_secs` handles normal, non-positive, and non-finite periods.
+    #[test]
+    fn frame_time_wrapped_secs_behavior() {
+        let ft = FrameTime {
+            elapsed: 7.25,
+            ..FrameTime::default()
+        };
+        assert!((ft.wrapped_secs(2.0) - 1.25).abs() < 1e-6);
+        assert_eq!(ft.wrapped_secs(0.0), 0.0);
+        assert_eq!(ft.wrapped_secs(-3.0), 0.0);
+        assert_eq!(ft.wrapped_secs(f32::NAN), 0.0);
+        assert_eq!(ft.wrapped_secs(f32::INFINITY), 0.0);
+    }
+
+    /// Verifies `refresh_input_snapshot` populates primary gamepad sticks, triggers, and button bits.
+    #[test]
+    fn refresh_input_snapshot_captures_gamepad_state() {
+        let mut app = App::new();
+        app.add_plugins(KalpaPlugin::default());
+
+        let mut gp = Gamepad::default();
+        gp.analog_mut().set(GamepadAxis::LeftStickX, 0.75);
+        gp.analog_mut().set(GamepadAxis::LeftStickY, -0.5);
+        gp.analog_mut().set(GamepadAxis::RightStickX, -0.25);
+        gp.analog_mut().set(GamepadAxis::RightStickY, 0.9);
+        gp.analog_mut().set(GamepadButton::LeftTrigger2, 0.4);
+        gp.analog_mut().set(GamepadButton::RightTrigger2, 0.85);
+        gp.digital_mut().press(GamepadButton::South); // bit 0
+        gp.digital_mut().press(GamepadButton::RightTrigger); // bit 5
+        gp.digital_mut().press(GamepadButton::Select); // bit 11
+        app.world_mut().spawn(gp);
+
+        app.world_mut().run_schedule(PreUpdate);
+        let snap = *app.world().resource::<InputSnapshot>();
+        assert_eq!(snap.gamepad_left_stick, [0.75, -0.5]);
+        assert_eq!(snap.gamepad_right_stick, [-0.25, 0.9]);
+        assert!((snap.gamepad_left_trigger - 0.4).abs() < 1e-6);
+        assert!((snap.gamepad_right_trigger - 0.85).abs() < 1e-6);
+        assert_eq!(snap.gamepad_buttons, (1 << 0) | (1 << 5) | (1 << 11));
+        assert_eq!(snap.gamepad_just_pressed, (1 << 0) | (1 << 5) | (1 << 11));
     }
 }

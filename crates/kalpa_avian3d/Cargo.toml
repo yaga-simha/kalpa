@@ -1,0 +1,25 @@
+[package]
+name = "kalpa_avian3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "UI-free Avian 3D 0.8.0 physics bridge for Kalpa + Kratu (#![forbid(unsafe_code)])"
+
+[features]
+default = []
+
+[dependencies]
+kalpa_abi.workspace = true
+kalpa_runtime.workspace = true
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+bevy_math.workspace = true
+bevy_transform.workspace = true
+avian3d = { workspace = true, features = ["collider-from-mesh", "bevy_scene"] }
+
+[dev-dependencies]
+bevy.workspace = true
+
+[lints]
+workspace = true

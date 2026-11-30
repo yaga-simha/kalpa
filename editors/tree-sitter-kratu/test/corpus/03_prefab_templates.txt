@@ -1,0 +1,163 @@
+================================================================================
+Prefab Declarations, Spreads, Overrides, and Children
+================================================================================
+
+module test::prefabs;
+use kalpa::prelude;
+
+tag HomingTag;
+component Proj { vel: vec3 = vec3::ZERO, dmg: f32 = 10.0 }
+
+prefab Base(hp: f32) {
+    Transform {},
+    Proj { dmg: hp },
+}
+
+prefab Turret(pos: vec3) {
+    ..Base(50.0),
+    EntityName("turret"),
+    Transform { translation: pos },
+    HomingTag,
+    children [
+        spawn {
+            EntityName("barrel"),
+            ..Base(10.0),
+        },
+    ],
+}
+
+sys setup {
+    spawn { ..Turret(vec3(1.0, 2.0, 3.0)) };
+    spawn_batch(0_u32..4_u32, |i| {
+        ..Base(i as f32),
+        EntityName("b"),
+    });
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (path
+    (identifier)
+    (identifier))
+  (use_declaration
+    (path
+      (identifier)
+      (identifier)))
+  (tag_declaration
+    (identifier))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (path
+          (identifier)
+          (identifier)))
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (float_literal))))
+  (prefab_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier)))))
+    (spawn_body
+      (component_init_entry
+        (path
+          (identifier)))
+      (component_init_entry
+        (path
+          (identifier))
+        (field_initializer_list
+          (field_initializer
+            (identifier)
+            (path
+              (identifier)))))))
+  (prefab_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier)))))
+    (spawn_body
+      (prefab_spread_entry
+        (path
+          (identifier))
+        (argument_list
+          (float_literal)))
+      (component_init_entry
+        (path
+          (identifier))
+        (argument_list
+          (string_literal)))
+      (component_init_entry
+        (path
+          (identifier))
+        (field_initializer_list
+          (field_initializer
+            (identifier)
+            (path
+              (identifier)))))
+      (component_init_entry
+        (path
+          (identifier)))
+      (children_block
+        (spawn_body
+          (component_init_entry
+            (path
+              (identifier))
+            (argument_list
+              (string_literal)))
+          (prefab_spread_entry
+            (path
+              (identifier))
+            (argument_list
+              (float_literal)))))))
+  (sys_declaration
+    (identifier)
+    (block
+      (spawn_statement
+        (spawn_body
+          (prefab_spread_entry
+            (path
+              (identifier))
+            (argument_list
+              (call_expression
+                (path
+                  (identifier))
+                (argument_list
+                  (float_literal)
+                  (float_literal)
+                  (float_literal)))))))
+      (spawn_batch_statement
+        (int_literal)
+        (int_literal)
+        (identifier)
+        (spawn_body
+          (prefab_spread_entry
+            (path
+              (identifier))
+            (argument_list
+              (cast_expression
+                (path
+                  (identifier))
+                (type
+                  (path
+                    (identifier))))))
+          (component_init_entry
+            (path
+              (identifier))
+            (argument_list
+              (string_literal))))))))

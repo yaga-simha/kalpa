@@ -138,8 +138,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::types::{
-    BinOp, BuildProfile, MirConst, MirExpr, MirLValue, MirModule, MirQueryAccess, MirQueryChain,
-    MirResParam, MirSink, MirSpawn, MirStmt, MirType,
+    BinOp, BuildProfile, MirConst, MirExpr, MirLValue, MirModule, MirPattern, MirQueryAccess,
+    MirQueryChain, MirResParam, MirSink, MirSpawn, MirStmt, MirType,
 };
 use crate::diagnostic::{Diagnostic, Severity};
 
@@ -310,6 +310,14 @@ macro_rules! define_mir_visitor {
                 | MirStmt::Remove { entity: expr, .. }
                 | MirStmt::Return(Some(expr))
                 | MirStmt::Assert { cond: expr, .. } => v.visit_expr(expr),
+                MirStmt::LetPat {
+                    expr, else_body, ..
+                } => {
+                    v.visit_expr(expr);
+                    if let Some(eb) = else_body {
+                        v.visit_stmts(eb);
+                    }
+                }
                 MirStmt::Assign { target, expr, .. } => {
                     v.visit_lvalue(target);
                     v.visit_expr(expr);
@@ -418,7 +426,7 @@ macro_rules! define_mir_visitor {
                     v.visit_expr(expr);
                 }
                 MirSink::Any { expr } => v.visit_expr(expr),
-                MirSink::Despawn | MirSink::Count => {}
+                MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => {}
             }
         }
 
@@ -470,14 +478,17 @@ macro_rules! define_mir_visitor {
                     v.visit_expr(lhs);
                     v.visit_expr(rhs);
                 }
-                MirExpr::ConstructStruct { field_writes, .. } => {
+                MirExpr::ConstructStruct { field_writes, .. }
+                | MirExpr::TaggedEnumLit { field_writes, .. } => {
                     for (_, fw) in field_writes {
                         v.visit_expr(fw);
                     }
                 }
+                MirExpr::FrameTimeWrappedSecs { period, .. } => v.visit_expr(period),
                 MirExpr::ConstructVec { elems, .. }
                 | MirExpr::ConstructMat { elems }
                 | MirExpr::ConstructArray { elems, .. }
+                | MirExpr::ConstructTuple { elems, .. }
                 | MirExpr::MathIntrinsic { args: elems, .. }
                 | MirExpr::ExternFnCall { args: elems, .. }
                 | MirExpr::HelperFnCall { args: elems, .. } => {
@@ -540,7 +551,11 @@ pub(crate) fn query_uses_entity(chain: &MirQueryChain) -> bool {
     }
     impl MirVisit for EntityFinder {
         fn visit_query(&mut self, q: &MirQueryChain) {
-            if matches!(q.sink, MirSink::Despawn) {
+            if matches!(q.sink, MirSink::Despawn)
+                || (q.query_idx == self.target_q
+                    && matches!(q.sink, MirSink::Single { .. })
+                    && q.terms.iter().any(|t| t.access == MirQueryAccess::Entity))
+            {
                 self.found = true;
             }
             if !self.found {
@@ -801,7 +816,7 @@ impl MirVisitMut for ChunkFusionAndHoistPass<'_> {
                 self.visit_expr_scoped(expr);
             }
             MirSink::Any { expr } => self.visit_expr_scoped(expr),
-            MirSink::Despawn | MirSink::Count => {}
+            MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => {}
         }
 
         // 5. Compute `FOR_EACH_PAR` vs `FOR_EACH_SEQ` eligibility.
@@ -840,7 +855,10 @@ impl MirVisitMut for ResHoister<'_> {
             MirExpr::ResRead { res_idx, .. } => is_ro(*res_idx),
             _ => false,
         };
-        if hoistable && expr.ty().size() <= 16 {
+        if hoistable
+            && expr.ty().size() <= 16
+            && !matches!(expr.ty(), MirType::OpaqueResource(_))
+        {
             let name = if let Some((_, existing)) = self.cache.iter().find(|(e, _)| e == expr) {
                 existing.clone()
             } else {
@@ -865,69 +883,230 @@ impl MirVisitMut for ResHoister<'_> {
     }
 }
 
-/// Detects deferred ECS commands, mutable resource writes, and nested queries that prevent
-/// parallel `FOR_EACH_PAR` execution.
-#[derive(Default)]
-struct ParBlockerFinder(bool);
+/// Detects deferred ECS commands, mutable resource writes, outer-local mutations, and nested
+/// queries that prevent parallel `FOR_EACH_PAR` execution.
+struct ParBlockerFinder {
+    blocked: bool,
+    inner_scopes: Vec<HashSet<String>>,
+}
+
+impl ParBlockerFinder {
+    fn new() -> Self {
+        Self {
+            blocked: false,
+            inner_scopes: vec![HashSet::new()],
+        }
+    }
+
+    fn is_inner_local(&self, name: &str) -> bool {
+        self.inner_scopes.iter().any(|s| s.contains(name))
+    }
+
+    fn bind_inner(&mut self, name: &str) {
+        if !name.is_empty()
+            && name != "_"
+            && let Some(top) = self.inner_scopes.last_mut()
+        {
+            top.insert(name.to_owned());
+        }
+    }
+
+    fn bind_pattern(&mut self, pat: &MirPattern) {
+        match pat {
+            MirPattern::Binding(b) => self.bind_inner(b),
+            MirPattern::Some { binding, inner } => {
+                if let Some(b) = binding {
+                    self.bind_inner(b);
+                }
+                self.bind_pattern(inner);
+            }
+            MirPattern::Tuple(ps) => {
+                for p in ps {
+                    self.bind_pattern(p);
+                }
+            }
+            MirPattern::VariantStruct { bindings, .. } => {
+                for (_, b, _, _) in bindings {
+                    self.bind_inner(b);
+                }
+            }
+            MirPattern::Wildcard
+            | MirPattern::Int(_)
+            | MirPattern::Bool(_)
+            | MirPattern::EnumVariant(_)
+            | MirPattern::None => {}
+        }
+    }
+
+    fn with_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.inner_scopes.push(HashSet::new());
+        let res = f(self);
+        self.inner_scopes.pop();
+        res
+    }
+}
 
 impl MirVisit for ParBlockerFinder {
     fn visit_stmt(&mut self, stmt: &MirStmt) {
-        if self.0 {
+        if self.blocked {
             return;
         }
-        if matches!(
-            stmt,
+        match stmt {
             MirStmt::Spawn(_)
-                | MirStmt::SpawnBatch { .. }
-                | MirStmt::Insert { .. }
-                | MirStmt::Remove { .. }
-                | MirStmt::Despawn { .. }
-                | MirStmt::SetState { .. }
-                | MirStmt::AddRelation { .. }
-                | MirStmt::RemoveRelation { .. }
-                | MirStmt::Trigger { .. }
-                | MirStmt::SendMsg { .. }
-                | MirStmt::QueryChain(_)
-        ) {
-            self.0 = true;
-            return;
+            | MirStmt::SpawnBatch { .. }
+            | MirStmt::Insert { .. }
+            | MirStmt::Remove { .. }
+            | MirStmt::Despawn { .. }
+            | MirStmt::SetState { .. }
+            | MirStmt::AddRelation { .. }
+            | MirStmt::RemoveRelation { .. }
+            | MirStmt::Trigger { .. }
+            | MirStmt::SendMsg { .. }
+            | MirStmt::QueryChain(_) => {
+                self.blocked = true;
+            }
+            MirStmt::Let { name, expr, .. } => {
+                self.visit_expr(expr);
+                self.bind_inner(name);
+            }
+            MirStmt::LetPat {
+                pat,
+                expr,
+                else_body,
+                ..
+            } => {
+                self.visit_expr(expr);
+                if let Some(eb) = else_body {
+                    self.with_scope(|this| this.visit_stmts(eb));
+                }
+                self.bind_pattern(pat);
+            }
+            MirStmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.visit_expr(start);
+                self.visit_expr(end);
+                self.with_scope(|this| {
+                    this.bind_inner(var);
+                    this.visit_stmts(body);
+                });
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.visit_expr(cond);
+                self.with_scope(|this| this.visit_stmts(then_body));
+                self.with_scope(|this| this.visit_stmts(else_body));
+            }
+            MirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.visit_expr(scrutinee);
+                for (pat, body) in arms {
+                    if self.blocked {
+                        break;
+                    }
+                    self.with_scope(|this| {
+                        this.bind_pattern(pat);
+                        this.visit_stmts(body);
+                    });
+                }
+            }
+            _ => walk_stmt(self, stmt),
         }
-        walk_stmt(self, stmt);
     }
 
     fn visit_lvalue(&mut self, lv: &MirLValue) {
-        if !self.0 {
-            if matches!(lv, MirLValue::Res { .. }) {
-                self.0 = true;
-            } else {
+        if self.blocked {
+            return;
+        }
+        match lv {
+            MirLValue::Res { .. } => {
+                self.blocked = true;
+            }
+            MirLValue::Local { name, .. } => {
+                if !self.is_inner_local(name) {
+                    self.blocked = true;
+                }
+            }
+            MirLValue::Field { .. } | MirLValue::Index { .. } | MirLValue::QueryCol { .. } => {
                 walk_lvalue(self, lv);
             }
         }
     }
 
     fn visit_query(&mut self, _q: &MirQueryChain) {
-        self.0 = true;
+        self.blocked = true;
     }
 
     fn visit_expr(&mut self, expr: &MirExpr) {
-        if !self.0 {
-            walk_expr(self, expr);
+        if self.blocked {
+            return;
+        }
+        match expr {
+            MirExpr::IfExpr {
+                cond,
+                then_body,
+                then_val,
+                else_body,
+                else_val,
+                ..
+            } => {
+                self.visit_expr(cond);
+                self.with_scope(|this| {
+                    this.visit_stmts(then_body);
+                    if let Some(tv) = then_val {
+                        this.visit_expr(tv);
+                    }
+                });
+                self.with_scope(|this| {
+                    this.visit_stmts(else_body);
+                    if let Some(ev) = else_val {
+                        this.visit_expr(ev);
+                    }
+                });
+            }
+            MirExpr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                self.visit_expr(scrutinee);
+                for (pat, body, tail) in arms {
+                    if self.blocked {
+                        break;
+                    }
+                    self.with_scope(|this| {
+                        this.bind_pattern(pat);
+                        this.visit_stmts(body);
+                        if let Some(tv) = tail {
+                            this.visit_expr(tv);
+                        }
+                    });
+                }
+            }
+            _ => walk_expr(self, expr),
         }
     }
 }
 
 /// Returns `true` if any statement inside `stmts` blocks `FOR_EACH_PAR` execution.
 fn stmts_block_par(stmts: &[MirStmt]) -> bool {
-    let mut f = ParBlockerFinder::default();
+    let mut f = ParBlockerFinder::new();
     f.visit_stmts(stmts);
-    f.0
+    f.blocked
 }
 
-/// Returns `true` if `expr` contains a nested query or mutable resource access blocking `@par`.
+/// Returns `true` if `expr` contains a nested query, mutable resource access, or outer-local
+/// mutation blocking `@par`.
 fn expr_blocks_par(expr: &MirExpr) -> bool {
-    let mut f = ParBlockerFinder::default();
+    let mut f = ParBlockerFinder::new();
     f.visit_expr(expr);
-    f.0
+    f.blocked
 }
 
 // ============================================================================
@@ -1019,6 +1198,9 @@ impl MirVisit for QueryNestingCollector {
         if let Some(et) = &q.entity_target {
             self.visit_expr(et);
         }
+        if let Some(rt) = &q.relation_target {
+            self.visit_expr(&rt.target_expr);
+        }
         if let MirSink::Reduce { init, .. } = &q.sink {
             self.visit_expr(init);
         }
@@ -1084,7 +1266,7 @@ fn infer_param_sets_and_disjointness(
     }
 
     NestedDisjointnessChecker {
-        outer_muts: HashSet::new(),
+        outer_queries: Vec::new(),
         diags,
     }
     .visit_stmts(stmts);
@@ -1151,11 +1333,47 @@ impl MirVisitMut for ParamSetApplier<'_> {
     }
 }
 
+struct OuterQueryBorrowInfo {
+    with: HashSet<String>,
+    without: HashSet<String>,
+    muts: HashSet<String>,
+}
+
 /// Verifies that nested `.entity(...)` queries never alias or write any component mutably
-/// borrowed by an enclosing query (`E0201`).
+/// borrowed by an enclosing query (`E0201`), while permitting read-only nested queries proven
+/// archetype-disjoint via complementary `With<X>` / `Without<X>` filters.
 struct NestedDisjointnessChecker<'a> {
-    outer_muts: HashSet<String>,
+    outer_queries: Vec<OuterQueryBorrowInfo>,
     diags: &'a mut Vec<Diagnostic>,
+}
+
+fn query_borrow_info(q: &MirQueryChain) -> OuterQueryBorrowInfo {
+    let mut with = HashSet::new();
+    let mut without = HashSet::new();
+    let mut muts = HashSet::new();
+    for t in &q.terms {
+        match t.access {
+            MirQueryAccess::With
+            | MirQueryAccess::Read
+            | MirQueryAccess::Write
+            | MirQueryAccess::Changed
+            | MirQueryAccess::Added => {
+                with.insert(t.comp_name.clone());
+            }
+            MirQueryAccess::Without => {
+                without.insert(t.comp_name.clone());
+            }
+            MirQueryAccess::Entity | MirQueryAccess::OptRead | MirQueryAccess::OptWrite => {}
+        }
+        if is_write_access(t.access) {
+            muts.insert(t.comp_name.clone());
+        }
+    }
+    OuterQueryBorrowInfo {
+        with,
+        without,
+        muts,
+    }
 }
 
 impl MirVisit for NestedDisjointnessChecker<'_> {
@@ -1166,11 +1384,28 @@ impl MirVisit for NestedDisjointnessChecker<'_> {
         if let Some(et) = &q.entity_target {
             self.visit_expr(et);
         }
-        if !self.outer_muts.is_empty() {
+        if let Some(rt) = &q.relation_target {
+            self.visit_expr(&rt.target_expr);
+        }
+        let info = query_borrow_info(q);
+        let q_read_only = info.muts.is_empty();
+        let mut flagged_comps = HashSet::new();
+        for outer in &self.outer_queries {
+            if outer.muts.is_empty() {
+                continue;
+            }
+            let is_disjoint =
+                !outer.with.is_disjoint(&info.without) || !info.with.is_disjoint(&outer.without);
             for t in &q.terms {
-                if t.access != MirQueryAccess::Entity
-                    && (is_write_access(t.access) || self.outer_muts.contains(&t.comp_name))
-                {
+                if t.access == MirQueryAccess::Entity {
+                    continue;
+                }
+                let conflicts = if is_write_access(t.access) {
+                    true
+                } else {
+                    outer.muts.contains(&t.comp_name) && !(q_read_only && is_disjoint)
+                };
+                if conflicts && flagged_comps.insert(t.comp_name.clone()) {
                     self.diags.push(pass_error(
                         "E0201",
                         format!(
@@ -1188,13 +1423,7 @@ impl MirVisit for NestedDisjointnessChecker<'_> {
             self.visit_expr(init);
         }
 
-        let mut next_muts = self.outer_muts.clone();
-        for t in &q.terms {
-            if is_write_access(t.access) {
-                next_muts.insert(t.comp_name.clone());
-            }
-        }
-        std::mem::swap(&mut self.outer_muts, &mut next_muts);
+        self.outer_queries.push(info);
         if let Some(f) = &q.filter {
             self.visit_expr(f);
         }
@@ -1202,7 +1431,7 @@ impl MirVisit for NestedDisjointnessChecker<'_> {
             MirSink::Reduce { expr, .. } => self.visit_expr(expr),
             other => walk_sink(self, other),
         }
-        std::mem::swap(&mut self.outer_muts, &mut next_muts);
+        self.outer_queries.pop();
     }
 }
 
@@ -1237,6 +1466,7 @@ impl MirVisitMut for SpawnBatchAndTempSlotPass {
                 end,
                 inclusive,
                 body,
+                ..
             } => {
                 self.visit_expr(start);
                 self.visit_expr(end);
@@ -1246,6 +1476,7 @@ impl MirVisitMut for SpawnBatchAndTempSlotPass {
                     && item.children.is_empty()
                     && is_nonneg_batch_bound(start)
                     && is_nonneg_batch_bound(end)
+                    && !spawn_has_escaping_control_flow(item)
                 {
                     *stmt = MirStmt::SpawnBatch {
                         var: var.clone(),
@@ -1288,6 +1519,57 @@ fn is_nonneg_batch_bound(expr: &MirExpr) -> bool {
             MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 | MirType::Usize
         ),
     }
+}
+
+/// Returns `true` when `sp` contains `return` or `break`/`continue` targeting an enclosing loop,
+/// preventing Pass 4 from coalescing `for` + `spawn` into `MirStmt::SpawnBatch` (`.map(move |i| ...)`).
+fn spawn_has_escaping_control_flow(sp: &MirSpawn) -> bool {
+    struct Finder {
+        loop_depth: u32,
+        found: bool,
+    }
+    impl MirVisit for Finder {
+        fn visit_stmt(&mut self, stmt: &MirStmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                MirStmt::Return(_) => {
+                    self.found = true;
+                }
+                MirStmt::Break | MirStmt::Continue if self.loop_depth == 0 => {
+                    self.found = true;
+                }
+                MirStmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    self.visit_expr(start);
+                    self.visit_expr(end);
+                    self.loop_depth += 1;
+                    self.visit_stmts(body);
+                    self.loop_depth -= 1;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_query(&mut self, q: &MirQueryChain) {
+            if let Some(nt) = &q.named_target {
+                self.visit_expr(nt);
+            }
+            if let Some(et) = &q.entity_target {
+                self.visit_expr(et);
+            }
+            if let MirSink::Reduce { init, .. } = &q.sink {
+                self.visit_expr(init);
+            }
+        }
+    }
+    let mut f = Finder {
+        loop_depth: 0,
+        found: false,
+    };
+    f.visit_spawn(sp);
+    f.found
 }
 
 /// Assigns 1-based `TempSlot` IDs in pre-order to [`MirSpawn`] nodes that have children.
@@ -1334,6 +1616,7 @@ mod tests {
             terms,
             named_target: None,
             entity_target: None,
+            relation_target: None,
             filter: None,
             probe_label: None,
             parallel: false,
@@ -1372,6 +1655,7 @@ mod tests {
             systems: vec![MirSystem {
                 name: "hit".into(),
                 is_par: false,
+                fuel_limit: None,
                 params: Vec::new(),
                 queries: vec![q.clone()],
                 body: vec![MirStmt::QueryChain(Box::new(q))],
@@ -1457,6 +1741,7 @@ mod tests {
             systems: vec![MirSystem {
                 name: "too_wide".into(),
                 is_par: false,
+                fuel_limit: None,
                 params: Vec::new(),
                 queries: vec![q.clone()],
                 body: vec![MirStmt::QueryChain(Box::new(q))],
@@ -1528,5 +1813,147 @@ mod tests {
             .find(|s| s.name == "vacuous_par")
             .unwrap();
         assert!(!s_par.is_par);
+    }
+
+    #[test]
+    fn single_with_entity_term_marks_query_uses_entity_and_sequential() {
+        let mut ent_term = term("Entity", MirQueryAccess::Entity, None);
+        ent_term.binding = Some("e".into());
+        ent_term.ty = MirType::Entity;
+        let q = query(
+            0,
+            vec![ent_term, term("Pos", MirQueryAccess::Read, Some(0))],
+            MirSink::Single {
+                result_ty: MirType::Option(Box::new(MirType::Tuple(vec![
+                    MirType::Entity,
+                    MirType::F32,
+                ]))),
+            },
+        );
+        assert!(query_uses_entity(&q));
+        let non_ent = query(
+            1,
+            vec![term("Pos", MirQueryAccess::Read, Some(0))],
+            MirSink::Single {
+                result_ty: MirType::Option(Box::new(MirType::F32)),
+            },
+        );
+        assert!(!query_uses_entity(&non_ent));
+    }
+
+    #[test]
+    fn pass1_outer_local_mutation_disables_par_while_inner_local_stays_par() {
+        let src = r#"
+            module test::par_blocker_locals;
+
+            struct BoxVal { v: f32 = 0.0 }
+            component Pos { x: f32 = 0.0 }
+            resource Target { dt: f32 = 0.5 }
+
+            sys outer_direct_and_compound {
+                let mut acc: f32 = 0.0;
+                query(p: &mut Pos).update(|c| {
+                    acc = acc + 1.0;
+                    acc += c.p.x;
+                });
+            }
+
+            sys outer_field_and_index {
+                let mut box_v: BoxVal = BoxVal { v: 0.0 };
+                let mut bins: [i32; 4] = [0_i32; 4];
+                query(p: &Pos).update(|c| {
+                    box_v.v += c.p.x;
+                    bins[0] += 1;
+                });
+            }
+
+            sys outer_in_filter_and_any {
+                let mut fhits: i32 = 0;
+                let _ = query(p: &Pos).filter(|c| { fhits += 1; c.p.x > 0.0 }).count();
+                let mut ahits: i32 = 0;
+                let _ = query(p: &Pos).any(|c| { ahits += 1; c.p.x > 0.0 });
+            }
+
+            sys shadowing_branch_leak_prevented {
+                let mut s: i32 = 0;
+                query(p: &Pos).update(|c| {
+                    if c.p.x > 0.0 {
+                        let mut s: i32 = 1;
+                        s += 1;
+                    }
+                    s += 1;
+                });
+            }
+
+            sys shadowing_rhs_eval_order {
+                let mut s: i32 = 0;
+                query(p: &Pos).update(|_| {
+                    let mut s: i32 = { s += 1; 2 };
+                    s += 1;
+                });
+            }
+
+            @par
+            sys inner_locals_and_readonly_capture_stay_par(t: &Target) {
+                let dt: f32 = t.dt;
+                let mut s: i32 = 0;
+                query(p: &mut Pos).update(|c| {
+                    let mut tmp: f32 = 0.0;
+                    tmp += dt;
+                    let mut arr: [f32; 2] = [0.0; 2];
+                    arr[0] = tmp;
+                    let (pa, pb) = (1.0_f32, 2.0_f32);
+                    let mut a: f32 = pa;
+                    let mut b: f32 = pb;
+                    a += arr[0];
+                    b -= 0.5;
+                    let mut s: i32 = 0;
+                    s += 1;
+                    for i in 0..2 {
+                        a += i as f32;
+                    }
+                    c.p.x += a + b + (s as f32);
+                });
+            }
+
+            schedule Update {
+                outer_direct_and_compound,
+                outer_field_and_index,
+                outer_in_filter_and_any,
+                shadowing_branch_leak_prevented,
+                shadowing_rhs_eval_order,
+                inner_locals_and_readonly_capture_stay_par,
+            }
+        "#;
+
+        let mir = crate::sema::analyze(&crate::parse(src), &crate::HostSchema::default())
+            .expect("analyzes cleanly");
+
+        let sys = |name: &str| {
+            mir.systems
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing system `{name}`"))
+        };
+
+        let s_direct = sys("outer_direct_and_compound");
+        assert!(!s_direct.queries[0].parallel && !s_direct.is_par);
+
+        let s_field = sys("outer_field_and_index");
+        assert!(!s_field.queries[0].parallel && !s_field.is_par);
+
+        let s_flt_any = sys("outer_in_filter_and_any");
+        assert!(!s_flt_any.queries[0].parallel);
+        assert!(!s_flt_any.queries[1].parallel);
+        assert!(!s_flt_any.is_par);
+
+        let s_shadow_branch = sys("shadowing_branch_leak_prevented");
+        assert!(!s_shadow_branch.queries[0].parallel && !s_shadow_branch.is_par);
+
+        let s_shadow_rhs = sys("shadowing_rhs_eval_order");
+        assert!(!s_shadow_rhs.queries[0].parallel && !s_shadow_rhs.is_par);
+
+        let s_valid = sys("inner_locals_and_readonly_capture_stay_par");
+        assert!(s_valid.queries[0].parallel && s_valid.is_par);
     }
 }

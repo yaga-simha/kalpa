@@ -61,6 +61,7 @@
 
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{self, NonNull};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bevy::app::AppExit;
@@ -74,9 +75,10 @@ use bevy::math::{Isometry3d, Vec3};
 use bevy::prelude::{ChildOf, Entity, Name, Resource, Transform};
 use bevy::ptr::OwningPtr;
 use kalpa_abi::{
-    CmdCompHeader, CmdHeader, CmdOpcode, ENTITY_REF_EXISTING, ENTITY_REF_ROOT, ENTITY_REF_TEMP,
-    EntityBits, ExportedEntryFn, GIZMO_KIND_AABB, GIZMO_KIND_LINE, GIZMO_KIND_SPHERE, HandleId,
-    InlineStr, KalpaResult, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE,
+    COMP_FLAG_OPAQUE_RES, CmdCompHeader, CmdHeader, CmdOpcode, ENTITY_REF_EXISTING,
+    ENTITY_REF_ROOT, ENTITY_REF_TEMP, EntityBits, ExportedEntryFn, GIZMO_KIND_AABB,
+    GIZMO_KIND_LINE, GIZMO_KIND_SPHERE, HandleId, InlineStr, KalpaResult, OBS_FLAG_ON_ADD,
+    OBS_FLAG_ON_REMOVE,
 };
 
 use super::chunk_push::{OwnedCmdSlab, SharedSysData};
@@ -485,6 +487,8 @@ struct ReplayContext {
     msg_cache: Vec<Option<CachedMsgMeta>>,
     entity_name_handle: HandleId,
     app_exit_handle: HandleId,
+    #[cfg_attr(not(feature = "bevy_audio"), allow(dead_code))]
+    play_sound_handle: HandleId,
     child_of_handle: HandleId,
     exported: Arc<Vec<Option<ExportedEntryFn>>>,
     has_on_add: bool,
@@ -500,14 +504,16 @@ struct ReplayContext {
     matched_obs: Vec<CompiledObserver>,
     observer_cmd_slab: OwnedCmdSlab,
     observer_slabs: Vec<OwnedCmdSlab>,
+    wave_queue: VecDeque<(Vec<OwnedCmdSlab>, usize)>,
 }
 
 impl ReplayContext {
     fn new(world: &World) -> Self {
-        let (entity_name_handle, app_exit_handle, child_of_handle, exported) =
+        let (entity_name_handle, app_exit_handle, play_sound_handle, child_of_handle, exported) =
             world.get_resource::<KalpaHostRegistry>().map_or_else(
                 || {
                     (
+                        HandleId::INVALID,
                         HandleId::INVALID,
                         HandleId::INVALID,
                         HandleId::INVALID,
@@ -518,6 +524,7 @@ impl ReplayContext {
                     (
                         reg.entity_name_handle,
                         reg.app_exit_handle,
+                        reg.play_sound_handle,
                         reg.child_of_handle,
                         reg.exported_snapshot(),
                     )
@@ -537,6 +544,7 @@ impl ReplayContext {
             msg_cache: Vec::new(),
             entity_name_handle,
             app_exit_handle,
+            play_sound_handle,
             child_of_handle,
             exported,
             has_on_add,
@@ -552,6 +560,7 @@ impl ReplayContext {
             matched_obs: Vec::new(),
             observer_cmd_slab: OwnedCmdSlab::empty(),
             observer_slabs: Vec::new(),
+            wave_queue: VecDeque::new(),
         }
     }
 
@@ -858,14 +867,28 @@ impl NonNullExt for NonNull<u8> {
 // Top-Level Replay Entry Points & Per-Opcode Handlers
 // ---------------------------------------------------------------------------
 
-/// Replays one or more owned worker `CmdBuf` slabs with bounded re-entrant observer flushing
-/// (`MAX_OBSERVER_DEPTH = 16`).
+/// Replays one or more owned worker `CmdBuf` slabs with FIFO breadth-first observer waves
+/// capped at `MAX_OBSERVER_DEPTH = 16`.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn replay_cmd_slabs(world: &mut World, slabs: Vec<OwnedCmdSlab>, depth: usize) {
-    replay_cmd_slabs_slice(world, &slabs, depth);
+    if slabs.is_empty() || slabs.iter().all(|s| s.cursor == 0) {
+        return;
+    }
+    if depth > MAX_OBSERVER_DEPTH {
+        tracing::error!(
+            depth,
+            max = MAX_OBSERVER_DEPTH,
+            "kalpa: observer cascade exceeded MAX_OBSERVER_DEPTH; aborting nested CmdBuf replay"
+        );
+        return;
+    }
+    let mut ctx = ReplayContext::new(world);
+    ctx.wave_queue.push_back((slabs, depth));
+    drain_wave_queue(world, &mut ctx);
 }
 
-/// Replays a slice of worker `CmdBuf` slabs without taking ownership of the caller's slab storage.
+/// Replays a slice of worker `CmdBuf` slabs without taking ownership of the caller's slab storage,
+/// draining all subsequent observer waves in strict FIFO breadth-first order.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn replay_cmd_slabs_slice(world: &mut World, slabs: &[OwnedCmdSlab], depth: usize) {
     if slabs.is_empty() || slabs.iter().all(|s| s.cursor == 0) {
@@ -881,6 +904,18 @@ pub(crate) fn replay_cmd_slabs_slice(world: &mut World, slabs: &[OwnedCmdSlab], 
     }
 
     let mut ctx = ReplayContext::new(world);
+    replay_slab_slice_at_depth(world, &mut ctx, slabs, depth);
+    drain_wave_queue(world, &mut ctx);
+}
+
+/// Replays a single wave of slabs at `depth`, pushing any triggered observer slabs into `ctx.wave_queue`
+/// at `depth + 1`.
+fn replay_slab_slice_at_depth(
+    world: &mut World,
+    ctx: &mut ReplayContext,
+    slabs: &[OwnedCmdSlab],
+    depth: usize,
+) {
     for slab in slabs {
         let buf = slab.as_written_slice();
         if buf.is_empty() {
@@ -890,12 +925,74 @@ pub(crate) fn replay_cmd_slabs_slice(world: &mut World, slabs: &[OwnedCmdSlab], 
         let mut records = CmdRecordIter::new(buf);
         while let Some((opcode, flags, payload)) = records.next() {
             if opcode == CmdOpcode::SendMsg {
-                replay_send_msg_coalesced(world, &mut ctx, payload, &mut records);
+                replay_send_msg_coalesced(world, ctx, payload, &mut records);
             } else {
-                replay_one_cmd(world, &mut ctx, opcode, flags, payload, depth);
+                replay_one_cmd(world, ctx, opcode, flags, payload, depth);
             }
         }
     }
+}
+
+/// Drains `ctx.wave_queue` in strict FIFO breadth-first order up to `MAX_OBSERVER_DEPTH`.
+fn drain_wave_queue(world: &mut World, ctx: &mut ReplayContext) {
+    while let Some((wave_slabs, wave_depth)) = ctx.wave_queue.pop_front() {
+        if wave_depth > MAX_OBSERVER_DEPTH {
+            tracing::error!(
+                depth = wave_depth,
+                max = MAX_OBSERVER_DEPTH,
+                "kalpa: observer cascade exceeded MAX_OBSERVER_DEPTH; aborting nested CmdBuf replay"
+            );
+        } else {
+            replay_slab_slice_at_depth(world, ctx, &wave_slabs, wave_depth);
+        }
+        for mut slab in wave_slabs {
+            slab.clear_keep_cap();
+            if slab.cap() > ctx.observer_cmd_slab.cap() {
+                ctx.observer_cmd_slab = slab;
+            }
+        }
+    }
+}
+
+/// Triggers registered Kratu `entity event` observers for `(event_name, target)` with POD `payload`
+/// and drains emitted observer commands through the FIFO breadth-first wave queue.
+pub(crate) fn trigger_kalpa_entity_event_impl<T: Copy + Send + Sync + 'static>(
+    world: &mut World,
+    event_name: &str,
+    target: Entity,
+    payload: &T,
+) {
+    let Some(event_handle) = world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
+        let h = reg.lookup_by_name(HandleKind::Event, event_name)?;
+        let entry = reg.get(h)?;
+        if entry.size != size_of::<T>() {
+            return None;
+        }
+        Some(h)
+    }) else {
+        return;
+    };
+
+    let target_bits = EntityBits(target.to_bits());
+    let mut ctx = ReplayContext::new(world);
+    if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
+        rt.matching_observers_into(event_handle, 0, target_bits, &mut ctx.matched_obs);
+    }
+    if ctx.matched_obs.is_empty() {
+        return;
+    }
+
+    let ev_ptr = if size_of::<T>() == 0 {
+        ptr::null()
+    } else {
+        ptr::from_ref(payload).cast::<u8>()
+    };
+    // SAFETY: `ev_ptr` is null (when ZST) or points to `payload` for the duration of
+    // `run_matched_observers_raw`.
+    unsafe {
+        run_matched_observers_raw(world, &mut ctx, target_bits, ev_ptr, size_of::<T>(), 0);
+    }
+    drain_wave_queue(world, &mut ctx);
 }
 
 /// Dispatches one decoded `CmdOpcode` record against `world` and `ctx`.
@@ -1176,6 +1273,9 @@ fn replay_despawn(
         return;
     };
     if !ctx.has_on_remove {
+        if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
+            edges.remove_entity(entity);
+        }
         let _ = world.despawn(entity);
         return;
     }
@@ -1189,6 +1289,9 @@ fn replay_despawn(
             return;
         };
         let Some(reg) = world.get_resource::<KalpaHostRegistry>() else {
+            if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
+                edges.remove_entity(entity);
+            }
             world.despawn(entity);
             return;
         };
@@ -1202,6 +1305,9 @@ fn replay_despawn(
     for i in 0..ctx.despawn_handles.len() {
         let h = ctx.despawn_handles[i];
         fire_lifecycle_observers(world, ctx, h, OBS_FLAG_ON_REMOVE, entity, depth);
+    }
+    if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
+        edges.remove_entity(entity);
     }
     if world.entities().contains(entity) {
         world.despawn(entity);
@@ -1369,7 +1475,7 @@ fn replay_insert_res(world: &mut World, payload: &[u8]) {
     let Some((comp_id, expected_size, align)) = world
         .get_resource::<KalpaHostRegistry>()
         .and_then(|reg| reg.get(ch.comp))
-        .filter(|e| e.kind == HandleKind::Resource)
+        .filter(|e| e.kind == HandleKind::Resource && (e.comp_flags & COMP_FLAG_OPAQUE_RES) == 0)
         .and_then(|e| Some((e.comp_id?, e.size, e.align.max(ch.align.max(1) as usize))))
     else {
         return;
@@ -1393,7 +1499,7 @@ fn replay_remove_res(world: &mut World, payload: &[u8]) {
     if let Some(cid) = world
         .get_resource::<KalpaHostRegistry>()
         .and_then(|reg| reg.get(HandleId(raw)))
-        .filter(|e| e.kind == HandleKind::Resource)
+        .filter(|e| e.kind == HandleKind::Resource && (e.comp_flags & COMP_FLAG_OPAQUE_RES) == 0)
         .and_then(|e| e.comp_id)
     {
         world.remove_resource_by_id(cid);
@@ -1464,13 +1570,40 @@ fn fire_lifecycle_observers(
     }
 }
 
-/// Executes matched observers synchronously and replays any emitted nested `CmdBuf` slabs at `depth + 1`.
+/// Executes matched observers synchronously and enqueues any emitted `CmdBuf` slabs into
+/// `ctx.wave_queue` at `depth + 1` for FIFO breadth-first wave replay.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn run_matched_observers(
     world: &mut World,
     ctx: &mut ReplayContext,
     target_bits: EntityBits,
     event_bytes: &[u8],
+    depth: usize,
+) {
+    let ev_ptr = if event_bytes.is_empty() {
+        ptr::null()
+    } else {
+        event_bytes.as_ptr()
+    };
+    // SAFETY: `ev_ptr` is null (when empty) or valid for `event_bytes.len()` readable bytes for
+    // the duration of `run_matched_observers_raw`.
+    unsafe {
+        run_matched_observers_raw(world, ctx, target_bits, ev_ptr, event_bytes.len(), depth);
+    }
+}
+
+/// Executes matched observers synchronously with raw event pointer `(ev_ptr, ev_len)` and pushes
+/// emitted non-empty command slabs to `ctx.wave_queue` at `depth + 1`.
+///
+/// # Safety
+/// - `ev_ptr` MUST be null (when `ev_len == 0`) or readable for `ev_len` bytes for the duration
+///   of this call.
+unsafe fn run_matched_observers_raw(
+    world: &mut World,
+    ctx: &mut ReplayContext,
+    target_bits: EntityBits,
+    ev_ptr: *const u8,
+    ev_len: usize,
     depth: usize,
 ) {
     if ctx.matched_obs.is_empty() {
@@ -1486,12 +1619,6 @@ fn run_matched_observers(
     }
 
     let observers = core::mem::take(&mut ctx.matched_obs);
-    let ev_ptr = if event_bytes.is_empty() {
-        ptr::null()
-    } else {
-        event_bytes.as_ptr()
-    };
-
     for obs in &observers {
         let this_run = world.change_tick();
         let last_run = world.last_change_tick();
@@ -1511,28 +1638,67 @@ fn run_matched_observers(
         ctx.observer_slabs.clear();
         shared.exec_with_reused_worker(initial_slab, &mut ctx.observer_slabs, |sys_ctx_ptr| {
             // SAFETY: `sys_ctx_ptr` points to a live stack `WorkerSysCtx` for this invocation, and
-            // `ev_ptr` is null (when len == 0) or valid for reading `event_bytes.len()` bytes.
-            unsafe { (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, event_bytes.len()) };
+            // `ev_ptr` satisfies caller preconditions for `ev_len` readable bytes.
+            unsafe { (obs.entry_fn)(sys_ctx_ptr, target_bits, ev_ptr, ev_len) };
         });
-        if ctx.observer_slabs.iter().any(|s| s.cursor > 0) {
-            let nested = core::mem::take(&mut ctx.observer_slabs);
-            replay_cmd_slabs_slice(world, &nested, depth + 1);
-            for mut slab in nested {
-                slab.clear_keep_cap();
-                if slab.cap() > ctx.observer_cmd_slab.cap() {
-                    ctx.observer_cmd_slab = slab;
-                }
-            }
-        } else {
-            for mut slab in ctx.observer_slabs.drain(..) {
+
+        let mut next_wave = Vec::new();
+        for mut slab in ctx.observer_slabs.drain(..) {
+            if slab.cursor > 0 {
+                next_wave.push(slab);
+            } else {
                 slab.clear_keep_cap();
                 if slab.cap() > ctx.observer_cmd_slab.cap() {
                     ctx.observer_cmd_slab = slab;
                 }
             }
         }
+        if !next_wave.is_empty() {
+            ctx.wave_queue.push_back((next_wave, depth + 1));
+        }
     }
     ctx.matched_obs = observers;
+}
+
+#[cfg(feature = "bevy_audio")]
+fn forward_play_sound_msg(world: &mut World, bytes: &[u8]) {
+    use core::mem::{offset_of, size_of};
+    use kalpa_abi::InlineStr;
+    use kalpa_sync::PlaySound;
+    if bytes.len() < size_of::<PlaySound>() {
+        return;
+    }
+    let path_off = offset_of!(PlaySound, path);
+    let str_len = u32::from_le_bytes([
+        bytes[path_off],
+        bytes[path_off + 1],
+        bytes[path_off + 2],
+        bytes[path_off + 3],
+    ]) as usize;
+    let clamped = str_len.min(128);
+    let path_str = core::str::from_utf8(&bytes[path_off + 4..path_off + 4 + clamped]).unwrap_or("");
+    let vol_off = offset_of!(PlaySound, volume);
+    let spd_off = offset_of!(PlaySound, speed);
+    let spa_off = offset_of!(PlaySound, spatial);
+    let volume = f32::from_le_bytes([
+        bytes[vol_off],
+        bytes[vol_off + 1],
+        bytes[vol_off + 2],
+        bytes[vol_off + 3],
+    ]);
+    let speed = f32::from_le_bytes([
+        bytes[spd_off],
+        bytes[spd_off + 1],
+        bytes[spd_off + 2],
+        bytes[spd_off + 3],
+    ]);
+    world.write_message(PlaySound {
+        path: InlineStr::from_str_trunc(path_str),
+        volume,
+        speed,
+        spatial: bytes[spa_off],
+        _pad: [0; 3],
+    });
 }
 
 /// Replays one `CmdOpcode::SendMsg` and coalesces any immediately following `SendMsg` records for
@@ -1563,6 +1729,15 @@ fn replay_send_msg_coalesced<'a>(
         return;
     }
 
+    #[cfg(feature = "bevy_audio")]
+    let is_play_sound = msg_handle == ctx.play_sound_handle && msg_handle != HandleId::INVALID;
+    #[cfg(not(feature = "bevy_audio"))]
+    let is_play_sound = false;
+    #[cfg(feature = "bevy_audio")]
+    if is_play_sound {
+        forward_play_sound_msg(world, bytes);
+    }
+
     let Some(meta) = ctx.msg_meta(world, msg_handle) else {
         return;
     };
@@ -1574,8 +1749,10 @@ fn replay_send_msg_coalesced<'a>(
         return;
     };
     let _ = ch.push(bytes);
-    while let Some(next_bytes) = records.next_if_send_msg_for(msg_handle) {
-        let _ = ch.push(next_bytes);
+    if !is_play_sound {
+        while let Some(next_bytes) = records.next_if_send_msg_for(msg_handle) {
+            let _ = ch.push(next_bytes);
+        }
     }
 }
 
@@ -1593,6 +1770,10 @@ fn replay_send_msg(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]) {
     if msg_handle == ctx.app_exit_handle {
         let code = bytes.first().copied().unwrap_or(0);
         world.write_message(AppExit::from_code(code));
+    }
+    #[cfg(feature = "bevy_audio")]
+    if msg_handle == ctx.play_sound_handle && msg_handle != HandleId::INVALID {
+        forward_play_sound_msg(world, bytes);
     }
     if let Some(meta) = ctx.msg_meta(world, msg_handle)
         && let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>()

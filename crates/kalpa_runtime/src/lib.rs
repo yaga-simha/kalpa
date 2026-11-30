@@ -123,7 +123,7 @@ pub use assets::{
 #[cfg(feature = "kratu-jit")]
 pub use ffi::build_host_schema;
 #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
-pub use ffi::host_api_syms;
+pub use ffi::{host_api_syms, host_api_syms_for_world};
 #[cfg(all(feature = "kratu-jit", target_arch = "wasm32"))]
 pub use ffi::kalpa_hot_patch_kratu;
 pub use kalpa_sync::*;

@@ -73,8 +73,9 @@ use kalpa_abi::{
     ABI_VERSION, COL_FLAG_WRITE, ChunkCallbackFn, ChunkView, CmdBuf, ComponentDesc, EntityBits,
     ExportedFnDesc, HandleId, HostCtx, KalpaHostApi, KalpaResult, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR,
     LOG_LEVEL_FAULT, LOG_LEVEL_INFO, LOG_LEVEL_TRACE, LOG_LEVEL_WARN, LoadCtx, ModCtx, ModuleDesc,
-    ObserverDesc, QUERY_KIND_MESSAGE, QueryDesc, QueryTermDesc, ResourceAccessDesc, StateDesc,
-    StrView, SysCtx, SystemDesc, SystemEntryFn, TERM_FILTER_WITH, TERM_FILTER_WITHOUT, TaskFn,
+    ObserverDesc, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, QueryDesc, QueryTermDesc,
+    ResourceAccessDesc, StateDesc, StrView, SysCtx, SystemDesc, SystemEntryFn, TERM_FILTER_WITH,
+    TERM_FILTER_WITHOUT, TaskFn,
 };
 
 use super::chunk_push::{
@@ -246,6 +247,11 @@ fn compile_queries(
     for q in raw_queries {
         // SAFETY: `slice_from_raw` validates non-null when `term_count > 0`; `ModuleDesc` guarantees slice validity.
         let raw_terms = unsafe { slice_from_raw::<QueryTermDesc>(q.terms, q.term_count as usize)? };
+        let is_message = (q.flags & QUERY_KIND_MESSAGE) != 0;
+        let is_rel_target = (q.flags & QUERY_KIND_RELATION_TARGET) != 0;
+        if is_rel_target && raw_terms.is_empty() {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
         let mut terms = Vec::with_capacity(raw_terms.len());
         let mut data_term_indices = Vec::new();
         let mut schema_hash = 0u64;
@@ -254,17 +260,22 @@ fn compile_queries(
             let entry = registry
                 .get(t.component)
                 .ok_or(KalpaResult::ERR_NOT_FOUND)?;
-            if (q.flags & QUERY_KIND_MESSAGE) != 0 {
+            if is_message {
                 if entry.kind != HandleKind::Message {
                     return Err(KalpaResult::ERR_INVALID_ARG);
                 }
                 if idx == 0 {
                     schema_hash = entry.schema_hash;
                 }
+            } else if is_rel_target && idx == 0 {
+                if entry.kind != HandleKind::Relation && t.component != registry.child_of_handle {
+                    return Err(KalpaResult::ERR_INVALID_ARG);
+                }
             } else if !matches!(entry.kind, HandleKind::Component | HandleKind::Relation) {
                 return Err(KalpaResult::ERR_INVALID_ARG);
             }
-            if (t.flags & (TERM_FILTER_WITH | TERM_FILTER_WITHOUT)) == 0 {
+            let is_rel_header = is_rel_target && idx == 0;
+            if !is_rel_header && (t.flags & (TERM_FILTER_WITH | TERM_FILTER_WITHOUT)) == 0 {
                 data_term_indices.push(idx);
             }
             terms.push(CompiledQueryTerm {

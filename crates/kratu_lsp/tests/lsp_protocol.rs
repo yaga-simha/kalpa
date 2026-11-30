@@ -456,7 +456,7 @@ schedule FixedUpdate { run_all, GuardAi }
     let mut mid = src.replacen("c.tf.translation.x += local_speed + local_acc;", "c.", 1);
     state.upsert(uri.into(), mid.clone());
     assert!(state.has_valid_mir(uri));
-    let row_pos = cursor_pos(&mid, "c.");
+    let row_pos = cursor_pos(&mid, "c.\n");
     let row_pos_after =
         json!({"line": row_pos["line"], "character": row_pos["character"].as_u64().unwrap() + 2});
     let row_comp = state
@@ -1132,4 +1132,86 @@ fn lsp_spec_p2_regressions() {
         hover_beta.contains("CompB") && !hover_beta.contains("CompA"),
         "cross-system hover leaked alpha's CompA: {hover_beta}"
     );
+}
+
+#[test]
+fn lsp_tier5_local_tick_on_enter_on_exit_hover_vs_fsm_hooks() {
+    let mut state = LspState::new();
+    let uri = "file:///tier5_hover.kratu";
+    let src = concat!(
+        "module demo::tier5_hover;\n",
+        "component C { v: u32 = 0 }\n",
+        "fsm Machine for entity query(c: &mut C) {\n",
+        "    @default Idle {\n",
+        "        on_enter |c| { c.c.v += 1_u32; }\n",
+        "        tick |c| { c.c.v += 2_u32; }\n",
+        "        on_exit |c| { c.c.v += 3_u32; }\n",
+        "    },\n",
+        "}\n",
+        "sys s {\n",
+        "    let tick: u32 = 1_u32;\n",
+        "    let on_enter: u32 = 2_u32;\n",
+        "    let on_exit: u32 = 3_u32;\n",
+        "    let _a = tick | 2_u32;\n",
+        "    match tick {\n",
+        "        1_u32 => {},\n",
+        "        _ => {},\n",
+        "    }\n",
+        "    match on_enter {\n",
+        "        2_u32 => {},\n",
+        "        _ => {},\n",
+        "    }\n",
+        "    match on_exit {\n",
+        "        3_u32 => {},\n",
+        "        _ => {},\n",
+        "    }\n",
+        "    let _used = _a;\n",
+        "}\n",
+        "schedule Update { Machine, s }\n",
+    );
+    state.upsert(uri.into(), src.into());
+
+    let pos_at = |needle: &str, offset: u64| {
+        let p = cursor_pos(src, needle);
+        json!({ "line": p["line"], "character": p["character"].as_u64().unwrap() + offset })
+    };
+
+    // Local variables named `tick`, `on_enter`, `on_exit` before `|` or `{` must show `: u32` hover, not FSM hook docs.
+    for (needle, offset, name) in [
+        ("let _a = tick | 2_u32;", 9, "tick"),
+        ("match tick {", 6, "tick"),
+        ("match on_enter {", 6, "on_enter"),
+        ("match on_exit {", 6, "on_exit"),
+    ] {
+        let md = state
+            .handle_request(
+                "textDocument/hover",
+                &json!({"textDocument": {"uri": uri}, "position": pos_at(needle, offset)}),
+            )
+            .expect("hover response")
+            .to_string();
+        assert!(
+            md.contains(&format!("{name}: u32")) && !md.contains("FSM "),
+            "expected local `{name}: u32` hover for `{needle}`, got:\n{md}"
+        );
+    }
+
+    // Actual FSM hooks inside `fsm` variant bodies must still show FSM keyword docs.
+    for (needle, doc_fragment) in [
+        ("on_enter |c|", "FSM State Entry Hook"),
+        ("tick |c|", "FSM Per-Tick State Hook"),
+        ("on_exit |c|", "FSM State Exit Hook"),
+    ] {
+        let md = state
+            .handle_request(
+                "textDocument/hover",
+                &json!({"textDocument": {"uri": uri}, "position": pos_at(needle, 1)}),
+            )
+            .expect("fsm hook hover response")
+            .to_string();
+        assert!(
+            md.contains(doc_fragment),
+            "expected `{doc_fragment}` for `{needle}`, got:\n{md}"
+        );
+    }
 }

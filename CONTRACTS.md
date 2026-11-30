@@ -104,6 +104,17 @@ pub const TERM_FILTER_ADDED: u32 = 1 << 11;
 // QueryDesc kind flags
 pub const QUERY_KIND_ECS: u32 = 0;
 pub const QUERY_KIND_MESSAGE: u32 = 1 << 0; // Reads host-managed contiguous double-buffered `DynamicMessageQueue` slices via ChunkView (Bevy's `Messages<M>` interleaves private `MessageInstance<M>`)
+pub const QUERY_KIND_RELATION_TARGET: u32 = 1 << 1; // Target-side relationship traversal (`terms[0].component` = Relation/ChildOf HandleId; `user_data` = `*const RelationTargetQueryEnv`)
+
+/// User-data envelope passed to Slot 2 (`for_each_chunk`) for `QUERY_KIND_RELATION_TARGET` (`16 B`, align `8`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RelationTargetQueryEnv {
+    pub target_entity: EntityBits,
+    pub inner_user_data: *mut c_void,
+    #[cfg(target_pointer_width = "32")]
+    pub _wasm_pad: u32,
+}
 
 // Slot 2 `for_each_chunk` execution flags & `ChunkCallbackFn -> u64` control bit
 pub const FOR_EACH_SEQ: u32 = 0;       // Sequential push on calling thread (deterministic order)
@@ -237,7 +248,7 @@ pub struct ComponentDesc {
     pub required_comps: *const HandleId, // Registered at runtime via Bevy `RequiredComponentsRegistrator::register_required_dynamic_with`
     pub size: u32,
     pub align: u32,
-    pub flags: u32, // 0=Dense, 1=Sparse, 2=Resource, 4=GlobalEvent, 8=Message, 16=Relation, 32=State, 64=EntityEvent
+    pub flags: u32, // 0=Dense, 1=Sparse, 2=Resource, 4=GlobalEvent, 8=Message, 16=Relation, 32=State, 64=EntityEvent, 128=OpaqueRes (`1 << 7`)
     pub field_count: u16,
     pub required_count: u16,
 }
@@ -268,7 +279,7 @@ pub struct QueryTermDesc {
 pub struct QueryDesc {
     pub terms: *const QueryTermDesc,
     pub term_count: u32,
-    pub flags: u32, // QUERY_KIND_ECS (0) or QUERY_KIND_MESSAGE (1<<0; term[0].component = Message HandleId)
+    pub flags: u32, // QUERY_KIND_ECS (0), QUERY_KIND_MESSAGE (1<<0; term[0].component = Message HandleId), or QUERY_KIND_RELATION_TARGET (1<<1; term[0].component = Relation/ChildOf HandleId)
 }
 
 /// Declares a Res<T> / ResMut<T> access for Bevy `FilteredAccessSet` soundness and Slot 4 `res_idx` mapping.
@@ -447,7 +458,7 @@ pub enum CmdOpcode {
   - `bevy::transform::components::Transform` (`48 B`, `align 16`, `#[repr(Rust)]`): runtime `offset_of!` layout published in `HostSchema` (JIT) and as the read-only Slot 4 `TransformLayout` resource (helper DLLs).
   - `bevy::transform::components::GlobalTransform` (`64 B`, `align 16`, `readonly: true` in `HostSchema` wrapping `glam::Affine3A`): read-only world-space transform for `children [...]` hierarchies (`.translation()`, `.forward()`, `.right()`, `.up()`).
   - `EntityName(InlineStr<64>)` synced bidirectionally with native `bevy::prelude::Name` on `Spawn`/`Insert` replay and `Changed<Name>`, `KalpaDespawnOnExit { state: HandleId, variant: u32 }` (`8 B / 4 B`, written via `DespawnOnExit(State::Variant)`), and `AppExit` (`1 B` POD `0 = Success`, `1..=255 = Error(NonZero<u8>)` bridged to `Messages<AppExit>`).
-- **Contextual Host POD Resources (`First` & `FixedFirst`):** `FrameTime { dt: f32, fixed_dt: f32, elapsed: f64, frame: u64 }` (refreshed in `First` from `Time<Virtual>` AND in `FixedFirst` from `Time<Fixed>`, restored after `FixedMain`, so `dt` and `elapsed` match Bevy's contextual `Res<Time>` across 0..N fixed sub-steps!), `InputSnapshot { keys_down: [u64; 4], keys_just_pressed: [u64; 4], mouse_buttons: u32, _pad: u32, cursor_pos: [f32; 2], cursor_delta: [f32; 2], scroll_delta: [f32; 2] }`, and `TransformLayout` (all `#[repr(C)]`, `Copy`, `Default`, `readonly: true`).
+- **Contextual Host POD Resources (`First` & `FixedFirst`):** `FrameTime { dt: f32, fixed_dt: f32, elapsed: f64, frame: u64 }` (refreshed in `First` from `Time<Virtual>` AND in `FixedFirst` from `Time<Fixed>`, restored after `FixedMain`, so `dt` and `elapsed` match Bevy's contextual `Res<Time>` across 0..N fixed sub-steps!), `InputSnapshot { keys_down: [u64; 4], keys_just_pressed: [u64; 4], mouse_buttons: u32, _pad: u32, cursor_pos: [f32; 2], cursor_delta: [f32; 2], scroll_delta: [f32; 2], gamepad_left_stick: [f32; 2], gamepad_right_stick: [f32; 2], gamepad_left_trigger: f32, gamepad_right_trigger: f32, gamepad_buttons: u32, gamepad_just_pressed: u32 }` (`128 B`, `align 8`), and `TransformLayout` (all `#[repr(C)]`, `Copy`, `Default`, `readonly: true`).
 - **Hot/Cold Split Rendering & Scene POD Components (`PostUpdate`, `Changed<T>` — intentionally NO `#[derive(Reflect)]` since `InlineStr<N>` lives in zero-dep `kalpa_abi` and runtime `reflect_op`/auto-UI are banned):**
 ```rust
 /// HOT per-frame PBR surface state. Exact size: 48 bytes (fits ONE 64B cache line!), align 4, zero padding.
@@ -544,6 +555,9 @@ pub trait KalpaWorldExt {
     fn load_compiled_kratu(&mut self, module: kratu::CompiledKratuModule, heap_limit_bytes: usize) -> Result<ModId, ModLoadError>;
     fn unload_mod(&mut self, id: ModId) -> Result<(), ModLoadError>;
     fn enqueue_once_fn(&mut self, schedule: &str, phase: OncePhase, entry: kalpa_abi::SystemEntryFn);
+    fn trigger_once_systems(&mut self) -> usize;
+    fn trigger_kalpa_entity_event<T: Copy + Send + Sync + 'static>(&mut self, event_name: &str, target: Entity, payload: &T);
+    fn write_schema_manifest(&self, path: &std::path::Path) -> std::io::Result<()>;
 }
 ```
 - **`ModHeap` (`kalpa_runtime::ffi::mod_heap`):** Wraps top-level 2-param `talc::TalcLock<parking_lot::RawMutex, HostSlabSource>` (`talc = "5"` **`Source` trait**, NOT v4 `OomHandler`; `talc` & `parking_lot` share `lock_api = "0.4"`), growing slabs geometrically from `64 KiB` up to `limit_bytes` (default `16 MiB`) for stateful Rust helper `.cdylib`s (Kratu JIT itself is 100% zero-heap!). Slot 3 (`iter_next_chunk`) and Slot 10 (`spawn_task`) return `KalpaResult::ERR_UNSUPPORTED` in Run 1. Unload order at `ModLifecycleFlush`: `disarm systems/observers -> drop ModHeap slabs O(1) -> unsafe { jit.free_memory() } / drop Library`.

@@ -26,8 +26,8 @@ use bevy::log::{BoxedLayer, LogPlugin};
 use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
 use bevy::time::{Fixed, TimeUpdateStrategy};
-use kalpa_abi::LOG_LEVEL_ERROR;
-use kalpa_runtime::{
+use kalpa::abi::LOG_LEVEL_ERROR;
+use kalpa::runtime::{
     AbstractMaterial, CameraParams, DEFAULT_MOD_HEAP_LIMIT, EntityName, KalpaDespawnOnExit,
     KalpaLogLayer, KalpaModuleAsset, KalpaPlugin, KalpaWorldExt, KratuAssetRegistry, LightParams,
     LogRingBuffer, MeshSource, ModId, ModLoadError, ShaderUniforms, SurfaceAssets, SurfaceParams,

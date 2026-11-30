@@ -20,8 +20,8 @@ use crate::backend_types::{
 use crate::mir::{
     AssignOp, BinOp, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind,
     IntrinsicKind, MirConst, MirExpr, MirLValue, MirModule, MirObserverKind, MirPattern,
-    MirQueryAccess, MirQueryChain, MirSink, MirSpawn, MirSpawnComp, MirStmt, MirType, OptionLayout,
-    OptionMethodKind, UnaryOp, align_up,
+    MirQueryAccess, MirQueryChain, MirQueryTerm, MirSink, MirSpawn, MirSpawnComp, MirStmt, MirType,
+    OptionLayout, OptionMethodKind, UnaryOp, align_up,
 };
 
 use super::data::{
@@ -128,13 +128,13 @@ pub(crate) fn wasm_scalar_type(ty: &MirType) -> Option<ValType> {
         | MirType::U32
         | MirType::I32
         | MirType::Enum { .. } => Some(ValType::I32),
-        MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity => Some(ValType::I64),
+        MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity | MirType::OpaqueResource(_) => Some(ValType::I64),
         MirType::F32 => Some(ValType::F32),
         MirType::F64 => Some(ValType::F64),
         MirType::Option(inner) => match MirType::option_niche_layout(inner) {
             OptionLayout::EntityNiche => Some(ValType::I64),
             OptionLayout::BoolNiche | OptionLayout::EnumNiche => Some(ValType::I32),
-            OptionLayout::PodTag { .. } => None,
+            OptionLayout::PodTag { .. } | OptionLayout::TaggedEnumNiche { .. } => None,
         },
         MirType::Unit
         | MirType::Vec2
@@ -144,7 +144,9 @@ pub(crate) fn wasm_scalar_type(ty: &MirType) -> Option<ValType> {
         | MirType::Mat4
         | MirType::InlineStr(_)
         | MirType::Array(..)
-        | MirType::Struct { .. } => None,
+        | MirType::Tuple(..)
+        | MirType::Struct { .. }
+        | MirType::TaggedEnum { .. } => None,
     }
 }
 
@@ -168,6 +170,12 @@ type MatchArmExpr = (MirPattern, Vec<MirStmt>, Option<Box<MirExpr>>);
 pub(crate) enum LocalBinding {
     Scalar {
         local_idx: u32,
+        ty: MirType,
+    },
+    /// Captured outer scalar read/written directly through `[ud_local + offset]`.
+    UserDataScalar {
+        ud_local: u32,
+        offset: u32,
         ty: MirType,
     },
     /// Aggregate stored at `[sp_local + stack_off]` (address passed around as `i32`).
@@ -458,7 +466,7 @@ impl<'a> FuncEmit<'a> {
         self.ctrl_depth += 1;
     }
 
-    fn push_if_void(&mut self) {
+    pub(crate) fn push_if_void(&mut self) {
         self.fb.if_void();
         self.ctrl_depth += 1;
     }
@@ -468,7 +476,7 @@ impl<'a> FuncEmit<'a> {
         self.ctrl_depth += 1;
     }
 
-    fn pop_end(&mut self) {
+    pub(crate) fn pop_end(&mut self) {
         self.fb.end();
         self.ctrl_depth = self.ctrl_depth.saturating_sub(1);
     }
@@ -699,7 +707,7 @@ impl<'a> FuncEmit<'a> {
                     self.fb.local_get(addr_local);
                     self.fb.i32_load8_u(offset);
                 }
-                OptionLayout::PodTag { .. } => {
+                OptionLayout::PodTag { .. } | OptionLayout::TaggedEnumNiche { .. } => {
                     self.fb.local_get(addr_local);
                     if offset > 0 {
                         self.fb.i32_const(offset as i32);
@@ -760,7 +768,7 @@ impl<'a> FuncEmit<'a> {
                     self.fb.local_get(val_local);
                     self.fb.i32_store8(offset);
                 }
-                OptionLayout::PodTag { size, .. } => {
+                OptionLayout::PodTag { size, .. } | OptionLayout::TaggedEnumNiche { size, .. } => {
                     let dl = self.fb.local(ValType::I32);
                     self.fb.local_get(dst_local);
                     if offset > 0 {
@@ -826,6 +834,82 @@ impl<'a> FuncEmit<'a> {
                 return Ok(());
             }
             self.fb.local_get(src_loc);
+            return Ok(());
+        }
+        if let MirType::Option(inner_ty) = expected_ty
+            && let MirExpr::QueryColRead {
+                query_idx,
+                term_idx,
+                col_idx,
+                is_opt: true,
+                sparse,
+                ..
+            } = expr
+        {
+            let ptr = self.emit_query_elem_ptr(*query_idx, *term_idx, *col_idx, *sparse, false)?;
+            match MirType::option_niche_layout(inner_ty) {
+                OptionLayout::EntityNiche | OptionLayout::EnumNiche => {
+                    self.fb.local_get(ptr);
+                    self.fb.i32_const(0);
+                    self.fb.op(0x47);
+                    self.push_if_val(wasm_val_type(inner_ty));
+                    self.emit_load_from_addr(ptr, 0, inner_ty);
+                    self.fb.else_();
+                    self.eval_option_none(inner_ty);
+                    self.pop_end();
+                }
+                OptionLayout::BoolNiche => {
+                    self.fb.local_get(ptr);
+                    self.fb.i32_const(0);
+                    self.fb.op(0x47);
+                    self.push_if_val(ValType::I32);
+                    self.emit_load_from_addr(ptr, 0, inner_ty);
+                    self.fb.i32_const(1);
+                    self.fb.op(0x71);
+                    self.fb.else_();
+                    self.eval_option_none(inner_ty);
+                    self.pop_end();
+                }
+                OptionLayout::PodTag {
+                    size,
+                    align,
+                    value_offset,
+                } => {
+                    let off = self.alloc_stack(size, align);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    self.emit_zero_mem(dst, size);
+                    self.fb.local_get(ptr);
+                    self.fb.i32_const(0);
+                    self.fb.op(0x47);
+                    self.push_if_void();
+                    self.fb.local_get(dst);
+                    self.fb.i32_const(1);
+                    self.fb.i32_store8(0);
+                    let val = self.fb.local(wasm_val_type(inner_ty));
+                    self.emit_load_from_addr(ptr, 0, inner_ty);
+                    self.fb.local_set(val);
+                    self.emit_store_val(dst, value_offset, inner_ty, val);
+                    self.pop_end();
+                    self.fb.local_get(dst);
+                }
+                OptionLayout::TaggedEnumNiche { size, align } => {
+                    let off = self.alloc_stack(size, align);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    self.emit_zero_mem(dst, size);
+                    self.fb.local_get(dst);
+                    self.fb.i32_const(255);
+                    self.fb.i32_store8(0);
+                    self.fb.local_get(dst);
+                }
+            }
             return Ok(());
         }
         self.eval_expr(expr)
@@ -1055,7 +1139,7 @@ impl<'a> FuncEmit<'a> {
                     self.fb.drop_();
                 } else if let Some(vty) = wasm_scalar_type(ty) {
                     let loc = self.fb.local(vty);
-                    self.eval_expr(expr)?;
+                    self.emit_eval_for_type(expr, ty)?;
                     self.fb.local_set(loc);
                     self.locals.insert(
                         name.clone(),
@@ -1076,6 +1160,29 @@ impl<'a> FuncEmit<'a> {
                     self.emit_copy_mem(dst_loc, src_loc, sz);
                     self.locals
                         .insert(name.clone(), LocalBinding::StackBuf { stack_off });
+                }
+            }
+            MirStmt::LetPat {
+                pat,
+                ty,
+                mutable: _,
+                expr,
+                else_body,
+            } => {
+                let sv = self.emit_eval_for_type_to_local(expr, ty)?;
+                let binds = self.emit_test_pattern(sv, ty, pat)?;
+                if let Some(eb) = else_body {
+                    self.fb.op(0x45); // i32.eqz
+                    self.push_if_void();
+                    let saved_locals = self.locals.clone();
+                    let _ = self.emit_stmts(eb)?;
+                    self.locals = saved_locals;
+                    self.pop_end();
+                } else {
+                    self.fb.drop_();
+                }
+                for (bname, bty, lb) in binds {
+                    self.bind_pattern_local_owned(bname, bty, lb);
                 }
             }
             MirStmt::Assign { target, op, expr } => self.emit_assign(target, *op, expr)?,
@@ -1157,12 +1264,20 @@ impl<'a> FuncEmit<'a> {
             } => {
                 self.eval_expr(cond)?;
                 self.push_if_void();
+                let saved_locals = self.locals.clone();
                 let t = self.emit_stmts(then_body)?;
+                self.locals = saved_locals;
                 if !else_body.is_empty() {
                     self.fb.else_();
+                    let saved_locals = self.locals.clone();
                     let e = self.emit_stmts(else_body)?;
+                    self.locals = saved_locals;
                     self.pop_end();
-                    return Ok(t && e);
+                    if t && e {
+                        self.fb.op(0x00); // unreachable: both branches diverged
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
                 self.pop_end();
             }
@@ -1171,7 +1286,7 @@ impl<'a> FuncEmit<'a> {
                 scrutinee_ty,
                 arms,
             } => {
-                let sv = self.emit_eval_to_local(scrutinee, scrutinee_ty)?;
+                let sv = self.emit_eval_for_type_to_local(scrutinee, scrutinee_ty)?;
                 self.emit_match_stmt(sv, scrutinee_ty, arms)?;
             }
             MirStmt::ForRange {
@@ -1179,8 +1294,9 @@ impl<'a> FuncEmit<'a> {
                 start,
                 end,
                 inclusive,
+                static_trip_count,
                 body,
-            } => self.emit_for_loop(var, start, end, *inclusive, body)?,
+            } => self.emit_for_loop(var, start, end, *inclusive, *static_trip_count, body)?,
             MirStmt::Break => {
                 if let Some(lf) = self.loop_stack.last().copied() {
                     let rel = self.ctrl_depth - (lf.block_depth_at_entry + 1);
@@ -1229,22 +1345,14 @@ impl<'a> FuncEmit<'a> {
         let outer_depth = self.ctrl_depth;
         self.push_block_void();
         for (pat, body) in arms {
-            let opt_bind = self.emit_test_pattern(sv, sty, pat)?;
+            let binds = self.emit_test_pattern(sv, sty, pat)?;
             self.push_if_void();
-            let saved = opt_bind
-                .as_ref()
-                .and_then(|(n, b)| self.locals.insert(n.clone(), b.clone()));
-            let term = self.emit_stmts(body)?;
-            if let Some((n, _)) = &opt_bind {
-                match saved {
-                    Some(prev) => {
-                        self.locals.insert(n.clone(), prev);
-                    }
-                    None => {
-                        self.locals.remove(n);
-                    }
-                }
+            let saved_locals = self.locals.clone();
+            for (n, _, b) in binds {
+                self.locals.insert(n, b);
             }
+            let term = self.emit_stmts(body)?;
+            self.locals = saved_locals;
             if !term {
                 let rel = self.ctrl_depth - (outer_depth + 1);
                 self.fb.br(rel);
@@ -1255,12 +1363,49 @@ impl<'a> FuncEmit<'a> {
         Ok(())
     }
 
+    fn bind_pattern_local_owned(&mut self, name: String, ty: MirType, lb: LocalBinding) {
+        if ty == MirType::Unit {
+            return;
+        }
+        if let Some(vty) = wasm_scalar_type(&ty) {
+            let loc = self.fb.local(vty);
+            match lb {
+                LocalBinding::Scalar { local_idx, .. } | LocalBinding::PtrLocal { local_idx } => {
+                    self.fb.local_get(local_idx);
+                }
+                LocalBinding::UserDataScalar {
+                    ud_local,
+                    offset,
+                    ty: u_ty,
+                } => {
+                    self.emit_load_from_addr(ud_local, offset, &u_ty);
+                }
+                LocalBinding::StackBuf { .. } => return,
+            }
+            self.fb.local_set(loc);
+            self.locals
+                .insert(name, LocalBinding::Scalar { local_idx: loc, ty });
+        } else if let LocalBinding::PtrLocal { local_idx } = lb {
+            let (sz, al) = ty.layout();
+            let stack_off = self.alloc_stack(sz, al);
+            let dst_loc = self.fb.local(ValType::I32);
+            self.fb.local_get(self.stack.sp_local);
+            self.fb.i32_const(stack_off as i32);
+            self.fb.op(0x6A);
+            self.fb.local_set(dst_loc);
+            self.emit_copy_mem(dst_loc, local_idx, sz);
+            self.locals
+                .insert(name, LocalBinding::StackBuf { stack_off });
+        }
+    }
+
     fn emit_for_loop(
         &mut self,
         var_name: &str,
         start: &MirExpr,
         end: &MirExpr,
         inclusive: bool,
+        static_trip_count: Option<u32>,
         body: &[MirStmt],
     ) -> Result<(), KratuError> {
         let var_ty = start.ty();
@@ -1271,7 +1416,8 @@ impl<'a> FuncEmit<'a> {
         let idx_loc = self.fb.local(vty);
         self.fb.local_get(s_loc);
         self.fb.local_set(idx_loc);
-        let saved = self.locals.insert(
+        let saved_locals = self.locals.clone();
+        self.locals.insert(
             var_name.to_owned(),
             LocalBinding::Scalar {
                 local_idx: idx_loc,
@@ -1298,18 +1444,20 @@ impl<'a> FuncEmit<'a> {
         self.fb.br_if(1);
 
         // Check `fuel_local == 0` before decrementing so shared fuel never wraps below 0.
-        self.fb.local_get(self.fuel_local);
-        self.fb.op(0x45); // i32.eqz
-        self.push_if_void();
-        let mod_name = self.mir.name.clone();
-        self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "loop fuel exhausted");
-        self.fb.br(2);
-        self.pop_end();
+        if static_trip_count.is_none() {
+            self.fb.local_get(self.fuel_local);
+            self.fb.op(0x45); // i32.eqz
+            self.push_if_void();
+            let mod_name = self.mir.name.clone();
+            self.emit_log_static(LOG_LEVEL_FAULT, &mod_name, "loop fuel exhausted");
+            self.fb.br(2);
+            self.pop_end();
 
-        self.fb.local_get(self.fuel_local);
-        self.fb.i32_const(1);
-        self.fb.op(0x6B);
-        self.fb.local_set(self.fuel_local);
+            self.fb.local_get(self.fuel_local);
+            self.fb.i32_const(1);
+            self.fb.op(0x6B);
+            self.fb.local_set(self.fuel_local);
+        }
 
         self.push_block_void();
         self.loop_stack.push(LoopFrame {
@@ -1338,14 +1486,7 @@ impl<'a> FuncEmit<'a> {
         self.pop_end();
         self.pop_end();
 
-        match saved {
-            Some(prev) => {
-                self.locals.insert(var_name.to_owned(), prev);
-            }
-            None => {
-                self.locals.remove(var_name);
-            }
-        }
+        self.locals = saved_locals;
         Ok(())
     }
 
@@ -1366,6 +1507,24 @@ impl<'a> FuncEmit<'a> {
                     } else {
                         self.emit_compound_binop(op, &lty, local_idx, &expr.ty(), rhs_loc)?;
                         self.fb.local_set(local_idx);
+                    }
+                    return Ok(());
+                }
+                Some(LocalBinding::UserDataScalar {
+                    ud_local,
+                    offset,
+                    ty,
+                }) => {
+                    if op == AssignOp::Assign {
+                        self.emit_store_val(ud_local, offset, &ty, rhs_loc);
+                    } else {
+                        let cur_val = self.fb.local(wasm_val_type(&ty));
+                        self.emit_load_from_addr(ud_local, offset, &ty);
+                        self.fb.local_set(cur_val);
+                        let new_val = self.fb.local(wasm_val_type(&ty));
+                        self.emit_compound_binop(op, &ty, cur_val, &expr.ty(), rhs_loc)?;
+                        self.fb.local_set(new_val);
+                        self.emit_store_val(ud_local, offset, &ty, new_val);
                     }
                     return Ok(());
                 }
@@ -1483,6 +1642,18 @@ impl<'a> FuncEmit<'a> {
                     Ok(dl)
                 }
                 Some(LocalBinding::PtrLocal { local_idx }) => Ok(local_idx),
+                Some(LocalBinding::UserDataScalar {
+                    ud_local, offset, ..
+                }) => {
+                    let dl = self.fb.local(ValType::I32);
+                    self.fb.local_get(ud_local);
+                    if offset > 0 {
+                        self.fb.i32_const(offset as i32);
+                        self.fb.op(0x6A);
+                    }
+                    self.fb.local_set(dl);
+                    Ok(dl)
+                }
                 _ => Err(KratuError::Codegen(format!(
                     "expected pointer-backed lvalue for `{name}`"
                 ))),
@@ -1716,7 +1887,9 @@ impl<'a> FuncEmit<'a> {
                 let prev_exit = self.chunk_row_exit_depth;
                 self.push_block_void();
                 self.chunk_row_exit_depth = Some(self.ctrl_depth);
+                let saved_locals = self.locals.clone();
                 let _ = self.emit_stmts(body)?;
+                self.locals = saved_locals;
                 self.chunk_row_exit_depth = prev_exit;
                 self.pop_end();
                 if let Some(ol) = out_loc {
@@ -1797,6 +1970,7 @@ impl<'a> FuncEmit<'a> {
                     self.fb.local_set(ol);
                 }
             }
+            MirSink::Single { .. } => {}
         }
         self.pop_end();
 
@@ -1831,12 +2005,14 @@ impl<'a> FuncEmit<'a> {
             MirSink::Any { .. } => Some(MirType::Bool),
             MirSink::Reduce { init, .. } => Some(init.ty()),
             MirSink::Count => Some(MirType::Usize),
+            MirSink::Single { result_ty } => Some(result_ty.clone()),
             _ => (force_result || chain.bind_result.is_some()).then_some(MirType::Usize),
         };
         let sink_offset = sink_ty.as_ref().map(|st| {
             let (sz, al) = st.layout();
             alloc_ud(sz.max(8), al.max(8))
         });
+        let single_count_off = matches!(chain.sink, MirSink::Single { .. }).then(|| alloc_ud(8, 8));
         // Fuel slot in user_data: sequential queries share caller's `*mut u32` `fuel_ptr`;
         // parallel `@par` queries receive a per-worker `u32` fuel snapshot capped at `JIT_LOOP_FUEL`.
         let fuel_ud_off = alloc_ud(4, 4);
@@ -1850,9 +2026,20 @@ impl<'a> FuncEmit<'a> {
             };
             match binding {
                 LocalBinding::Scalar { local_idx, ty } => {
+                    if *ty == MirType::Unit {
+                        continue;
+                    }
                     let (sz, al) = ty.layout();
                     let off = alloc_ud(sz.max(4), al.max(4));
                     captures.push((lname, *local_idx, ty.clone(), true, off));
+                }
+                LocalBinding::UserDataScalar { ty, .. } => {
+                    if *ty == MirType::Unit {
+                        continue;
+                    }
+                    let (sz, al) = ty.layout();
+                    let off = alloc_ud(sz.max(4), al.max(4));
+                    captures.push((lname, 0, ty.clone(), true, off));
                 }
                 LocalBinding::StackBuf { stack_off } => {
                     let off = alloc_ud(4, 4);
@@ -1883,6 +2070,16 @@ impl<'a> FuncEmit<'a> {
                     self.fb.i32_const(0);
                     self.fb.i32_store8(soff);
                 }
+                MirSink::Single { result_ty } => {
+                    if let MirType::Option(inner) = result_ty {
+                        self.emit_store_option_none(ud_ptr, soff, inner);
+                    }
+                    if let Some(sc_off) = single_count_off {
+                        self.fb.local_get(ud_ptr);
+                        self.fb.i64_const(0);
+                        self.fb.i64_store(sc_off);
+                    }
+                }
                 _ => {
                     self.fb.local_get(ud_ptr);
                     self.fb.i64_const(0);
@@ -1893,7 +2090,19 @@ impl<'a> FuncEmit<'a> {
 
         for (lname, src, cty, is_scalar, uoff) in &captures {
             if *is_scalar {
-                self.emit_store_val(ud_ptr, *uoff, cty, *src);
+                match self.locals.get(lname).cloned() {
+                    Some(LocalBinding::UserDataScalar {
+                        ud_local, offset, ..
+                    }) => {
+                        let tmp = self.fb.local(wasm_val_type(cty));
+                        self.emit_load_from_addr(ud_local, offset, cty);
+                        self.fb.local_set(tmp);
+                        self.emit_store_val(ud_ptr, *uoff, cty, tmp);
+                    }
+                    _ => {
+                        self.emit_store_val(ud_ptr, *uoff, cty, *src);
+                    }
+                }
             } else {
                 match self.locals.get(lname).cloned() {
                     Some(LocalBinding::StackBuf { stack_off }) => {
@@ -1961,13 +2170,11 @@ impl<'a> FuncEmit<'a> {
 
         for (lname, _, cty, is_scalar, uoff) in &captures {
             if *is_scalar {
-                let loc = cb_ctx.fb.local(wasm_val_type(cty));
-                cb_ctx.emit_load_from_addr(ud_arg, *uoff, cty);
-                cb_ctx.fb.local_set(loc);
                 cb_ctx.locals.insert(
                     lname.clone(),
-                    LocalBinding::Scalar {
-                        local_idx: loc,
+                    LocalBinding::UserDataScalar {
+                        ud_local: ud_arg,
+                        offset: *uoff,
                         ty: cty.clone(),
                     },
                 );
@@ -1982,7 +2189,7 @@ impl<'a> FuncEmit<'a> {
             }
         }
 
-        cb_ctx.emit_chunk_callback_body(chain, chunk_arg, ud_arg, sink_offset)?;
+        cb_ctx.emit_chunk_callback_body(chain, chunk_arg, ud_arg, sink_offset, single_count_off)?;
         let cb_code = cb_ctx.finalize_body();
 
         let cb_func_idx = NUM_IMPORT_FUNCS + self.builder.func_type_indices.len() as u32;
@@ -2027,6 +2234,28 @@ impl<'a> FuncEmit<'a> {
         if !chain.parallel {
             self.emit_reload_fuel_from_slot();
         }
+        // Wasm executes Slot 2 sequentially (`FOR_EACH_SEQ`), so always reload
+        // captured scalars from `ud_ptr + uoff` back into outer bindings.
+        for (lname, _, cty, is_scalar, uoff) in &captures {
+            if !*is_scalar {
+                continue;
+            }
+            match self.locals.get(lname).cloned() {
+                Some(LocalBinding::Scalar { local_idx, .. }) => {
+                    self.emit_load_from_addr(ud_ptr, *uoff, cty);
+                    self.fb.local_set(local_idx);
+                }
+                Some(LocalBinding::UserDataScalar {
+                    ud_local, offset, ..
+                }) => {
+                    let tmp = self.fb.local(wasm_val_type(cty));
+                    self.emit_load_from_addr(ud_ptr, *uoff, cty);
+                    self.fb.local_set(tmp);
+                    self.emit_store_val(ud_local, offset, cty, tmp);
+                }
+                _ => {}
+            }
+        }
 
         if let (Some(soff), Some(st)) = (sink_offset, &sink_ty) {
             self.emit_load_from_addr(ud_ptr, soff, st);
@@ -2042,6 +2271,7 @@ impl<'a> FuncEmit<'a> {
         chunk_arg: u32,
         ud_arg: u32,
         sink_offset: Option<u32>,
+        single_count_off: Option<u32>,
     ) -> Result<(), KratuError> {
         let len_loc = self.fb.local(ValType::I32);
         self.fb.local_get(chunk_arg);
@@ -2181,7 +2411,9 @@ impl<'a> FuncEmit<'a> {
                 let prev_exit = self.chunk_row_exit_depth;
                 self.push_block_void();
                 self.chunk_row_exit_depth = Some(self.ctrl_depth);
+                let saved_locals = self.locals.clone();
                 let _ = self.emit_stmts(body)?;
+                self.locals = saved_locals;
                 self.chunk_row_exit_depth = prev_exit;
                 self.pop_end();
                 if let Some(soff) = sink_offset {
@@ -2268,6 +2500,33 @@ impl<'a> FuncEmit<'a> {
                     self.pop_end();
                 }
             }
+            MirSink::Single { result_ty } => {
+                if let (Some(sc_off), Some(soff)) = (single_count_off, sink_offset)
+                    && let MirType::Option(inner_ty) = result_ty
+                {
+                    let next_cnt = self.fb.local(ValType::I64);
+                    self.fb.local_get(ud_arg);
+                    self.fb.local_get(ud_arg);
+                    self.fb.i64_load(sc_off);
+                    self.fb.i64_const(1);
+                    self.fb.op(0x7C); // i64.add
+                    self.fb.local_tee(next_cnt);
+                    self.fb.i64_store(sc_off);
+
+                    self.fb.local_get(next_cnt);
+                    self.fb.i64_const(1);
+                    self.fb.op(0x51); // i64.eq
+                    self.push_if_void();
+                    self.emit_store_single_some(ud_arg, soff, inner_ty, chain)?;
+                    self.fb.else_();
+                    self.emit_store_option_none(ud_arg, soff, inner_ty);
+                    self.fb.local_get(dirty_loc);
+                    self.fb.i64_const(i64::MIN);
+                    self.fb.op(0x84); // i64.or
+                    self.emit_return_now();
+                    self.pop_end();
+                }
+            }
         }
         self.pop_end();
 
@@ -2330,6 +2589,11 @@ impl<'a> FuncEmit<'a> {
                 }
                 match self.locals.get(name).cloned() {
                     Some(LocalBinding::Scalar { local_idx, .. }) => self.fb.local_get(local_idx),
+                    Some(LocalBinding::UserDataScalar {
+                        ud_local,
+                        offset,
+                        ty: u_ty,
+                    }) => self.emit_load_from_addr(ud_local, offset, &u_ty),
                     Some(LocalBinding::StackBuf { stack_off }) => {
                         self.fb.local_get(self.stack.sp_local);
                         self.fb.i32_const(stack_off as i32);
@@ -2402,6 +2666,70 @@ impl<'a> FuncEmit<'a> {
             MirExpr::Field { base, offset, ty } => {
                 let bp = self.emit_eval_to_local(base, &base.ty())?;
                 self.emit_load_from_addr(bp, *offset, ty);
+            }
+            MirExpr::TaggedEnumLit {
+                ty,
+                size,
+                discriminant,
+                field_writes,
+                ..
+            } => {
+                let (sz, al) = ty.layout();
+                let sz = sz.max(*size);
+                let off = self.alloc_stack(sz, al);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_tee(dst);
+                self.emit_zero_mem(dst, sz);
+                self.fb.local_get(dst);
+                self.fb.i32_const(i32::from(*discriminant));
+                self.fb.i32_store8(0);
+                for (foff, ex) in field_writes {
+                    let fty = ex.ty();
+                    let val_loc = self.emit_eval_for_type_to_local(ex, &fty)?;
+                    self.emit_store_val(dst, *foff, &fty, val_loc);
+                }
+                self.fb.local_get(dst);
+            }
+            MirExpr::FrameTimeWrappedSecs { res_idx, period } => {
+                let p_loc = self.fb.local(ValType::F32);
+                self.eval_expr(period)?;
+                self.fb.local_set(p_loc);
+                let ptr_loc = self.emit_call_res_ptr(*res_idx)?;
+                self.fb.local_get(ptr_loc);
+                self.fb.op(0x45); // i32.eqz
+                self.push_if_val(ValType::F32);
+                self.fb.f32_const(0.0);
+                self.fb.else_();
+                let p64 = self.fb.local(ValType::F64);
+                self.fb.local_get(p_loc);
+                self.fb.op(0xBB); // f64.promote_f32
+                self.fb.local_tee(p64);
+                self.fb.f64_const(0.0);
+                self.fb.op(0x64); // f64.gt
+                self.fb.local_get(p64);
+                self.fb.f64_const(f64::INFINITY);
+                self.fb.op(0x63); // f64.lt
+                self.fb.op(0x71); // i32.and
+                self.push_if_val(ValType::F32);
+                let el_loc = self.fb.local(ValType::F64);
+                self.fb.local_get(ptr_loc);
+                self.fb.f64_load(8);
+                self.fb.local_tee(el_loc);
+                self.fb.local_get(el_loc);
+                self.fb.local_get(p64);
+                self.fb.op(0xA3); // f64.div
+                self.fb.op(0x9C); // f64.floor
+                self.fb.local_get(p64);
+                self.fb.op(0xA2); // f64.mul
+                self.fb.op(0xA1); // f64.sub
+                self.fb.op(0xB6); // f32.demote_f64
+                self.fb.else_();
+                self.fb.f32_const(0.0);
+                self.pop_end();
+                self.pop_end();
             }
             MirExpr::Index {
                 base,
@@ -2557,13 +2885,39 @@ impl<'a> FuncEmit<'a> {
                 }
                 self.fb.local_get(dst);
             }
+            MirExpr::ConstructTuple { elems, ty } => {
+                if let MirType::Tuple(elem_tys) = ty {
+                    let (size, align, offsets) = MirType::tuple_layout(elem_tys);
+                    let off = self.alloc_stack(size.max(4), align);
+                    let dst = self.fb.local(ValType::I32);
+                    self.fb.local_get(self.stack.sp_local);
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                    self.fb.local_set(dst);
+                    self.emit_zero_mem(dst, size);
+                    for (i, el) in elems.iter().enumerate() {
+                        let ety = elem_tys.get(i).cloned().unwrap_or_else(|| el.ty());
+                        if ety == MirType::Unit {
+                            self.eval_expr(el)?;
+                            self.fb.drop_();
+                        } else if let Some(&eoff) = offsets.get(i) {
+                            let v = self.emit_eval_for_type_to_local(el, &ety)?;
+                            self.emit_store_val(dst, eoff, &ety, v);
+                        }
+                    }
+                    self.fb.local_get(dst);
+                } else {
+                    self.fb.i32_const(0);
+                }
+            }
             MirExpr::OptionNone { inner_ty } => self.eval_option_none(inner_ty),
             MirExpr::OptionSome { inner_ty, expr } => {
                 let inner_loc = self.emit_eval_for_type_to_local(expr, inner_ty)?;
                 match MirType::option_niche_layout(inner_ty) {
                     OptionLayout::EntityNiche
                     | OptionLayout::BoolNiche
-                    | OptionLayout::EnumNiche => self.fb.local_get(inner_loc),
+                    | OptionLayout::EnumNiche
+                    | OptionLayout::TaggedEnumNiche { .. } => self.fb.local_get(inner_loc),
                     OptionLayout::PodTag {
                         size,
                         align,
@@ -2625,6 +2979,7 @@ impl<'a> FuncEmit<'a> {
                 params: _,
                 ret,
                 args,
+                ..
             } => self.eval_extern_fn_call(symbol, args, ret)?,
             MirExpr::HelperFnCall { name, args, ret } => {
                 let fn_idx = self
@@ -2706,6 +3061,52 @@ impl<'a> FuncEmit<'a> {
         code: u32,
     ) -> Result<(), KratuError> {
         let p = self.emit_call_res_ptr(res_idx)?;
+        match kind {
+            InputMethodKind::GamepadLeftStick | InputMethodKind::GamepadRightStick => {
+                let off = if kind == InputMethodKind::GamepadLeftStick {
+                    96u32
+                } else {
+                    104u32
+                };
+                let dst_off = self.alloc_stack(8, 4);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(dst_off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_set(dst);
+                self.fb.local_get(p);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_void();
+                self.emit_zero_mem(dst, 8);
+                self.fb.else_();
+                self.fb.local_get(dst);
+                self.fb.local_get(p);
+                self.fb.i64_load(off);
+                self.fb.i64_store(0);
+                self.pop_end();
+                self.fb.local_get(dst);
+                return Ok(());
+            }
+            InputMethodKind::GamepadLeftTrigger | InputMethodKind::GamepadRightTrigger => {
+                let off = if kind == InputMethodKind::GamepadLeftTrigger {
+                    112u32
+                } else {
+                    116u32
+                };
+                self.fb.local_get(p);
+                self.fb.i32_const(0);
+                self.fb.op(0x46);
+                self.push_if_val(ValType::F32);
+                self.fb.f32_const(0.0);
+                self.fb.else_();
+                self.fb.local_get(p);
+                self.fb.f32_load(off);
+                self.pop_end();
+                return Ok(());
+            }
+            _ => {}
+        }
         self.fb.local_get(p);
         self.fb.i32_const(0);
         self.fb.op(0x46);
@@ -2737,6 +3138,24 @@ impl<'a> FuncEmit<'a> {
                 self.fb.op(0x71);
                 self.fb.i32_const(0);
                 self.fb.op(0x47);
+            }
+            InputMethodKind::GamepadPressed | InputMethodKind::GamepadJustPressed => {
+                let off = if kind == InputMethodKind::GamepadPressed {
+                    120u32
+                } else {
+                    124u32
+                };
+                self.fb.local_get(p);
+                self.fb.i32_load(off);
+                self.fb.i32_const((code & 31) as i32);
+                self.fb.op(0x76); // i32.shr_u
+                self.fb.i32_const(1);
+                self.fb.op(0x71);
+                self.fb.i32_const(0);
+                self.fb.op(0x47);
+            }
+            _ => {
+                self.fb.i32_const(0);
             }
         }
         self.pop_end();
@@ -2816,6 +3235,7 @@ impl<'a> FuncEmit<'a> {
             MirConst::U64(v) => self.fb.i64_const(*v as i64),
             MirConst::I64(v) => self.fb.i64_const(*v),
             MirConst::Usize(v) => self.fb.i64_const(*v as i64),
+            MirConst::EntityPlaceholder => self.fb.i64_const(0),
             MirConst::F32(v) => self.fb.f32_const(*v),
             MirConst::F64(v) => self.fb.f64_const(*v),
             MirConst::EnumVariant { discriminant, .. } => {
@@ -3066,7 +3486,17 @@ impl<'a> FuncEmit<'a> {
             return Ok(());
         }
 
-        let (lty, rty) = (lhs.ty(), rhs.ty());
+        let (mut lty, mut rty) = (lhs.ty(), rhs.ty());
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let l_opt_col = matches!(lhs, MirExpr::QueryColRead { is_opt: true, .. });
+            let r_opt_col = matches!(rhs, MirExpr::QueryColRead { is_opt: true, .. });
+            if l_opt_col && (r_opt_col || matches!(rty, MirType::Option(_))) {
+                lty = MirType::Option(Box::new(lty));
+            }
+            if r_opt_col && (l_opt_col || matches!(lty, MirType::Option(_))) {
+                rty = MirType::Option(Box::new(rty));
+            }
+        }
         if vec_lanes(ty).is_some() {
             if op == BinOp::Mul {
                 match (&lty, &rty) {
@@ -3121,8 +3551,8 @@ impl<'a> FuncEmit<'a> {
             }
             return Ok(());
         }
-        let lv = self.emit_eval_to_local(lhs, &lty)?;
-        let rv = self.emit_eval_to_local(rhs, &rty)?;
+        let lv = self.emit_eval_for_type_to_local(lhs, &lty)?;
+        let rv = self.emit_eval_for_type_to_local(rhs, &rty)?;
         self.apply_binary_locals(op, &lty, lv, &rty, rv, ty)
     }
 
@@ -3146,18 +3576,63 @@ impl<'a> FuncEmit<'a> {
         rv: u32,
         _out_ty: &MirType,
     ) -> Result<(), KratuError> {
-        if matches!(op, BinOp::Eq | BinOp::Ne)
-            && let MirType::InlineStr(a_cap) = lty
-        {
-            let b_cap = match rty {
-                MirType::InlineStr(c) => *c,
-                _ => *a_cap,
-            };
-            self.emit_inline_str_eq(lv, *a_cap, rv, b_cap);
-            if op == BinOp::Ne {
-                self.fb.op(0x45);
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            if let MirType::InlineStr(a_cap) = lty {
+                let b_cap = match rty {
+                    MirType::InlineStr(c) => *c,
+                    _ => *a_cap,
+                };
+                self.emit_inline_str_eq(lv, *a_cap, rv, b_cap);
+                if op == BinOp::Ne {
+                    self.fb.op(0x45);
+                }
+                return Ok(());
             }
-            return Ok(());
+            if let MirType::Option(inner) = lty
+                && let OptionLayout::PodTag {
+                    size, value_offset, ..
+                } = MirType::option_niche_layout(inner)
+            {
+                self.emit_pod_bytes_eq(lv, rv, size, Some(value_offset));
+                if op == BinOp::Ne {
+                    self.fb.op(0x45);
+                }
+                return Ok(());
+            }
+            if let (MirType::Tuple(ltys), MirType::Tuple(rtys)) = (lty, rty) {
+                let (_, _, loffs) = MirType::tuple_layout(ltys);
+                let (_, _, roffs) = MirType::tuple_layout(rtys);
+                let eq_loc = self.fb.local(ValType::I32);
+                self.fb.i32_const(1);
+                self.fb.local_set(eq_loc);
+                for (i, (et_l, et_r)) in ltys.iter().zip(rtys.iter()).enumerate() {
+                    if *et_l == MirType::Unit {
+                        continue;
+                    }
+                    let lv_e = self.fb.local(wasm_val_type(et_l));
+                    self.emit_load_from_addr(lv, loffs[i], et_l);
+                    self.fb.local_set(lv_e);
+                    let rv_e = self.fb.local(wasm_val_type(et_r));
+                    self.emit_load_from_addr(rv, roffs[i], et_r);
+                    self.fb.local_set(rv_e);
+                    self.apply_binary_locals(BinOp::Eq, et_l, lv_e, et_r, rv_e, &MirType::Bool)?;
+                    self.fb.local_get(eq_loc);
+                    self.fb.op(0x71);
+                    self.fb.local_set(eq_loc);
+                }
+                self.fb.local_get(eq_loc);
+                if op == BinOp::Ne {
+                    self.fb.op(0x45);
+                }
+                return Ok(());
+            }
+            if matches!(lty, MirType::Struct { .. } | MirType::Array(_, _)) {
+                self.emit_pod_bytes_eq(lv, rv, lty.size(), None);
+                if op == BinOp::Ne {
+                    self.fb.op(0x45);
+                }
+                return Ok(());
+            }
         }
         let vty = wasm_val_type(lty);
         if lty.is_float() {
@@ -4041,6 +4516,128 @@ impl<'a> FuncEmit<'a> {
 
     // --- Option / Pattern / Branch Expressions ---
 
+    fn emit_store_option_none(&mut self, dst_ptr: u32, off: u32, inner: &MirType) {
+        match MirType::option_niche_layout(inner) {
+            OptionLayout::EntityNiche => {
+                self.fb.local_get(dst_ptr);
+                self.fb.i64_const(0);
+                self.fb.i64_store(off);
+            }
+            OptionLayout::BoolNiche => {
+                self.fb.local_get(dst_ptr);
+                self.fb.i32_const(2);
+                self.fb.i32_store8(off);
+            }
+            OptionLayout::EnumNiche => {
+                self.fb.local_get(dst_ptr);
+                self.fb.i32_const(255);
+                self.fb.i32_store8(off);
+            }
+            OptionLayout::PodTag { size, .. } => {
+                let dp = self.fb.local(ValType::I32);
+                self.fb.local_get(dst_ptr);
+                if off > 0 {
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                }
+                self.fb.local_set(dp);
+                self.emit_zero_mem(dp, size);
+            }
+            OptionLayout::TaggedEnumNiche { size, .. } => {
+                let dp = self.fb.local(ValType::I32);
+                self.fb.local_get(dst_ptr);
+                if off > 0 {
+                    self.fb.i32_const(off as i32);
+                    self.fb.op(0x6A);
+                }
+                self.fb.local_set(dp);
+                self.emit_zero_mem(dp, size);
+                self.fb.local_get(dp);
+                self.fb.i32_const(255);
+                self.fb.i32_store8(0);
+            }
+        }
+    }
+
+    fn emit_store_single_some(
+        &mut self,
+        ud_arg: u32,
+        soff: u32,
+        inner_ty: &MirType,
+        chain: &MirQueryChain,
+    ) -> Result<(), KratuError> {
+        let src_terms: Vec<&MirQueryTerm> =
+            chain.terms.iter().filter(|t| t.binding.is_some()).collect();
+        match MirType::option_niche_layout(inner_ty) {
+            OptionLayout::EntityNiche | OptionLayout::BoolNiche | OptionLayout::EnumNiche | OptionLayout::TaggedEnumNiche { .. } => {
+                if let Some(term) = src_terms.first() {
+                    let v = self.emit_eval_single_term_to_local(chain.query_idx, term)?;
+                    self.emit_store_val(ud_arg, soff, inner_ty, v);
+                }
+            }
+            OptionLayout::PodTag {
+                size, value_offset, ..
+            } => {
+                let dp = self.fb.local(ValType::I32);
+                self.fb.local_get(ud_arg);
+                if soff > 0 {
+                    self.fb.i32_const(soff as i32);
+                    self.fb.op(0x6A);
+                }
+                self.fb.local_set(dp);
+                self.emit_zero_mem(dp, size);
+                self.fb.local_get(dp);
+                self.fb.i32_const(1);
+                self.fb.i32_store8(0);
+                if let MirType::Tuple(elem_tys) = inner_ty {
+                    let (_, _, offsets) = MirType::tuple_layout(elem_tys);
+                    for (i, term) in src_terms.iter().enumerate() {
+                        if let (Some(ety), Some(&eoff)) = (elem_tys.get(i), offsets.get(i))
+                            && *ety != MirType::Unit
+                        {
+                            let v = self.emit_eval_single_term_to_local(chain.query_idx, term)?;
+                            self.emit_store_val(dp, value_offset + eoff, ety, v);
+                        }
+                    }
+                } else if let Some(term) = src_terms.first() {
+                    let v = self.emit_eval_single_term_to_local(chain.query_idx, term)?;
+                    self.emit_store_val(dp, value_offset, inner_ty, v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_eval_single_term_to_local(
+        &mut self,
+        query_idx: u32,
+        term: &MirQueryTerm,
+    ) -> Result<u32, KratuError> {
+        if term.access == MirQueryAccess::Entity {
+            return self.emit_eval_to_local(&MirExpr::QueryEntity(query_idx), &MirType::Entity);
+        }
+        let tidx = term.term_idx.unwrap_or(0);
+        let cidx = term.col_idx.unwrap_or(0);
+        let is_opt = matches!(
+            term.access,
+            MirQueryAccess::OptRead | MirQueryAccess::OptWrite
+        );
+        let expr = MirExpr::QueryColRead {
+            query_idx,
+            term_idx: tidx,
+            col_idx: cidx,
+            is_opt,
+            sparse: term.sparse,
+            ty: term.ty.clone(),
+        };
+        let target_ty = if is_opt {
+            MirType::Option(Box::new(term.ty.clone()))
+        } else {
+            term.ty.clone()
+        };
+        self.emit_eval_for_type_to_local(&expr, &target_ty)
+    }
+
     fn eval_option_none(&mut self, inner: &MirType) {
         match MirType::option_niche_layout(inner) {
             OptionLayout::EntityNiche => self.fb.i64_const(0),
@@ -4054,6 +4651,19 @@ impl<'a> FuncEmit<'a> {
                 self.fb.op(0x6A);
                 self.fb.local_tee(dst);
                 self.emit_zero_mem(dst, size);
+            }
+            OptionLayout::TaggedEnumNiche { size, align } => {
+                let off = self.alloc_stack(size, align);
+                let dst = self.fb.local(ValType::I32);
+                self.fb.local_get(self.stack.sp_local);
+                self.fb.i32_const(off as i32);
+                self.fb.op(0x6A);
+                self.fb.local_tee(dst);
+                self.emit_zero_mem(dst, size);
+                self.fb.local_get(dst);
+                self.fb.i32_const(255);
+                self.fb.i32_store8(0);
+                self.fb.local_get(dst);
             }
         }
     }
@@ -4081,12 +4691,21 @@ impl<'a> FuncEmit<'a> {
                 self.fb.i32_const(0);
                 self.fb.op(0x47);
             }
+            OptionLayout::TaggedEnumNiche { .. } => {
+                self.fb.local_get(opt_loc);
+                self.fb.i32_load8_u(0);
+                self.fb.i32_const(255);
+                self.fb.op(0x47);
+            }
         }
     }
 
     fn emit_option_unwrap(&mut self, inner: &MirType, opt_loc: u32) {
         match MirType::option_niche_layout(inner) {
-            OptionLayout::EntityNiche | OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
+            OptionLayout::EntityNiche
+            | OptionLayout::BoolNiche
+            | OptionLayout::EnumNiche
+            | OptionLayout::TaggedEnumNiche { .. } => {
                 self.fb.local_get(opt_loc);
             }
             OptionLayout::PodTag { value_offset, .. } => {
@@ -4102,6 +4721,43 @@ impl<'a> FuncEmit<'a> {
         default: Option<&MirExpr>,
         inner: &MirType,
     ) -> Result<(), KratuError> {
+        if let MirExpr::QueryColRead {
+            query_idx,
+            term_idx,
+            col_idx,
+            is_opt: true,
+            sparse,
+            ty,
+        } = expr
+        {
+            let ptr = self.emit_query_elem_ptr(*query_idx, *term_idx, *col_idx, *sparse, false)?;
+            match kind {
+                OptionMethodKind::IsSome => {
+                    self.fb.local_get(ptr);
+                    self.fb.i32_const(0);
+                    self.fb.op(0x47);
+                }
+                OptionMethodKind::IsNone => {
+                    self.fb.local_get(ptr);
+                    self.fb.i32_const(0);
+                    self.fb.op(0x46);
+                }
+                OptionMethodKind::UnwrapOr => {
+                    let def = default.ok_or_else(|| {
+                        KratuError::Codegen("OptionMethod::UnwrapOr missing default".into())
+                    })?;
+                    self.fb.local_get(ptr);
+                    self.fb.i32_const(0);
+                    self.fb.op(0x47);
+                    self.push_if_val(wasm_val_type(inner));
+                    self.emit_load_from_addr(ptr, 0, ty);
+                    self.fb.else_();
+                    self.emit_eval_for_type(def, inner)?;
+                    self.pop_end();
+                }
+            }
+            return Ok(());
+        }
         let opt_loc = self.emit_eval_to_local(expr, &expr.ty())?;
         self.emit_option_is_some(inner, opt_loc);
         match kind {
@@ -4121,16 +4777,29 @@ impl<'a> FuncEmit<'a> {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     fn emit_test_pattern(
         &mut self,
         sv: u32,
         sty: &MirType,
         pat: &MirPattern,
-    ) -> Result<Option<(String, LocalBinding)>, KratuError> {
+    ) -> Result<Vec<(String, MirType, LocalBinding)>, KratuError> {
         match pat {
             MirPattern::Wildcard => {
                 self.fb.i32_const(1);
-                Ok(None)
+                Ok(Vec::new())
+            }
+            MirPattern::Binding(bname) => {
+                self.fb.i32_const(1);
+                let lb = if wasm_scalar_type(sty).is_some() {
+                    LocalBinding::Scalar {
+                        local_idx: sv,
+                        ty: sty.clone(),
+                    }
+                } else {
+                    LocalBinding::PtrLocal { local_idx: sv }
+                };
+                Ok(vec![(bname.clone(), sty.clone(), lb)])
             }
             MirPattern::Int(imm) => {
                 self.fb.local_get(sv);
@@ -4141,19 +4810,46 @@ impl<'a> FuncEmit<'a> {
                     self.fb.i32_const(*imm as i32);
                     self.fb.op(0x46);
                 }
-                Ok(None)
+                Ok(Vec::new())
+            }
+            MirPattern::VariantStruct {
+                discriminant,
+                bindings,
+            } => {
+                self.fb.local_get(sv);
+                self.fb.i32_load8_u(0);
+                self.fb.i32_const(i32::from(*discriminant));
+                self.fb.op(0x46);
+                let mut out = Vec::with_capacity(bindings.len());
+                for (_, bname, offset, fty) in bindings {
+                    if bname == "_" || *fty == MirType::Unit {
+                        continue;
+                    }
+                    let bloc = self.fb.local(wasm_val_type(fty));
+                    self.emit_load_from_addr(sv, *offset, fty);
+                    self.fb.local_set(bloc);
+                    out.push((
+                        bname.clone(),
+                        fty.clone(),
+                        LocalBinding::Scalar {
+                            local_idx: bloc,
+                            ty: fty.clone(),
+                        },
+                    ));
+                }
+                Ok(out)
             }
             MirPattern::Bool(b) => {
                 self.fb.local_get(sv);
                 self.fb.i32_const(0);
                 self.fb.op(if *b { 0x47 } else { 0x46 });
-                Ok(None)
+                Ok(Vec::new())
             }
             MirPattern::EnumVariant(d) => {
                 self.fb.local_get(sv);
                 self.fb.i32_const(*d as i32);
                 self.fb.op(0x46);
-                Ok(None)
+                Ok(Vec::new())
             }
             MirPattern::None => {
                 if let MirType::Option(inner) = sty {
@@ -4162,12 +4858,12 @@ impl<'a> FuncEmit<'a> {
                 } else {
                     self.fb.i32_const(0);
                 }
-                Ok(None)
+                Ok(Vec::new())
             }
             MirPattern::Some { binding, inner } => {
                 let MirType::Option(inner_ty) = sty else {
                     self.fb.i32_const(0);
-                    return Ok(None);
+                    return Ok(Vec::new());
                 };
                 self.emit_option_is_some(inner_ty, sv);
                 let out_bind = self.fb.local(wasm_val_type(inner_ty));
@@ -4175,28 +4871,63 @@ impl<'a> FuncEmit<'a> {
                 self.push_if_val(ValType::I32);
                 self.emit_option_unwrap(inner_ty, sv);
                 self.fb.local_set(out_bind);
-                let inner_b = self.emit_test_pattern(out_bind, inner_ty, inner)?;
+                let inner_binds = self.emit_test_pattern(out_bind, inner_ty, inner)?;
                 self.fb.else_();
                 self.fb.i32_const(0);
                 self.pop_end();
                 self.fb.local_set(inner_ok);
                 self.fb.local_get(inner_ok);
-                Ok(binding
-                    .as_ref()
-                    .map(|bname| {
-                        let lb = if wasm_scalar_type(inner_ty).is_some() {
-                            LocalBinding::Scalar {
-                                local_idx: out_bind,
-                                ty: (**inner_ty).clone(),
-                            }
-                        } else {
-                            LocalBinding::PtrLocal {
-                                local_idx: out_bind,
-                            }
-                        };
-                        (bname.clone(), lb)
-                    })
-                    .or(inner_b))
+                let mut binds = Vec::new();
+                if let Some(bname) = binding {
+                    let lb = if wasm_scalar_type(inner_ty).is_some() {
+                        LocalBinding::Scalar {
+                            local_idx: out_bind,
+                            ty: (**inner_ty).clone(),
+                        }
+                    } else {
+                        LocalBinding::PtrLocal {
+                            local_idx: out_bind,
+                        }
+                    };
+                    binds.push((bname.clone(), (**inner_ty).clone(), lb));
+                }
+                binds.extend(inner_binds);
+                Ok(binds)
+            }
+            MirPattern::Tuple(pats) => {
+                if pats.is_empty() && *sty == MirType::Unit {
+                    self.fb.i32_const(1);
+                    return Ok(Vec::new());
+                }
+                let MirType::Tuple(elem_tys) = sty else {
+                    self.fb.i32_const(0);
+                    return Ok(Vec::new());
+                };
+                let (_, _, offsets) = MirType::tuple_layout(elem_tys);
+                let ok_loc = self.fb.local(ValType::I32);
+                self.fb.i32_const(1);
+                self.fb.local_set(ok_loc);
+                let mut binds = Vec::new();
+                for (i, sub_pat) in pats.iter().enumerate() {
+                    let Some(ety) = elem_tys.get(i) else {
+                        self.fb.i32_const(0);
+                        return Ok(Vec::new());
+                    };
+                    let elem_loc = self.fb.local(wasm_val_type(ety));
+                    if *ety == MirType::Unit {
+                        self.fb.i32_const(0);
+                    } else {
+                        self.emit_load_from_addr(sv, offsets[i], ety);
+                    }
+                    self.fb.local_set(elem_loc);
+                    let sub_binds = self.emit_test_pattern(elem_loc, ety, sub_pat)?;
+                    self.fb.local_get(ok_loc);
+                    self.fb.op(0x71);
+                    self.fb.local_set(ok_loc);
+                    binds.extend(sub_binds);
+                }
+                self.fb.local_get(ok_loc);
+                Ok(binds)
             }
         }
     }
@@ -4213,6 +4944,7 @@ impl<'a> FuncEmit<'a> {
         self.eval_expr(cond)?;
         let res_vty = wasm_val_type(ty);
         self.push_if_val(res_vty);
+        let saved_locals = self.locals.clone();
         let t = self.emit_stmts(then_body)?;
         if !t {
             if let Some(tv) = then_val {
@@ -4221,7 +4953,9 @@ impl<'a> FuncEmit<'a> {
                 self.emit_zero_val(ty);
             }
         }
+        self.locals = saved_locals;
         self.fb.else_();
+        let saved_locals = self.locals.clone();
         let e = self.emit_stmts(else_body)?;
         if !e {
             if let Some(ev) = else_val {
@@ -4230,6 +4964,7 @@ impl<'a> FuncEmit<'a> {
                 self.emit_zero_val(ty);
             }
         }
+        self.locals = saved_locals;
         self.pop_end();
         Ok(())
     }
@@ -4241,7 +4976,7 @@ impl<'a> FuncEmit<'a> {
         arms: &[MatchArmExpr],
         ty: &MirType,
     ) -> Result<(), KratuError> {
-        let sv = self.emit_eval_to_local(scrutinee, scrutinee_ty)?;
+        let sv = self.emit_eval_for_type_to_local(scrutinee, scrutinee_ty)?;
         let res_loc = self.fb.local(wasm_val_type(ty));
         self.emit_zero_val(ty);
         self.fb.local_set(res_loc);
@@ -4249,11 +4984,12 @@ impl<'a> FuncEmit<'a> {
         let outer = self.ctrl_depth;
         self.push_block_void();
         for (pat, body, tail) in arms {
-            let opt_bind = self.emit_test_pattern(sv, scrutinee_ty, pat)?;
+            let binds = self.emit_test_pattern(sv, scrutinee_ty, pat)?;
             self.push_if_void();
-            let saved = opt_bind
-                .as_ref()
-                .and_then(|(n, b)| self.locals.insert(n.clone(), b.clone()));
+            let saved_locals = self.locals.clone();
+            for (n, _, b) in binds {
+                self.locals.insert(n, b);
+            }
             let term = self.emit_stmts(body)?;
             if !term {
                 if let Some(te) = tail {
@@ -4263,16 +4999,7 @@ impl<'a> FuncEmit<'a> {
                 let rel = self.ctrl_depth - (outer + 1);
                 self.fb.br(rel);
             }
-            if let Some((n, _)) = &opt_bind {
-                match saved {
-                    Some(prev) => {
-                        self.locals.insert(n.clone(), prev);
-                    }
-                    None => {
-                        self.locals.remove(n);
-                    }
-                }
-            }
+            self.locals = saved_locals;
             self.pop_end();
         }
         self.pop_end();
@@ -4349,6 +5076,85 @@ impl<'a> FuncEmit<'a> {
         self.pop_end();
         self.pop_end();
         self.fb.local_get(ok);
+    }
+
+    fn emit_pod_bytes_eq(&mut self, a: u32, b: u32, size: u32, pod_opt_val_off: Option<u32>) {
+        if size == 0 {
+            self.fb.i32_const(1);
+            return;
+        }
+        let start = pod_opt_val_off.unwrap_or(0);
+        let acc = self.fb.local(ValType::I32);
+        let both_none = self.fb.local(ValType::I32);
+        if pod_opt_val_off.is_some() {
+            let tag_a = self.fb.local(ValType::I32);
+            let tag_b = self.fb.local(ValType::I32);
+            self.fb.local_get(a);
+            self.fb.i32_load8_u(0);
+            self.fb.local_set(tag_a);
+            self.fb.local_get(b);
+            self.fb.i32_load8_u(0);
+            self.fb.local_set(tag_b);
+            self.fb.local_get(tag_a);
+            self.fb.i32_const(0);
+            self.fb.op(0x47);
+            self.fb.local_get(tag_b);
+            self.fb.i32_const(0);
+            self.fb.op(0x47);
+            self.fb.op(0x46);
+            self.fb.local_set(acc);
+            self.fb.local_get(tag_a);
+            self.fb.i32_const(0);
+            self.fb.op(0x46);
+            self.fb.local_get(tag_b);
+            self.fb.i32_const(0);
+            self.fb.op(0x46);
+            self.fb.op(0x71);
+            self.fb.local_set(both_none);
+        } else {
+            self.fb.i32_const(1);
+            self.fb.local_set(acc);
+            self.fb.i32_const(0);
+            self.fb.local_set(both_none);
+        }
+        if start < size {
+            let i = self.fb.local(ValType::I32);
+            self.fb.i32_const(start as i32);
+            self.fb.local_set(i);
+            self.push_block_void();
+            self.push_loop_void();
+            self.fb.local_get(acc);
+            self.fb.op(0x45);
+            self.fb.local_get(i);
+            self.fb.i32_const(size as i32);
+            self.fb.op(0x4F);
+            self.fb.op(0x72);
+            self.fb.br_if(1);
+            self.fb.local_get(a);
+            self.fb.local_get(i);
+            self.fb.op(0x6A);
+            self.fb.i32_load8_u(0);
+            self.fb.local_get(b);
+            self.fb.local_get(i);
+            self.fb.op(0x6A);
+            self.fb.i32_load8_u(0);
+            self.fb.op(0x47);
+            self.push_if_void();
+            self.fb.i32_const(0);
+            self.fb.local_set(acc);
+            self.fb.br(2);
+            self.pop_end();
+            self.fb.local_get(i);
+            self.fb.i32_const(1);
+            self.fb.op(0x6A);
+            self.fb.local_set(i);
+            self.fb.br(0);
+            self.pop_end();
+            self.pop_end();
+        }
+        self.fb.local_get(both_none);
+        self.fb.local_get(acc);
+        self.fb.op(0x72);
     }
 
     // --- Commands (`CmdBuf` 12 B on `wasm32`: `+0 ptr`, `+4 cursor`, `+8 cap`) ---

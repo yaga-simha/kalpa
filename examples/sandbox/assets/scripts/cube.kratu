@@ -19,11 +19,11 @@
 //      by `crates/kalpa_sync`.
 //
 // Constraints & Order of Operations:
-//   - `extern` declarations bind host resources, POD components, and direct-linked
-//     pure leaf math functions (`math::quat_from_euler`).
-//   - `component CubeMotion require(Transform)` registers a Bevy required-component
-//     hook so spawning `CubeMotion` guarantees `Transform` exists.
-//   - `spawn { ... children [...] }` lowers to 16B-aligned `CmdBuf` `TempSlot` trees.
+//   - `use kalpa::prelude;` brings standard host components and resources into
+//     scope, while `extern fn math::quat_from_euler` binds the direct-linked
+//     pure leaf helper explicitly.
+//   - `prefab HeroCube` and `prefab PillarTile` expand at compile time into
+//     `spawn { ... children [...] }` and `spawn_batch(0..pillar_count, ...)`.
 //   - `@par sys orbit_cubes` runs across Bevy's `ComputeTaskPool` and reads ONLY
 //     hot columns (`48 B SurfaceParams + 48 B Transform + 16 B CubeMotion`),
 //     never pulling the cold `792 B SurfaceAssets` column into CPU cache.
@@ -38,9 +38,8 @@
 @meta(title: "Kalpa Live Cube Sandbox", color: "#38bdf8")
 module sandbox::cube;
 
-// --- Host Bindings (resolved via Slot 1 / direct-linked leaf symbols) ---
-extern resource FrameTime;
-extern component Transform, SurfaceParams, SurfaceAssets, MeshSource, LightParams, EntityName;
+// --- Host Bindings (`kalpa::prelude` + explicit direct-linked pure leaf fn) ---
+use kalpa::prelude;
 extern fn math::quat_from_euler(v: vec3) -> quat;
 
 /// Primary cyan hologram accent color (`RGBA`).
@@ -70,36 +69,46 @@ fn pulse_01(t: f32, freq: f32) -> f32 {
     0.5 + 0.5 * sin(t * freq)
 }
 
+// --- Compile-Time Entity Prefabs ---
+/// Reusable static pillar tile bundle placed along the sandbox backdrop.
+prefab PillarTile(x: f32) {
+    Pillar,
+    Transform { translation: vec3(x, 0.5, -4.0) },
+    MeshSource { kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) },
+    SurfaceParams { base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 },
+}
+
+/// Hero cube bundle with `.wesl` surface, sparse `tex_paths`, and child point light.
+prefab HeroCube(pos: vec3) {
+    EntityName("hero_cube"),
+    Cube,
+    CubeMotion {},
+    Transform { translation: pos },
+    MeshSource { kind: 0, dims: vec4(1.0, 1.0, 1.0, 0.0) },
+    SurfaceParams { base_color: COLOR_CYAN, metallic: 0.35, roughness: 0.25 },
+    SurfaceAssets { frag_shader: "shaders/hologram.wesl", tex_paths: [..] },
+    children [
+        spawn {
+            EntityName("orbit_light"),
+            Transform { translation: vec3(1.8, 1.5, 1.8) },
+            LightParams { color: vec4(1.0, 0.96, 0.9, 1.0), intensity: 1200000.0, range: 20.0, shadows_enabled: 1 },
+        },
+    ],
+}
+
 // --- Startup Scene Construction (runs once when the module loads) ---
 /// Spawns `"hero_cube"` (with child `"orbit_light"`) and 12 instanced-material pillars.
 @meta(pos: [40, 120])
 sys setup_scene {
     // Spawns `"hero_cube"` (matched by the sandbox `bevy_feathers` HUD) with a child point light.
-    spawn {
-        EntityName("hero_cube"),
-        Cube,
-        CubeMotion {},
-        Transform { translation: vec3(0.0, 1.35, 0.0) },
-        MeshSource { kind: 0, dims: vec4(1.0, 1.0, 1.0, 0.0) },
-        SurfaceParams { base_color: COLOR_CYAN, metallic: 0.35, roughness: 0.25 },
-        SurfaceAssets { frag_shader: "shaders/hologram.wesl" },
-        children [
-            spawn {
-                EntityName("orbit_light"),
-                Transform { translation: vec3(1.8, 1.5, 1.8) },
-                LightParams { color: vec4(1.0, 0.96, 0.9, 1.0), intensity: 1200000.0, range: 20.0, shadows_enabled: 1 },
-            },
-        ],
-    };
+    spawn { ..HeroCube(vec3(0.0, 1.35, 0.0)) };
 
-    // Bounded batch spawn: emits one contiguous `CmdOpcode::SpawnBatch` record for 12 static pillars.
+    // Bounded batch spawn: bidirectional int inference types `0..pillar_count` as `u32`.
     // All 12 pillars share ONE cached `AbstractMaterial` handle via `SurfaceMaterialCache`.
-    spawn_batch(0..12, |i| {
-        Pillar,
-        Transform { translation: vec3((i as f32 - 5.5) * 1.4, 0.5, -4.0) },
-        MeshSource { kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) },
-        SurfaceParams { base_color: vec4(0.25, 0.3, 0.4, 1.0), roughness: 0.6 },
-    });
+    let pillar_count: u32 = 12;
+    spawn_batch(0..pillar_count, |i| {
+            ..PillarTile((i as f32 - 5.5) * 1.4),
+        });
 }
 
 // --- Parallel Hot-Loop Simulation (FixedUpdate, gated by `SimTransport`) ---
@@ -116,14 +125,14 @@ sys orbit_cubes(time: &FrameTime, cfg: &SandboxConfig) {
     query(m: &mut CubeMotion, tf: &mut Transform, surf: &mut SurfaceParams)
         .with<Cube>()
         .without<Frozen>()
-        .filter(|c| c.m.active)
+        .filter(|(m, _, _)| m.active)
         .probe("active_cubes")
-        .update(|c| {
-            c.tf.translation = vec3(cos(t * speed) * 0.75, 1.35 + sin(t * 2.6) * amp, sin(t * speed) * 0.75);
-            c.m.euler += vec3(0.65, 1.35, 0.35) * dt;
-            c.tf.rotation = math::quat_from_euler(c.m.euler);
-            c.surf.base_color = mix(COLOR_CYAN, COLOR_MAGENTA, pulse_01(t, 1.8));
-            debug::gizmo_sphere(c.tf.translation, 0.08, COLOR_CYAN);
+        .update(|(m, tf, surf)| {
+            tf.translation = vec3(cos(t * speed) * 0.75, 1.35 + sin(t * 2.6) * amp, sin(t * speed) * 0.75);
+            m.euler += vec3(0.65, 1.35, 0.35) * dt;
+            tf.rotation = math::quat_from_euler(m.euler);
+            surf.base_color = mix(COLOR_CYAN, COLOR_MAGENTA, pulse_01(t, 1.8));
+            debug::gizmo_sphere(tf.translation, 0.08, COLOR_CYAN);
         });
 }
 
@@ -132,10 +141,10 @@ sys orbit_cubes(time: &FrameTime, cfg: &SandboxConfig) {
 sys verify_scene {
     let clamped = query(e: Entity, tf: &mut Transform)
         .with<Cube>()
-        .filter(|c| c.tf.translation.y < 0.0)
-        .update(|c| {
-            warn!("Clamping cube {} above floor (y={})", c.e, c.tf.translation.y);
-            c.tf.translation.y = 1.35;
+        .filter(|(_, tf)| tf.translation.y < 0.0)
+        .update(|(e, tf)| {
+            warn!("Clamping cube {} above floor (y={})", e, tf.translation.y);
+            tf.translation.y = 1.35;
         });
 
     assert!(clamped == 0, "Detected cubes below floor plane!");

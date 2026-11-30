@@ -1,0 +1,67 @@
+[package]
+name = "kalpa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lockstep umbrella crate for Bevy 0.20.1, Kalpa runtime/sync, and optional Avian3d + Kratu JIT"
+
+[features]
+default = ["default_app"]
+
+# --- Bevy 0.20.1 Lockstep Feature Profiles ---
+default_app = ["bevy/default_app"]
+2d = [
+    "default_app",
+    "bevy/2d",
+    "bevy_sprite",
+    "bevy_text",
+    "bevy_post_process",
+    "bevy_picking",
+]
+3d = [
+    "default_app",
+    "bevy/3d",
+    "bevy_camera",
+    "bevy_light",
+    "bevy_pbr",
+    "bevy_post_process",
+    "bevy_gltf",
+    "bevy_animation",
+    "bevy_text",
+    "bevy_picking",
+]
+audio = ["bevy/audio", "bevy_audio"]
+
+# --- Optional Live Scripting & Physics ---
+# Kept OFF by default so release builds link zero cranelift-* crates.
+kratu-jit = ["kalpa_runtime/kratu-jit"]
+avian3d = ["dep:kalpa_avian3d"]
+
+# --- 1-to-1 Lockstep Bevy 0.20.1 Subcrate Gates ---
+bevy_camera = ["bevy/bevy_camera", "kalpa_sync/bevy_camera", "kalpa_runtime/bevy_camera"]
+bevy_light = ["bevy/bevy_light", "kalpa_sync/bevy_light", "kalpa_runtime/bevy_light"]
+bevy_pbr = ["bevy/bevy_pbr", "kalpa_sync/bevy_pbr", "kalpa_runtime/bevy_pbr"]
+bevy_post_process = ["bevy/bevy_post_process", "kalpa_sync/bevy_post_process", "kalpa_runtime/bevy_post_process"]
+bevy_gltf = ["bevy/bevy_gltf", "kalpa_sync/bevy_gltf", "kalpa_runtime/bevy_gltf"]
+bevy_animation = ["bevy/bevy_animation", "kalpa_sync/bevy_animation", "kalpa_runtime/bevy_animation"]
+bevy_sprite = ["bevy/bevy_sprite", "kalpa_sync/bevy_sprite", "kalpa_runtime/bevy_sprite"]
+bevy_text = ["bevy/bevy_text", "kalpa_sync/bevy_text", "kalpa_runtime/bevy_text"]
+bevy_audio = ["bevy/bevy_audio", "kalpa_sync/bevy_audio", "kalpa_runtime/bevy_audio"]
+bevy_picking = ["bevy/bevy_picking", "kalpa_sync/bevy_picking", "kalpa_runtime/bevy_picking"]
+bevy_camera_controller = ["bevy/bevy_camera_controller", "kalpa_sync/bevy_camera_controller", "kalpa_runtime/bevy_camera_controller"]
+bevy_gilrs = ["bevy/bevy_gilrs", "kalpa_runtime/bevy_gilrs"]
+
+[dependencies]
+bevy.workspace = true
+kalpa_abi.workspace = true
+kalpa_sync = { path = "../kalpa_sync", default-features = false }
+kalpa_runtime.workspace = true
+kalpa_avian3d = { workspace = true, optional = true }
+
+[[bin]]
+name = "kalpa-dump-schemas"
+path = "src/bin/dump_schemas.rs"
+
+[lints]
+workspace = true

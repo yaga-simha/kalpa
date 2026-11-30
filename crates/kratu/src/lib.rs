@@ -93,7 +93,8 @@ pub use fmt::format_kratu;
 pub use jit::CompiledKratuModule;
 pub use lint::lint_kratu;
 pub use mir::{
-    HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirModule, standard_host_schema,
+    DisabledFeatureSymbol, ExternParamMode, HostFieldSchema, HostFnSig, HostItemKind, HostSchema,
+    HostTypeSchema, MirModule, standard_host_schema,
 };
 pub use syntax::ParseOutput;
 

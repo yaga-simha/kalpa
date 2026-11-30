@@ -4,6 +4,7 @@
   (state_declaration)
   (substate_declaration)
   (fsm_declaration)
+  (fsm_variant_body)
   (schedule_declaration)
   (schedule_group)
   (block)
@@ -17,6 +18,7 @@
   (parameter_list)
   (sys_param_list)
   (field_initializer_list)
+  (struct_pattern)
 ] @indent
 
 [

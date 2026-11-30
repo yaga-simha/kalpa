@@ -4,6 +4,8 @@ members = [
     "crates/kalpa_abi",
     "crates/kalpa_sync",
     "crates/kalpa_runtime",
+    "crates/kalpa_avian3d",
+    "crates/kalpa",
     "crates/kratu",
     "crates/kratu_lsp",
     "crates/kalpa_cli",
@@ -63,8 +65,44 @@ strip = false
 kalpa_abi = { path = "crates/kalpa_abi" }
 kalpa_sync = { path = "crates/kalpa_sync" }
 kalpa_runtime = { path = "crates/kalpa_runtime" }
+kalpa_avian3d = { path = "crates/kalpa_avian3d" }
+kalpa = { path = "crates/kalpa" }
 kratu = { path = "crates/kratu" }
 ved = { path = "crates/ved" }
+
+# Individual Bevy 0.20.1 subcrates (all default-features = false for granular feature lockstep)
+bevy_app = { version = "0.20.1", default-features = false }
+bevy_asset = { version = "0.20.1", default-features = false }
+bevy_animation = { version = "0.20.1", default-features = false }
+bevy_audio = { version = "0.20.1", default-features = false }
+bevy_camera = { version = "0.20.1", default-features = false }
+bevy_camera_controller = { version = "0.20.1", default-features = false }
+bevy_color = { version = "0.20.1", default-features = false }
+bevy_core_pipeline = { version = "0.20.1", default-features = false }
+bevy_curve = { version = "0.20.1", default-features = false }
+bevy_ecs = { version = "0.20.1", default-features = false }
+bevy_gilrs = { version = "0.20.1", default-features = false }
+bevy_gltf = { version = "0.20.1", default-features = false }
+bevy_image = { version = "0.20.1", default-features = false }
+bevy_input = { version = "0.20.1", default-features = false }
+bevy_light = { version = "0.20.1", default-features = false }
+bevy_material = { version = "0.20.1", default-features = false }
+bevy_math = { version = "0.20.1", default-features = false }
+bevy_mesh = { version = "0.20.1", default-features = false }
+bevy_pbr = { version = "0.20.1", default-features = false }
+bevy_picking = { version = "0.20.1", default-features = false }
+bevy_post_process = { version = "0.20.1", default-features = false }
+bevy_reflect = { version = "0.20.1", default-features = false }
+bevy_render = { version = "0.20.1", default-features = false }
+bevy_shader = { version = "0.20.1", default-features = false }
+bevy_sprite = { version = "0.20.1", default-features = false }
+bevy_text = { version = "0.20.1", default-features = false }
+bevy_transform = { version = "0.20.1", default-features = false }
+bevy_window = { version = "0.20.1", default-features = false }
+bevy_world_serialization = { version = "0.20.1", default-features = false }
+
+# Avian 3D physics engine (Bevy 0.20.1 compatible)
+avian3d = { version = "0.8.0", default-features = false, features = ["3d", "parry-f32", "parallel"] }
 
 # Slim headless-UI-free Bevy 0.20.1 feature set (Vertex+Fragment PBR + built-in WESL via bevy_shader + Gizmos + States + live file_watcher;
 # ZERO UI/feathers/scene/egui in kalpa_runtime! `examples/sandbox` additively enables native `bevy_feathers` for its starter app UI.)

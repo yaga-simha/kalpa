@@ -36,6 +36,8 @@
 //! }
 //! ```
 
+use std::collections::HashSet;
+
 use super::SemaCtx;
 use super::builtins::{
     binary_lhs_hint, binary_op_class, float_suffix_type, int_suffix_type, lookup_vec_const,
@@ -67,6 +69,13 @@ pub(crate) enum ConstVal {
     Array(MirType, Vec<ConstVal>),
     /// Compact `[elem; len]` repeat array (avoids cloning `len` elements in memory).
     Repeat(MirType, Box<ConstVal>, u32),
+    /// Sparse fixed-array `[idx: val, ..]` with precomputed default element and overridden indices.
+    SparseArray {
+        elem_ty: MirType,
+        len: u32,
+        default: Box<ConstVal>,
+        entries: Vec<(u32, ConstVal)>,
+    },
     /// Evaluated POD struct literal with its packed `default_bytes` image and overridden fields.
     Struct {
         ty: MirType,
@@ -84,7 +93,10 @@ impl ConstVal {
                 MirType::Option(Box::new(inner.clone()))
             }
             Self::Array(elem, elems) => MirType::Array(Box::new(elem.clone()), elems.len() as u32),
-            Self::Repeat(elem, _, len) => MirType::Array(Box::new(elem.clone()), *len),
+            Self::Repeat(elem, _, len)
+            | Self::SparseArray {
+                elem_ty: elem, len, ..
+            } => MirType::Array(Box::new(elem.clone()), *len),
             Self::Struct { ty, .. } => ty.clone(),
         }
     }
@@ -299,6 +311,15 @@ impl SemaCtx<'_> {
         }
     }
 
+    /// Evaluates a compile-time integer constant expression in `i128` while respecting local shadowing.
+    pub(crate) fn eval_const_i128(
+        &mut self,
+        ex: &ExprRef,
+        is_local: &dyn Fn(&str) -> bool,
+    ) -> Option<i128> {
+        self.eval_repeat_count_i128(ex, is_local).ok()
+    }
+
     /// Recursively evaluates a repeat-count expression in signed `i128` (`Overflow` vs `Invalid`).
     fn eval_repeat_count_i128(
         &mut self,
@@ -483,8 +504,116 @@ impl SemaCtx<'_> {
         true
     }
 
-    /// Evaluates constant `[elem; N]` repeat expressions and `[e0, e1, ...]` list literals.
+    /// Evaluates constant `[elem; N]` repeat expressions, `[idx: val, ..]` sparse arrays, and `[e0, e1, ...]` list literals.
     fn eval_const_array(&mut self, node: &SyntaxNode, expected: &MirType) -> Option<ConstVal> {
+        let inits = children_of(node, SyntaxKind::ArrayIndexInit);
+        if has_token(node, SyntaxKind::DotDot) || !inits.is_empty() {
+            let MirType::Array(ref exp_elem_box, exp_len) = *expected else {
+                self.err(
+                    "E0102",
+                    span_of(node),
+                    "sparse array literal requires a known `[T; N]` target type",
+                    "type annotation needed",
+                );
+                return None;
+            };
+            let exp_elem = (**exp_elem_box).clone();
+            if check_array_pod_budget(&exp_elem, u64::from(exp_len)).is_err() {
+                let msg = format!(
+                    "array length ({exp_len}) exceeds compile-time limits (max {MAX_ARRAY_LEN} elements / {MAX_POD_BYTES} bytes)"
+                );
+                self.err(
+                    "E0104",
+                    span_of(node),
+                    msg,
+                    "array exceeds compile-time limit",
+                );
+                return None;
+            }
+            let mut seen = HashSet::new();
+            let mut entries = Vec::with_capacity(inits.len());
+            for init in &inits {
+                let ch = expr_children(init);
+                if ch.len() < 2 {
+                    return None;
+                }
+                let idx_u32 = match self.eval_repeat_count_expr(&ch[0], &|_| false) {
+                    RepeatCountEval::Count(v) => {
+                        if v >= u64::from(exp_len) {
+                            self.err(
+                                "E0102",
+                                ch[0].span(),
+                                format!(
+                                    "sparse array index `{v}` out of bounds for length `{exp_len}`"
+                                ),
+                                "index out of bounds",
+                            );
+                            return None;
+                        }
+                        let idx = v as u32;
+                        if !seen.insert(idx) {
+                            self.err(
+                                "E0102",
+                                ch[0].span(),
+                                format!("duplicate index `{idx}` in sparse array literal"),
+                                "duplicate sparse array index",
+                            );
+                            return None;
+                        }
+                        idx
+                    }
+                    RepeatCountEval::Overflow => {
+                        self.err(
+                            "E0104",
+                            ch[0].span(),
+                            format!("sparse array index exceeds maximum of {MAX_ARRAY_LEN}"),
+                            "index exceeds compile-time limit",
+                        );
+                        return None;
+                    }
+                    RepeatCountEval::Invalid => {
+                        self.err(
+                            "E0102",
+                            ch[0].span(),
+                            "sparse array index must be a non-negative integer constant",
+                            "expected non-negative integer constant",
+                        );
+                        return None;
+                    }
+                };
+                let val = self.eval_const_ref(&ch[1], &exp_elem)?;
+                if val.ty() != exp_elem
+                    && !(matches!(exp_elem, MirType::InlineStr(_))
+                        && matches!(val.ty(), MirType::InlineStr(_)))
+                {
+                    self.err_mismatch(
+                        ch[1].span(),
+                        "sparse array element",
+                        &exp_elem,
+                        &val.ty(),
+                        "mismatched element type",
+                    );
+                    return None;
+                }
+                entries.push((idx_u32, val));
+            }
+            self.expr_types.insert(
+                key_of(node),
+                MirType::Array(Box::new(exp_elem.clone()), exp_len),
+            );
+            let def = self.default_const_val_for_type(&exp_elem);
+            return Some(if entries.is_empty() {
+                ConstVal::Repeat(exp_elem, Box::new(def), exp_len)
+            } else {
+                ConstVal::SparseArray {
+                    elem_ty: exp_elem,
+                    len: exp_len,
+                    default: Box::new(def),
+                    entries,
+                }
+            });
+        }
+
         let elems_raw = expr_children(node);
         let (exp_elem, exp_len) = match expected {
             MirType::Array(e, n) => ((**e).clone(), Some(*n)),
@@ -583,9 +712,50 @@ impl SemaCtx<'_> {
         Some(ConstVal::Array(elem_ty, out))
     }
 
-    /// Evaluates a constant `Struct { field: val, ... }` literal starting from `struct_default_bytes`.
+    /// Evaluates a constant `Struct { field: val, ... }` or `Enum::Variant { ... }` literal.
     fn eval_const_struct(&mut self, node: &SyntaxNode, expected: &MirType) -> Option<ConstVal> {
         let name = path_text(&first_child(node, SyntaxKind::Path)?);
+        if let Some((ename, vname)) = name.split_once("::")
+            && let Some(et) = self.enums.get(ename).cloned()
+            && let MirType::TaggedEnum {
+                size,
+                ref variants,
+                ..
+            } = et
+        {
+            if *expected != MirType::Unit && *expected != et {
+                return None;
+            }
+            let var = variants.iter().find(|v| v.name == vname)?.clone();
+            self.used_items.insert(ename.to_owned());
+            let mut bytes = vec![0u8; size as usize];
+            if !bytes.is_empty() {
+                bytes[0] = var.discriminant;
+            }
+            let mut field_writes = Vec::new();
+            if let Some(fil) = first_child(node, SyntaxKind::FieldInitList) {
+                for fi in children_of(&fil, SyntaxKind::FieldInit) {
+                    let Some(ftok) = first_ident(&fi) else {
+                        continue;
+                    };
+                    let fname = ftok.text();
+                    let Some(f) = find_field(&var.fields, fname) else {
+                        self.err_field(span_of(&fi), &name, fname);
+                        return None;
+                    };
+                    let fval =
+                        self.eval_const_ref(&expr_children(&fi).into_iter().next()?, &f.ty)?;
+                    self.write_const_val_bytes(&mut bytes, f.offset as usize, &f.ty, &fval);
+                    field_writes.push((f.offset, fval));
+                }
+            }
+            self.expr_types.insert(key_of(node), et.clone());
+            return Some(ConstVal::Struct {
+                ty: et,
+                bytes,
+                field_writes,
+            });
+        }
         let st_ty = self.structs.get(&name)?.clone();
         if *expected != MirType::Unit && *expected != st_ty {
             return None;
@@ -666,21 +836,44 @@ impl SemaCtx<'_> {
             return (*expected == MirType::Unit || c.ty() == *expected)
                 .then_some(ConstVal::Scalar(c));
         }
-        if let Some((ename, vname)) = txt.split_once("::")
-            && let Some(MirType::Enum { variants, .. }) = self.enums.get(ename)
-            && let Some((_, d)) = variants.iter().find(|(vn, _)| vn == vname)
-        {
-            let ety = MirType::Enum {
-                name: ename.to_owned(),
-                variants: variants.clone(),
-            };
-            if *expected == MirType::Unit || ety == *expected {
-                self.used_items.insert(ename.to_owned());
-                return Some(ConstVal::Scalar(MirConst::EnumVariant {
-                    enum_name: ename.to_owned(),
-                    discriminant: *d,
-                    ty: ety,
-                }));
+        if let Some((ename, vname)) = txt.split_once("::") {
+            match self.enums.get(ename).cloned() {
+                Some(ref ety @ MirType::Enum { ref variants, .. }) => {
+                    if let Some((_, d)) = variants.iter().find(|(vn, _)| vn == vname)
+                        && (*expected == MirType::Unit || *ety == *expected)
+                    {
+                        self.used_items.insert(ename.to_owned());
+                        return Some(ConstVal::Scalar(MirConst::EnumVariant {
+                            enum_name: ename.to_owned(),
+                            discriminant: *d,
+                            ty: ety.clone(),
+                        }));
+                    }
+                }
+                Some(
+                    ref ety @ MirType::TaggedEnum {
+                        size,
+                        ref variants,
+                        ..
+                    },
+                ) => {
+                    if let Some(v) = variants.iter().find(|v| v.name == vname)
+                        && v.fields.is_empty()
+                        && (*expected == MirType::Unit || *ety == *expected)
+                    {
+                        self.used_items.insert(ename.to_owned());
+                        let mut bytes = vec![0u8; size as usize];
+                        if !bytes.is_empty() {
+                            bytes[0] = v.discriminant;
+                        }
+                        return Some(ConstVal::Struct {
+                            ty: ety.clone(),
+                            bytes,
+                            field_writes: Vec::new(),
+                        });
+                    }
+                }
+                _ => {}
             }
         }
         None
@@ -693,13 +886,19 @@ impl SemaCtx<'_> {
         if ch.len() < 2 {
             return None;
         }
-        let hint = binary_lhs_hint(binary_op_class(Some(op)), expected);
+        let class = binary_op_class(Some(op));
+        let hint = binary_lhs_hint(class, expected);
         let mut lval = self.eval_const_ref(&ch[0], &hint)?;
         let lty = lval.ty();
         let r_hint = if matches!(op, SyntaxKind::Star | SyntaxKind::Slash)
             && matches!(lty, MirType::Vec2 | MirType::Vec3 | MirType::Vec4)
         {
             MirType::F32
+        } else if class == super::builtins::BinOpClass::Cmp
+            && is_unsuffixed_num_expr(&ch[0])
+            && (lty == MirType::I32 || lty == MirType::F32)
+        {
+            MirType::Unit
         } else {
             lty.clone()
         };
@@ -805,6 +1004,8 @@ impl SemaCtx<'_> {
             MirType::Mat4 => MirConst::Mat4([
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ]),
+            MirType::InlineStr(_) => MirConst::Str(String::new()),
+            MirType::Entity => MirConst::EntityPlaceholder,
             MirType::Enum { name, variants } => MirConst::EnumVariant {
                 enum_name: name.clone(),
                 discriminant: variants.first().map_or(0, |v| v.1),
@@ -826,7 +1027,7 @@ impl SemaCtx<'_> {
                 )
             }
             MirType::Array(elem, _) => ConstVal::Array((**elem).clone(), Vec::new()),
-            MirType::Struct { name, .. } => ConstVal::Struct {
+            MirType::Struct { name, .. } | MirType::TaggedEnum { name, .. } => ConstVal::Struct {
                 ty: ty.clone(),
                 bytes: self.struct_default_bytes(name, ty.size()),
                 field_writes: Vec::new(),
@@ -861,7 +1062,7 @@ impl SemaCtx<'_> {
             ConstVal::Scalar(mc) => self.write_const_bytes(buf, off, ty, mc),
             ConstVal::OptionNone(inner) if off < buf.len() => match inner {
                 MirType::Bool => buf[off] = 2,
-                MirType::Enum { .. } => buf[off] = 255,
+                MirType::Enum { .. } | MirType::TaggedEnum { .. } => buf[off] = 255,
                 MirType::Entity if off + 8 <= buf.len() => buf[off..off + 8].fill(0),
                 _ => buf[off] = 0,
             },
@@ -878,7 +1079,9 @@ impl SemaCtx<'_> {
                         buf[off] = *discriminant;
                     }
                 }
-                MirType::Entity => self.write_const_val_bytes(buf, off, inner, inner_val),
+                MirType::TaggedEnum { .. } | MirType::Entity => {
+                    self.write_const_val_bytes(buf, off, inner, inner_val);
+                }
                 _ => {
                     let (_, _, value_offset) = MirType::pod_option_layout(inner);
                     buf[off] = 1;
@@ -907,6 +1110,33 @@ impl SemaCtx<'_> {
                     }
                 }
             }
+            ConstVal::SparseArray {
+                elem_ty,
+                len,
+                default,
+                entries,
+            } => {
+                let (count, stride) = (*len as usize, elem_ty.size() as usize);
+                if let Some(total) = count.checked_mul(stride)
+                    && count > 0
+                    && stride > 0
+                    && off.checked_add(total).is_some_and(|end| end <= buf.len())
+                {
+                    self.write_const_val_bytes(buf, off, elem_ty, default);
+                    let mut filled = stride;
+                    while filled < total {
+                        let chunk = filled.min(total - filled);
+                        buf.copy_within(off..off + chunk, off + filled);
+                        filled += chunk;
+                    }
+                    for (idx, val) in entries {
+                        let idx = *idx as usize;
+                        if idx < count {
+                            self.write_const_val_bytes(buf, off + idx * stride, elem_ty, val);
+                        }
+                    }
+                }
+            }
             ConstVal::Struct { bytes, .. } if off + bytes.len() <= buf.len() => {
                 buf[off..off + bytes.len()].copy_from_slice(bytes);
             }
@@ -920,13 +1150,13 @@ impl SemaCtx<'_> {
             if off < buf.len() {
                 match inner.as_ref() {
                     MirType::Bool => buf[off] = 2,
-                    MirType::Enum { .. } => buf[off] = 255,
+                    MirType::Enum { .. } | MirType::TaggedEnum { .. } => buf[off] = 255,
                     _ => {}
                 }
             }
             return;
         }
-        if let MirType::Struct { name, .. } = ty {
+        if let MirType::Struct { name, .. } | MirType::TaggedEnum { name, .. } = ty {
             if let Some(def) = self.struct_defaults.get(name)
                 && off + def.len() <= buf.len()
             {
@@ -944,6 +1174,7 @@ impl SemaCtx<'_> {
             MirConst::I32(v) => &v.to_le_bytes(),
             MirConst::U64(v) => &v.to_le_bytes(),
             MirConst::I64(v) => &v.to_le_bytes(),
+            MirConst::EntityPlaceholder => &0u64.to_le_bytes(),
             MirConst::F32(v) => &v.to_le_bytes(),
             MirConst::F64(v) => &v.to_le_bytes(),
             MirConst::EnumVariant { discriminant, .. } => &[*discriminant],

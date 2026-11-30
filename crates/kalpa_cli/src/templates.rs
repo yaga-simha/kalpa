@@ -961,7 +961,7 @@ sys setup_scene {{
         ],
     }};
 
-    spawn_batch(0..8, | i | {{
+    spawn_batch(0..8, |i| {{
             Pillar,
             Transform {{ translation: vec3((i as f32 - 3.5) * 1.4, 0.5, -4.0) }},
             MeshSource {{ kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) }},
@@ -1053,7 +1053,7 @@ sys setup_scene {{
         ],
     }};
 
-    spawn_batch(0..8, | i | {{
+    spawn_batch(0..8, |i| {{
             Pillar,
             Transform {{ translation: vec3((i as f32 - 3.5) * 1.4, 0.5, -4.0) }},
             MeshSource {{ kind: 0, dims: vec4(0.5, 1.0, 0.5, 0.0) }},
@@ -1116,7 +1116,7 @@ resource SimState {{
 }}
 
 sys setup_agents {{
-    spawn_batch(0..16, | i | {{
+    spawn_batch(0..16, |i| {{
             Agent {{ pos: vec3(i as f32, 0.0, 0.0), vel: vec3(0.5, 0.0, 0.25) }},
         }});
 }}

@@ -77,12 +77,12 @@ use bevy::ecs::schedule::{
 use bevy::ecs::system::{RunSystemError, System, SystemAccess, SystemStateFlags};
 use bevy::ecs::world::DeferredWorld;
 use bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell;
-use bevy::prelude::{Resource, World};
+use bevy::prelude::{ChildOf, Children, Resource, World};
 use bevy::utils::prelude::DebugName;
 use kalpa_abi::{
     COL_FLAG_WRITE, EntityBits, HandleId, KalpaResult, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE,
-    QUERY_KIND_MESSAGE, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE, SystemEntryFn, TERM_FILTER_WITH,
-    TERM_FILTER_WITHOUT,
+    QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE,
+    SystemEntryFn, TERM_FILTER_WITH, TERM_FILTER_WITHOUT,
 };
 use parking_lot::Mutex;
 
@@ -508,7 +508,7 @@ impl OnceQueues {
 // ---------------------------------------------------------------------------
 
 /// Custom Bevy [`System`] executing a Kratu / native `.cdylib` entry point and replaying `CmdBuf`s.
-struct KalpaDynamicSystem {
+pub(crate) struct KalpaDynamicSystem {
     mod_name: String,
     sys_name: String,
     entry_ptr: Arc<AtomicPtr<()>>,
@@ -585,6 +585,18 @@ impl System for KalpaDynamicSystem {
         let reg_comp_id = world
             .components()
             .get_valid_id(core::any::TypeId::of::<KalpaHostRegistry>());
+        let child_of_cid = world
+            .components()
+            .get_valid_id(core::any::TypeId::of::<ChildOf>());
+        let relation_edges_cid = world
+            .components()
+            .get_valid_id(core::any::TypeId::of::<RelationEdges>());
+        let has_child_of_rel_query = self.queries.iter().any(|q| {
+            (q.kind & QUERY_KIND_RELATION_TARGET) != 0
+                && child_of_cid.is_some()
+                && q.terms.first().and_then(|t| t.comp_id) == child_of_cid
+        });
+        let children_cid = has_child_of_rel_query.then(|| world.register_component::<Children>());
 
         let mut access_set = FilteredAccessSet::new();
         for q in &self.queries {
@@ -594,8 +606,27 @@ impl System for KalpaDynamicSystem {
                 }
                 continue;
             }
+            let is_rel_target = (q.kind & QUERY_KIND_RELATION_TARGET) != 0;
+            if is_rel_target {
+                let is_child_of = child_of_cid.is_some()
+                    && q.terms.first().and_then(|t| t.comp_id) == child_of_cid;
+                if is_child_of {
+                    if let Some(cid) = children_cid {
+                        let mut rel_fa = FilteredAccess::default();
+                        rel_fa.add_read(cid);
+                        access_set.add(rel_fa);
+                    }
+                } else if let Some(cid) = relation_edges_cid {
+                    access_set.add_resource_read(cid);
+                }
+            }
             let mut fa = FilteredAccess::default();
-            for t in &q.terms {
+            let term_slice = if is_rel_target {
+                q.terms.get(1..).unwrap_or(&[])
+            } else {
+                q.terms.as_slice()
+            };
+            for t in term_slice {
                 let Some(cid) = t.comp_id else {
                     continue;
                 };
@@ -652,6 +683,28 @@ impl System for KalpaDynamicSystem {
 }
 
 impl KalpaDynamicSystem {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(mod_name: &str, sys: &StagedSystem) -> Self {
+        Self {
+            mod_name: mod_name.to_owned(),
+            sys_name: sys.name.clone(),
+            entry_ptr: Arc::new(AtomicPtr::new(entry_fn_to_ptr(sys.entry_fn))),
+            queries: sys.queries.clone(),
+            resources: sys.resources.clone(),
+            when_state: (sys.when_state_handle != HandleId::INVALID)
+                .then_some((sys.when_state_handle, sys.when_state_variant)),
+            enabled: Arc::new(AtomicBool::new(true)),
+            faulted: Arc::new(AtomicBool::new(false)),
+            last_run: Tick::new(0),
+            pending_cmds: Vec::new(),
+            reusable_cmd_slab: OwnedCmdSlab::empty(),
+            dyn_states_comp_id: None,
+            msg_queues_comp_id: None,
+            last_duration_us: Arc::new(AtomicU64::new(0)),
+            peak_duration_us: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
     unsafe fn run_unsafe_inner(&mut self, world: UnsafeWorldCell) -> Result<(), RunSystemError> {
         if !self.enabled.load(Ordering::Relaxed) || self.faulted.load(Ordering::Relaxed) {
             return Ok(());

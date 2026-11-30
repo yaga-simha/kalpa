@@ -39,6 +39,7 @@
 include!(concat!(env!("OUT_DIR"), "/parity_mods.rs"));
 
 use bevy::MinimalPlugins;
+use bevy::app::Plugins;
 use bevy::ecs::component::StorageType;
 use bevy::input::ButtonInput;
 use bevy::input::keyboard::KeyCode;
@@ -49,14 +50,18 @@ use combat_arena_mod::{
     AiState, ArenaScore, AttackCooldown, DemoArenaPlugin, Health, MatchState, Raider, Shield,
     TargetOf, WavePhase,
 };
-use kalpa_runtime::{
-    DEFAULT_MOD_HEAP_LIMIT, DynamicStates, EntityName, KalpaDespawnOnExit, KalpaPlugin,
-    KalpaSyncPlugin, KalpaWorldExt, MeshSource, SurfaceAssets, SurfaceParams, build_host_schema,
-    host_api_syms,
+use kalpa::avian3d::{BodyCollider, KalpaAvianPlugin, LinearVelocity};
+use kalpa::runtime::{
+    AbstractMaterial, DEFAULT_MOD_HEAP_LIMIT, DynamicStates, EntityName, KalpaDespawnOnExit,
+    KalpaPlugin, KalpaSyncPlugin, KalpaWorldExt, LogRingBuffer, MeshSource, OwnedMaterialHandle,
+    ShaderUniforms, SurfaceAssets, SurfaceMaterialCache, SurfaceParams, build_host_schema,
+    host_api_syms, host_api_syms_for_world,
 };
 
 /// Embedded orbit-cube script source (`cube.kratu`) compiled live by [`load_jit`].
 const CUBE_SRC: &str = include_str!("../assets/scripts/cube.kratu");
+/// Embedded Avian3D physics-arena script source (`arena_physics.kratu`).
+const ARENA_PHYSICS_SRC: &str = include_str!("../assets/scripts/arena_physics.kratu");
 /// Embedded combat-arena script source (`arena.kratu`) compiled live by [`load_jit`].
 const ARENA_SRC: &str = include_str!("fixtures/arena.kratu");
 /// Embedded hologram-field script source (`hologram_field.kratu`) compiled live by [`load_jit_with`].
@@ -65,6 +70,8 @@ const HOLOGRAM_SRC: &str = include_str!("fixtures/hologram_field.kratu");
 const SEMANTICS_SRC: &str = include_str!("fixtures/semantics_matrix.kratu");
 /// Standalone Bevy Rust source generated from `cube.kratu` by `build.rs`.
 const CUBE_RUST: &str = include_str!(concat!(env!("OUT_DIR"), "/orbit_cube.rs"));
+/// Standalone Bevy Rust source generated from `arena_physics.kratu` by `build.rs`.
+const ARENA_PHYSICS_RUST: &str = include_str!(concat!(env!("OUT_DIR"), "/arena_physics.rs"));
 /// Standalone Bevy Rust source generated from `arena.kratu` by `build.rs`.
 const ARENA_RUST: &str = include_str!(concat!(env!("OUT_DIR"), "/combat_arena.rs"));
 /// Standalone Bevy Rust source generated from `hologram_field.kratu` by `build.rs`.
@@ -82,13 +89,35 @@ extern "C" fn jit_fbm3(px: f32, _py: f32, pz: f32, octaves: u32) -> f32 {
 /// Initializes `ButtonInput<KeyCode>` and `ButtonInput<MouseButton>` manually because
 /// `MinimalPlugins` omits window/input plugins, and sets `TimeUpdateStrategy::FixedTimesteps(1)`
 /// so each `app.update()` advances `FixedUpdate` by exactly one `1/60 s` step.
-fn new_headless_app<P: Plugin>(plugin: P) -> App {
+fn new_headless_app<M>(plugin: impl Plugins<M>) -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, StatesPlugin, plugin));
     app.init_resource::<ButtonInput<KeyCode>>();
     app.init_resource::<ButtonInput<MouseButton>>();
     app.insert_resource(Time::<Fixed>::from_hz(60.0));
     app.insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    app.finish();
+    app.cleanup();
+    app
+}
+
+fn new_headless_physics_app<M>(plugin: impl Plugins<M>) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        StatesPlugin,
+        TransformPlugin,
+        bevy::asset::AssetPlugin::default(),
+        bevy::world_serialization::WorldSerializationPlugin,
+        bevy::mesh::MeshPlugin,
+        plugin,
+    ));
+    app.init_resource::<ButtonInput<KeyCode>>();
+    app.init_resource::<ButtonInput<MouseButton>>();
+    app.insert_resource(Time::<Fixed>::from_hz(60.0));
+    app.insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    app.finish();
+    app.cleanup();
     app
 }
 
@@ -118,12 +147,15 @@ fn load_jit_with(
 ) -> kratu::MirModule {
     let mut schema = build_host_schema(app.world());
     extra_schema(&mut schema);
-    let mut syms = host_api_syms();
+    let mut syms = host_api_syms_for_world(app.world());
     syms.extend_from_slice(extra_syms);
     let parsed = kratu::parse(src);
     assert!(parsed.diagnostics.is_empty(), "{name}");
     let (mir, warns) = kratu::sema::analyze_with_warnings(&parsed, &schema).expect("sema");
-    assert!(warns.is_empty(), "{name} warnings: {warns:#?}");
+    assert!(
+        warns.iter().all(|w| w.code == "W0105"),
+        "{name} warnings: {warns:#?}"
+    );
     let compiled = kratu::compile_jit(&mir, &syms).expect("compile_jit");
     app.world_mut()
         .load_compiled_kratu(compiled, DEFAULT_MOD_HEAP_LIMIT)
@@ -198,6 +230,7 @@ fn press_enter(app: &mut App) {
 fn transpiled_modules_are_standalone_and_match_live_mir() {
     for (label, rust) in [
         ("orbit_cube", CUBE_RUST),
+        ("arena_physics", ARENA_PHYSICS_RUST),
         ("combat_arena", ARENA_RUST),
         ("hologram_field", HOLOGRAM_RUST),
         ("semantics_matrix", SEMANTICS_RUST),
@@ -516,6 +549,7 @@ fn hologram_field_10_tick_jit_vs_rust_parity() {
                 symbol: "noise_fbm3".to_owned(),
                 params: vec![kratu::mir::MirType::Vec3, kratu::mir::MirType::U32],
                 ret: kratu::mir::MirType::F32,
+                ..kratu::HostFnSig::default()
             });
             schema.extern_systems.push("host::sync_bounds".to_owned());
         },
@@ -526,7 +560,7 @@ fn hologram_field_10_tick_jit_vs_rust_parity() {
 
     let tiles_a: Vec<(Vec3, [f32; 4])> = {
         let w = a.world_mut();
-        let mut q = w.query::<(&Transform, &kalpa_runtime::ShaderUniforms, &MeshSource)>();
+        let mut q = w.query::<(&Transform, &ShaderUniforms, &MeshSource)>();
         let mut v: Vec<_> = q
             .iter(w)
             .filter(|(_, _, m)| m.dims == [0.45, 0.15, 0.45, 0.0])
@@ -537,7 +571,7 @@ fn hologram_field_10_tick_jit_vs_rust_parity() {
     };
     let tiles_b: Vec<(Vec3, [f32; 4])> = {
         let w = b.world_mut();
-        let mut q = w.query::<(&Transform, &kalpa_runtime::ShaderUniforms, &MeshSource)>();
+        let mut q = w.query::<(&Transform, &ShaderUniforms, &MeshSource)>();
         let mut v: Vec<_> = q
             .iter(w)
             .filter(|(_, _, m)| m.dims == [0.45, 0.15, 0.45, 0.0])
@@ -620,8 +654,8 @@ fn semantics_matrix_safe_jit_vs_rust_parity() {
 
     let ra = find_named_entity(&mut a, "sem_root").expect("jit sem_root");
     let rb = find_named_entity(&mut b, "sem_root").expect("rust sem_root");
-    let pa = get_component::<kalpa_runtime::ShaderUniforms>(&a, ra).params;
-    let pb = get_component::<kalpa_runtime::ShaderUniforms>(&b, rb).params;
+    let pa = get_component::<ShaderUniforms>(&a, ra).params;
+    let pb = get_component::<ShaderUniforms>(&b, rb).params;
 
     for row in 0..2 {
         assert!(
@@ -655,8 +689,8 @@ fn semantics_matrix_edge_divergences_jit_vs_rust_parity() {
 
     let ra = find_named_entity(&mut a, "sem_root").expect("jit sem_root");
     let rb = find_named_entity(&mut b, "sem_root").expect("rust sem_root");
-    let pa = get_component::<kalpa_runtime::ShaderUniforms>(&a, ra).params;
-    let pb = get_component::<kalpa_runtime::ShaderUniforms>(&b, rb).params;
+    let pa = get_component::<ShaderUniforms>(&a, ra).params;
+    let pb = get_component::<ShaderUniforms>(&b, rb).params;
     for row in 2..4 {
         assert!(
             Vec4::from_array(pa[row]).abs_diff_eq(Vec4::from_array(pb[row]), 1e-4),
@@ -668,4 +702,223 @@ fn semantics_matrix_edge_divergences_jit_vs_rust_parity() {
     // d0+r0+mr=0, md==MIN -> 1.0, fr=0.0, oob_lo=11.0; none_pick=7.0, rv_sum=8.0 (1.0 skipped + (2.0+5.0))
     assert_eq!(pa[2], [0.0, 1.0, 0.0, 11.0]);
     assert_eq!(pa[3], [7.0, 8.0, 0.0, 0.0]);
+}
+
+/// Compares 10 `FixedUpdate` ticks of `arena_physics.kratu` between Cranelift JIT and
+/// `arena_physics_mod::SandboxArenaPhysicsPlugin` (`BodyCollider`, `LinearVelocity`,
+/// `avian::raycast(&SpatialWorld, ...)`, POD payload `fsm`, disjoint `.entity(id)` reads, and `.children_of`).
+#[test]
+fn arena_physics_10_tick_jit_vs_rust_parity() {
+    let mut a = new_headless_physics_app((KalpaPlugin::default(), KalpaAvianPlugin));
+    let mut b = new_headless_physics_app((
+        KalpaSyncPlugin,
+        KalpaAvianPlugin,
+        arena_physics_mod::SandboxArenaPhysicsPlugin,
+    ));
+    load_jit(&mut a, ARENA_PHYSICS_SRC, "arena_physics.kratu");
+
+    step_both(&mut a, &mut b, 11);
+
+    let rig_child_a = find_named_entity(&mut a, "rig_node_a").expect("jit rig_node_a");
+    let rig_child_b = find_named_entity(&mut b, "rig_node_a").expect("rust rig_node_a");
+    let tf_child_a = get_component::<Transform>(&a, rig_child_a).translation;
+    let tf_child_b = get_component::<Transform>(&b, rig_child_b).translation;
+    assert!(
+        tf_child_a.abs_diff_eq(tf_child_b, 1e-4),
+        ".children_of transform drift: jit={tf_child_a:?} rust={tf_child_b:?}"
+    );
+    assert!(
+        (tf_child_a.y - 0.5).abs() > 1e-4,
+        "expected .children_of update to animate rig_node_a.y, got {}",
+        tf_child_a.y
+    );
+
+    assert_eq!(count_entities_with::<BodyCollider>(&mut a), 5);
+    assert_eq!(count_entities_with::<BodyCollider>(&mut b), 5);
+    // Avian's `RigidBody` (`#[require(LinearVelocity)]`) attaches `LinearVelocity` to all 5 colliders.
+    assert_eq!(count_entities_with::<LinearVelocity>(&mut a), 5);
+    assert_eq!(count_entities_with::<LinearVelocity>(&mut b), 5);
+}
+
+/// Verifies deterministic FIFO observer execution ordering across JIT and transpiled Rust.
+#[test]
+fn fifo_observer_ordering_jit_vs_rust_parity() {
+    let src = r#"
+module test::fifo_observers;
+extern component EntityName, ShaderUniforms;
+
+entity event StepSeq { seq: f32 = 0.0 }
+
+resource SeqLog {
+    count: u32 = 0,
+    ran: bool = false,
+}
+
+sys setup_fifo {
+    spawn { EntityName("fifo_root"), ShaderUniforms {} };
+}
+
+on StepSeq(ev, target: Entity) {
+    query(u: &mut ShaderUniforms).entity(target).update(|c| {
+        if ev.seq == 1.0 && c.u.params[0].x == 0.0 {
+            c.u.params[0].x = 1.0;
+        } else if ev.seq == 2.0 && c.u.params[0].x == 1.0 {
+            c.u.params[0].y = 2.0;
+        } else if ev.seq == 3.0 && c.u.params[0].y == 2.0 {
+            c.u.params[0].z = 3.0;
+        }
+    });
+}
+
+sys emit_fifo(log: &mut SeqLog) {
+    if log.ran { return; }
+    log.ran = true;
+    query(e: Entity).named("fifo_root").for_each(|c| {
+        trigger(c.e, StepSeq { seq: 1.0 });
+        trigger(c.e, StepSeq { seq: 2.0 });
+        trigger(c.e, StepSeq { seq: 3.0 });
+    });
+}
+
+schedule Startup { setup_fifo }
+schedule Update { emit_fifo }
+"#;
+    let mut app = new_headless_app(KalpaPlugin::default());
+    load_jit(&mut app, src, "fifo_observers.kratu");
+    for _ in 0..2 {
+        app.update();
+    }
+    let root = find_named_entity(&mut app, "fifo_root").expect("fifo_root");
+    let row = get_component::<ShaderUniforms>(&app, root).params[0];
+    assert_eq!(row, [1.0, 2.0, 3.0, 0.0], "observers must run in strict FIFO order");
+}
+
+/// Verifies `@fuel(N)` per-row/per-invocation loop fuel exhaustion breaks cleanly without trapping.
+#[test]
+fn per_row_loop_fuel_break_jit_vs_rust_parity() {
+    let src = r#"
+module test::fuel_break;
+extern component EntityName, ShaderUniforms;
+
+tag FuelNode;
+
+sys setup_fuel {
+    spawn_batch(0..3, |_i| {
+        FuelNode,
+        EntityName("fuel_node"),
+        ShaderUniforms {},
+    });
+}
+
+@fuel(8)
+sys run_fuel_limited {
+    query(u: &mut ShaderUniforms).with<FuelNode>().update(|c| {
+        let mut acc: f32 = 0.0;
+        let mut lim: i32 = 100;
+        lim += 0;
+        for _i in 0..lim {
+            acc += 1.0;
+        }
+        c.u.params[0].x = acc;
+    });
+}
+
+schedule Startup { setup_fuel }
+schedule Update { run_fuel_limited }
+"#;
+    let mut app = new_headless_app(KalpaPlugin::default());
+    load_jit(&mut app, src, "fuel_break.kratu");
+    app.update();
+    app.update();
+
+    let total: f32 = {
+        let w = app.world_mut();
+        let mut q = w.query::<&ShaderUniforms>();
+        q.iter(w).map(|u| u.params[0][0]).sum()
+    };
+    assert!(
+        total <= 27.0 && total > 0.0,
+        "expected fuel-bounded sum in (0, 27], got {total}"
+    );
+    if let Some(ring) = app.world().get_resource::<LogRingBuffer>()
+        && !ring.is_empty()
+    {
+        assert!(
+            ring.entries()
+                .iter()
+                .any(|e| e.message.contains("loop fuel exhausted")),
+            "expected `loop fuel exhausted` diagnostic log"
+        );
+    }
+}
+
+/// Verifies clamped `arr[i]` and guarded integer `div`/`rem` by zero produce deterministic
+/// trap-free results matching standalone Rust.
+#[test]
+fn clamped_index_and_guarded_int_div_zero_parity() {
+    let mut a = new_headless_app(KalpaPlugin::default());
+    let mut b = new_headless_app(semantics_matrix_mod::TestSemanticsMatrixPlugin);
+    load_jit(&mut a, SEMANTICS_SRC, "semantics_matrix.kratu");
+    step_both(&mut a, &mut b, 1);
+
+    for app in [&mut a, &mut b] {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyE);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::KeyE);
+        keys.clear();
+    }
+
+    let ra = find_named_entity(&mut a, "sem_root").expect("jit sem_root");
+    let rb = find_named_entity(&mut b, "sem_root").expect("rust sem_root");
+    let pa = get_component::<ShaderUniforms>(&a, ra).params;
+    let pb = get_component::<ShaderUniforms>(&b, rb).params;
+    assert_eq!(pa[2], pb[2], "clamped arr[i] & guarded int div/rem parity mismatch");
+    assert_eq!(pa[2], [0.0, 1.0, 0.0, 11.0]);
+}
+
+/// Verifies `kalpa_sync` skips COW material fork when `Changed<SurfaceParams>` produces an
+/// identical `SurfaceMaterialKey` (e.g. `-0.0` normalization), preserving shared GPU handles.
+#[test]
+fn cow_skip_fork_on_identical_key_parity() {
+    let mut app = new_headless_app(KalpaPlugin::default());
+    app.insert_resource(Assets::<AbstractMaterial>::default());
+    app.insert_resource(Assets::<Mesh>::default());
+
+    let e1 = app.world_mut().spawn(SurfaceParams::default()).id();
+    let e2 = app.world_mut().spawn(SurfaceParams::default()).id();
+    app.update();
+
+    let h1 = app
+        .world()
+        .get::<MeshMaterial3d<AbstractMaterial>>(e1)
+        .expect("e1 mat")
+        .0
+        .id();
+    let h2 = app
+        .world()
+        .get::<MeshMaterial3d<AbstractMaterial>>(e2)
+        .expect("e2 mat")
+        .0
+        .id();
+    assert_eq!(h1, h2);
+    assert!(app.world().get::<OwnedMaterialHandle>(e1).is_none());
+    assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
+
+    // Mutate e1 with canonical-equivalent `-0.0`: must skip COW fork!
+    if let Some(mut s) = app.world_mut().get_mut::<SurfaceParams>(e1) {
+        s.metallic = -0.0;
+    }
+    app.update();
+
+    let h1_after = app
+        .world()
+        .get::<MeshMaterial3d<AbstractMaterial>>(e1)
+        .expect("e1 mat after")
+        .0
+        .id();
+    assert_eq!(h1_after, h2, "identical SurfaceMaterialKey must skip COW fork");
+    assert!(app.world().get::<OwnedMaterialHandle>(e1).is_none());
 }

@@ -149,7 +149,7 @@ use crate::mir::{MirHelperFn, MirModule, MirType};
 use data::ModuleData;
 use emit::{
     SharedEmitEnv, emit_chunk_cb, emit_fault_log_fn, emit_helper_fn, emit_init_fn,
-    emit_log_helper_fn, emit_observer_fn, emit_system_fn,
+    emit_log_helper_fn, emit_observer_fn, emit_system_fn, emit_when_wrapper_fn,
 };
 use expr::clif_scalar_type;
 
@@ -379,6 +379,21 @@ fn compile_jit_module(
         sys_funcs.push(module.declare_function(&sym, Linkage::Export, &sys_sig)?);
     }
 
+    let sched_entries: Vec<_> = mir.schedules.iter().filter(|s| !s.is_extern_sys).collect();
+    let mut when_funcs = Vec::with_capacity(sched_entries.len());
+    for (wi, sched) in sched_entries.iter().enumerate() {
+        if sched.when_cond.is_some() {
+            let sym = format!("__kalpa_when_{mod_prefix}_{wi}_{}", sanitize(&sched.system));
+            when_funcs.push(Some(module.declare_function(
+                &sym,
+                Linkage::Local,
+                &sys_sig,
+            )?));
+        } else {
+            when_funcs.push(None);
+        }
+    }
+
     let obs_sig = observer_signature(&module);
     let mut obs_funcs = Vec::with_capacity(mir.observers.len());
     for obs in &mir.observers {
@@ -387,9 +402,10 @@ fn compile_jit_module(
     }
 
     // 2. Plan static C-ABI descriptors, `__kalpa_rt` handle table, and default byte images.
-    let mut data = ModuleData::build(&mut module, mir, &sys_funcs, &obs_funcs)?;
+    let mut data = ModuleData::build(&mut module, mir, &sys_funcs, &when_funcs, &obs_funcs)?;
     let sys_plans = std::mem::take(&mut data.sys_plans);
     let obs_plans = std::mem::take(&mut data.obs_plans);
+    let when_wrappers = std::mem::take(&mut data.when_wrappers);
     let cranelift_ctx = module.make_context();
     let mut env = SharedEmitEnv {
         mir,
@@ -435,6 +451,17 @@ fn compile_jit_module(
             sys,
             &sys_plans[i].in_state_res_idx,
             sys_funcs[i],
+            &mut env,
+            capture_clif.then_some(&mut clif_ir),
+        )?;
+    }
+
+    for w in &when_wrappers {
+        emit_when_wrapper_fn(
+            &mut module,
+            &mut data,
+            w,
+            sys_funcs[w.target_sys_idx],
             &mut env,
             capture_clif.then_some(&mut clif_ir),
         )?;
@@ -673,6 +700,7 @@ on Ping(ev) {
             systems: vec![MirSystem {
                 name: "cmp".into(),
                 is_par: false,
+                fuel_limit: None,
                 params: vec![],
                 queries: vec![],
                 body: vec![MirStmt::Let {
@@ -695,6 +723,7 @@ on Ping(ev) {
                 after_set: None,
                 schedule_state: None,
                 when_state: None,
+                when_cond: None,
                 once_phase: None,
                 is_extern_sys: false,
             }],
@@ -792,5 +821,503 @@ schedule Update { tick }
             2,
             "both conditional and post-if-expr writes must stamp changed_ticks:\n{cb0}"
         );
+    }
+
+    #[test]
+    fn per_row_fuel_static_elision_sync_guard_opaque_gamepad_wrapped_tagged_and_rel() {
+        use crate::mir::{
+            ExternParamMode, HostFnSig, HostItemKind, InputMethodKind, MirComponent, MirConst,
+            MirEnumVariant, MirExpr, MirField, MirHostImport, MirLValue, MirPattern,
+            MirQueryAccess, MirQueryChain, MirQueryTerm, MirRelationTarget, MirResParam,
+            MirResource, MirScheduleEntry, MirSink, MirStmt, MirSystem,
+        };
+        extern "C" fn dummy_step(_: usize) {}
+        let f32_field = |name: &str, offset: u32| MirField {
+            name: name.into(),
+            ty: MirType::F32,
+            offset,
+            size: 4,
+            align: 4,
+            type_hash: 0,
+            type_tag: 0,
+            is_padding: false,
+        };
+        let tagged_ty = MirType::TaggedEnum {
+            name: "Shape".into(),
+            size: 16,
+            align: 4,
+            variants: vec![
+                MirEnumVariant {
+                    name: "Empty".into(),
+                    discriminant: 0,
+                    payload_offset: 0,
+                    fields: vec![],
+                },
+                MirEnumVariant {
+                    name: "Circle".into(),
+                    discriminant: 1,
+                    payload_offset: 4,
+                    fields: vec![f32_field("radius", 4)],
+                },
+            ],
+        };
+        let surf_ty = MirType::Struct {
+            name: "SurfaceParams".into(),
+            size: 64,
+            align: 4,
+            fields: vec![f32_field("roughness", 20)],
+        };
+
+        let mut mir = MirModule {
+            name: "test::p2_jit_features".into(),
+            enums: vec![tagged_ty.clone()],
+            components: vec![MirComponent {
+                name: "SurfaceParams".into(),
+                size: 64,
+                align: 4,
+                flags: 0,
+                schema_hash: 0,
+                is_extern: true,
+                immutable: false,
+                fields: vec![f32_field("roughness", 20)],
+                required_comps: vec![],
+                default_bytes: vec![0; 64],
+                enum_variants: None,
+                tagged_variants: None,
+            }],
+            resources: vec![
+                MirResource {
+                    name: "SpatialWorld".into(),
+                    size: 0,
+                    align: 1,
+                    schema_hash: 0,
+                    is_extern: true,
+                    is_opaque: true,
+                    readonly: false,
+                    fields: vec![],
+                    default_bytes: vec![],
+                },
+                MirResource {
+                    name: "FrameTime".into(),
+                    size: 24,
+                    align: 8,
+                    schema_hash: 0,
+                    is_extern: true,
+                    is_opaque: false,
+                    readonly: true,
+                    fields: vec![],
+                    default_bytes: vec![0; 24],
+                },
+                MirResource {
+                    name: "InputSnapshot".into(),
+                    size: 128,
+                    align: 8,
+                    schema_hash: 0,
+                    is_extern: true,
+                    is_opaque: false,
+                    readonly: true,
+                    fields: vec![],
+                    default_bytes: vec![0; 128],
+                },
+            ],
+            extern_fns: vec![HostFnSig {
+                path: "spatial::step".into(),
+                symbol: "kalpa_test_spatial_step".into(),
+                params: vec![MirType::OpaqueResource("SpatialWorld".into())],
+                param_modes: vec![ExternParamMode::RefMut],
+                ret: MirType::Unit,
+                rust_import_path: Some("spatial::step".into()),
+                required_feature: None,
+            }],
+            host_imports: vec![MirHostImport {
+                canonical_name: "SurfaceParams".into(),
+                kind: HostItemKind::Component,
+                rust_import_path: "kalpa_sync::SurfaceParams".into(),
+                rust_plugin_path: Some("kalpa_sync::KalpaSyncPlugin".into()),
+                is_sync_component: true,
+            }],
+            systems: vec![MirSystem {
+                name: "tick".into(),
+                is_par: false,
+                fuel_limit: Some(500),
+                params: vec![
+                    MirResParam {
+                        name: "world".into(),
+                        res_name: "SpatialWorld".into(),
+                        mutable: true,
+                        is_extern: true,
+                        is_opaque: true,
+                        size: 0,
+                        align: 1,
+                        fields: vec![],
+                    },
+                    MirResParam {
+                        name: "time".into(),
+                        res_name: "FrameTime".into(),
+                        mutable: false,
+                        is_extern: true,
+                        is_opaque: false,
+                        size: 24,
+                        align: 8,
+                        fields: vec![],
+                    },
+                    MirResParam {
+                        name: "inp".into(),
+                        res_name: "InputSnapshot".into(),
+                        mutable: false,
+                        is_extern: true,
+                        is_opaque: false,
+                        size: 128,
+                        align: 8,
+                        fields: vec![],
+                    },
+                ],
+                queries: vec![
+                    MirQueryChain {
+                        query_idx: 0,
+                        terms: vec![
+                            MirQueryTerm {
+                                term_idx: None,
+                                col_idx: None,
+                                comp_name: "Entity".into(),
+                                is_extern: true,
+                                is_relation: false,
+                                access: MirQueryAccess::Entity,
+                                binding: Some("e".into()),
+                                ty: MirType::Entity,
+                                sparse: false,
+                                lazy_mut: false,
+                            },
+                            MirQueryTerm {
+                                term_idx: Some(0),
+                                col_idx: Some(0),
+                                comp_name: "SurfaceParams".into(),
+                                is_extern: true,
+                                is_relation: false,
+                                access: MirQueryAccess::Write,
+                                binding: Some("s".into()),
+                                ty: surf_ty.clone(),
+                                sparse: false,
+                                lazy_mut: false,
+                            },
+                        ],
+                        filter: None,
+                        named_target: None,
+                        entity_target: None,
+                        relation_target: None,
+                        probe_label: None,
+                        parallel: false,
+                        is_message: false,
+                        needs_param_set: false,
+                        bind_result: None,
+                        sink: MirSink::ForEach {
+                            body: vec![
+                                MirStmt::ForRange {
+                                    var: "k".into(),
+                                    start: MirExpr::Literal(MirConst::I32(0)),
+                                    end: MirExpr::Literal(MirConst::I32(4)),
+                                    inclusive: false,
+                                    static_trip_count: Some(4),
+                                    body: vec![],
+                                },
+                                MirStmt::Assign {
+                                    target: MirLValue::Field {
+                                        base: Box::new(MirLValue::QueryCol {
+                                            query_idx: 0,
+                                            term_idx: 0,
+                                            col_idx: 0,
+                                            is_opt: false,
+                                            sparse: false,
+                                            ty: surf_ty.clone(),
+                                        }),
+                                        offset: 20,
+                                        ty: MirType::F32,
+                                    },
+                                    op: crate::mir::AssignOp::Assign,
+                                    expr: MirExpr::FrameTimeWrappedSecs {
+                                        res_idx: 1,
+                                        period: Box::new(MirExpr::Literal(MirConst::F32(2.0))),
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                    MirQueryChain {
+                        query_idx: 1,
+                        terms: vec![MirQueryTerm {
+                            term_idx: Some(0),
+                            col_idx: Some(0),
+                            comp_name: "SurfaceParams".into(),
+                            is_extern: true,
+                            is_relation: false,
+                            access: MirQueryAccess::Read,
+                            binding: Some("c".into()),
+                            ty: surf_ty.clone(),
+                            sparse: false,
+                            lazy_mut: false,
+                        }],
+                        filter: None,
+                        named_target: None,
+                        entity_target: None,
+                        relation_target: Some(MirRelationTarget {
+                            rel_name: "ChildOf".into(),
+                            is_builtin_child_of: true,
+                            target_expr: MirExpr::Literal(MirConst::U64(0)),
+                        }),
+                        probe_label: None,
+                        parallel: false,
+                        is_message: false,
+                        needs_param_set: false,
+                        bind_result: None,
+                        sink: MirSink::Count,
+                    },
+                ],
+                body: vec![
+                    MirStmt::QueryChain(Box::new(MirQueryChain {
+                        query_idx: 0,
+                        terms: vec![
+                            MirQueryTerm {
+                                term_idx: None,
+                                col_idx: None,
+                                comp_name: "Entity".into(),
+                                is_extern: true,
+                                is_relation: false,
+                                access: MirQueryAccess::Entity,
+                                binding: Some("e".into()),
+                                ty: MirType::Entity,
+                                sparse: false,
+                                lazy_mut: false,
+                            },
+                            MirQueryTerm {
+                                term_idx: Some(0),
+                                col_idx: Some(0),
+                                comp_name: "SurfaceParams".into(),
+                                is_extern: true,
+                                is_relation: false,
+                                access: MirQueryAccess::Write,
+                                binding: Some("s".into()),
+                                ty: surf_ty.clone(),
+                                sparse: false,
+                                lazy_mut: false,
+                            },
+                        ],
+                        filter: None,
+                        named_target: None,
+                        entity_target: None,
+                        relation_target: None,
+                        probe_label: None,
+                        parallel: false,
+                        is_message: false,
+                        needs_param_set: false,
+                        bind_result: None,
+                        sink: MirSink::ForEach {
+                            body: vec![
+                                MirStmt::ForRange {
+                                    var: "k".into(),
+                                    start: MirExpr::Literal(MirConst::I32(0)),
+                                    end: MirExpr::Literal(MirConst::I32(4)),
+                                    inclusive: false,
+                                    static_trip_count: Some(4),
+                                    body: vec![],
+                                },
+                                MirStmt::Assign {
+                                    target: MirLValue::Field {
+                                        base: Box::new(MirLValue::QueryCol {
+                                            query_idx: 0,
+                                            term_idx: 0,
+                                            col_idx: 0,
+                                            is_opt: false,
+                                            sparse: false,
+                                            ty: surf_ty.clone(),
+                                        }),
+                                        offset: 20,
+                                        ty: MirType::F32,
+                                    },
+                                    op: crate::mir::AssignOp::Assign,
+                                    expr: MirExpr::FrameTimeWrappedSecs {
+                                        res_idx: 1,
+                                        period: Box::new(MirExpr::Literal(MirConst::F32(2.0))),
+                                    },
+                                },
+                            ],
+                        },
+                    })),
+                    MirStmt::Let {
+                        name: "rel_cnt".into(),
+                        ty: MirType::Usize,
+                        mutable: false,
+                        expr: MirExpr::QueryExpr(Box::new(MirQueryChain {
+                            query_idx: 1,
+                            terms: vec![MirQueryTerm {
+                                term_idx: Some(0),
+                                col_idx: Some(0),
+                                comp_name: "SurfaceParams".into(),
+                                is_extern: true,
+                                is_relation: false,
+                                access: MirQueryAccess::Read,
+                                binding: Some("c".into()),
+                                ty: surf_ty,
+                                sparse: false,
+                                lazy_mut: false,
+                            }],
+                            filter: None,
+                            named_target: None,
+                            entity_target: None,
+                            relation_target: Some(MirRelationTarget {
+                                rel_name: "ChildOf".into(),
+                                is_builtin_child_of: true,
+                                target_expr: MirExpr::Literal(MirConst::U64(0)),
+                            }),
+                            probe_label: None,
+                            parallel: false,
+                            is_message: false,
+                            needs_param_set: false,
+                            bind_result: None,
+                            sink: MirSink::Count,
+                        })),
+                    },
+                    MirStmt::Let {
+                        name: "ext".into(),
+                        ty: MirType::Unit,
+                        mutable: false,
+                        expr: MirExpr::ExternFnCall {
+                            path: "spatial::step".into(),
+                            symbol: "kalpa_test_spatial_step".into(),
+                            params: vec![MirType::OpaqueResource("SpatialWorld".into())],
+                            param_modes: vec![ExternParamMode::RefMut],
+                            ret: MirType::Unit,
+                            args: vec![MirExpr::ResRead {
+                                res_idx: 0,
+                                ty: MirType::OpaqueResource("SpatialWorld".into()),
+                            }],
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "sh".into(),
+                        ty: tagged_ty.clone(),
+                        mutable: false,
+                        expr: MirExpr::TaggedEnumLit {
+                            ty: tagged_ty.clone(),
+                            variant: "Circle".into(),
+                            discriminant: 1,
+                            size: 16,
+                            field_writes: vec![(4, MirExpr::Literal(MirConst::F32(3.0)))],
+                        },
+                    },
+                    MirStmt::Match {
+                        scrutinee: MirExpr::Local {
+                            name: "sh".into(),
+                            ty: tagged_ty.clone(),
+                        },
+                        scrutinee_ty: tagged_ty,
+                        arms: vec![
+                            (
+                                MirPattern::VariantStruct {
+                                    discriminant: 1,
+                                    bindings: vec![(
+                                        "radius".into(),
+                                        "r".into(),
+                                        4,
+                                        MirType::F32,
+                                    )],
+                                },
+                                vec![MirStmt::Log {
+                                    level: 2,
+                                    fmt: "r={}".into(),
+                                    args: vec![MirExpr::Local {
+                                        name: "r".into(),
+                                        ty: MirType::F32,
+                                    }],
+                                }],
+                            ),
+                            (MirPattern::Wildcard, vec![]),
+                        ],
+                    },
+                    MirStmt::Let {
+                        name: "gp_ok".into(),
+                        ty: MirType::Bool,
+                        mutable: false,
+                        expr: MirExpr::InputMethod {
+                            res_idx: 2,
+                            kind: InputMethodKind::GamepadPressed,
+                            code: 0,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "gp_trig".into(),
+                        ty: MirType::F32,
+                        mutable: false,
+                        expr: MirExpr::InputMethod {
+                            res_idx: 2,
+                            kind: InputMethodKind::GamepadLeftTrigger,
+                            code: 0,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "gp_stick".into(),
+                        ty: MirType::Vec2,
+                        mutable: false,
+                        expr: MirExpr::InputMethod {
+                            res_idx: 2,
+                            kind: InputMethodKind::GamepadLeftStick,
+                            code: 0,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "dyn_lim".into(),
+                        ty: MirType::I32,
+                        mutable: false,
+                        expr: MirExpr::Literal(MirConst::I32(3)),
+                    },
+                    MirStmt::ForRange {
+                        var: "i".into(),
+                        start: MirExpr::Literal(MirConst::I32(0)),
+                        end: MirExpr::Local {
+                            name: "dyn_lim".into(),
+                            ty: MirType::I32,
+                        },
+                        inclusive: false,
+                        static_trip_count: None,
+                        body: vec![],
+                    },
+                ],
+            }],
+            schedules: vec![MirScheduleEntry {
+                system: "tick".into(),
+                schedule: "Update".into(),
+                set_name: None,
+                before_set: None,
+                after_set: None,
+                schedule_state: None,
+                when_state: None,
+                when_cond: None,
+                once_phase: None,
+                is_extern_sys: false,
+            }],
+            ..Default::default()
+        };
+        crate::mir::passes::run_passes(&mut mir).expect("mir passes");
+        let (compiled, clif) =
+            compile_jit_with_clif(&mir, &[("kalpa_test_spatial_step", dummy_step as *const u8)])
+                .expect("compile_jit");
+        let tick_clif = fn_section(&clif, "tick");
+        let cb0_clif = fn_section(&clif, "chunk_cb_0");
+        assert!(
+            tick_clif.contains("iconst.i32 500"),
+            "custom @fuel(500) must initialize tick fuel:\n{tick_clif}"
+        );
+        assert!(
+            cb0_clif.contains("iconst.i32 500"),
+            "chunk_cb_0 must reset per-row fuel to 500:\n{cb0_clif}"
+        );
+        assert!(
+            cb0_clif.contains("fcmp.f32 ne"),
+            "sync SurfaceParams write must guard Changed<T> with fcmp.f32 ne:\n{cb0_clif}"
+        );
+        assert!(
+            cb0_clif.contains("floor ") && cb0_clif.contains("fdemote."),
+            "FrameTimeWrappedSecs must compute wrapped_secs in f64 and fdemote:\n{cb0_clif}"
+        );
+        assert_eq!(compiled.metadata.system_names, vec!["tick"]);
     }
 }

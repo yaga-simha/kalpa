@@ -1,10 +1,10 @@
-# Kratu Language Specification (Kratu v0.1 / `kalpa` v0.1.0)
+# Kratu Language Specification (Kratu v0.2 / `kalpa` v0.1.0)
 
 > **Target Runtime & ABI:** Bevy `0.20.1` (`bevy_ecs`, `bevy_app`, `bevy_state`, `bevy_pbr`, `bevy_shader` / WESL) · `kalpa_abi` ABI `0.1.0` (`0x0001_0000`, permanently frozen **13** `KalpaHostApi` slots `0..=12`) · Rust Edition `2024` (MSRV `1.97`).
 >
 > **Companion Documents:** [`SPEC.md`](SPEC.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`CONTRACTS.md`](CONTRACTS.md) · [`DECISIONS.md`](DECISIONS.md) · [`SWARM_BRIEF.md`](SWARM_BRIEF.md).
 
-**Kratu** (`.kratu`) is a statically typed, zero-allocation, guaranteed-terminating, strictly declarative Entity-Component-System (ECS) scripting language designed specifically for live-authoring Bevy `0.20.1` worlds inside **Kalpa** (`KalpaPlugin`). Scripts are intentionally short (**`<= 300` lines** soft budget per `.kratu` file): heavy engines (physics, networking, spatial grids, audio DSP) and specialized math/RNG stay in native Bevy Rust or pure-function Rust helper `.cdylib`s bound via `extern fn`.
+**Kratu** (`.kratu`) is a statically typed, zero-allocation, guaranteed-terminating, strictly declarative Entity-Component-System (ECS) scripting language designed specifically for live-authoring Bevy `0.20.1` worlds inside **Kalpa** (`KalpaPlugin`). Kratu v0.2 is strictly additive over v0.1: all existing v0.1 syntax remains valid with identical semantics. Scripts are intentionally concise (**`> 300` lines** triggers advisory `W0101`, with `<= 1000` lines as the hard readability ceiling): heavy engines (physics, networking, spatial grids, audio DSP) and specialized math/RNG stay in native Bevy Rust or pure-function Rust helper `.cdylib`s bound via `extern fn`.
 
 From a single `.kratu` source file, `crates/kratu` (`#![forbid(unsafe_code)]`, **zero `bevy*` dependencies**) compiles to **two** targets with semantic/behavioral parity:
 
@@ -15,7 +15,7 @@ From a single `.kratu` source file, `crates/kratu` (`#![forbid(unsafe_code)]`, *
 
 ## 1. Quick Mental Model & Core Design Philosophy
 
-If you already know Rust or Bevy, think of **Kratu** as **Bevy `0.20.1`'s ECS ontology distilled into a `<300`-line live-scriptable declarative DSL**: instead of writing derive boilerplate, system traits, `ParamSet` indices, parallel chunk iterators, change-tick bookkeeping, or `Commands` buffering by hand, you declare your POD schemas, states, declarative spawn templates, and fused fluent query pipelines—and `crates/kratu` proves termination and access soundness statically while emitting optimal `cranelift-jit` code live and idiomatic native Bevy Rust on graduation.
+If you already know Rust or Bevy, think of **Kratu** as **Bevy `0.20.1`'s ECS ontology distilled into a `<1000`-line live-scriptable declarative DSL**: instead of writing derive boilerplate, system traits, `ParamSet` indices, parallel chunk iterators, change-tick bookkeeping, or `Commands` buffering by hand, you declare your POD schemas, states, declarative spawn templates, and fused fluent query pipelines—and `crates/kratu` proves termination and access soundness statically while emitting optimal `cranelift-jit` code live and idiomatic native Bevy Rust on graduation.
 
 ### The 6 Design Pillars
 
@@ -25,12 +25,12 @@ If you already know Rust or Bevy, think of **Kratu** as **Bevy `0.20.1`'s ECS on
 | **2. Guaranteed Termination & `SystemParam`-Aligned Scope** | Infinite loops or opaque helper-hidden queries can freeze a live running game or break 1-to-1 Bevy `SystemParam` / Rust transpilation. | Unbounded `while`, `loop`, and recursion are statically banned (`E0205`, `E0206`). Every iteration is a fused ECS/message chain or compile-time bounded `spawn_batch(0..N, ...)` / `for i in 0..N`. Queries, resources, and commands live directly inside `sys`/`on`/`once`. |
 | **3. Cache-Line & Bevy `0.20.1` Tick Sympathy** | Mixing 792 B asset paths into hot PBR loops thrashes L1 caches; naive `&mut T` dirties Bevy change ticks on untouched rows; skipping `Column::summary_tick` breaks downstream `Changed<T>` queries. | Hot/cold components stay explicit (`48 B SurfaceParams` + optional `128 B ShaderUniforms` + cold `792 B SurfaceAssets`); host `ComputeTaskPool` pushes `64 B ChunkView` slices; selective `Changed<T>` writes dirty ticks only on mutated rows and returns a `u64` dirty-column bitmask to bump `Column::summary_tick` once per chunk. |
 | **4. Nine Irreducible Bevy/ECS Primitives** | Overlapping DSL abstractions cause language sprawl and leaky abstractions when graduating scripts to Rust. | Every construct maps 1-to-1 to a native Bevy `0.20.1` primitive (`Component`/`require`/`tag`, `Resource`, `States`/`SubStates` + `fsm` sugar, `Relationship`, `Event`/`Observer` vs `Messages<M>`, `Query`/declarative `spawn`, `System`/`Schedule`/`OncePre`/`OncePost`, `extern`, `@meta`/observability). |
-| **5. Sub-15 ms Safe Live Authoring** | Slow compile cycles and crashing assertions kill live game iteration. | `cranelift-jit` compiles `<300`-line scripts straight to RAM in `<15 ms`, compiles-before-swap (rolling back cleanly on errors), swaps `SystemEntryFn` in-place when topology is unchanged, and runs `once` diagnostic scripts with non-crashing `assert!` on permanent `OncePre`/`OncePost` anchors. |
+| **5. Sub-15 ms Safe Live Authoring** | Slow compile cycles and crashing assertions kill live game iteration. | `cranelift-jit` compiles `<1000`-line scripts straight to RAM in `<15 ms`, compiles-before-swap (rolling back cleanly on errors), swaps `SystemEntryFn` in-place when topology is unchanged, and runs `once` diagnostic scripts with non-crashing `assert!` on permanent `OncePre`/`OncePost` anchors. |
 | **6. Visual-First Lossless CST & Zero-Overhead Graduation** | External visual editors drift when backed by lossy ASTs; prototypes get thrown away when graduating to production Rust. | `logos` + `rowan` lossless CST preserves every comment, whitespace span, and `@meta(k: v, ...)` attribute verbatim (zero runtime bytes, zero schema-hash impact); `kratu::transpile_rust` graduates scripts into standalone idiomatic Bevy `0.20.1` Rust `Plugin`s. |
 
-### Side-by-Side: Kratu v0.1 vs. Generated Standalone Bevy `0.20.1` Rust
+### Side-by-Side: Kratu (v0.1/v0.2) vs. Generated Standalone Bevy `0.20.1` Rust
 
-Below is a **complete, valid Kratu module** alongside the idiomatic standalone Bevy `0.20.1` Rust `Plugin` produced by `kratu::transpile_rust` (zero `CmdBuf`, zero `kalpa_runtime` imports):
+Below is a **complete, valid Kratu module** (showing v0.1 compatibility; v0.2 adds `use kalpa::prelude;`, `prefab`, `single(...)`, `|(a, b)|` destructuring, `@immutable`, composable `when`, and self-contained `fsm` hooks) alongside the idiomatic standalone Bevy `0.20.1` Rust `Plugin` produced by `kratu::transpile_rust` (zero `CmdBuf`, zero `kalpa_runtime` imports):
 
 ```kratu
 @meta(title: "Orbital Cube", color: "#38bdf8")
@@ -176,22 +176,23 @@ Every language construct, attribute, keyword, and host type maps 1-to-1 across t
 | Construct | Plain-English Meaning | JIT / 13-Slot ABI Mapping | Standalone Bevy `0.20.1` Rust | Visual Graph Projection |
 |---|---|---|---|---|
 | `module a::b;` | Declares module namespace (`1` `.kratu` file = `1` Bevy `Plugin` + `1` `KalpaModuleAsset` node). | `ModuleDesc` (Slot 0) + canonical `"a::b::Item"` `schema_hash` | `pub struct ABPlugin; impl Plugin` | Root Canvas / Module Header |
-| `use a::b;` | Imports another `.kratu` module as a native Bevy asset DAG dependency. | `KalpaModuleAsset` dependency edge (atomic cascade reload) | `use crate::a::b::*;` | Cross-Module Dependency Edge |
+| `use a::b;` / `use kalpa::prelude;` | Imports another `.kratu` module as a native Bevy asset DAG dependency, or virtually imports all standard `HostSchema::standard()` host bindings (`kalpa::prelude`, skipped by `UseScanner`). | `KalpaModuleAsset` dependency edge (atomic cascade reload); `kalpa::prelude` injects host schema without asset edge | `use crate::a::b::*;` (`kalpa::prelude` lowers to `use bevy::prelude::*;` + used `kalpa_sync`/`kalpa_abi` items) | Cross-Module Dependency Edge |
 | `extern component/resource/event/message/sys/set` | Binds a host-provided or external ECS type, system, or `SystemSet` (`Transform`, `host::physics_step`, `host::PhysicsSet`). | Slot 1 `resolve_handle` / external `SystemSet` ordering label + `HostTypeSchema` | Direct native Bevy / host `use` | External Boundary Port |
 | `extern fn p::f(...) -> T;` | Binds a pure host `glam` helper or Rust helper `.cdylib` function. | Direct-linked leaf symbol (`JITBuilder::symbol`) or zero-atomic Slot 11 | Direct Rust function call | External Function Port |
 | `const NAME: T = expr;` | Compile-time constant scalar, vector, `InlineStr`, or POD aggregate. | Inlined constant pool in Cranelift IR | `pub const NAME: T = ...;` | Constant Badge |
 | `struct Name { ... }` | `#[repr(C)]` pure POD helper aggregate used inside components/events/locals. | Solved `#[repr(C)]` layout with explicit `_kalpa_pad_N` | `#[repr(C)] #[derive(Copy, Clone, Debug)] struct Name` | Embedded Data Record |
 | `enum Name { A, B }` | Pure POD `#[repr(u8)]` unit enum (up to `256` variants). | `u8` tag (`1 B / 1 B`) | `#[repr(u8)] #[derive(Copy, Clone, Eq, PartialEq)] enum Name` | Discrete Tag Type |
-| `component Name [require(...)] { ... }` | Pure POD ECS component (dense table by default, or `@sparse`). Explicit hot/cold separation. | `64 B ComponentDesc` (`default_bytes`, `required_comps` via `register_required_dynamic_with`) + `40 B FieldDesc` | `#[derive(Component)]` + `#[require(...)]` | Schema Node (columns + count) |
+| `component Name [require(...)] { ... }` | Pure POD ECS component (dense table by default, or `@sparse`; optionally `@immutable`). Explicit hot/cold separation. | `64 B ComponentDesc` (`default_bytes`, `required_comps` via `register_required_dynamic_with`) + `40 B FieldDesc` | `#[derive(Component)]` + `#[require(...)]` (+ `#[component(immutable)]`) | Schema Node (columns + count) |
 | `tag A, B;` | Zero-byte marker component(s). | `ComponentDesc { size: 0, align: 1 }` | `#[derive(Component)] struct A;` | Tag Chip |
 | `resource Name { ... }` | Global singleton POD resource initialized from `default_bytes` (auto-migrated field-wise on reload!). | `ComponentDesc` (`flags = 2`, `default_bytes`) + Slot 4 `res_ptr` (`ResourceAccessDesc`) | `#[derive(Resource)]` + `app.init_resource::<Name>()` | Global State Pill |
 | `state Name { ... }` / `substate Sub of S::V { ... }` | World lifecycle state machine (`OnEnter`/`OnExit`, `in_state`, `set_state`, `DespawnOnExit`). | `StateDesc` + host `DynamicStates` (`StateTransition`) + `SystemDesc.{schedule_state_*, when_state_*}` + `KalpaDespawnOnExit` | `#[derive(States)]` / `#[derive(SubStates)]` + `DespawnOnExit` | Nested Phase Swimlanes |
-| `fsm Name ... for entity query(...) { ... }` | Per-entity behavior state machine sugar over a POD `#[repr(u8)] enum` component + single explicit header query. | Desugars in ~45 LOC to `#[repr(u8)]` `ComponentDesc` + 1 fused fluent transition `sys` | `#[derive(Component)] enum` + transition system | Entity State-Transition Diagram |
+| `fsm Name ... for entity query(...) { ... }` | Per-entity behavior state machine sugar over a POD `#[repr(u8)] enum` component + single explicit header query, with optional variant `{ on_enter, tick, on_exit }` hooks. | Desugars to `#[repr(u8)]` `ComponentDesc` + 1 fused fluent transition `sys` | `#[derive(Component)] enum` + transition system `update_<snake_name>` | Entity State-Transition Diagram |
+| `prefab Name(params...) { ... }` | Compile-time parameterized entity bundle template expanded via `..Name(args...)` in `spawn` / `spawn_batch`. | Expanded hygienically at compile time into `MirSpawn` / `CmdOpcode::Spawn` / `CmdOpcode::SpawnBatch` (0 ABI cost) | Expanded inline into `commands.spawn((..., children![...]))` / `commands.spawn_batch(...)` | Reusable Entity Template |
 | `relation Name;` | Immutable source-side POD entity relationship (`Mutability = Immutable`, plus built-in `ChildOf` / `children [...]`). | `ComponentDesc` (`flags = 16`, 8 B `EntityBits`) + `CmdOpcode::AddRelation`/`RemoveRelation` + Slot 5 `entity_get` | Paired `#[derive(Component)] #[relationship(...)]` + `#[relationship_target(...)]` / `ChildOf` + `children![]` | Directed Entity Edges |
 | `event Name` / `entity event Name` / `on ...` | Immediate fire-and-observe notification (global `event`, targeted `entity event`, or `on add<C>` / `on remove<C>`). | `ObserverDesc` (`OBS_FLAG_*`, Slot 0) + `CmdOpcode::Trigger` (re-entrant `MAX_OBSERVER_DEPTH = 16`) | `#[derive(Event)]` / `#[derive(EntityEvent)]` + `On<E>` / `On<Add<C>>` / `On<Remove<C>>` | Immediate Signal Wire |
 | `message Name { ... }` / `messages<M>()` | Frame-buffered double-buffered message stream (persisted cursors across reloads). | `CmdOpcode::SendMsg` (`apply_deferred`) + `QUERY_KIND_MESSAGE` over host `DynamicMessageQueue` (`ChunkView`) | `#[derive(Message)]` + `MessageReader<M>` / `MessageWriter<M>` | Buffered Stream Pipe |
 | `sys name(r: &R, m: &mut M) { ... }` | Reusable, schedule-independent ECS system with explicit header resource parameters. | Compiled `SystemEntryFn` + `QueryDesc`/`ResourceAccessDesc` metadata | `pub fn name(r: Res<R>, mut m: ResMut<M>, ...)` | Reusable Operation Node (with Resource Ports) |
-| `schedule Sched [when ...] { set / chain / once ... }` | Decoupled schedule DAG wiring local & external systems (`Startup`, `PreUpdate`, `Update`, `FixedUpdate`, `PostUpdate`, `Last`, `OnEnter(S::V)`, `OnExit(S::V)`). | Emits `128 B SystemDesc` entries (`SYS_FLAG_PARALLEL` / `SYS_FLAG_ONCE_PRE` / `SYS_FLAG_ONCE_POST`) into `ModuleDesc` | `app.add_systems(Sched, (...).chain().in_set(...).run_if(...))` | Schedule DAG / Swimlane |
+| `schedule Sched [when ...] { set / chain / once ... }` | Decoupled schedule DAG wiring local & external systems (`Startup`, `PreUpdate`, `Update`, `FixedUpdate`, `PostUpdate`, `Last`, `OnEnter(S::V)`, `OnExit(S::V)`) with composable boolean `when` guards (`!`, `&&`, `\|\|`, `()`). | Emits `128 B SystemDesc` entries (`SYS_FLAG_PARALLEL` / `SYS_FLAG_ONCE_PRE` / `SYS_FLAG_ONCE_POST` + `when_state` or `when_guard_*` wrapper) into `ModuleDesc` | `app.add_systems(Sched, (...).chain().in_set(...).run_if(...))` | Schedule DAG / Swimlane |
 | `fn name(...) -> T { ... }` | Pure non-recursive module-local helper function (no queries/commands). | Private Cranelift internal function (inlined/direct-called) | `fn name(...) -> T` | Helper Sub-Node |
 
 ### 2.2 Complete Attributes Table (`@...`)
@@ -200,20 +201,22 @@ Every language construct, attribute, keyword, and host type maps 1-to-1 across t
 |---|---|---|---|
 | `@meta(k: v, ...)` | `module`, any top-level item, `field`, `state`/`substate`/`fsm` variants | Comma-separated `ident: MetaVal` literal/array pairs (e.g. `@meta(pos: [40, 40], color: "#38bdf8")` — runtime expressions forbidden!) | Preserved verbatim in lossless `rowan` CST for external visual tools. **Zero runtime bytes, zero effect on `schema_hash` or JIT codegen** (stripped or emitted as doc comments in Rust). |
 | `@default` | Variant inside `state`, `substate`, or `fsm` | None | Marks the default initial variant (at most one per declaration, `E0109`; if omitted, the first variant is default). |
+| `@immutable` | `component` | None (`E0002` on non-`component` or with arguments) | Marks the component read-only for queries (`E0302` on `&mut`, `?&mut`, `Option<&mut T>`), while allowing `spawn` and `insert`; transpiles to `#[component(immutable)]`. |
 | `@sparse` | `component` | None | Selects sparse-set ECS storage (`ComponentDesc.flags |= 1`, `COL_FLAG_SPARSE`, Bevy `#[component(storage = "SparseSet")]`). Use for transient markers/states added (`insert`) and removed (`remove`) frequently. |
 | `@no_pad` | `component`, `struct` | None | Forbids compiler-inserted `_kalpa_pad_N` bytes (`E0104_PADDING_HAZARD`). Forces explicit field packing (largest-alignment fields first). |
 | `@par` | `sys` | None | Explicit parallel execution assertion: fails compilation (`E0202`) if the system's queries/resources/sinks cannot safely run in parallel across `ComputeTaskPool`. |
+| `@fuel(N)` | `sys`, `on`, `fsm` | Positive integer literal (`N >= 1`) | Overrides the default `65_536` loop-fuel ceiling for both compile-time constant `for` trip verification (`E0205`) and runtime Cranelift JIT fuel counters. |
 
-> **Intentional Run-1 Scope Cuts (Anti-Churn Lockdown):** Kratu v0.1 intentionally omits magic `@cold`/`@soa` splitting before Slice-4 profiling, per-system `Local<T>` (module `resource` covers `<300`-line scripts), `@template`/`observe(...)` dynamic per-entity observer templates (entity-targeted `on Ev(ev, target: Entity)` already covers Run-1 patterns cleanly; `OBS_FLAG_TEMPLATE` & `CmdOpcode::Observe` remain reserved on the wire), and custom `schedule Name in Parent ...;` declarations (standard Bevy schedules + `set`/`chain` cover all ordering without `MainScheduleOrder` hot-reload churn).
+> **Intentional Scope Cuts & Deferred Features:** While Kratu v0.2 adds virtual `use kalpa::prelude;` and compile-time `prefab` templates with zero ABI churn, the following remain intentionally omitted/deferred: magic `@cold`/`@soa` splitting before Slice-4 profiling, per-system `Local<T>`, `@template`/`observe(...)` dynamic per-entity observer templates (`OBS_FLAG_TEMPLATE` & `CmdOpcode::Observe` remain reserved on the wire), custom `schedule Name in Parent ...;` declarations, `|` `Or` query filters (e.g., `.with<A | B>()`), `on insert<C>` / `on despawn<C>` observers, and reverse `.children()` / `.related<Rel>()` traversal.
 
 ### 2.3 Complete Keywords & Built-In Identifiers Index
 
 * **38 Hard Keywords** (reserved everywhere except member-access `.ident` where unambiguous):
   `module`, `use`, `extern`, `const`, `struct`, `enum`, `component`, `tag`, `resource`, `state`, `substate`, `fsm`, `relation`, `event`, `message`, `schedule`, `sys`, `on`, `fn`, `let`, `mut`, `if`, `else`, `for`, `in`, `match`, `return`, `break`, `continue`, `as`, `true`, `false`, `spawn`, `spawn_batch`, `set_state`, `once`, `while`, `loop`.
   *(Note: `while` and `loop` are reserved as hard keywords specifically so `crates/kratu` emits crisp, dedicated `E0205_UNBOUNDED_LOOP_FORBIDDEN` diagnostics instead of opaque syntax errors; `break;` and `continue;` are permitted only inside bounded `for i in start..end` loops.)*
-* **27 Contextual Keywords** (recognized in specific syntactic positions; legal as ordinary field/variable identifiers elsewhere):
-  `require`, `of`, `entity`, `transition`, `when`, `do`, `set`, `chain`, `before`, `after`, `pre`, `post`, `children`, `in_state`, `query`, `messages`, `insert`, `remove`, `despawn`, `add`, `add_relation`, `remove_relation`, `trigger`, `send`, `Entity`, `Some`, `None`.
-* **Built-In Host Namespaces & Enums (Always in Scope):** `debug` (`debug::gizmo_line`, `debug::gizmo_sphere`, `debug::gizmo_aabb`), `Key` (`Key::{Space, Enter, Escape, Period, A..Z, Digit0..Digit9, Up, Down, Left, Right}`), `MouseButton` (`MouseButton::{Left, Right, Middle}`).
+* **33 Contextual Keywords** (recognized in specific syntactic positions; legal as ordinary field/variable identifiers elsewhere):
+  `prefab`, `single`, `Option`, `on_enter`, `tick`, `on_exit`, `require`, `of`, `entity`, `transition`, `when`, `do`, `set`, `chain`, `before`, `after`, `pre`, `post`, `children`, `in_state`, `query`, `messages`, `insert`, `remove`, `despawn`, `add`, `add_relation`, `remove_relation`, `trigger`, `send`, `Entity`, `Some`, `None`.
+* **Built-In Host Namespaces & Enums (Always in Scope):** `debug` (`debug::gizmo_line`, `debug::gizmo_sphere`, `debug::gizmo_aabb`), `Key` (`Key::{A..Z, Digit0..Digit9, Up, ArrowUp, Down, ArrowDown, Left, ArrowLeft, Right, ArrowRight, Space, Enter, Escape, Backspace, Tab, ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight, F1..F12, Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Backquote, Comma, Period, Slash, Delete, Home, End, PageUp, PageDown, CapsLock}`), `MouseButton` (`MouseButton::{Left, Right, Middle, Back, Forward}`).
 * **6 Built-In Macro-Style Statements:** `trace!`, `debug!`, `info!`, `warn!`, `error!`, `assert!`.
 
 ---
@@ -224,8 +227,8 @@ Every language construct, attribute, keyword, and host type maps 1-to-1 across t
 
 * **Whitespace & Comments:** `[ \t\r\n]+` whitespace, `//...` line comments, and `/* ... */` block comments with **arbitrary nesting depth**. All whitespace and comments are attached as trivia tokens in the lossless `rowan` CST.
 * **Identifiers:** `[a-zA-Z_][a-zA-Z0-9_]*`.
-* **Integer Literals (`IntLit`):** Decimal (`42`, `1_000_u32`), hexadecimal (`0xFF_u8`), binary (`0b1010_u32`), and octal (`0o755_u32`) — lowercase prefixes `0x`/`0b`/`0o` only. Optional scalar type suffix **must** begin with `_`: `_u8`, `_u16`, `_u32`, `_u64`, `_i8`, `_i16`, `_i32`, `_i64`, `_f32`, `_f64`. Unsuffixed integers adapt bidirectionally to expected integer types (defaulting to `i32`, or `i64` if `> u32::MAX`, when unconstrained).
-* **Float Literals (`FloatLit`):** Require at least one digit after `.` (`1.0`, `0.25_f32`, `3.14159_f64`) or an exponent (`1e-3`, `2.5e4_f32`). Bare `1.` is invalid so range syntax `0..16` always lexes cleanly as `IntLit("0")`, `DotDot`, `IntLit("16")`. Unsuffixed floats default to `f32`.
+* **Integer Literals (`IntLit`):** Decimal (`42`, `1_000_u32`, `16u32`), hexadecimal (`0xFF_u8`, `0xffu32`), binary (`0b1010_u32`, `0b1010u32`), and octal (`0o755_u32`, `0o755u32`) — lowercase prefixes `0x`/`0b`/`0o` only. Optional integer type suffix (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `usize`) or float suffix on decimal ints (`f32`, `f64`) may be `_`-prefixed (`_u32`) or bare (`u32`). In hex literals `a-f`/`A-F` are hex digits (`0x10f32` is a valid hex integer, whereas `0x10_f32` is rejected with `E0001`). Unsuffixed integers adapt bidirectionally via union-find `IntVar` inference, falling back when unconstrained to `i64` (if `> u32::MAX` or `< i32::MIN`), `u32` (for array index expressions when `prefer_u32` and `!requires_signed`), else `i32`.
+* **Float Literals (`FloatLit`):** Require at least one digit after `.` (`1.0`, `0.25_f32`, `0.5f32`, `3.14159_f64`) or an exponent (`1e-3`, `2.5e4_f32`, `2.5e4f32`). Bare `1.` is invalid so range syntax `0..16` always lexes cleanly as `IntLit("0")`, `DotDot`, `IntLit("16")`. Unsuffixed floats default to `f32`.
 * **String Literals (`StringLit`):** `"..."` supporting escapes `\"`, `\\`, `\n`, `\r`, `\t`, `\0`, `\'`. Directly initializes `InlineStr<N>` (compile-time UTF-8 byte-length check `len <= N`, `E0111`) or passes as `StrView` to log macros, `assert!`, `.named("...")`, `.probe("...")`, and `@meta(...)`.
 * **Punctuation Tokens:** `..=`, `..`, `::`, `=>`, `->`, `<=`, `>=`, `==`, `!=`, `&&`, `||`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `<<`, `>>`, `{`, `}`, `(`, `)`, `[`, `]`, `;`, `,`, `.`, `:`, `=`, `<`, `>`, `+`, `-`, `*`, `/`, `%`, `!`, `&`, `|`, `^`, `~`, `@`, `?`.
 
@@ -281,14 +284,16 @@ Every field descriptor (`40 B FieldDesc`) carries both a distinct `type_tag` (`0
 |---|---|---|---|
 | `Entity` | `8 B / 8 B` | `16` (`Entity`) | Exact `kalpa_abi::EntityBits(u64)` (`Entity::to_bits()`, `0 = invalid` where `Entity::try_from_bits(0).is_none()`). Supports `==`, `!=`, and log formatting (`{}`). |
 | `InlineStr<N>` | `4 + N B / 4 B` | `17` (`InlineStr`) | `#[repr(C)] { len: u32, bytes: [u8; N] }`. **`N` MUST be a multiple of 4 (`E0104`)**. Init/assign directly from `"text"` (`E0111` if UTF-8 bytes `> N`). Methods: `.len() -> u32`, `.is_empty() -> bool`, `==`, `!=`. |
-| `[T; N]` | `size(T) * N / align(T)` | `18` (`Array`) | Fixed-size inline POD array (`N` compile-time `IntLit` or `const` `Path`). Construct via `[a, b, c]` or repeat `[val; N]`. Index `arr[i]` uses **trap-free bounds guarding** in JIT (`i >= N` logs Slot 12 `error!` + clamps, never emitting CPU trap instructions!). |
+| `[T; N]` | `size(T) * N / align(T)` | `18` (`Array`) | Fixed-size inline POD array (`N` compile-time `IntLit` or `const` `Path`, capped at `MAX_ARRAY_LEN = 65_536`, `E0104`). Construct via `[a, b, c]`, repeat `[val; N]`, or sparse init `[0: expr, 1: expr, ..]` / `[..]` (target `[T; N]` must be known from context `E0102`; `..` must be last `E0002`; trailing `, ..` required for indexed init `E0002`; mixing positional and `idx: val` rejected `E0002`; index must be non-negative const int `< N` with no duplicates `E0102`; omitted lanes fill from `default_const_val_for_type` — `quat::IDENTITY`, `None` for `Option<T>`, `struct_defaults`, or zero — and lower to `ConstructArray` for `[..]`/`N <= 16` or temp local fill + indexed `Assign` for `N > 16`). Index `arr[i]` uses **trap-free bounds guarding** in JIT (`i >= N` logs Slot 12 `error!` + clamps, never emitting CPU trap instructions!). |
+| `(T0, T1, ...)` | Transient local tuple | — | Ordered local tuple value (`let pair = (1, 2.0);`), `fn` parameter/return, `single(...)` multi-term return, and exhaustive `match` / `let` / `if let` destructuring. **Banned in stored POD schemas** (`component`, `resource`, `struct`, `event`, `message`, and `prefab` params -> `E0103`). |
 | `struct S { ... }` | Solved `#[repr(C)]` | `19` (`Struct`) | Pure POD user aggregate with explicit `_kalpa_pad_N`. |
-| `enum E { ... }` | `1 B / 1 B` | `20` (`Enum`) | Pure POD `#[repr(u8)]` unit enum (max `255` variants when used in `Option<E>`, `256` otherwise; explicit `= N` discriminants allowed). |
+| `enum E { ... }` / `fsm` | `1 B` (unit) or `#[repr(C, u8)]` tagged union | `20` (`Enum`) | Unit variants (`#[repr(u8)]`) or pure-POD struct variant payloads `Variant { field: Type, ... }` (`#[repr(C, u8)]`: `u8` tag at `0`, payload aligned to `align_up(1, max_align)`). Max `255` variants in `Option<E>`, `256` otherwise; construct via `E::Variant { ... }`, destructure in `match`/`if let`. |
+| `extern opaque resource R;` | Host-borrowed handle (0 B Wire) | — | Non-POD host singleton resource borrowed in `sys`/`on`/`fsm` headers (`w: &R` / `w: &mut R`) and passed via `&w` / `&mut w` (or directly) to `extern fn` reference parameters; copies/fields/POD storage rejected (`E0103`). |
 | `Option<T>` | `8 B` (`Entity`), `1 B` (`bool`/`enum`), or `PodOption<T>` | `21` (`Option`) | **Kratu POD ABI convention:** inside Kratu JIT, `Option<Entity>` is `8 B / 8 B` using `EntityBits(0)` (`0_u64`) as the `None` sentinel (consistent with `CONTRACTS.md §1.2`; note Rust itself does not guarantee a C-ABI niche layout for `Option<Entity>`), `Option<bool>` is `1 B` (`0=false, 1=true, 2=None`), `Option<Enum>` is `1 B` (`255=None` for `<= 255` variants), and aggregates (`vec*`, `f32`, `struct`) use `#[repr(C)] PodOption<T> { is_some: u8, _pad, value: T }`. In `transpile_rust` (zero FFI crossing), `Option<Entity>`/`Option<bool>`/`Option<Enum>` lower directly to native Rust `Option<T>`, and aggregates use `PodOption<T>`. Methods: `.is_some()`, `.is_none()`, `.unwrap_or(default)`. |
 
 #### D. Built-In Host Components, Messages & Resources (`HostSchema` — `CONTRACTS.md §2.2`)
 
-Import via `extern component ...;` / `extern resource ...;` / `extern message ...;`:
+Import all **11 components**, **3 resources**, **1 message**, and **1 extern fn** at once via `use kalpa::prelude;`, or selectively via `extern component ...;` / `extern resource ...;` / `extern message ...;` / `extern fn ...;` (default `HostSchema::standard()` contains 0 events):
 
 | Built-In Host Type | Kind | Layout (Size / Align) | Key Fields & `HostTypeSchema::default_bytes` | Transpiled Bevy `0.20.1` Target |
 |---|---|---|---|---|
@@ -304,17 +309,17 @@ Import via `extern component ...;` / `extern resource ...;` / `extern message ..
 | `DespawnOnExit` | Spawn Helper (Built-In) | `8 B / 4 B` (`KalpaDespawnOnExit`) | `DespawnOnExit(State::Variant)` inside `spawn { ... }` / `insert(...)` auto-despawns via `KalpaStateTransition` when leaving `State::Variant` | Native `bevy::state::state_scoped::DespawnOnExit<S>` |
 | `ChildOf` | Relation (Immutable!) | `8 B / 8 B` (`readonly: true`) | `parent: Entity` (`Mutability = Immutable`; attached via `children [...]` or `add_relation<ChildOf>`) | Native `bevy::prelude::ChildOf` |
 | `AppExit` | Message (Built-In) | `1 B / 1 B` | `AppExit { code: 0 }` (`0 = AppExit::Success`, `1..=255 = AppExit::Error(NonZero<u8>)`) emitted via `send(AppExit { code: 0 });` | Native `bevy::app::AppExit` |
-| `FrameTime` | Resource (Read-Only) | `24 B / 8 B` | `dt: f32`, `fixed_dt: f32`, `elapsed: f64`, `frame: u64` (contextually updated in `First` from `Time<Virtual>` AND `FixedFirst` from `Time<Fixed>`!) | Native `Res<Time>` & `Res<Time<Fixed>>` |
-| `InputSnapshot` | Resource (Read-Only) | `96 B / 8 B` | Methods: `.is_pressed(Key::*) -> bool`, `.just_pressed(Key::*) -> bool`, `.mouse_pressed(MouseButton::*) -> bool`; fields `cursor_pos: vec2`, `cursor_delta: vec2`, `scroll_delta: vec2` | Native `Res<ButtonInput<KeyCode>>` |
+| `FrameTime` | Resource (Read-Only) | `24 B / 8 B` | `dt: f32`, `fixed_dt: f32`, `elapsed: f64`, `frame: u64`; method `.wrapped_secs(period: f32) -> f32` (contextually updated in `First` from `Time<Virtual>` AND `FixedFirst` from `Time<Fixed>`!) | Native `Res<Time>` & `Res<Time<Fixed>>` |
+| `InputSnapshot` | Resource (Read-Only) | `128 B / 8 B` | Methods: `.is_pressed(Key::*) -> bool`, `.just_pressed(Key::*) -> bool`, `.mouse_pressed(MouseButton::*) -> bool`, `.gamepad_left_stick() -> vec2`, `.gamepad_right_stick() -> vec2`, `.gamepad_left_trigger() -> f32`, `.gamepad_right_trigger() -> f32`, `.gamepad_pressed(GamepadButton::*) -> bool`, `.gamepad_just_pressed(GamepadButton::*) -> bool`; fields `cursor_pos: vec2`, `cursor_delta: vec2`, `scroll_delta: vec2` | Native `Res<ButtonInput<KeyCode>>` + `Gamepad` |
 | `TransformLayout` | Resource (Read-Only) | `24 B / 4 B` | Runtime offsets for helper DLLs (`size`, `align`, `translation_offset`, `rotation_offset`, `scale_offset`) | Host-only (JIT uses `HostSchema` directly) |
 
 #### E. Banned Wire & Stored Types (`E0103` With Fix-Its)
 
 * **Forbidden in stored POD fields (`component`, `resource`, `struct`, `event`, `message`):** `usize`/`isize` (use `u32` or `u64`; `usize` is permitted *only* on local counts returned by `.update()`/`.spawn()`/`.despawn()`/`.count()`), `String`/`str` (use `InlineStr<N>`), `Vec`/`Box`/`HashMap` (move stateful scratch into a native Rust helper DLL backed by `ModHeap` via `extern fn`), `char` (use `u8` or `u32`), references `&T`/`&mut T`, and closures.
 
-### 3.3 Minimal Math Builtins (Zero Stdlib Bloat)
+### 3.3 Minimal Math & Curve Builtins (Zero Stdlib Bloat)
 
-Kratu provides **only 12 built-in pure math intrinsics** (no RNG, no noise, no matrix-decomposition stdlib — bind specialized math via `extern fn`):
+Kratu provides **only 12 built-in pure math intrinsics** plus 8 direct-linked `ease::*` easing curves `(f32) -> f32` (`ease::{cubic_in_out, quad_in_out, smoothstep, elastic_out, bounce_out, back_out, sine_in_out, expo_out}`) — bind other specialized math via `extern fn`:
 
 | Intrinsic | Accepted Types | Return Type | Slice 2 JIT Lowering | Slice 4 JIT Upgrade |
 |---|---|---|---|---|
@@ -331,7 +336,7 @@ Kratu provides **only 12 built-in pure math intrinsics** (no RNG, no noise, no m
 
 ### 3.4 Bidirectional Type Inference, Explicit `as` Casts & `HostTypeSchema::default_bytes`
 
-1. **Bidirectional Inference:** Expected types flow top-down from `let x: T = e`, `const C: T = e`, field defaults, struct/component literals, assignment RHS, `if`/`match` arms, `return`, and function/intrinsic call arguments. Unsuffixed integer literals adapt to the expected integer type (`u8..u64`, `i8..i64`, `usize`); unsuffixed floats default to `f32`.
+1. **Bidirectional Inference & Union-Find `IntVar` Solver:** Expected types flow top-down and unify via a union-find `IntVar` solver across `let x [: T] = e`, `const C: T = e`, field defaults, struct/component/array literals, assignment RHS and compound assignments (`+=`/`-=`/etc.), `for start..end` / `0..=end` bounds, `spawn_batch` (`u32`), `if`/`else` and `match` arms, `return`, math intrinsics (`min`/`max`/`clamp`), and function/intrinsic call arguments. Unary `-` marks `requires_signed` (`E0102` if resolved to unsigned `u8..u64`), and out-of-range integer literals emit `E0102`. Unconstrained integer literals fall back to `i64` (if `> u32::MAX` or `< i32::MIN`), `u32` (for array index expressions when `prefer_u32` and `!requires_signed`), else `i32`; unsuffixed floats default to `f32`.
 2. **No Implicit Narrowing or Int<->Float Coercion:** Use explicit `expr as Type` (`i as f32`, `time.elapsed as f32`, `hp as u32`). Float-to-integer casts use saturating conversions (zero Cranelift/UB traps on `NaN` or out-of-range floats).
 3. **Partial Struct Literals (`HostTypeSchema::default_bytes`):** Whenever a `spawn { ... }` or struct literal omits fields — e.g. `Transform { translation: vec3(0.0, 1.35, 0.0) }` or `SurfaceParams { base_color: COLOR_A }` — `kratu` **NEVER zero-fills** omitted bytes!
    - For Kratu-defined types, omitted fields copy their declared field default (or type zero/identity default if none declared).
@@ -344,32 +349,35 @@ Kratu provides **only 12 built-in pure math intrinsics** (no RNG, no noise, no m
 2. **64-Bit `schema_hash` (FNV-1a) & Resource-Scoped Field-Wise POD Migration (`ModLifecycleFlush`):** Computed over `(canonical_name, size, align, flags, [(field_name, type_hash, offset, size)])`.
    - Unchanged `schema_hash` across hot-reload → **0-copy reuse** of all live entities and existing `IsResource` singleton in Bevy's `World`.
    - Changed **`resource` singleton** `schema_hash` → **automatic field-wise POD migration** (~30 LOC at `ModLifecycleFlush`): `kalpa_runtime` initializes a new buffer from `ComponentDesc.default_bytes` and `memcpy`s every field whose `(name, type_hash, size)` matches between old and new `FieldDesc[]` (`old_offset -> new_offset`), preserving live-tuned sliders/knobs with zero archetype or observer side effects!
-   - Changed **`component`** `schema_hash` → returns `ModLoadError::SchemaMismatch` cleanly (because Bevy `ComponentDescriptor` layouts are immutable once registered, avoiding ~300 LOC of multi-archetype re-ID surgery and accidental `Add`/`Remove` observer triggers; resolved cleanly on explicit `R` soft-reset).
+   - Changed **`component`** `schema_hash` → returns `ModLoadError::SchemaMismatch` cleanly (because Bevy `ComponentDescriptor` layouts are immutable once registered, avoiding ~1000 LOC of multi-archetype re-ID surgery and accidental `Add`/`Remove` observer triggers; resolved cleanly on explicit `R` soft-reset).
    - Changing `@meta(...)`, comments, or system bodies **never** changes `schema_hash`.
 
 ---
 
 ## 4. ECS Data Model & The 9 Irreducible Primitives
 
-### 4.1 Modules, Asset DAG Imports (`use`), `extern` & `App`/`SubApp` Boundary
+### 4.1 Modules, `kalpa::prelude`, Asset DAG Imports (`use`), `extern` & `App`/`SubApp` Boundary
 
 ```kratu
 @meta(title: "Cube Sandbox", color: "#38bdf8")
 module demo::cube;
 
+use kalpa::prelude;
 use demo::lighting;
-extern resource FrameTime, InputSnapshot;
-extern component Transform, SurfaceParams, ShaderUniforms, SurfaceAssets, MeshSource, LightParams, CameraParams, EntityName;
-extern fn math::quat_from_euler(v: vec3) -> quat;
+extern fn math::quat_from_euler(v: vec3) -> quat; // optional explicit extern coexists idempotently
 ```
 
+* **Virtual Host Prelude (`use kalpa::prelude;`):** Imports every item from `HostSchema::standard()` at once (**11 components**: `Transform`, `GlobalTransform`, `SurfaceParams`, `ShaderUniforms`, `SurfaceAssets`, `MeshSource`, `LightParams`, `CameraParams`, `EntityName`, `DespawnOnExit`, `ChildOf`; **3 resources**: `FrameTime`, `InputSnapshot`, `TransformLayout`; **1 message**: `AppExit`; **1 extern fn**: `math::quat_from_euler(vec3) -> quat`).
+  - **Idempotence & Coexistence:** Duplicate `use kalpa::prelude;` imports are allowed, and `use kalpa::prelude;` coexists in either order with explicit `extern` declarations for standard host items (`E0303` only on duplicate explicit `extern` or colliding local declaration; `E0101` on wrong `extern` kind; `E0401` on signature mismatch).
+  - **Asset & Transpile Handling:** `UseScanner` in `kalpa_runtime` explicitly skips `"kalpa::prelude"` so Bevy `AssetServer` never treats it as a `.kratu` file dependency; it is excluded from `MirModule::imports`, and `transpile_rust` emits `use bevy::prelude::*;` plus only the actually referenced `kalpa_sync` / `kalpa_abi` items (never emitting `use kalpa::prelude;`).
 * **One File = One Plugin = One Asset Node:** `use demo::lighting;` registers a native Bevy `AssetServer` dependency inside `KalpaModuleAsset`. Editing `lighting.kratu` triggers an atomic cascade reload at `ModLifecycleFlush`.
-* **Exposed from Bevy `App` (Declaratively):** `component`/`require`, `tag`, `resource`, `state`/`substate`, `fsm`, `relation`, `event`/`entity event`/`on`, `message`, pure `sys` declarations, decoupled `schedule` wiring (`set`/`chain`/`before`/`after`/`when`/`once` over Bevy's standard schedules + `OnEnter`/`OnExit`, including ordering against `extern sys`/`extern set` and imported module systems), and emitting `AppExit`.
+* **Exposed from Bevy `App` (Declaratively):** `component`/`require`, `tag`, `resource`, `state`/`substate`, `fsm`, `prefab`, `relation`, `event`/`entity event`/`on`, `message`, pure `sys` declarations, decoupled `schedule` wiring (`set`/`chain`/`before`/`after`/`when`/`once` over Bevy's standard schedules + `OnEnter`/`OnExit`, including ordering against `extern sys`/`extern set` and imported module systems), and emitting `AppExit`.
 * **Strictly Excluded (Native Rust Host Only):** `App::new`, `App::run`, custom runners, windowing, `NonSend`, `bevy_feathers` UI construction (starter UI lives in the host game app like `examples/sandbox`), and **Bevy `SubApp` / `Extract` (`RenderApp`)**.
 
-### 4.2 Components (`component`, `require`, `@sparse`), Tags (`tag`), Structs & Enums
+### 4.2 Components (`component`, `require`, `@immutable`, `@sparse`), Tags (`tag`), Structs & Enums
 
-* **Syntax:** `[@sparse] [@no_pad] component Name [require(Dep1, Dep2)] { field: Type [= default], ... }` · `tag A, B;`
+* **Syntax:** `[@immutable] [@sparse] [@no_pad] component Name [require(Dep1, Dep2)] { field: Type [= default], ... }` · `tag A, B;`
+* **`@immutable` Components:** Valid only on `component` declarations with no arguments (`E0002` otherwise). Rejects `&mut`, `?&mut`, and `Option<&mut T>` query access statically (`E0302`), while permitting `spawn`, `insert`, `remove`, `&T`, `?&T`, `Option<&T>`, and `single(&T)`. Transpiles directly to Bevy `#[component(immutable)]` alongside `#[component(summary_tick)]` or `#[component(storage = "SparseSet")]`.
 * **Explicit Hot/Cold Philosophy:** Keep hot per-frame fields in a compact component (`<= 64 B`, emitting `W0104` if a dense component exceeds 64 B) and place cold metadata/paths in a companion component linked via `require(...)`:
 
 ```kratu
@@ -433,21 +441,30 @@ schedule Update when in_state(GameMode::Playing) { toggle_pause }
 * **JIT Lowering (`DynamicStates` + `KalpaDespawnOnExit`) & Non-Looping `set_state`:** Registers `StateDesc` via Slot 0, routes `schedule OnEnter(S::V)` / `OnExit(S::V)` via dedicated `SystemDesc.{schedule_state_handle, schedule_state_variant}` (distinct from `SystemDesc.{when_state_handle, when_state_variant}`), executes transitions inside `kalpa_runtime`'s non-generic `DynamicStates` (`StateTransition` schedule), lowers `set_state(S::V);` to `CmdOpcode::SetState` (`flags = 0` → `set_if_different`, avoiding redundant `OnExit`/`DespawnOnExit`/`OnEnter` re-entry loops), and lowers `DespawnOnExit(S::V)` to the `8 B` host POD component `KalpaDespawnOnExit { state, variant }`.
 * **Rust Transpile:** Emits `#[derive(States, Default, Debug, Clone, PartialEq, Eq, Hash)]` / `#[derive(SubStates, ...)]`, `next_state.set_if_different(S::V)`, `bevy::state::state_scoped::DespawnOnExit(S::V)`, `in_state(...)`, `OnEnter(...)`, `OnExit(...)`.
 
-#### B. Per-Entity Behavior State Machines (`fsm` Sugar — Single Explicit Header Query)
+#### B. Per-Entity Behavior State Machines (`fsm` Sugar — Single Explicit Header Query & Variant Hooks)
 ```kratu
 @meta(pos: [420, 40], visual: "state_diagram")
-fsm AiState for entity require(Transform)
-    query(tf: &Transform, target: &TargetPos, rel: ?&TargetOf, cd: ?&Cooldown)
+fsm AiState(time: &FrameTime) for entity require(Transform)
+    query(tf: &mut Transform, target: &TargetPos, rel: ?&TargetOf, cd: ?&Cooldown)
 {
-    @default @meta(pos: [0, 0])   Idle,
-    @meta(pos: [220, 0])          Chase,
-    @meta(pos: [440, 0])          Attack,
+    @default @meta(pos: [0, 0])   Idle {
+        on_enter { info!("Entered Idle"); }
+    }
+    @meta(pos: [220, 0])          Chase {
+        tick |(tf, target, _, _)| {
+            let dir = normalize(target.pos - tf.translation);
+            tf.translation += dir * 4.0 * time.fixed_dt;
+        }
+    }
+    @meta(pos: [440, 0])          Attack {
+        on_exit |c| { info!("Leaving Attack on {}", c.entity); }
+    }
 
     transition Idle -> Chase
-        when |c| length(c.target.pos - c.tf.translation) < 10.0;
+        when |(tf, target, _, _)| length(target.pos - tf.translation) < 10.0;
 
     transition Chase -> Attack
-        when |c| length(c.target.pos - c.tf.translation) < 2.0
+        when |(tf, target, _, _)| length(target.pos - tf.translation) < 2.0
         do |c| {
             if let Some(r) = c.rel {
                 trigger(r.target, Damaged { amount: 15.0 });
@@ -458,9 +475,14 @@ fsm AiState for entity require(Transform)
         when |c| if let Some(timer) = c.cd { timer.remaining <= 0.0 } else { true };
 }
 ```
-* **Zero-Magic Single-Query Desugaring (~45 LOC):**
-  1. Declaring one explicit `query(...)` on the `fsm` header makes archetype requirements 100% transparent (`&T` required across all states vs. explicit `?&T` / `?&mut T` for transient per-state components like `Cooldown`), eliminating hidden optional-widening passes and silent archetype-exclusion bugs!
-  2. `when |c| expr` and `do |c| { ... }` share that exact typed row cursor `c` (with `c.entity: Entity` implicitly bound), desugaring directly into a POD `#[repr(u8)] enum AiState` component + one fused transition `sys AiState` with `match *c.__fsm_state { ... }`. (An `fsm` without entity columns omits `query(...)` and writes plain `when bool_expr` over header `&Res` parameters.)
+* **Zero-Magic Single-Query Desugaring:**
+  1. Declaring one explicit `query(...)` on the `fsm` header makes archetype requirements 100% transparent (`&T` required across all states vs. explicit `?&T` / `Option<&T>` / `?&mut T` / `Option<&mut T>` for transient per-state components like `Cooldown`), eliminating hidden optional-widening passes and silent archetype-exclusion bugs!
+  2. `when`, `do`, and variant hooks (`on_enter`, `tick`, `on_exit`) share that exact typed header query scope (accepting `|c|` cursors, `|(a, b)|` / `|(tf)|` tuple destructuring, `|_|`, `||`, or omitted-pipe `{ ... }` blocks on variant hooks; arity excludes the implicit `__fsm_state` column, with duplicate hooks emitting `E0303` and unknown hook names emitting `E0002`). Commas are optional between hooks and after `{ ... }` variants.
+  3. **Exact Per-Tick Execution Order:** Each tick runs `cur.tick` -> transition `when` guards -> on the first matching transition: `old.on_exit` -> `*__fsm_state = new` -> `do` -> `new.on_enter`.
+     - `@default` variant's `on_enter` does **not** run when the entity is first `spawn`ed (only on transitions into it).
+     - The target variant's `tick` defers to the next tick after transition; self-transitions (`A -> A`) run at most once per tick (`on_exit` -> assign -> `do` -> `on_enter`); transition-less variants with `tick` still execute every tick.
+     - `return;` inside any hook (`on_enter`/`tick`/`on_exit`/`do`) is isolated via `ForRange(0..1)` + `__fsm_ret_N` so remaining transitions and subsequent entities still run.
+  4. Desugars directly into a POD `#[repr(u8)] enum AiState` component + one fused transition `sys AiState` (`update_<snake_name>` in `transpile_rust`) with `match *c.__fsm_state { ... }`. (An `fsm` without entity columns omits `query(...)` and writes plain `when bool_expr` over header `&Res` parameters.)
 
 ### 4.5 Immutable Relationships (`relation` & Built-In `ChildOf` / `children [...]`)
 
@@ -520,24 +542,28 @@ fsm AiState for entity require(Transform)
 1. **Zero Unbounded Loops & Per-Invocation Loop Fuel (`E0205`):** `while` and `loop` are banned statically. All iteration is either:
    - A fused ECS `query(...)` / `messages<M>()` fluent chain,
    - A declarative `spawn_batch(0..N, |i| ...)` batch, or
-   - A bounded `for i in start..end` / `for i in start..=end` loop guarded in JIT by a **per-invocation register-held `loop_fuel: u32 = 65_536` counter** decremented on every `for` back-edge across *all* nesting depths (`fuel == 0` logs Slot 12 `error!` and `break`s — preventing `65_536^3` nested freezes with zero hardware traps!).
+   - A bounded `for i in start..end` / `for i in start..=end` loop checked statically when bounds are compile-time constants (`static_trip_count`, nested product `<= 65_536` or `@fuel(N)` override -> `E0205` at compile time!) and guarded in JIT by a **per-invocation register-held `loop_fuel: u32` counter** (`65_536` default or `@fuel(N)`) decremented on every `for` back-edge across *all* nesting depths (`fuel == 0` logs Slot 12 `error!` and `break`s — preventing runtime freezes with zero hardware traps!).
 2. **Zero Recursion (`E0206`) & Zero Hardware Traps:** `kratu::analyze` rejects any direct or mutual cycle in the `fn` call graph statically, and `crates/kratu/src/jit` emits **zero Cranelift `trap`/`trapz`/`trapnz` or unguarded `sdiv`/`udiv`/`srem`/`urem` instructions** (`divisor == 0 -> error! + 0`; `MIN / -1 -> wrapping MIN`; `arr[i]` out-of-bounds -> `error! + clamp`). Every Kratu script is guaranteed to terminate without ever killing the host game process via `SIGILL`/`SIGFPE`/`SIGTRAP`.
 3. **`SystemParam`-Aligned Scope (`E0204`) & Dynamic Archetype Mutations (`insert`/`remove`/`despawn`):** Singleton resources (`name: &Res` / `name: &mut Res`) are declared explicitly in the `sys`/`on`/`fsm` header, and `query(...)`, `messages<M>()`, `spawn`, `spawn_batch`, `insert(e, { ... })`, `remove<A, B>(e)`, `despawn(e)`, `set_state`, `trigger`, and `send` may ONLY appear inside those ECS blocks (or `.update`/`.for_each` closures)—never hidden inside helper `fn`s. In `kratu::transpile_rust`, `insert`, `remove`, and `despawn` lower to non-panicking `EntityCommands::try_insert`, `try_remove`, and `try_despawn`.
 
-### 5.2 Declarative Standalone Spawning (`spawn` & `spawn_batch`)
+### 5.2 Declarative Standalone Spawning (`spawn`, `spawn_batch`, & `prefab` Templates)
 
 Solves empty-world bootstrapping cleanly outside queries while remaining **100% declarative** and visualizable as a scene template:
 
 ```kratu
+prefab Orbiter(pos: vec3, col: vec4) {
+    Transform { translation: pos },
+    MeshSource { kind: 1, dims: vec4(0.5, 0.5, 0.5, 0.0) },
+    SurfaceParams { base_color: col, metallic: 0.35, roughness: 0.25 },
+}
+
 sys setup_scene {
-    // Declarative entity + nested ChildOf hierarchy (16B CmdOpcode::Spawn + TempSlot):
+    // Declarative entity + ..Prefab() spread + nested ChildOf hierarchy (16B CmdOpcode::Spawn + TempSlot):
     spawn {
         EntityName("hero_cube"),
         Cube,
         CubeMotion {},
-        Transform { translation: vec3(0.0, 1.35, 0.0) },
-        MeshSource { kind: 1, dims: vec4(0.5, 0.5, 0.5, 0.0) },
-        SurfaceParams { base_color: COLOR_A, metallic: 0.35, roughness: 0.25 },
+        ..Orbiter(vec3(0.0, 1.35, 0.0), COLOR_A),
         SurfaceAssets { frag_shader: "shaders/hologram.wesl" },
         children [
             spawn {
@@ -549,45 +575,53 @@ sys setup_scene {
     };
 
     // Bounded declarative batch spawn (CmdOpcode::SpawnBatch / commands.spawn_batch):
-    spawn_batch(0..16, |i| {
-        Transform { translation: vec3(i as f32 * 1.2, 0.5, -3.0) },
-        MeshSource { kind: 1, dims: vec4(0.25, 0.25, 0.25, 0.0) },
-        SurfaceParams { base_color: vec4(0.8, 0.4, 0.9, 1.0), roughness: 0.4 },
+    let count: u32 = 16;
+    spawn_batch(0..count, |i| {
+        ..Orbiter(vec3(i as f32 * 1.2, 0.5, -3.0), vec4(0.8, 0.4, 0.9, 1.0)),
+        SurfaceParams { roughness: 0.4 }, // field override preserves base_color from Orbiter!
     });
 }
 
 schedule Startup { setup_scene }
 ```
 
+* **Compile-Time `prefab` Templates (`prefab Name(params...) { ... }` + `..Name(args...)`):**
+  - Parameterized entity bundle templates checked in pure-`fn` context (`query`/`single`/`in_state` forbidden, `E0204`), with POD-only parameters (`()`/`usize`/`String`/tuple rejected, `E0103`).
+  - Supports multiple `..Spread()` compositions, field shorthand (`{ translation }`), component and individual-field overrides, sparse-array lane merging (`merge_sparse_array_override` preserves prior lanes), `children [...]` append/override, `DespawnOnExit`, `fsm::Var`, and nested spreads.
+  - Statically rejects duplicate direct component in the same `prefab` (`E0303`), cyclic spread expansion (`E0206`), `prefab` with transitive `children` inside `spawn_batch` (`E0201`), readonly host components (`E0302`), and `..Name(...)` outside spawn bodies (`E0002`). Unused `prefab`s are exempt from `W0102` (checked for naming by `W0201`).
+  - **Zero-Overhead Expansion:** Expands purely at compile time in MIR into `MirSpawn` / `CmdOpcode::Spawn` / `CmdOpcode::SpawnBatch` (0 ABI churn), and expands inline in `transpile_rust` directly into `commands.spawn((..., children![...]))` / `commands.spawn_batch(...)` (no generated `impl Bundle` helper structs and no `bsn!`).
 * **JIT Wire Contract (`CONTRACTS.md §1.6`):**
   - `spawn { ... children [...] }` allocates a 1-based `temp_slot` in the replay `temp_entities` table for the parent, and sets `parent_ref = temp_slot`, `CmdHeader.flags = ENTITY_REF_TEMP` on each child `CmdOpcode::Spawn` (zero entity allocation during worker execution!).
   - `spawn_batch(0..N, |i| ...)` emits a single 16 B-aligned `CmdOpcode::SpawnBatch` where each component column has contiguous `count * stride` bytes with `stride == exact size_of::<T>()` (padded to 16 B only at the end of the whole component array), replayed in one archetype move via `EntityWorldMut::insert_by_ids`.
 * **Rust Transpile:** Emits `commands.spawn((..., children![...]))` and `commands.spawn_batch((0..16).map(|i| (...)))`.
 
-### 5.3 Complete Fused Fluent-Chain Pipeline Semantics
+### 5.3 Complete Fused Fluent-Chain Pipeline Semantics & `single(...)`
 
-Every fluent chain has **4 strict ordered stages**: `Source -> Filters -> Row Tap -> Exactly ONE Terminal Sink`.
+Every `query(...)` / `messages<M>()` chain has **4 strict ordered stages**: `Source -> Filters -> Row Tap -> Exactly ONE Terminal Sink` (while `single(...)` returns `Option<...>` directly after optional filter/tap stages):
 
 | Stage | Syntax | Meaning & Return Type |
 |---|---|---|
-| **1. Source** | `query(a: &T, b: &mut U, opt: ?&V, e: Entity)` | Dense/sparse archetype query (`e: Entity` binds `EntityBits`; `?&V` / `?&mut V` binds optional column) |
+| **1. Source** | `query(a: &T, b: &mut U, opt: ?&V, opt2: Option<&mut W>, e: Entity)` | Dense/sparse archetype query (`e: Entity` binds `EntityBits`; `?&V` / `Option<&V>` / `?&mut V` / `Option<&mut V>` binds optional column) |
+| **1. Source** | `single(a: &T, opt: ?&V, e: Entity)` | Singleton read-only query (`&mut` forbidden `E0302`; 0 terms forbidden `E0002`; sinks & `.entity(...)` forbidden `E0207`; pure `fn` forbidden `E0204`; nesting inside `query`/`fsm` forbidden `E0201`). Returns `Option<T>` (1 term) or `Option<(T0, T1, ...)>` (>=2 terms) directly: `Some(...)` iff exactly 1 row matches, else `None` (0 or >=2 matches, zero panic; JIT/Wasm `MirSink::Single` sets `CHUNK_STOP` on 2nd match). Transpiles to `Option<Single<...>>` (or 2-match break `Query<...>` fallback with `ParamSet`/`.named()`/`.filter()`). |
 | **1. Source** | `messages<M>()` | Frame-buffered message stream (`QUERY_KIND_MESSAGE` over `DynamicMessageQueue` / `MessageReader<M>`) |
-| **2. Archetype / Tick Filters** | `.with<T>()`, `.without<T>()`, `.changed<T>()`, `.added<T>()` | Compile-time `QueryTermDesc` filter flags (`TERM_FILTER_*` / Bevy `With`, `Without`, `Changed`, `Added`) |
-| **2. Target / Name Filter** | `.entity(e_expr)` | O(1) single-entity lookup (Slot 5 `entity_get` / `q.get(e)`): fetches `is_mut = 0` for guards and calls `is_mut = 1` lazily on write so selective `Changed<T>` holds! Nested `.entity(id)` inside an outer closure permits only shared `&T` disjoint from outer `&mut` (`E0201`) |
+| **2. Archetype / Tick Filters** | `.with<T>()`, `.without<T>()`, `.changed<T>()`, `.added<T>()` | Compile-time `QueryTermDesc` filter flags (`TERM_FILTER_*` / Bevy `With`, `Without`, `Changed`, `Added`). *(Note: `|` `Or` filters such as `.with<A \| B>()` are deferred.)* |
+| **2. Target / Name Filter** | `.entity(e_expr)` | O(1) single-entity lookup (Slot 5 `entity_get` / `q.get(e)`): fetches `is_mut = 0` for guards and calls `is_mut = 1` lazily on write so selective `Changed<T>` holds! Nested `.entity(id)` inside an outer closure permits only shared `&T` either disjoint from outer `&mut` columns or proven statically disjoint via complementary `.with<X>()` / `.without<X>()` filters (`E0201`) |
+| **2. Target-Side Traversal** | `.related_from<Rel>(e_expr)`, `.children_of(e_expr)` | Iterates only entities holding `Rel(e_expr)` (or `ChildOf(e_expr)`). Mutually exclusive with `.entity(...)` (`E0207`) and requires `Rel` to be a declared `relation` (or `ChildOf`) with `e_expr: Entity`. |
 | **2. Target / Name Filter** | `.named("hero_cube")` | Archetype + `Name` equality filter matching 0, 1, or N entities (`&EntityName` in JIT synced with `bevy::prelude::Name` in Rust) |
-| **3. Row Predicate & Dev Tap** | `.filter(\|c\| bool_expr)`, `.probe("label")` | Row-level guard (also gates selective `Changed<T>` marking!) and dev-only telemetry tap (stripped in release/transpile) |
-| **4. Terminal Sink** | `.update(\|c\| { ... }) -> usize` | Mutates matched rows (may also emit deferred `insert`/`remove`/`despawn`/`send`/`trigger`/`add_relation` commands); returns matched row count |
-| **4. Terminal Sink** | `.for_each(\|c\| { ... }) -> usize` | Read-only row pass (for shared `&T` / `Entity` queries emitting deferred commands, logs, or gizmos in a single scan); returns matched row count |
+| **3. Row Predicate & Dev Tap** | `.filter(\|c\| bool_expr)` / `.filter(\|(a, b)\| bool_expr)`, `.probe("label")` | Row-level guard (also gates selective `Changed<T>` marking!) and dev-only telemetry tap (stripped in release/transpile) |
+| **4. Terminal Sink** | `.update(\|c\| { ... })` / `.update(\|(a, b)\| { ... }) -> usize` | Mutates matched rows (may also emit deferred `insert`/`remove`/`despawn`/`send`/`trigger`/`add_relation` commands); returns matched row count |
+| **4. Terminal Sink** | `.for_each(\|c\| { ... })` / `.for_each(\|(a, b)\| { ... }) -> usize` | Read-only row pass (for shared `&T` / `Entity` queries emitting deferred commands, logs, or gizmos in a single scan); returns matched row count |
 | **4. Terminal Sink** | `.spawn(\|c\| { ... }) -> usize` | Auto-coalesces spawned bundles into `CmdOpcode::SpawnBatch` / `commands.spawn_batch`; returns spawned count |
 | **4. Terminal Sink** | `.despawn() -> usize` | Emits `CmdOpcode::Despawn` (`ENTITY_REF_EXISTING` / `try_despawn`) for each matched entity; returns despawned count |
 | **4. Terminal Sink** | `.trigger(\|c\| Ev { ... }) -> usize` | Emits immediate global `CmdOpcode::Trigger`; returns triggered count |
 | **4. Terminal Sink** | `.send(\|c\| Msg { ... }) -> usize` | Emits `CmdOpcode::SendMsg`; returns sent count |
-| **4. Terminal Sink** | `.reduce(init, \|acc, c\| expr) -> T` | Deterministic sequential reduction over matched rows; returns final accumulator `T` |
+| **4. Terminal Sink** | `.reduce(init, \|acc, c\| expr)` / `.reduce(init, \|acc, (a, b)\| expr) -> T` | Deterministic sequential reduction over matched rows; returns final accumulator `T` |
 | **4. Terminal Sink** | `.count() -> usize` | Counts rows matching filters + `.filter(...)` |
 | **4. Terminal Sink** | `.any(\|c\| bool_expr) -> bool` | Returns `true` if any matched row satisfies `bool_expr` |
 
-* **Strict Single-Sink Rule (`E0207`):** Chaining two terminal sinks (e.g. `.update(...).despawn()`) is a compile error. Emit deferred commands (`send(...)`, `despawn(c.e)`, `insert(c.e, { ... })`) directly inside `.update` / `.for_each` to run in one single table scan!
-* **Optional Term Syntax Rule:** Always write **`?&T`** or **`?&mut T`** in `query(...)` — bare `?T` is a syntax error (`E0002`). Inside closures, optional fields have type `Option<&T>` / `Option<&mut T>` matched via `if let Some(v) = c.opt { ... }`.
+* **Destructured Query Closures & Legacy `|c|` Compatibility:** Query and `fsm` closures accept positional tuple destructuring `|(a, b)|`, 1-element `|(tf)|` / `|(tf,)|`, wildcards `|(_, b)|`, `|acc, (a, b)|` in `.reduce(...)`, `|_|`, and `||` (plus omitted-pipe `{ ... }` on `fsm` variant hooks), while keeping legacy cursor closures `|c|` (`c.tf`) 100% valid. Empty `|()|`, arity mismatches, and duplicate bindings (`|(x, x)|`, `|acc, (acc,)|`) are rejected (`E0102`). In `transpile_rust`, closures emit idiomatic Rust patterns (`|mut tf|` or `|(mut a, b)|`, using `_` for unused terms).
+* **Strict Single-Sink Rule (`E0207`):** Chaining two terminal sinks (e.g. `.update(...).despawn()`) is a compile error, and chaining any sink or `.entity(...)` onto `single(...)` is rejected (`E0207`). Emit deferred commands (`send(...)`, `despawn(e)`, `insert(e, { ... })`) directly inside `.update` / `.for_each` to run in one single table scan!
+* **Optional Term Syntax & Branch Narrowing (`?&T` / `Option<&T>`):** Write either **`?&T`** / **`?&mut T`** or **`Option<&T>`** / **`Option<&mut T>`** in `query(...)` and `single(...)` — bare `?T` or `Option<T>` without `&` is a syntax error (`E0002`). Optional columns support `.is_some()`, `.is_none()`, `.unwrap_or(def)` (for POD values), and branch narrowing (`if let Some(x) = c.opt`, `if let Some(x) = opt`, `if c.opt.is_some()`, `if (c.opt.is_some())`, and `&&`-chained `.is_some()` guards). Un-narrowed field reads emit `E0106`, un-narrowed `&mut` writes emit `E0201`, and writes to `?&T` (even narrowed) emit `E0302`. `.is_some()` lowers to `MirExpr::QueryOptIsSome` in JIT/Wasm and `if let Some(ref [mut] opt) = opt` in `transpile_rust`.
 
 ### 5.4 `?T` Hoisting & Selective `Changed<T>` Marking (`Column::summary_tick`)
 
@@ -599,7 +633,7 @@ Every fluent chain has **4 strict ordered stages**: `Source -> Filters -> Row Ta
 
 ### 5.5 Static `FilteredAccessSet`, Safe Auto-`@par` & Automatic `ParamSet`
 
-* **Static Conflict & Nested `.entity(id)` Checking (`E0201`):** Within a single `query(...)` — or between an enclosing query's `&mut` writes and a nested `query(...).entity(id)`'s `&` reads — any non-disjoint component overlap is statically rejected (`E0201`), preventing concurrent `@par` data races in JIT and borrow conflicts in Rust. Across sequential queries in one system, two queries are statically disjoint if one has `.with<X>()` and the other has `.without<X>()` (`.changed<X>()` / `.added<X>()` do NOT prove archetype disjointness).
+* **Static Conflict & Nested `.entity(id)` Checking (`E0201`):** Within a single `query(...)` — or between an enclosing query's `&mut` writes and a nested read-only `query(...).entity(id)`'s `&` reads — any overlap is statically rejected (`E0201`) unless outer and inner queries prove static archetype disjointness via complementary `.with<X>()` and `.without<X>()` filters (outer has `With<X>` / required `&X` and inner has `Without<X>`, or vice versa), preventing concurrent `@par` data races in JIT and borrow conflicts in Rust. Across sequential queries in one system, two queries are statically disjoint if one has `.with<X>()` and the other has `.without<X>()` (`.changed<X>()` / `.added<X>()` do NOT prove archetype disjointness).
 * **Automatic `ParamSet`:** Overlapping *sequential* queries inside the same `sys` run sequentially via `for_each_chunk(..., FOR_EACH_SEQ, ...)` in JIT and automatically pack into `mut pset: ParamSet<(Query<...>, Query<...>)>` in `kratu::transpile_rust`.
 * **Safe Auto-`@par` vs. Deterministic Command Chains:**
   - **Auto-`@par`** activates automatically ONLY on single-query `.update(...)` (whose body emits zero ECS entity commands or messages; dev-only `.probe(...)` and `debug::gizmo_*` remain 100% parallel-safe since they write to worker-local `CmdBuf` in JIT dev mode and strip completely in Rust transpile), `.count()`, and `.any(...)` chains without mutable resource writes — lowering cleanly to Slot 2 `for_each_chunk(..., FOR_EACH_PAR, ...)` in JIT and `q.par_iter_mut()` / `q.par_iter()` in Rust.
@@ -633,9 +667,10 @@ schedule FixedUpdate when in_state(GameMode::Playing) {
 }
 ```
 
-* **`set` vs. `chain`:**
+* **`set` vs. `chain` & Composable `when` Guards:**
   - `set Name [before/after/when] { a, b }` groups entries into a Bevy `SystemSet` running in parallel whenever `FilteredAccessSet` permits.
   - `chain Name [before/after/when] { a, b, c }` runs entries in strict sequential order (`(a, b, c).chain().in_set(Name)` in Rust; `after_set` links in `SystemDesc`).
+  - `when ExprNoStruct` on `schedule`, `set`, `chain`, or system entry recursively accepts `in_state(State::Variant)`, `!`, `&&`, `||`, and `()` (other expressions emit `E0102`; unknown states/variants emit `E0101`). Nested `schedule`/`set`/`chain` `when` conditions compose with `&&`, while `once` entries ignore inherited `when` (placing `when` directly on `once` emits `E0208`). A single positive `in_state(S::V)` on a non-`OnEnter`/`OnExit` schedule uses the host `SystemDesc` fast-path (`when_state`); compound expressions and `OnEnter`/`OnExit` `when` guards emit a `when_guard_*` JIT wrapper over Slot 4 `DynamicStates` (zero ABI churn) and lower in `transpile_rust` to `.run_if(...)` using `not(...)`, `.and_then(...)`, and `.or_else(...)`.
 * **Fast-Path In-Place Hot-Swap:** At `ModLifecycleFlush` (after `Last`), if a reloaded `.kratu` file preserves its scheduled system names, schedule topology, and `FilteredAccessSet`s, `kalpa_runtime` swaps `SystemEntryFn` pointers **in-place** with **zero Bevy `Schedule` rebuild** (`<15 ms` live edit!).
 * **Dual Permanent `OncePre` / `OncePost` Anchors (`once` / `once(pre)`):**
   - Scheduling ANY `sys` with `once name` (or `once(post) name`) enqueues it on `OncePhase::Post` (`SYS_FLAG_ONCE_POST`); `once(pre) name` enqueues it on `OncePhase::Pre` (`SYS_FLAG_ONCE_PRE`).
@@ -650,14 +685,15 @@ schedule FixedUpdate when in_state(GameMode::Playing) {
 ### 6.1 Control Flow & Pure Helper Functions (`fn`)
 
 * **Supported Statements & Expressions:**
-  - `let x = expr;`, `let mut x: T = expr;`
+  - `let x = expr;`, `let mut x: T = expr;`, `let (a, b) = pair_expr;` (irrefutable tuple destructuring)
+  - `let <Pat> = <Expr> else <Block>;` (refutable `let` requires `else` with a diverging body — `return`/`break`/`continue`, `E0102`; omitting `else` on a refutable pattern emits `E0102`)
   - `insert(entity_expr, { CompA { ... }, TagB });`, `remove<CompA, TagB>(entity_expr);`, `despawn(entity_expr);`
   - `if cond { ... } else if cond2 { ... } else { ... }`
-  - `if let Some(v) = opt_expr { ... } else { ... }`
-  - `match expr { Pat => expr_or_block, _ => fallback }` (exhaustive over `enum`, `Option<T>`, `bool`, or integer literals with `_` fallback, `E0112`; requires no trailing `;` when used as a statement)
+  - `if let Some(v) = opt_expr { ... } else { ... }` (and `if opt_expr.is_some()` / `&&`-chained narrowing guards)
+  - `match expr { Pat => expr_or_block, _ => fallback }` (exhaustive matrix over `enum`, `Option<T>`, `bool`, tuples, or integer literals with `_` fallback, `E0112`; requires no trailing `;` when used as a statement)
   - Bounded `for i in 0..N { ... }` and `for i in 0..=N { ... }` (guarded across arbitrary nesting depth by a single per-invocation `loop_fuel: u32 = 65_536` counter)
   - `return [expr];`
-  - **Struct-Literal Disambiguation (`ExprNoStruct`):** Bare struct literals (`Foo { x: 1 }`) are forbidden at the top level of `if`/`match`/`for` headers so `if flag { ... }` is never ambiguous (wrap in `(Foo { x: 1 })` if ever needed).
+  - **Struct-Literal Disambiguation (`ExprNoStruct`):** Bare struct literals (`Foo { x: 1 }`) are forbidden at the top level of `if`/`match`/`for`/`when` headers so `if flag { ... }` is never ambiguous (wrap in `(Foo { x: 1 })` if ever needed).
 * **Module-Local `fn`:**
   ```kratu
   fn smooth_pulse(t: f32, freq: f32) -> f32 {
@@ -721,9 +757,9 @@ Every Kratu construct projects 1-to-1 to a visual editor directly from `crates/k
 
 * **Zed** is the sole external editor for `.kratu` files (`editors/tree-sitter-kratu/` + `editors/zed/` Wasm extension).
 * **`crates/kratu_lsp`** (`#![forbid(unsafe_code)]`, **zero `bevy*`, zero `tokio`, zero `salsa`**) speaks synchronous LSP over stdio (`lsp-server` + `lsp-types`), calling `kratu::parse` + `kratu::analyze` directly in **`< 1 ms`** per `didChange`/`didSave` to provide:
-  1. Live diagnostics (`E0001`–`E0405`, `W0101`–`W0104`),
-  2. Hover cards (`#[repr(C)]` POD sizes/offsets, `default_bytes`, fluent-chain column types, `state`/`fsm` transitions),
-  3. Intellisense completions (host components/resources, fluent pipeline stages, `extern fn`s),
+  1. Live diagnostics (`E0001`–`E0405`, `W0101`–`W0104`, `W0201`–`W0210`),
+  2. Hover cards (`#[repr(C)]` POD sizes/offsets, `default_bytes`, `@immutable`, `prefab` signatures, fluent-chain column types, `state`/`fsm` transitions),
+  3. Intellisense completions (host components/resources, `kalpa::prelude`, `prefab` spreads, fluent pipeline stages, `extern fn`s),
   4. Go-to-definition, and
   5. Document symbols.
 * **Out of Scope for Run 1:** Live debugger IPC sockets, remote runtime control, and DAP breakpoint stepping (post-Slice-5 stretch goal).
@@ -731,13 +767,13 @@ Every Kratu construct projects 1-to-1 to a visual editor directly from `crates/k
 ### 7.4 Top Novice Syntax Pitfalls & Complete Compiler Diagnostic Catalog
 
 **Top 7 Syntax Traps to Avoid:**
-1. **`?&T` vs. bare `?T`:** Always write `opt: ?&Shield` or `opt: ?&mut Shield` inside `query(...)`; bare `?Shield` is a syntax error (`E0002`).
+1. **Optional query syntax (`?&T` / `Option<&T>`):** Always write `opt: ?&Shield`, `opt: ?&mut Shield`, `opt: Option<&Shield>`, or `opt: Option<&mut Shield>` inside `query(...)` / `single(...)`; bare `?Shield` or `Option<Shield>` without `&` is a syntax error (`E0002`).
 2. **No `while` / `loop` / Recursion:** Use fluent `query(...)...update(...)`, `spawn_batch(0..N, |i| ...)`, or bounded `for i in 0..N` (`E0205`, `E0206`).
-3. **Never Chain Two Terminal Sinks:** `.update(...).despawn()` is invalid (`E0207`). Every chain ends in exactly one terminal sink.
-4. **Float & Numeric Suffix Syntax:** Write `1.0` (never `1.`), and always put `_` before numeric suffixes (`16_u32`, `0.5_f32`; never `16u32`).
+3. **Never Chain Two Terminal Sinks:** `.update(...).despawn()` is invalid (`E0207`), and `single(...)` returns `Option<...>` directly without sinks or `.entity(...)` (`E0207`). Every `query(...)` chain ends in exactly one terminal sink.
+4. **Float & Numeric Suffix Syntax:** Write `1.0` (never `1.`), and suffix numbers with either `_`-prefixed (`16_u32`, `0.5_f32`) or bare Rust suffixes (`16u32`, `0.5f32`, `0xffu32`). Note that hex digits include `a`–`f`, so `0x10_f32` is an invalid float suffix on hex (`E0001`), whereas `0x10f32` is a hex integer!
 5. **No `::<>` Turbofish:** Write `.with<Cube>()`, `messages<ScoreDelta>()`, `add_relation<TargetOf>(a, b)` — never `.with::<Cube>()`.
 6. **Semicolons on Statements:** `spawn { ... };`, `spawn_batch(...);`, `set_state(...);`, `tag A, B;`, and fluent chain statements all end with `;`.
-7. **Declare Resources in the Header, Keep Schedules & `fn` Clean:** Declare singleton resources explicitly as `name: &Res` / `name: &mut Res` on `sys`/`on`/`fsm`, wire all schedule/chain/`once` ordering in separate `schedule { ... }` blocks, and keep helper `fn`s pure with no ECS access (`E0204`).
+7. **Declare Resources in the Header, Keep Schedules & `fn` Clean:** Declare singleton resources explicitly as `name: &Res` / `name: &mut Res` on `sys`/`on`/`fsm`, wire all schedule/chain/`once` ordering in separate `schedule { ... }` blocks, and keep helper `fn`s and `prefab`s pure with no ECS query/command access (`E0204`).
 
 ### 7.5 Rustc-Style Descriptive Diagnostics With Captured Source Snippets (Zero Extra Deps)
 
@@ -767,38 +803,49 @@ error[E0201]: conflicting resource borrow on `ArenaScore`
 
 | Code | Severity | Meaning | How to Fix |
 |---|---|---|---|
-| `E0001` | Error | Lexer invalid token / unterminated string or nested block comment | Fix literal syntax (`1.0`, `_u32` underscore, close `/* ... */`). |
-| `E0002` | Error | Parser syntax error | Check missing `;`, `?&T` (not `?T`), or `ExprNoStruct` in `if`/`match` header. |
-| `E0101` | Error | Unknown type, component, resource, state, event, message, or `extern fn` | Declare the item or add `extern ...;` / `use ...;`. |
-| `E0102` | Error | Type mismatch (assignment, binary op, return, argument, or `if`/`match` branch) | Align types or add explicit `expr as TargetType` cast. |
-| `E0103` | Error | Non-POD or banned wire type in stored schema (`String`, `Vec`, `usize`, `&T`, `char`) | Use `InlineStr<N>`, `[T; N]`, `u32`/`u64`, `u8`, or move heap state to a helper DLL (`extern fn`). |
-| `E0104` | Error | `InlineStr<N>` with `N % 4 != 0`, or compiler padding gap under `@no_pad` | Make `N` a multiple of 4, or reorder fields largest-alignment-first / drop `@no_pad`. |
-| `E0105` | Error | Invalid `enum` discriminant (`> 255` or duplicate) or non-unit enum variant | Keep POD `enum` variants unit-only within `0..=255`. |
-| `E0106` | Error | Unknown field in struct/component literal or invalid swizzle lane | Check `HostSchema` / component field names (e.g., `SurfaceParams` vs. `SurfaceAssets`). |
+| `E0001` | Error | Lexer invalid token / unterminated string or nested block comment | Fix literal syntax (`1.0`, valid suffix like `16u32`/`16_u32`/`0.5f32`, close `/* ... */`). |
+| `E0002` | Error | Parser syntax error (missing `;`, bare `?T` / `Option<T>` without `&`, malformed sparse array `[..]`/`idx: val`, `..Prefab()` outside spawn, empty `single()`, `@immutable`/`@fuel` invalid placement or args, unknown `fsm` hook, `ExprNoStruct` violation) | Check `;`, use `?&T`/`Option<&T>`, place `, ..` last in sparse arrays, validate attributes, and keep `..Prefab()` inside spawn bodies. |
+| `E0101` | Error | Unknown type, component, resource, state/variant (`in_state`), event, message, or `extern fn` (or disabled feature-gated host symbol in `HostSchema::disabled_catalog`) | Declare the item, add `use kalpa::prelude;` / `extern ...;` / `use ...;`, or enable the hinted Cargo feature on the host. |
+| `E0102` | Error | Type mismatch (assignment, binary/unary op, int overflow or unsigned unary `-`, sparse-array unknown `[T; N]` / negative / OOB / duplicate index, destructured closure `\|()\|`/arity/duplicate binding, `let ... else` non-diverging `else` or refutable `let` without `else`, invalid `when` sub-expression, `fsm` hook arity mismatch, missing/mismatched variant payload fields) | Align types, add `as TargetType`, supply `[T; N]` type/valid indices, match query arity, destructure payload variants `{ ... }`, and keep `when` over `in_state`/`!`/`&&`/`\|\|`/`()`. |
+| `E0103` | Error | Non-POD or banned wire type in stored schema (`String`, `Vec`, `usize`, `&T`, `char`, `()`, `OpaqueResource`, or tuple `(T0, T1)` in `component`/`resource`/`struct`/`event`/`message`/`prefab` params, or copying/accessing fields on `extern opaque resource`) | Use `InlineStr<N>`, `[T; N]`, `u32`/`u64`, `u8`, POD fields on `prefab`s, borrow `OpaqueResource` only via `&R`/`&mut R` headers + `&r`/`&mut r` `extern fn` args, or move heap state to a helper DLL. |
+| `E0104` | Error | `InlineStr<N>` with `N % 4 != 0`, `[T; N]` or tagged enum exceeding `MAX_POD_BYTES` / `MAX_ARRAY_LEN` (`65_536`), cyclic layout, or compiler padding gap under `@no_pad` | Make `N` a multiple of 4, keep sizes/arrays within limits, break cycles, or reorder fields largest-alignment-first / drop `@no_pad`. |
+| `E0105` | Error | Invalid `enum` / `fsm` discriminant (`> 255` or duplicate), `state` variant with fields, or `> 256` variants | Keep `enum` / `fsm` variants within `0..=255` (`0..=254` in `Option<E>`); use `enum` or `fsm` (not `state`) for POD payload variants. |
+| `E0106` | Error | Unknown field in struct/component literal, invalid swizzle lane, or un-narrowed field access on `Option<&T>` / `?&T` | Check `HostSchema` / component fields and narrow optional bindings with `if let Some(...)` or `.is_some()`. |
 | `E0107` | Error | Invalid `substate` parent (`of S::V` not a declared `state` variant) | Reference an existing `State::Variant` in `substate ... of ...`. |
 | `E0108` | Error | Invalid `fsm` transition (`A -> B` references undeclared variant) | Declare both source and destination variants in the `fsm` block. |
 | `E0109` | Error | Multiple `@default` variants in one `state`/`substate`/`fsm` | Keep at most one `@default` attribute per state declaration. |
-| `E0111` | Error | String literal exceeds `InlineStr<N>` byte capacity or array literal length mismatch | Increase `N` (multiple of 4), shorten string, or match `[T; N]` element count. |
-| `E0112` | Error | Non-exhaustive `match` expression | Cover all `enum` / `Option<T>` / `bool` variants or add a `_ => ...` arm. |
-| `E0201` | Error | Conflicting mutable/shared borrow within one `query(...)`, nested `.entity(id)` vs. enclosing `&mut`, header `&R` + `&mut R`, or sending & reading the same `message M` in one `sys` | Split into sequential chains/systems or merge resource params into one `&mut R`. |
+| `E0111` | Error | Invalid string/UTF-8 literal, string exceeding `InlineStr<N>` capacity, non-const literal, or array length mismatch | Shorten string, increase `N` (multiple of 4), or match `[T; N]` element count. |
+| `E0112` | Error | Non-exhaustive `match` expression | Cover all `enum` / `Option<T>` / `bool` / tuple variants or add a `_ => ...` arm. |
+| `E0201` | Error | Conflicting borrow (`query(...)`, nested `.entity(id)` vs. enclosing `&mut`, header `&R` + `&mut R`, un-narrowed `?&mut T` write, `single(...)` nested in `query`/`fsm`, `spawn_batch` with `prefab` having transitive `children`, or sending & reading same `message M` in one `sys`) | Split sequential chains/systems, hoist `single(...)` before outer queries, avoid `children` in `spawn_batch`, or narrow `?&mut T` before writing. |
 | `E0202` | Error | `@par` requested on system that mutates `&mut Res` inside parallel chain or emits `send`/`.send` | Remove `@par`, move `&mut Res` / `send` outside the parallel chain, or run sequentially. |
 | `E0203` | Error | ABI column cap exceeded (`> 63` columns in `ChunkView`, bit `63` reserved for `CHUNK_STOP`) | Split query or group cold fields into a separate component. |
-| `E0204` | Error | `query`/`messages`/`spawn`/`insert`/`remove`/`despawn`/`set_state`/`trigger`/`send` used inside pure helper `fn` | Move ECS access directly into the enclosing `sys`/`on`/`fsm`. |
-| `E0205` | Error | Forbidden unbounded loop (`while` or `loop`) | Replace with fluent `query(...)` chain, `spawn_batch(0..N, ...)`, or bounded `for i in 0..N`. |
-| `E0206` | Error | Recursive call cycle detected in `fn` call graph | Refactor into non-recursive bounded `for i in 0..N` or host `extern fn`. |
-| `E0207` | Error | Chained multiple terminal sinks or missing terminal sink on `query(...)` / `messages<M>()` | Terminate every chain with exactly one sink (`.update`, `.for_each`, `.spawn`, `.despawn`, `.trigger`, `.send`, `.reduce`, `.count`, `.any`). |
-| `E0208` | Error | `once` entry placed inside `chain` or given mid-schedule `before`/`after` ordering | Place `once name` (default `OncePost`) or `once(pre) name` (`OncePre`) directly inside `schedule Sched { ... }`. |
+| `E0204` | Error | `query`/`single`/`messages`/`spawn`/`insert`/`remove`/`despawn`/`set_state`/`trigger`/`send`/`in_state` used inside pure helper `fn` or `prefab` | Move ECS access directly into the enclosing `sys`/`on`/`fsm`. |
+| `E0205` | Error | Forbidden unbounded loop (`while` or `loop`) or constant `for` trip count exceeding `65_536` / `@fuel(N)` | Replace `while`/`loop` with fluent `query(...)` chain, `spawn_batch(0..N, ...)`, or bounded `for`, or raise `@fuel(N)` on the enclosing `sys`/`on`/`fsm`. |
+| `E0206` | Error | Recursive call cycle detected in `fn` call graph or cyclic `prefab` spread expansion | Refactor into non-recursive bounded `for i in 0..N`, acyclic `prefab`s, or host `extern fn`. |
+| `E0207` | Error | Chained multiple terminal sinks, missing terminal sink on `query(...)`/`messages<M>()`, or chaining a sink / `.entity(...)` onto `single(...)` | Terminate `query(...)` with one sink; chain only filters/taps onto `single(...)`. |
+| `E0208` | Error | `once` entry placed inside `chain` or given `before`/`after`/`when` modifiers | Place `once name` (default `OncePost`) or `once(pre) name` (`OncePre`) directly inside `schedule Sched { ... }`. |
 | `E0301` | Error | Unresolved variable, resource parameter, closure field, or module import (`use`) | Declare the resource param in the header or check binding name (`c.tf.translation`). |
-| `E0302` | Error | Assignment/mutable borrow on immutable binding (`let x`, `&T`, `&Res`, `ChildOf`/Kratu `relation`, or `readonly` host component/resource like `GlobalTransform`/`FrameTime`) | Use `let mut x` / `&mut T` / `&mut Res`, mutate relations via `add_relation`/`remove_relation`, and keep `GlobalTransform`/`FrameTime` read-only. |
-| `E0303` | Error | Duplicate declaration name in module or duplicate `module` header | Rename duplicate symbol or remove extra `module` statement. |
+| `E0302` | Error | Assignment/mutable borrow on immutable binding (`let x`, `&T`, `&Res`, `@immutable` component, `single(&mut T)`, `ChildOf`/Kratu `relation`, or `readonly` host component/resource like `GlobalTransform`/`FrameTime`) | Use `let mut x`, `&mut T` (on mutable components in `query`), `&mut Res`, `insert` for `@immutable`, `add_relation`/`remove_relation`, and keep `GlobalTransform`/`FrameTime` read-only. |
+| `E0303` | Error | Duplicate declaration name in module, colliding explicit `extern`, duplicate `module` header, duplicate direct component in `prefab`, or duplicate `on_enter`/`tick`/`on_exit` hook in `fsm` variant | Rename duplicate symbol, remove redundant declaration, or merge duplicate `fsm` hooks / `prefab` components. |
 | `E0401` | Error | `extern` signature/schema mismatch against host `HostSchema` | Match host field types/names or `extern fn` parameter/return types. |
 | `E0402` | Error | Invalid `debug::gizmo_*` or log macro format argument count / non-POD argument | Match `{}` placeholders to scalar/`vec`/`Entity`/`InlineStr` arguments. |
 | `E0403` | Error | Event / observer target mismatch (1-arg `trigger` on `entity event`, or 2-arg `trigger` on global `event`) | Use `entity event` with 2-arg `trigger(target, Ev)` + `on Ev(ev, target: Entity)`, and `event` with 1-arg `trigger(Ev)` + `on Ev(ev)`. |
 | `E0405` | Error | MIR verification failure (internal invariant violation) | Simplify control flow and file a minimal repro against `crates/kratu`. |
-| `W0101` | Warning | Script exceeds the **300-line** Kratu complexity ceiling | Split into focused modules via `use` or graduate hot logic to native Rust / helper DLL. |
-| `W0102` | Warning | Unused local variable, `const`, `tag`, `component`, or `fn` | Prefix intentionally unused bindings with `_` or remove dead declarations. |
-| `W0103` | Warning | `spawn { ... }` inside bounded `for i in 0..N` loop | Prefer `spawn_batch(0..N, |i| ...)` for single-archetype bulk placement. |
-| `W0104` | Warning | Dense `component` exceeds `64 B` (1 cache line) | Consider separating cold metadata/paths into a companion component linked via `require(...)`. |
+| `W0101` | Warning | `script_length`: script exceeds `300` lines | Split into focused modules via `use` or graduate hot logic to native Rust / helper DLL. |
+| `W0102` | Warning | `unused_declaration`: unused local variable, `const`, `tag`, `component`, `resource`, `struct`, `enum`, or `fn` | Prefix intentionally unused bindings with `_` or remove dead declarations (unused `prefab`s are exempt). |
+| `W0103` | Warning | `large_inline_array`: `spawn { ... }` inside bounded `for i in 0..N` loop | Prefer `spawn_batch(0..N, |i| ...)` for single-archetype bulk placement. |
+| `W0104` | Warning | `large_component`: dense `component` exceeds `64 B` (1 cache line) | Consider separating cold metadata/paths into a companion component linked via `require(...)` or marking `@sparse`. |
+| `W0105` | Warning | `dense_churn`: `insert` or `remove` targets a dense component lacking `@sparse` | Annotate frequently inserted/removed components with `@sparse` to avoid archetype migrations. |
+| `W0201` | Warning | `naming_convention`: types should be PascalCase, `sys`/`fn` snake_case, `const` SCREAMING_SNAKE_CASE | Rename declaration to match Kratu naming conventions. |
+| `W0202` | Warning | `empty_system`: `sys` or `on` observer body contains no statements | Implement the body or remove the empty declaration. |
+| `W0203` | Warning | `unscheduled_system`: `sys` declared in module is not wired in any `schedule { ... }` block | Wire the system into a `schedule` block (unless exported for downstream `use`). |
+| `W0204` | Warning | `redundant_par`: `@par` attribute on a `sys` that has no parallel query | Remove `@par` or make the query eligible for parallel execution. |
+| `W0205` | Warning | `unused_extern`: `extern` component, resource, message, event, or `fn` is never referenced | Remove unused `extern` item (or rely on `use kalpa::prelude;`). |
+| `W0206` | Warning | `boolean_comparison`: comparing an expression directly to `true` or `false` | Use `cond` or `!cond` directly instead of `cond == true` / `cond == false`. |
+| `W0207` | Warning | `self_comparison`: comparing an identical expression to itself | Fix the copy-paste operand or remove the tautological check. |
+| `W0208` | Warning | `missing_module_header`: script omits a `module foo::bar;` header | Add `module ...;` at the top of the file. |
+| `W0209` | Warning | `unnecessary_mut`: `let mut` local variable is never mutated | Drop `mut` from `let mut`. |
+| `W0210` | Warning | `dead_code_after_return`: unreachable statement after `return`, `break`, or `continue` | Remove unreachable statements after control-flow transfer. |
 
 ---
 
@@ -812,33 +859,36 @@ Exact, unambiguous grammar shared between `crates/kratu/src/syntax/` and Slice 5
 SourceFile      ::= Attr* 'module' Path ';' ItemDecl*
 
 (* --- Attributes, Paths & Types --- *)
-Attr            ::= '@' IdentOrCtx ( '(' (MetaKv (',' MetaKv)* ','?)? ')' )?
+Attr            ::= '@' IdentOrCtx ( '(' (MetaKv (',' MetaKv)* ','? | Expr (',' Expr)* ','?)? ')' )?
 MetaKv          ::= IdentOrCtx ':' MetaVal
 MetaVal         ::= '-'? IntLit | '-'? FloatLit | StringLit | 'true' | 'false'
                   | '[' (MetaVal (',' MetaVal)* ','?)? ']'
 Path            ::= IdentOrCtx ('::' IdentOrCtx)*
 
-Type            ::= ArrayType | OptionType | InlineStrType | '(' ')' | Path
+Type            ::= ArrayType | OptionType | InlineStrType | TupleType | '(' ')' | Path
 ArrayType       ::= '[' Type ';' (IntLit | Path) ']'
 OptionType      ::= 'Option' '<' Type '>'
 InlineStrType   ::= 'InlineStr' '<' IntLit '>'
+TupleType       ::= '(' Type (',' Type)* ','? ')'
 
 (* --- Top-Level Items --- *)
 ItemDecl        ::= Attr* (
                       UseDecl | ExternDecl | ConstDecl | StructDecl | EnumDecl
                     | TagDecl | RelDecl | CompDecl | ResDecl | EventDecl | MsgDecl
-                    | StateDecl | SubStateDecl | FsmDecl | SchedDecl
+                    | StateDecl | SubStateDecl | FsmDecl | PrefabDecl | SchedDecl
                     | SysDecl | ObsDecl | FnDecl
                     )
 
 UseDecl         ::= 'use' Path ';'
-ExternDecl      ::= 'extern' ( 'component' | 'resource' | 'entity'? 'event' | 'message' | 'sys' | 'set' )
+ExternDecl      ::= 'extern' ( 'component' | 'opaque'? 'resource' | 'entity'? 'event' | 'message' | 'sys' | 'set' )
                     Path (',' Path)* ','? ';'
-                  | 'extern' 'fn' Path ParamList ('->' Type)? ';'
+                  | 'extern' 'fn' Path ExternParamList ('->' Type)? ';'
+ExternParamList ::= '(' (ExternParam (',' ExternParam)* ','?)? ')'
+ExternParam     ::= IdentOrCtx ':' ('&' 'mut'? Path | Type)
 ConstDecl       ::= 'const' IdentOrCtx ':' Type '=' Expr ';'
 StructDecl      ::= 'struct' IdentOrCtx FieldBlock
 EnumDecl        ::= 'enum' IdentOrCtx '{' (EnumVariant (',' EnumVariant)* ','?)? '}'
-EnumVariant     ::= Attr* IdentOrCtx ('=' IntLit)?
+EnumVariant     ::= Attr* IdentOrCtx ('=' IntLit | FieldBlock)?
 TagDecl         ::= 'tag' IdentOrCtx (',' IdentOrCtx)* ','? ';'
 RelDecl         ::= 'relation' IdentOrCtx ';'
 CompDecl        ::= 'component' IdentOrCtx RequireClause? FieldBlock
@@ -855,17 +905,21 @@ SubStateDecl    ::= 'substate' IdentOrCtx 'of' Path '{' (StateVariant (',' State
 StateVariant    ::= Attr* IdentOrCtx
 
 FsmDecl         ::= 'fsm' IdentOrCtx SysParamList? 'for' 'entity' RequireClause? QuerySrc?
-                    '{' (StateVariant (',' StateVariant)* ','?)? FsmTransition* '}'
+                    '{' FsmStateVariant* FsmTransition* '}'
+FsmStateVariant ::= Attr* IdentOrCtx FieldBlock? ( '{' (FsmHook ','?)* '}' ','? | ',' )?
+FsmHook         ::= ('on_enter' | 'tick' | 'on_exit') (Closure | Block)
 FsmTransition   ::= 'transition' IdentOrCtx '->' IdentOrCtx
-                    'when' ('|' IdentOrCtx '|' ExprNoStruct | ExprNoStruct)
+                    'when' ( '||' | '|' ClosureParam (',' ClosureParam)* ','? '|' )? ExprNoStruct
                     ('do' Closure)? ';'
+
+PrefabDecl      ::= 'prefab' IdentOrCtx ParamList SpawnBody
 
 SchedDecl       ::= 'schedule' SchedRef SchedMod* '{' SchedNode* '}'
 SchedRef        ::= IdentOrCtx ( '(' Path ')' )?
 SchedMod        ::= ('before' | 'after') '(' Path ')'
                   | 'when' ExprNoStruct
 SchedNode       ::= ('set' | 'chain') IdentOrCtx SchedMod* '{' SchedNode* '}' ','?
-                  | 'once' ( '(' ('pre' | 'post') ')' )? Path ','?
+                  | 'once' ( '(' ('pre' | 'post') ')' )? Path SchedMod* ','?
                   | Path SchedMod* ','?
 
 SysDecl         ::= 'sys' IdentOrCtx SysParamList? Block
@@ -885,14 +939,15 @@ Stmt            ::= LetStmt | SpawnStmt | SpawnBatchStmt | InsertStmt | RemoveSt
                   | BreakStmt | ContinueStmt | ReturnStmt | LogStmt | AssertStmt
                   | AssignOrExprStmt
 
-LetStmt         ::= 'let' 'mut'? IdentOrCtx (':' Type)? '=' Expr ';'
+LetStmt         ::= 'let' ( 'mut'? IdentOrCtx | Pattern ) (':' Type)? '=' Expr ('else' Block)? ';'
 SpawnStmt       ::= 'spawn' SpawnBody ';'
-SpawnBody       ::= '{' (CompInitEntry (',' CompInitEntry)* ','?)? ChildrenBlock? '}'
+SpawnBody       ::= '{' ( (CompInitEntry | PrefabSpread) (',' (CompInitEntry | PrefabSpread))* ','? )? ChildrenBlock? '}'
+PrefabSpread    ::= '..' Path '(' ArgList ')'
 CompInitEntry   ::= Path '{' FieldInitList '}'
                   | Path '(' ArgList ')'
                   | Path
 ChildrenBlock   ::= 'children' '[' ('spawn' SpawnBody (',' 'spawn' SpawnBody)* ','?)? ']' ','?
-SpawnBatchStmt  ::= 'spawn_batch' '(' Expr ('..' | '..=') Expr ',' '|' IdentOrCtx '|' SpawnBody ')' ';'
+SpawnBatchStmt  ::= 'spawn_batch' '(' Expr ('..' | '..=') Expr ',' ('||' | '|' IdentOrCtx '|') SpawnBody ')' ';'
 InsertStmt      ::= 'insert' '(' Expr ',' '{' CompInitEntry (',' CompInitEntry)* ','? '}' ')' ';'
 RemoveStmt      ::= 'remove' '<' Path (',' Path)* ','? '>' '(' Expr ')' ';'
 DespawnStmt     ::= 'despawn' '(' Expr ')' ';'
@@ -914,32 +969,45 @@ AssignOp        ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' 
 
 (* --- Fluent Query & Message Chains --- *)
 ChainExpr       ::= (QuerySrc | MsgSrc) ('.' ChainOp)+
+                  | SingleSrc ('.' ChainOp)*
 QuerySrc        ::= 'query' '(' QueryTerm (',' QueryTerm)* ','? ')'
-QueryTerm       ::= IdentOrCtx ':' ('Entity' | '?'? '&' 'mut'? Path)
+SingleSrc       ::= 'single' '(' QueryTerm (',' QueryTerm)* ','? ')'
+QueryTerm       ::= IdentOrCtx ':' ('Entity' | 'Option' '<' '&' 'mut'? Path '>' | '?'? '&' 'mut'? Path)
 MsgSrc          ::= 'messages' '<' Path '>' '(' ')'
 ChainOp         ::= ('with' | 'without' | 'changed' | 'added') '<' Path '>' '(' ')'
-                  | ('entity' | 'named' | 'probe') '(' Expr ')'
+                  | 'related_from' '<' Path '>' '(' Expr ')'
+                  | ('entity' | 'children_of' | 'named' | 'probe') '(' Expr ')'
                   | ('filter' | 'update' | 'for_each' | 'trigger' | 'send' | 'any') '(' Closure ')'
-                  | 'spawn' '(' '|' IdentOrCtx '|' SpawnBody ')'
+                  | 'spawn' '(' ('||' | '|' ClosureParam (',' ClosureParam)* ','? '|') SpawnBody ')'
                   | 'reduce' '(' Expr ',' Closure ')'
                   | ('despawn' | 'count') '(' ')'
-Closure         ::= '|' (IdentOrCtx (',' IdentOrCtx)* ','?)? '|' (Block | Expr)
+Closure         ::= ('||' | '|' (ClosureParam (',' ClosureParam)* ','?)? '|') (Block | Expr)
+ClosureParam    ::= IdentOrCtx | '(' (IdentOrCtx (',' IdentOrCtx)* ','?)? ')'
 
 (* --- Expressions & Patterns (Pratt Precedence in §3.1 — NO '..' or unary '&' in Expr!) --- *)
 PrimaryExpr     ::= ('-' | '!' | '~') Expr(bp=24)
                   | IntLit | FloatLit | StringLit | 'true' | 'false'
-                  | '(' ')' | '(' Expr ')'
-                  | '[' (Expr ';' Expr | (Expr (',' Expr)* ','?)?) ']'
+                  | '(' ')' | '(' Expr ')' | TupleExpr
+                  | ArrayExpr
                   | IfExpr | MatchExpr | Block
                   | ChainExpr
                   | 'in_state' '(' Path ')'
                   | 'Some' '(' Expr ')' | 'None'
                   | Path
+TupleExpr       ::= '(' Expr ',' (Expr (',' Expr)* ','?)? ')'
+ArrayExpr       ::= '[' ( '..' ','?
+                        | Expr ';' Expr
+                        | ArrayIndexInit (',' ArrayIndexInit)* ',' '..' ','?
+                        | (Expr (',' Expr)* ','?)? ) ']'
+ArrayIndexInit  ::= Expr ':' Expr
 IfExpr          ::= 'if' ('let' Pattern '=' ExprNoStruct | ExprNoStruct) Block ('else' (IfExpr | Block))?
 MatchExpr       ::= 'match' ExprNoStruct '{' (MatchArm (',' MatchArm)* ','?)? '}'
 MatchArm        ::= Pattern '=>' (Block | Expr)
 Pattern         ::= '_' | '-'? IntLit | 'true' | 'false' | 'None'
-                  | 'Some' '(' Pattern ')' | Path
+                  | 'Some' '(' Pattern ')' | TuplePat | Path ('{' FieldPatList '}')?
+TuplePat        ::= '(' (Pattern (',' Pattern)* ','?)? ')'
+FieldPatList    ::= (FieldPat (',' FieldPat)* (',' '..')? | '..') ','?
+FieldPat        ::= IdentOrCtx (':' Pattern)?
 
 PostfixOp       ::= '.' (IdentOrCtx | HardKw) ('(' ArgList ')')?
                   | '(' ArgList ')'
@@ -948,7 +1016,8 @@ PostfixOp       ::= '.' (IdentOrCtx | HardKw) ('(' ArgList ')')?
                   | 'as' Type
 FieldInitList   ::= (FieldInit (',' FieldInit)* ','?)?
 FieldInit       ::= IdentOrCtx (':' Expr)?
-ArgList         ::= (Expr (',' Expr)* ','?)?
+ArgList         ::= (ArgItem (',' ArgItem)* ','?)?
+ArgItem         ::= '&' 'mut'? Expr | Expr
 ```
 
 ---

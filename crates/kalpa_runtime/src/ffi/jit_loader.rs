@@ -54,6 +54,8 @@ use core::ptr;
 use std::path::Path;
 
 #[cfg(not(target_arch = "wasm32"))]
+use bevy::curve::{Curve, easing::EaseFunction};
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::math::{EulerRot, Quat};
 use bevy::prelude::{ChildOf, GlobalTransform, Transform, World};
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,8 +64,8 @@ use kalpa_abi::TransformLayout;
 use kratu::backend_types::HOST_QUAT_FROM_EULER_SYM;
 #[cfg(not(target_arch = "wasm32"))]
 use kratu::backend_types::{HOST_COSF_SYM, HOST_SINF_SYM};
-use kratu::mir::MirType;
-use kratu::{HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema};
+use kratu::mir::{ExternParamMode, HostItemKind, MirType};
+use kratu::{DisabledFeatureSymbol, HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::ModuleInitFn;
@@ -71,13 +73,16 @@ use super::ModuleInitFn;
 use super::host_api::HOST_API;
 #[cfg(not(target_arch = "wasm32"))]
 use super::lifecycle_ffi::{ModuleBackend, is_lifecycle_safe_now, run_module_init_and_commit};
+use super::registry::{HandleKind, KalpaHostRegistry, ManifestHostItemKind, clean_default_bytes};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::types::ModLoadError;
 use crate::types::{
-    EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, KratuLoadError, ModId,
-    TransformLayoutRes,
+    EntityName, ExternalSetRegistry, FrameTime, InputSnapshot, KalpaDespawnOnExit, KratuLoadError,
+    ModId, TransformLayoutRes,
 };
-use crate::{CameraParams, LightParams, MeshSource, ShaderUniforms, SurfaceAssets, SurfaceParams};
+use kalpa_sync::schema::{
+    SyncFieldType, SyncItemKind, disabled_sync_feature_catalog, sync_type_schemas,
+};
 
 const _: () = {
     assert!(size_of::<ChildOf>() == 8 && align_of::<ChildOf>() == 8);
@@ -114,6 +119,41 @@ unsafe extern "C" fn host_quat_from_euler(x: f32, y: f32, z: f32, out_xyzw: *mut
     unsafe { ptr::write_unaligned(out_xyzw, arr) };
 }
 
+/// Direct-linked pure leaf computing `FrameTime::wrapped_secs(period)` in `f64` precision.
+#[cfg(not(target_arch = "wasm32"))]
+extern "C" fn host_frame_time_wrapped_secs(elapsed: f64, period: f32) -> f32 {
+    if period <= 0.0 || !period.is_finite() {
+        return 0.0;
+    }
+    elapsed.rem_euclid(period as f64) as f32
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! def_ease_leaf {
+    ($fn_name:ident, $variant:expr) => {
+        extern "C" fn $fn_name(t: f32) -> f32 {
+            $variant.sample_clamped(t)
+        }
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_cubic_in_out, EaseFunction::CubicInOut);
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_quad_in_out, EaseFunction::QuadraticInOut);
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_smoothstep, EaseFunction::SmoothStep);
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_elastic_out, EaseFunction::ElasticOut);
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_bounce_out, EaseFunction::BounceOut);
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_back_out, EaseFunction::BackOut);
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_sine_in_out, EaseFunction::SineInOut);
+#[cfg(not(target_arch = "wasm32"))]
+def_ease_leaf!(host_ease_expo_out, EaseFunction::ExponentialOut);
+
 /// Returns the frozen 13 `HOST_API` slot symbols plus direct-linked pure host leaf symbols (zero `libc`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
@@ -121,6 +161,18 @@ pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
         (HOST_SINF_SYM, host_sinf as *const u8),
         (HOST_COSF_SYM, host_cosf as *const u8),
         (HOST_QUAT_FROM_EULER_SYM, host_quat_from_euler as *const u8),
+        (
+            "host_frame_time_wrapped_secs",
+            host_frame_time_wrapped_secs as *const u8,
+        ),
+        ("host_ease_cubic_in_out", host_ease_cubic_in_out as *const u8),
+        ("host_ease_quad_in_out", host_ease_quad_in_out as *const u8),
+        ("host_ease_smoothstep", host_ease_smoothstep as *const u8),
+        ("host_ease_elastic_out", host_ease_elastic_out as *const u8),
+        ("host_ease_bounce_out", host_ease_bounce_out as *const u8),
+        ("host_ease_back_out", host_ease_back_out as *const u8),
+        ("host_ease_sine_in_out", host_ease_sine_in_out as *const u8),
+        ("host_ease_expo_out", host_ease_expo_out as *const u8),
     ];
 
     macro_rules! push_slots {
@@ -152,6 +204,19 @@ pub fn host_api_syms() -> Vec<(&'static str, *const u8)> {
     syms
 }
 
+/// Returns [`host_api_syms`] combined with all custom leaf functions registered in `world`'s
+/// [`KalpaHostRegistry`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_api_syms_for_world(world: &World) -> Vec<(&'static str, *const u8)> {
+    let mut syms = host_api_syms();
+    if let Some(reg) = world.get_resource::<KalpaHostRegistry>() {
+        for leaf in reg.host_leaf_fns() {
+            syms.push((leaf.symbol, leaf.ptr_addr as *const u8));
+        }
+    }
+    syms
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic Zero-Padded Default-Byte Builder & HostSchema Table
 // ---------------------------------------------------------------------------
@@ -172,11 +237,6 @@ impl DefaultBuf {
         {
             self.0[offset..end].copy_from_slice(src);
         }
-    }
-
-    /// Writes a single `u8` field at `offset`.
-    fn put_u8(&mut self, offset: usize, v: u8) {
-        self.put_bytes(offset, &[v]);
     }
 
     /// Writes a native-endian `u32` field at `offset`.
@@ -217,45 +277,6 @@ fn transform_default_bytes() -> Vec<u8> {
         offset_of!(Transform, scale),
         &Transform::IDENTITY.scale.to_array(),
     );
-    b.into_bytes()
-}
-
-/// Builds zero-padded default bytes matching `SurfaceParams::default()`.
-fn surface_params_default_bytes() -> Vec<u8> {
-    let sp = SurfaceParams::default();
-    let mut b = DefaultBuf::zeroed::<SurfaceParams>();
-    b.put_f32s(offset_of!(SurfaceParams, base_color), &sp.base_color);
-    b.put_f32s(offset_of!(SurfaceParams, emissive), &sp.emissive);
-    b.put_f32(offset_of!(SurfaceParams, metallic), sp.metallic);
-    b.put_f32(offset_of!(SurfaceParams, roughness), sp.roughness);
-    b.put_u8(offset_of!(SurfaceParams, unlit), sp.unlit);
-    b.put_u8(offset_of!(SurfaceParams, alpha_mode), sp.alpha_mode);
-    b.put_u8(offset_of!(SurfaceParams, cull_mode), sp.cull_mode);
-    b.put_u32(offset_of!(SurfaceParams, shader_defs), sp.shader_defs);
-    b.into_bytes()
-}
-
-/// Builds zero-padded default bytes matching `LightParams::default()`.
-fn light_params_default_bytes() -> Vec<u8> {
-    let lp = LightParams::default();
-    let mut b = DefaultBuf::zeroed::<LightParams>();
-    b.put_f32s(offset_of!(LightParams, color), &lp.color);
-    b.put_f32(offset_of!(LightParams, intensity), lp.intensity);
-    b.put_f32(offset_of!(LightParams, range), lp.range);
-    b.put_u8(offset_of!(LightParams, shadows_enabled), lp.shadows_enabled);
-    b.put_u8(offset_of!(LightParams, kind), lp.kind);
-    b.into_bytes()
-}
-
-/// Builds zero-padded default bytes matching `CameraParams::default()`.
-fn camera_params_default_bytes() -> Vec<u8> {
-    let cp = CameraParams::default();
-    let mut b = DefaultBuf::zeroed::<CameraParams>();
-    b.put_f32s(offset_of!(CameraParams, clear_color), &cp.clear_color);
-    b.put_f32(offset_of!(CameraParams, fov_deg), cp.fov_deg);
-    b.put_f32(offset_of!(CameraParams, near), cp.near);
-    b.put_f32(offset_of!(CameraParams, far), cp.far);
-    b.put_u8(offset_of!(CameraParams, active), cp.active);
     b.into_bytes()
 }
 
@@ -306,106 +327,399 @@ macro_rules! host_type {
                 )*
             ],
             default_bytes: $def,
+            ..HostTypeSchema::default()
         }
     };
 }
 
-/// Builds the canonical [`kratu::HostSchema`] matching `kalpa_sync` and built-in registry handles.
+fn mir_type_from_sync_field(ft: SyncFieldType) -> MirType {
+    match ft {
+        SyncFieldType::U8 => MirType::U8,
+        SyncFieldType::I8 => MirType::I8,
+        SyncFieldType::U16 => MirType::U16,
+        SyncFieldType::U32 => MirType::U32,
+        SyncFieldType::F32 => MirType::F32,
+        SyncFieldType::Vec2 => MirType::Vec2,
+        SyncFieldType::Vec3 => MirType::Vec3,
+        SyncFieldType::Vec4 => MirType::Vec4,
+        SyncFieldType::InlineStr(cap) => MirType::InlineStr(cap as u32),
+        SyncFieldType::U32Array(n) => MirType::Array(Box::new(MirType::U32), n as u32),
+        SyncFieldType::Vec4Array(n) => MirType::Array(Box::new(MirType::Vec4), n as u32),
+        SyncFieldType::InlineStrArray { str_cap, count } => {
+            MirType::Array(Box::new(MirType::InlineStr(str_cap as u32)), count as u32)
+        }
+    }
+}
+
+fn parse_mir_type(raw: &str, known_structs: &[HostTypeSchema]) -> MirType {
+    let s = raw.trim();
+    match s {
+        "" | "()" | "Unit" => MirType::Unit,
+        "bool" | "Bool" => MirType::Bool,
+        "u8" | "U8" => MirType::U8,
+        "i8" | "I8" => MirType::I8,
+        "u16" | "U16" => MirType::U16,
+        "i16" | "I16" => MirType::I16,
+        "u32" | "U32" => MirType::U32,
+        "i32" | "I32" => MirType::I32,
+        "u64" | "U64" => MirType::U64,
+        "i64" | "I64" => MirType::I64,
+        "usize" | "Usize" => MirType::Usize,
+        "f32" | "F32" => MirType::F32,
+        "f64" | "F64" => MirType::F64,
+        "vec2" | "Vec2" => MirType::Vec2,
+        "vec3" | "Vec3" => MirType::Vec3,
+        "vec4" | "Vec4" => MirType::Vec4,
+        "quat" | "Quat" => MirType::Quat,
+        "mat4" | "Mat4" => MirType::Mat4,
+        "Entity" | "entity" => MirType::Entity,
+        _ => {
+            if let Some(inner) = s.strip_prefix("InlineStr<").and_then(|r| r.strip_suffix('>'))
+                && let Ok(cap) = inner.trim().parse::<u32>()
+            {
+                return MirType::InlineStr(cap);
+            }
+            if let Some(inner) = s.strip_prefix("Option<").and_then(|r| r.strip_suffix('>')) {
+                return MirType::Option(Box::new(parse_mir_type(inner, known_structs)));
+            }
+            if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+                && let Some((elem, len_str)) = split_top_level_semicolon(inner)
+                && let Ok(len) = len_str.trim().parse::<u32>()
+            {
+                return MirType::Array(Box::new(parse_mir_type(elem, known_structs)), len);
+            }
+            if let Some(st) = known_structs.iter().find(|c| c.name == s && c.size > 0) {
+                return MirType::Struct {
+                    name: st.name.clone(),
+                    size: st.size,
+                    align: st.align,
+                    fields: st
+                        .fields
+                        .iter()
+                        .map(|f| kratu::mir::MirField {
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                            offset: f.offset,
+                            size: f.size,
+                            align: f.align,
+                            type_hash: f.ty.type_hash(),
+                            type_tag: f.ty.abi_field_tag().unwrap_or(0),
+                            is_padding: false,
+                        })
+                        .collect(),
+                };
+            }
+            MirType::OpaqueResource(s.to_owned())
+        }
+    }
+}
+
+fn split_top_level_semicolon(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut split_idx = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '[' | '<' | '(' => depth += 1,
+            ']' | '>' | ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => split_idx = Some(idx),
+            _ => {}
+        }
+    }
+    split_idx.map(|idx| (&s[..idx], &s[idx + 1..]))
+}
+
+/// Builds the canonical [`kratu::HostSchema`] matching `kalpa_sync`, built-in registry handles,
+/// and all dynamically registered components, opaque resources, events, messages, sets, and leaf fns.
 pub fn build_host_schema(world: &World) -> HostSchema {
+    let mut components = vec![
+        host_type!(Transform, "Transform", readonly: false, default: transform_default_bytes(), fields: [
+            ("translation", MirType::Vec3, offset_of!(Transform, translation), 12, 4),
+            ("rotation", MirType::Quat, offset_of!(Transform, rotation), 16, 16),
+            ("scale", MirType::Vec3, offset_of!(Transform, scale), 12, 4),
+        ]),
+        host_type!(GlobalTransform, "GlobalTransform", readonly: true, default: vec![0u8; size_of::<GlobalTransform>()], fields: []),
+        host_type!(EntityName, "EntityName", readonly: false, default: vec![0u8; size_of::<EntityName>()], fields: [
+            ("value", MirType::InlineStr(64), 0, 68, 4),
+        ]),
+        host_type!(KalpaDespawnOnExit, "DespawnOnExit", readonly: false, default: vec![0u8; size_of::<KalpaDespawnOnExit>()], fields: [
+            ("state", MirType::U32, offset_of!(KalpaDespawnOnExit, state), 4, 4),
+            ("variant", MirType::U32, offset_of!(KalpaDespawnOnExit, variant), 4, 4),
+        ]),
+        host_type!(ChildOf, "ChildOf", readonly: true, default: vec![0u8; size_of::<ChildOf>()], fields: [
+            ("parent", MirType::Entity, 0, 8, 8),
+        ]),
+    ];
+
+    let component_import_paths = [
+        ("Transform", "bevy::prelude::Transform"),
+        ("GlobalTransform", "bevy::prelude::GlobalTransform"),
+        ("EntityName", "bevy::prelude::Name"),
+        ("DespawnOnExit", "bevy::state::state_scoped::DespawnOnExit"),
+        ("ChildOf", "bevy::prelude::ChildOf"),
+    ];
+    for c in &mut components {
+        if let Some((_, path)) = component_import_paths.iter().find(|(n, _)| *n == c.name) {
+            c.rust_import_path = (*path).to_owned();
+        }
+    }
+
+    let mut resources = vec![
+        host_type!(FrameTime, "FrameTime", readonly: true, default: vec![0u8; size_of::<FrameTime>()], fields: [
+            ("dt", MirType::F32, offset_of!(FrameTime, dt), 4, 4),
+            ("fixed_dt", MirType::F32, offset_of!(FrameTime, fixed_dt), 4, 4),
+            ("elapsed", MirType::F64, offset_of!(FrameTime, elapsed), 8, 8),
+            ("frame", MirType::U64, offset_of!(FrameTime, frame), 8, 8),
+        ]),
+        host_type!(InputSnapshot, "InputSnapshot", readonly: true, default: vec![0u8; size_of::<InputSnapshot>()], fields: [
+            ("keys_down", MirType::Array(Box::new(MirType::U64), 4), offset_of!(InputSnapshot, keys_down), 32, 8),
+            ("keys_just_pressed", MirType::Array(Box::new(MirType::U64), 4), offset_of!(InputSnapshot, keys_just_pressed), 32, 8),
+            ("mouse_buttons", MirType::U32, offset_of!(InputSnapshot, mouse_buttons), 4, 4),
+            ("cursor_pos", MirType::Vec2, offset_of!(InputSnapshot, cursor_pos), 8, 4),
+            ("cursor_delta", MirType::Vec2, offset_of!(InputSnapshot, cursor_delta), 8, 4),
+            ("scroll_delta", MirType::Vec2, offset_of!(InputSnapshot, scroll_delta), 8, 4),
+            ("gamepad_left_stick", MirType::Vec2, offset_of!(InputSnapshot, gamepad_left_stick), 8, 4),
+            ("gamepad_right_stick", MirType::Vec2, offset_of!(InputSnapshot, gamepad_right_stick), 8, 4),
+            ("gamepad_left_trigger", MirType::F32, offset_of!(InputSnapshot, gamepad_left_trigger), 4, 4),
+            ("gamepad_right_trigger", MirType::F32, offset_of!(InputSnapshot, gamepad_right_trigger), 4, 4),
+            ("gamepad_buttons", MirType::U32, offset_of!(InputSnapshot, gamepad_buttons), 4, 4),
+            ("gamepad_just_pressed", MirType::U32, offset_of!(InputSnapshot, gamepad_just_pressed), 4, 4),
+        ]),
+        host_type!(TransformLayout, "TransformLayout", readonly: true, default: transform_layout_default_bytes(world), fields: [
+            ("size", MirType::U32, offset_of!(TransformLayout, size), 4, 4),
+            ("align", MirType::U32, offset_of!(TransformLayout, align), 4, 4),
+            ("translation_offset", MirType::U32, offset_of!(TransformLayout, translation_offset), 4, 4),
+            ("rotation_offset", MirType::U32, offset_of!(TransformLayout, rotation_offset), 4, 4),
+            ("scale_offset", MirType::U32, offset_of!(TransformLayout, scale_offset), 4, 4),
+            ("pad", MirType::U32, offset_of!(TransformLayout, _pad), 4, 4),
+        ]),
+    ];
+    for r in &mut resources {
+        r.kind = HostItemKind::Resource;
+    }
+
+    let mut events = Vec::new();
+    let mut messages = vec![
+        host_type!(u8, "AppExit", readonly: false, default: vec![0u8], fields: [
+            ("code", MirType::U8, 0, 1, 1),
+        ]),
+    ];
+    messages[0].kind = HostItemKind::Message;
+    messages[0].rust_import_path = "bevy::app::AppExit".to_owned();
+
+    for st in sync_type_schemas() {
+        let kind = match st.kind {
+            SyncItemKind::Component => HostItemKind::Component,
+            SyncItemKind::Resource => HostItemKind::Resource,
+            SyncItemKind::Message => HostItemKind::Message,
+            SyncItemKind::EventPayload => HostItemKind::EntityEvent,
+        };
+        let ty_schema = HostTypeSchema {
+            name: st.name.to_owned(),
+            kind,
+            schema_hash: 0,
+            size: st.size,
+            align: st.align,
+            readonly: false,
+            is_sparse: false,
+            fields: st
+                .fields
+                .iter()
+                .map(|f| HostFieldSchema {
+                    name: f.name.to_owned(),
+                    ty: mir_type_from_sync_field(f.ty),
+                    offset: f.offset,
+                    size: f.size,
+                    align: f.align,
+                    readonly: false,
+                })
+                .collect(),
+            default_bytes: st.default_bytes,
+            rust_import_path: st.rust_import_path.to_owned(),
+            rust_plugin_path: Some(st.rust_plugin_path.to_owned()),
+            required_feature: Some(format!("kalpa/{}", st.required_feature)),
+        };
+        match st.kind {
+            SyncItemKind::Component => components.push(ty_schema),
+            SyncItemKind::Resource => resources.push(ty_schema),
+            SyncItemKind::Message => messages.push(ty_schema),
+            SyncItemKind::EventPayload => {
+                if st.name == "PointerEventPayload" {
+                    for ev_name in [
+                        "pointer_press",
+                        "pointer_release",
+                        "pointer_click",
+                        "pointer_over",
+                        "pointer_out",
+                    ] {
+                        let mut alias = ty_schema.clone();
+                        alias.name = ev_name.to_owned();
+                        events.push(alias);
+                    }
+                }
+                events.push(ty_schema);
+            }
+        }
+    }
+
+    let mut extern_fns = vec![HostFnSig {
+        path: "math::quat_from_euler".to_owned(),
+        symbol: HOST_QUAT_FROM_EULER_SYM.to_owned(),
+        params: vec![MirType::Vec3],
+        ret: MirType::Quat,
+        ..HostFnSig::default()
+    }];
+    for (path, symbol) in [
+        ("ease::cubic_in_out", "host_ease_cubic_in_out"),
+        ("ease::quad_in_out", "host_ease_quad_in_out"),
+        ("ease::smoothstep", "host_ease_smoothstep"),
+        ("ease::elastic_out", "host_ease_elastic_out"),
+        ("ease::bounce_out", "host_ease_bounce_out"),
+        ("ease::back_out", "host_ease_back_out"),
+        ("ease::sine_in_out", "host_ease_sine_in_out"),
+        ("ease::expo_out", "host_ease_expo_out"),
+    ] {
+        extern_fns.push(HostFnSig {
+            path: path.to_owned(),
+            symbol: symbol.to_owned(),
+            params: vec![MirType::F32],
+            param_modes: vec![ExternParamMode::Value],
+            ret: MirType::F32,
+            ..HostFnSig::default()
+        });
+    }
+
+    let mut extern_sets = Vec::new();
+    let mut disabled_catalog = Vec::new();
+    if let Some(reg) = world.get_resource::<KalpaHostRegistry>() {
+        for entry in reg.entries() {
+            let Some(meta) = &entry.host_meta else {
+                continue;
+            };
+            let item_kind = match entry.kind {
+                HandleKind::Component => HostItemKind::Component,
+                HandleKind::Resource => {
+                    if meta.is_opaque_res {
+                        HostItemKind::OpaqueResource
+                    } else {
+                        HostItemKind::Resource
+                    }
+                }
+                HandleKind::Event => HostItemKind::EntityEvent,
+                HandleKind::Message => HostItemKind::Message,
+                _ => continue,
+            };
+            let ty_schema = HostTypeSchema {
+                name: entry.name.clone(),
+                kind: item_kind,
+                schema_hash: entry.schema_hash,
+                size: if meta.is_opaque_res { 0 } else { entry.size as u32 },
+                align: if meta.is_opaque_res { 1 } else { entry.align as u32 },
+                readonly: meta.readonly,
+                is_sparse: meta.is_sparse,
+                fields: meta
+                    .fields
+                    .iter()
+                    .map(|f| HostFieldSchema {
+                        name: f.name.clone(),
+                        ty: parse_mir_type(&f.type_name, &components),
+                        offset: f.offset,
+                        size: f.size,
+                        align: f.align,
+                        readonly: f.readonly,
+                    })
+                    .collect(),
+                default_bytes: clean_default_bytes(entry),
+                rust_import_path: meta.rust_import_path.clone(),
+                rust_plugin_path: meta.rust_plugin_path.clone(),
+                required_feature: meta.required_feature.clone(),
+            };
+            let target_vec = match item_kind {
+                HostItemKind::Component => &mut components,
+                HostItemKind::Resource | HostItemKind::OpaqueResource => &mut resources,
+                HostItemKind::EntityEvent => &mut events,
+                HostItemKind::Message => &mut messages,
+                _ => continue,
+            };
+            if let Some(existing) = target_vec.iter_mut().find(|t| t.name == ty_schema.name) {
+                *existing = ty_schema;
+            } else {
+                target_vec.push(ty_schema);
+            }
+        }
+        for leaf in reg.host_leaf_fns() {
+            extern_fns.push(HostFnSig {
+                path: leaf.path.clone(),
+                symbol: leaf.symbol.to_owned(),
+                params: leaf
+                    .params
+                    .iter()
+                    .map(|(ty, _)| parse_mir_type(ty, &components))
+                    .collect(),
+                param_modes: leaf
+                    .params
+                    .iter()
+                    .map(|(_, mode)| match mode {
+                        0 => ExternParamMode::Value,
+                        1 => ExternParamMode::Ref,
+                        _ => ExternParamMode::RefMut,
+                    })
+                    .collect(),
+                ret: parse_mir_type(&leaf.ret_type_name, &components),
+                rust_import_path: leaf.rust_import_path.clone(),
+                required_feature: leaf.required_feature.clone(),
+            });
+        }
+        for set_name in reg.host_extern_sets() {
+            if !extern_sets.iter().any(|s| s == set_name) {
+                extern_sets.push(set_name.clone());
+            }
+        }
+        for d in reg.disabled_catalog_entries() {
+            disabled_catalog.push(DisabledFeatureSymbol {
+                canonical_name: d.canonical_name.clone(),
+                kind: match d.kind {
+                    ManifestHostItemKind::Component => HostItemKind::Component,
+                    ManifestHostItemKind::Resource => HostItemKind::Resource,
+                    ManifestHostItemKind::OpaqueResource => HostItemKind::OpaqueResource,
+                    ManifestHostItemKind::EntityEvent => HostItemKind::EntityEvent,
+                    ManifestHostItemKind::Message => HostItemKind::Message,
+                },
+                required_feature: d.required_feature.clone(),
+            });
+        }
+    }
+    for (sym_name, feat) in disabled_sync_feature_catalog() {
+        if !disabled_catalog.iter().any(|d| d.canonical_name == sym_name) {
+            let kind = match sym_name {
+                "AmbientParams" => HostItemKind::Resource,
+                "PlaySound" => HostItemKind::Message,
+                "PointerEventPayload" => HostItemKind::EntityEvent,
+                _ => HostItemKind::Component,
+            };
+            disabled_catalog.push(DisabledFeatureSymbol {
+                canonical_name: sym_name.to_owned(),
+                kind,
+                required_feature: format!("kalpa/{feat}"),
+            });
+        }
+    }
+    if let Some(ext_reg) = world.get_resource::<ExternalSetRegistry>() {
+        for set_name in ext_reg.names() {
+            if !extern_sets.iter().any(|s| s == set_name) {
+                extern_sets.push(set_name.to_owned());
+            }
+        }
+    }
+
     HostSchema {
-        components: vec![
-            host_type!(Transform, "Transform", readonly: false, default: transform_default_bytes(), fields: [
-                ("translation", MirType::Vec3, offset_of!(Transform, translation), 12, 4),
-                ("rotation", MirType::Quat, offset_of!(Transform, rotation), 16, 16),
-                ("scale", MirType::Vec3, offset_of!(Transform, scale), 12, 4),
-            ]),
-            host_type!(GlobalTransform, "GlobalTransform", readonly: true, default: vec![0u8; size_of::<GlobalTransform>()], fields: []),
-            host_type!(SurfaceParams, "SurfaceParams", readonly: false, default: surface_params_default_bytes(), fields: [
-                ("base_color", MirType::Vec4, offset_of!(SurfaceParams, base_color), 16, 4),
-                ("emissive", MirType::Vec4, offset_of!(SurfaceParams, emissive), 16, 4),
-                ("metallic", MirType::F32, offset_of!(SurfaceParams, metallic), 4, 4),
-                ("roughness", MirType::F32, offset_of!(SurfaceParams, roughness), 4, 4),
-                ("unlit", MirType::U8, offset_of!(SurfaceParams, unlit), 1, 1),
-                ("alpha_mode", MirType::U8, offset_of!(SurfaceParams, alpha_mode), 1, 1),
-                ("cull_mode", MirType::U8, offset_of!(SurfaceParams, cull_mode), 1, 1),
-                ("shader_defs", MirType::U32, offset_of!(SurfaceParams, shader_defs), 4, 4),
-            ]),
-            host_type!(ShaderUniforms, "ShaderUniforms", readonly: false, default: vec![0u8; size_of::<ShaderUniforms>()], fields: [
-                ("params", MirType::Array(Box::new(MirType::Vec4), 8), offset_of!(ShaderUniforms, params), 128, 4),
-            ]),
-            host_type!(SurfaceAssets, "SurfaceAssets", readonly: false, default: vec![0u8; size_of::<SurfaceAssets>()], fields: [
-                ("vert_shader", MirType::InlineStr(128), offset_of!(SurfaceAssets, vert_shader), 132, 4),
-                ("frag_shader", MirType::InlineStr(128), offset_of!(SurfaceAssets, frag_shader), 132, 4),
-                ("tex_paths", MirType::Array(Box::new(MirType::InlineStr(128)), 4), offset_of!(SurfaceAssets, tex_paths), 528, 4),
-            ]),
-            host_type!(MeshSource, "MeshSource", readonly: false, default: vec![0u8; size_of::<MeshSource>()], fields: [
-                ("kind", MirType::U8, offset_of!(MeshSource, kind), 1, 1),
-                ("dims", MirType::Vec4, offset_of!(MeshSource, dims), 16, 4),
-                ("path", MirType::InlineStr(128), offset_of!(MeshSource, path), 132, 4),
-            ]),
-            host_type!(LightParams, "LightParams", readonly: false, default: light_params_default_bytes(), fields: [
-                ("color", MirType::Vec4, offset_of!(LightParams, color), 16, 4),
-                ("intensity", MirType::F32, offset_of!(LightParams, intensity), 4, 4),
-                ("range", MirType::F32, offset_of!(LightParams, range), 4, 4),
-                ("shadows_enabled", MirType::U8, offset_of!(LightParams, shadows_enabled), 1, 1),
-                ("kind", MirType::U8, offset_of!(LightParams, kind), 1, 1),
-            ]),
-            host_type!(CameraParams, "CameraParams", readonly: false, default: camera_params_default_bytes(), fields: [
-                ("clear_color", MirType::Vec4, offset_of!(CameraParams, clear_color), 16, 4),
-                ("fov_deg", MirType::F32, offset_of!(CameraParams, fov_deg), 4, 4),
-                ("near", MirType::F32, offset_of!(CameraParams, near), 4, 4),
-                ("far", MirType::F32, offset_of!(CameraParams, far), 4, 4),
-                ("active", MirType::U8, offset_of!(CameraParams, active), 1, 1),
-            ]),
-            host_type!(EntityName, "EntityName", readonly: false, default: vec![0u8; size_of::<EntityName>()], fields: [
-                ("value", MirType::InlineStr(64), 0, 68, 4),
-            ]),
-            host_type!(KalpaDespawnOnExit, "DespawnOnExit", readonly: false, default: vec![0u8; size_of::<KalpaDespawnOnExit>()], fields: [
-                ("state", MirType::U32, offset_of!(KalpaDespawnOnExit, state), 4, 4),
-                ("variant", MirType::U32, offset_of!(KalpaDespawnOnExit, variant), 4, 4),
-            ]),
-            host_type!(ChildOf, "ChildOf", readonly: true, default: vec![0u8; size_of::<ChildOf>()], fields: [
-                ("parent", MirType::Entity, 0, 8, 8),
-            ]),
-        ],
-        resources: vec![
-            host_type!(FrameTime, "FrameTime", readonly: true, default: vec![0u8; size_of::<FrameTime>()], fields: [
-                ("dt", MirType::F32, offset_of!(FrameTime, dt), 4, 4),
-                ("fixed_dt", MirType::F32, offset_of!(FrameTime, fixed_dt), 4, 4),
-                ("elapsed", MirType::F64, offset_of!(FrameTime, elapsed), 8, 8),
-                ("frame", MirType::U64, offset_of!(FrameTime, frame), 8, 8),
-            ]),
-            host_type!(InputSnapshot, "InputSnapshot", readonly: true, default: vec![0u8; size_of::<InputSnapshot>()], fields: [
-                ("keys_down", MirType::Array(Box::new(MirType::U64), 4), offset_of!(InputSnapshot, keys_down), 32, 8),
-                ("keys_just_pressed", MirType::Array(Box::new(MirType::U64), 4), offset_of!(InputSnapshot, keys_just_pressed), 32, 8),
-                ("mouse_buttons", MirType::U32, offset_of!(InputSnapshot, mouse_buttons), 4, 4),
-                ("cursor_pos", MirType::Vec2, offset_of!(InputSnapshot, cursor_pos), 8, 4),
-                ("cursor_delta", MirType::Vec2, offset_of!(InputSnapshot, cursor_delta), 8, 4),
-                ("scroll_delta", MirType::Vec2, offset_of!(InputSnapshot, scroll_delta), 8, 4),
-            ]),
-            host_type!(TransformLayout, "TransformLayout", readonly: true, default: transform_layout_default_bytes(world), fields: [
-                ("size", MirType::U32, offset_of!(TransformLayout, size), 4, 4),
-                ("align", MirType::U32, offset_of!(TransformLayout, align), 4, 4),
-                ("translation_offset", MirType::U32, offset_of!(TransformLayout, translation_offset), 4, 4),
-                ("rotation_offset", MirType::U32, offset_of!(TransformLayout, rotation_offset), 4, 4),
-                ("scale_offset", MirType::U32, offset_of!(TransformLayout, scale_offset), 4, 4),
-                ("pad", MirType::U32, offset_of!(TransformLayout, _pad), 4, 4),
-            ]),
-        ],
-        events: Vec::new(),
-        messages: vec![
-            host_type!(u8, "AppExit", readonly: false, default: vec![0u8], fields: [
-                ("code", MirType::U8, 0, 1, 1),
-            ]),
-        ],
-        extern_fns: vec![HostFnSig {
-            path: "math::quat_from_euler".to_owned(),
-            symbol: HOST_QUAT_FROM_EULER_SYM.to_owned(),
-            params: vec![MirType::Vec3],
-            ret: MirType::Quat,
-        }],
+        components,
+        resources,
+        events,
+        messages,
+        extern_fns,
         extern_systems: Vec::new(),
-        extern_sets: Vec::new(),
+        extern_sets,
+        disabled_catalog,
     }
 }
 
@@ -511,7 +825,7 @@ pub(crate) fn reload_kratu_source_impl(
     let (state_labels, enum_labels) = extract_mir_ui_labels(&mir);
     #[cfg(not(target_arch = "wasm32"))]
     let mod_id = {
-        let compiled = kratu::compile_jit(&mir, &host_api_syms())?;
+        let compiled = kratu::compile_jit(&mir, &host_api_syms_for_world(world))?;
         crate::trust::with_verified_load_token(world, |w| {
             load_compiled_kratu_impl(w, compiled, heap_limit_bytes)
         })

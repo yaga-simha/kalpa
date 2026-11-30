@@ -179,7 +179,11 @@ mod canonical_scripts {
     /// system), the `Damaged` and `on add<Raider>` observers, and `tally_scores`.
     #[test]
     fn combat_arena_fsm_observers_and_messages() {
-        let m2 = assert_compiles_clean!(COMBAT_ARENA_SCRIPT);
+        let (m2, warnings) = analyze_ok_with_warnings(COMBAT_ARENA_SCRIPT);
+        assert!(
+            warnings.iter().all(|w| w.code == "W0105"),
+            "unexpected non-W0105 warnings: {warnings:#?}"
+        );
         assert_eq!(m2.name, "demo::arena");
 
         let ai_comp = m2.components.iter().find(|c| c.name == "AiState").unwrap();
@@ -441,7 +445,7 @@ mod diagnostics {
         for bad in [
             "module t;\n/* /* */\n",
             "module t;\nconst X: f32 = 1.;\n",
-            "module t;\nconst X: u32 = 16u32;\n",
+            "module t;\nconst X: u32 = 16u128;\n",
         ] {
             let parsed = parse(bad);
             assert_has_diag_code!(parsed.diagnostics, "E0001", "source: {bad}");

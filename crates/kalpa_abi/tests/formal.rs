@@ -228,10 +228,13 @@ fn miri_cmd_buf_provenance_and_transactional_errors() {
         assert_eq!(writer.cursor(), 96);
 
         // Next write must fail transactionally without mutating cursor or bytes.
-        let snapshot = backing.0;
+        let mut snapshot = [0u8; 96];
+        snapshot.copy_from_slice(writer.written());
         let err = writer.write(KalpaCmd::RemoveRes { res: HandleId(2) });
         assert_eq!(err, Err(KalpaResult::ERR_OUT_OF_MEMORY));
         assert_eq!(writer.cursor(), 96);
+        assert_eq!(writer.written(), &snapshot[..]);
+        drop(writer);
         assert_eq!(backing.0, snapshot);
     }
     assert_eq!(cmd_buf.cursor, 96);

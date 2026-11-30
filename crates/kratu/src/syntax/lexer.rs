@@ -20,14 +20,15 @@
 //!    - `0..16` -> `IntLit("0")`, `DotDot`, `IntLit("16")` (stops before `..`, never `0.`).
 //!    - `1.` (bare trailing dot without fractional digit) -> `E0001` error.
 //!    - Lowercase radix prefixes (`0x`, `0b`, `0o`) vs. invalid uppercase (`0X`, `0B`, `0O`).
-//!    - Underscore-prefixed suffixes (`_u8`..`_i64`, `_f32`, `_f64`), checking known suffixes
-//!      *before* hex digits so `0x10_f32` splits at `_f32` (error) while `0xdead_beef` stays valid.
+//!    - Numeric type suffixes (`_u8`..`_i64`, `_f32`, `_f64`, and bare Rust suffixes `u8`..`f64`),
+//!      checking underscore suffixes *before* hex digits so `0x10_f32` splits at `_f32` (error)
+//!      while `0xdead_beef` and `0x10f32` stay valid hex integers, and `0x10u32` splits at `u32`.
 //!
 //! # Constraints & Order of Operations
 //! - **Zero silent drops:** Unrecognized bytes become `SyntaxKind::Error` tokens plus `E0001`
 //!   so `rowan` always reconstructs the exact original input bytes.
-//! - **No bare numeric suffixes:** `16u32` (missing `_`) is rejected as `E0001` in
-//!   `scan_num_suffix` so Kratu suffixes stay visually uniform (`16_u32`, `0.5_f32`).
+//! - **Consistent numeric suffixes:** Accepts both Kratu underscore suffixes (`16_u32`, `0.5_f32`)
+//!   and standard Rust bare suffixes (`16u32`, `0.5f32`, `0xffu32`).
 //!
 //! # Outcomes
 //! `tokenize(source)` returns `(Vec<Token>, Vec<Diagnostic>)` covering `0..source.len()` without
@@ -329,11 +330,47 @@ fn scan_string_literal(
 }
 
 /// Returns `true` if `s` is one of Kratu's 10 underscore-prefixed numeric type suffixes.
-fn is_known_num_suffix(s: &str) -> bool {
+fn is_known_underscore_num_suffix(s: &str) -> bool {
     matches!(
         s,
         "_u8" | "_u16" | "_u32" | "_u64" | "_i8" | "_i16" | "_i32" | "_i64" | "_f32" | "_f64"
     )
+}
+
+/// Returns `true` if `s` is one of the 10 bare Rust-style numeric type suffixes.
+fn is_known_bare_num_suffix(s: &str) -> bool {
+    matches!(
+        s,
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+    )
+}
+
+/// Returns `true` if `s` is a valid integer type suffix (with or without leading `_`).
+fn is_known_int_suffix(s: &str) -> bool {
+    matches!(
+        s,
+        "_u8"
+            | "_u16"
+            | "_u32"
+            | "_u64"
+            | "_i8"
+            | "_i16"
+            | "_i32"
+            | "_i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+    )
+}
+
+/// Returns `true` if `s` is a valid float type suffix (with or without leading `_`).
+fn is_known_float_suffix(s: &str) -> bool {
+    matches!(s, "_f32" | "_f64" | "f32" | "f64")
 }
 
 /// Returns `true` if ASCII byte `b` is a valid digit for radix prefix `'x'`, `'b'`, or `'o'`.
@@ -420,7 +457,7 @@ fn scan_radix_digits(source: &str, bytes: &[u8], i: &mut usize, err: &mut Option
             // `f`, `3`, `2` are valid hex digits, yet `_f32` must split out as an invalid float
             // suffix while `0xdead_beef` continues scanning as hex digits.
             let tail = source.get(*i..tail_end).unwrap_or("");
-            if is_known_num_suffix(tail) {
+            if is_known_underscore_num_suffix(tail) {
                 break;
             }
             if bytes.get(*i + 1).is_some_and(u8::is_ascii_alphabetic) {
@@ -439,6 +476,19 @@ fn scan_radix_digits(source: &str, bytes: &[u8], i: &mut usize, err: &mut Option
             continue;
         }
         if !is_valid_radix_digit(prefix, b) {
+            if b.is_ascii_alphabetic() {
+                let mut tail_end = *i + 1;
+                while bytes
+                    .get(tail_end)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    tail_end += 1;
+                }
+                let tail = source.get(*i..tail_end).unwrap_or("");
+                if is_known_bare_num_suffix(tail) || matches!(b, b'u' | b'i') {
+                    break;
+                }
+            }
             let _ = err.get_or_insert((
                 "invalid digit in integer literal",
                 "invalid digit for radix",
@@ -499,7 +549,7 @@ fn scan_decimal_or_float(
     }
 }
 
-/// Validates an optional `_u8.._f64` type suffix (or diagnoses a missing `_` like `16u32`).
+/// Validates an optional numeric type suffix (`_u8`..`_f64` or bare `u8`..`f64`).
 fn scan_num_suffix(
     source: &str,
     bytes: &[u8],
@@ -508,7 +558,7 @@ fn scan_num_suffix(
     is_radix: bool,
     err: &mut Option<LexErrInfo>,
 ) {
-    if at_suffix_start(bytes, *i) {
+    if at_suffix_start(bytes, *i) || bytes.get(*i).is_some_and(u8::is_ascii_alphabetic) {
         let suf_start = *i;
         *i += 1;
         while bytes
@@ -518,13 +568,13 @@ fn scan_num_suffix(
             *i += 1;
         }
         let suf = source.get(suf_start..*i).unwrap_or("");
-        let valid_float = matches!(suf, "_f32" | "_f64");
-        let valid_int = is_known_num_suffix(suf) && !valid_float;
+        let valid_float = is_known_float_suffix(suf);
+        let valid_int = is_known_int_suffix(suf);
         if *is_float {
             if !valid_float {
                 let _ = err.get_or_insert((
                     "invalid suffix on float literal",
-                    "expected `_f32` or `_f64`",
+                    "expected `f32`, `_f32`, `f64`, or `_f64`",
                     None,
                 ));
             }
@@ -543,21 +593,9 @@ fn scan_num_suffix(
                 "invalid numeric type suffix",
                 "unknown suffix",
                 Some(
-                    "valid suffixes are `_u8`, `_u16`, `_u32`, `_u64`, `_i8`, `_i16`, `_i32`, `_i64`, `_f32`, `_f64`",
+                    "valid suffixes are `u8`/`_u8`, `u16`/`_u16`, `u32`/`_u32`, `u64`/`_u64`, `i8`/`_i8`, `i16`/`_i16`, `i32`/`_i32`, `i64`/`_i64`, `f32`/`_f32`, `f64`/`_f64`",
                 ),
             ));
         }
-    } else if bytes.get(*i).is_some_and(u8::is_ascii_alphabetic) {
-        while bytes
-            .get(*i)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-        {
-            *i += 1;
-        }
-        let _ = err.get_or_insert((
-            "numeric type suffix must start with `_`",
-            "missing `_` before suffix",
-            Some("write e.g. `16_u32` or `0.5_f32`"),
-        ));
     }
 }

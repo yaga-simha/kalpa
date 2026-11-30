@@ -23,7 +23,8 @@ use kalpa_abi::{
     LOCAL_COMP_HANDLE_BIT, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_FAULT, LOG_LEVEL_INFO,
     LOG_LEVEL_TRACE, LOG_LEVEL_WARN, LoadCtx, ModCtx, ModuleDesc, OBS_FLAG_ON_ADD,
     OBS_FLAG_ON_REMOVE, OBS_FLAG_TEMPLATE, ObserverDesc, ObserverEntryFn, QUERY_KIND_ECS,
-    QUERY_KIND_MESSAGE, QueryDesc, QueryTermDesc, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT,
+    QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, QueryDesc, QueryTermDesc, RESOLVE_KIND_COMP,
+    RESOLVE_KIND_EVENT, RelationTargetQueryEnv, COMP_FLAG_OPAQUE_RES,
     RESOLVE_KIND_FN, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES, RESOLVE_KIND_STATE,
     ResourceAccessDesc, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL, StateDesc,
     StrView, SysCtx, SystemDesc, SystemEntryFn, TERM_FILTER_ADDED, TERM_FILTER_CHANGED,
@@ -1318,6 +1319,8 @@ fn c99_header_parity_with_rust_abi() {
     }
 
     let extra_defines = [
+        ("KALPA_QUERY_KIND_RELATION_TARGET", QUERY_KIND_RELATION_TARGET as u64),
+        ("KALPA_COMP_FLAG_OPAQUE_RES", COMP_FLAG_OPAQUE_RES as u64),
         ("KALPA_OBS_FLAG_TEMPLATE", OBS_FLAG_TEMPLATE as u64),
         ("KALPA_OBS_FLAG_ON_ADD", OBS_FLAG_ON_ADD as u64),
         ("KALPA_OBS_FLAG_ON_REMOVE", OBS_FLAG_ON_REMOVE as u64),
@@ -1351,6 +1354,7 @@ fn c99_header_parity_with_rust_abi() {
         "KalpaStateDesc",
         "KalpaQueryTermDesc",
         "KalpaQueryDesc",
+        "KalpaRelationTargetQueryEnv",
         "KalpaResourceAccessDesc",
         "KalpaSystemDesc",
         "KalpaObserverDesc",
@@ -1390,6 +1394,7 @@ fn c99_header_parity_with_rust_abi() {
         ("KalpaInlineStr128", size_of::<InlineStr<128>>()),
         ("KalpaTransformLayout", size_of::<TransformLayout>()),
         ("KalpaQueryTermDesc", size_of::<QueryTermDesc>()),
+        ("KalpaRelationTargetQueryEnv", size_of::<RelationTargetQueryEnv>()),
         ("KalpaResourceAccessDesc", size_of::<ResourceAccessDesc>()),
         ("KalpaCmdHeader", size_of::<CmdHeader>()),
         ("KalpaCmdCompHeader", size_of::<CmdCompHeader>()),

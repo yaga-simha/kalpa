@@ -70,21 +70,21 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::ecs::archetype::Archetype;
-use bevy::ecs::change_detection::Tick;
+use bevy::ecs::change_detection::{DetectChangesMut, Tick};
 use bevy::ecs::component::ComponentId;
 use bevy::ecs::storage::{Storages, Table, TableId};
 use bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell;
-use bevy::prelude::Entity;
+use bevy::prelude::{ChildOf, Children, Entity};
 use bevy::tasks::ComputeTaskPool;
 use kalpa_abi::{
     CHUNK_STOP, COL_FLAG_OPTIONAL, COL_FLAG_SPARSE, COL_FLAG_UNTRACKED, COL_FLAG_WRITE,
     ChunkCallbackFn, ChunkView, CmdBuf, ColView, EntityBits, ExportedEntryFn, FOR_EACH_PAR,
-    HandleId, KalpaResult, QUERY_KIND_MESSAGE, SysCtx, TERM_FILTER_ADDED, TERM_FILTER_CHANGED,
-    TERM_FILTER_WITHOUT,
+    HandleId, KalpaResult, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, RelationTargetQueryEnv,
+    SysCtx, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITHOUT,
 };
 use parking_lot::Mutex;
 
-use super::registry::DynamicMessageQueues;
+use super::registry::{DynamicMessageQueues, RelationEdges};
 
 // ABI layout proofs: Bevy's `UnsafeCell<Tick>` must match the ABI's 4-byte `u32` tick arrays,
 // and `Entity` must match `EntityBits(u64)` for zero-copy entity column exposure on little-endian.
@@ -309,6 +309,9 @@ pub(crate) struct WorkerSysCtx<'a, 'w> {
     sparse_gather: Vec<Vec<*mut u8>>,
     col_views: Vec<ColView>,
     matching_tables: Vec<(TableId, usize)>,
+    rel_entities: Vec<EntityBits>,
+    rel_added_ticks: Vec<Vec<u32>>,
+    rel_changed_ticks: Vec<Vec<u32>>,
 }
 
 impl<'a, 'w> WorkerSysCtx<'a, 'w> {
@@ -327,6 +330,9 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
             sparse_gather: Vec::new(),
             col_views: Vec::new(),
             matching_tables: Vec::new(),
+            rel_entities: Vec::new(),
+            rel_added_ticks: Vec::new(),
+            rel_changed_ticks: Vec::new(),
         }
     }
 
@@ -402,6 +408,9 @@ pub(crate) fn for_each_chunk_impl(
 
     if (query.kind & QUERY_KIND_MESSAGE) != 0 {
         return push_message_chunks(worker, query, cb, user_data);
+    }
+    if (query.kind & QUERY_KIND_RELATION_TARGET) != 0 {
+        return push_relation_target_chunks(worker, query, cb, user_data);
     }
     // `ChunkCallbackFn` returns a 64-bit mask where bit 63 is `CHUNK_STOP`, leaving 63 column bits.
     if query.data_term_indices.len() > 63 {
@@ -557,6 +566,323 @@ fn push_message_chunks(
         consumed,
     );
     KalpaResult::OK
+}
+
+/// Evaluates whether candidate `entity` satisfies `terms[1..]` (`With`, `Without`, required
+/// components, `Changed`, and `Added`) for `QUERY_KIND_RELATION_TARGET`.
+fn relation_source_matches(
+    world_cell: UnsafeWorldCell<'_>,
+    entity: Entity,
+    terms: &[CompiledQueryTerm],
+    last_run: Tick,
+    this_run: Tick,
+) -> bool {
+    let Ok(ec) = world_cell.get_entity(entity) else {
+        return false;
+    };
+    let arch = ec.archetype();
+    for term in terms {
+        let Some(cid) = term.comp_id else {
+            return false;
+        };
+        if (term.flags & TERM_FILTER_WITHOUT) != 0 {
+            if arch.contains(cid) {
+                return false;
+            }
+        } else if (term.flags & COL_FLAG_OPTIONAL) == 0 {
+            if !arch.contains(cid) {
+                return false;
+            }
+            if (term.flags & (TERM_FILTER_CHANGED | TERM_FILTER_ADDED)) != 0 {
+                // SAFETY: `ec` is live and `cid` was verified in `arch` (read access declared in `FilteredAccessSet`).
+                let Some(ticks) = (unsafe { ec.get_change_ticks_by_id(cid) }) else {
+                    return false;
+                };
+                if (term.flags & TERM_FILTER_CHANGED) != 0
+                    && !ticks.changed.is_newer_than(last_run, this_run)
+                {
+                    return false;
+                }
+                if (term.flags & TERM_FILTER_ADDED) != 0
+                    && !ticks.added.is_newer_than(last_run, this_run)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Pushes sparse-gathered source entities targeting `RelationTargetQueryEnv::target_entity`
+/// along `terms[0]` (`ChildOf` -> Bevy `Children`, or custom `Relation` -> `RelationEdges` reverse index).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn push_relation_target_chunks(
+    worker: &mut WorkerSysCtx<'_, '_>,
+    query: &CompiledQuery,
+    cb: ChunkCallbackFn,
+    user_data: *mut c_void,
+) -> KalpaResult {
+    if query.data_term_indices.len() > 63 {
+        return KalpaResult::ERR_INVALID_ARG;
+    }
+    if user_data.is_null() {
+        return KalpaResult::ERR_NULL_PTR;
+    }
+    let Some(rel_term) = query.terms.first() else {
+        return KalpaResult::ERR_INVALID_ARG;
+    };
+
+    // SAFETY: `QUERY_KIND_RELATION_TARGET` guarantees `user_data` points to `RelationTargetQueryEnv`.
+    let env = unsafe { ptr::read_unaligned(user_data.cast::<RelationTargetQueryEnv>()) };
+    let Some(target_entity) = Entity::try_from_bits(env.target_entity.0) else {
+        return KalpaResult::OK;
+    };
+
+    let shared = worker.shared;
+    if shared.world_cell.get_entity(target_entity).is_err() {
+        return KalpaResult::OK;
+    }
+
+    let child_of_cid = shared
+        .world_cell
+        .components()
+        .get_valid_id(core::any::TypeId::of::<ChildOf>());
+    let is_child_of = child_of_cid.is_some() && rel_term.comp_id == child_of_cid;
+    let filter_terms = query.terms.get(1..).unwrap_or(&[]);
+
+    worker.rel_entities.clear();
+    if is_child_of {
+        if let Ok(target_cell) = shared.world_cell.get_entity(target_entity) {
+            // SAFETY: `KalpaDynamicSystem::initialize` declared shared read access on `Children`.
+            if let Some(children) = unsafe { target_cell.get::<Children>() } {
+                for &child in children.iter() {
+                    if relation_source_matches(
+                        shared.world_cell,
+                        child,
+                        filter_terms,
+                        shared.last_run,
+                        shared.this_run,
+                    ) {
+                        worker.rel_entities.push(EntityBits(child.to_bits()));
+                    }
+                }
+            }
+        }
+    } else {
+        // SAFETY: `KalpaDynamicSystem::initialize` declared shared read access on `RelationEdges`.
+        if let Some(edges) = unsafe { shared.world_cell.get_resource::<RelationEdges>() } {
+            for &src_bits in edges.sources_for_target(rel_term.handle, env.target_entity) {
+                if let Some(src_ent) = Entity::try_from_bits(src_bits.0)
+                    && relation_source_matches(
+                        shared.world_cell,
+                        src_ent,
+                        filter_terms,
+                        shared.last_run,
+                        shared.this_run,
+                    )
+                {
+                    worker.rel_entities.push(src_bits);
+                }
+            }
+        }
+    }
+
+    if worker.rel_entities.is_empty() {
+        return KalpaResult::OK;
+    }
+
+    let data_count = query.data_term_indices.len();
+    if worker.sparse_gather.len() < data_count {
+        worker.sparse_gather.resize_with(data_count, Vec::new);
+    }
+    if worker.rel_added_ticks.len() < data_count {
+        worker.rel_added_ticks.resize_with(data_count, Vec::new);
+    }
+    if worker.rel_changed_ticks.len() < data_count {
+        worker.rel_changed_ticks.resize_with(data_count, Vec::new);
+    }
+
+    worker.col_views.clear();
+    let row_count = worker.rel_entities.len();
+
+    for (col_idx, &term_idx) in query.data_term_indices.iter().enumerate() {
+        let term = &query.terms[term_idx];
+        let gather = &mut worker.sparse_gather[col_idx];
+        let added_buf = &mut worker.rel_added_ticks[col_idx];
+        let changed_buf = &mut worker.rel_changed_ticks[col_idx];
+        gather.clear();
+        gather.reserve(row_count);
+        added_buf.clear();
+        changed_buf.clear();
+
+        let need_added = (term.flags & TERM_FILTER_ADDED) != 0;
+        let need_changed = (term.flags & (COL_FLAG_WRITE | TERM_FILTER_CHANGED)) != 0;
+        let is_write = (term.flags & COL_FLAG_WRITE) != 0;
+        if need_added {
+            added_buf.reserve(row_count);
+        }
+        if need_changed {
+            changed_buf.reserve(row_count);
+        }
+
+        let mut any_present = false;
+        for &src_bits in &worker.rel_entities {
+            let src_cell = Entity::try_from_bits(src_bits.0)
+                .and_then(|e| shared.world_cell.get_entity(e).ok());
+            match (src_cell, term.comp_id) {
+                (Some(ec), Some(cid)) => {
+                    if is_write {
+                        // SAFETY: `KalpaDynamicSystem::initialize` declared write access on `cid`.
+                        if let Ok(mut mut_untyped) = unsafe { ec.get_mut_by_id(cid) } {
+                            gather.push(mut_untyped.bypass_change_detection().as_ptr());
+                            any_present = true;
+                        } else {
+                            gather.push(ptr::null_mut());
+                        }
+                    } else {
+                        // SAFETY: `KalpaDynamicSystem::initialize` declared read access on `cid`.
+                        if let Some(ptr) = unsafe { ec.get_by_id(cid) } {
+                            gather.push(ptr.as_ptr().cast_mut());
+                            any_present = true;
+                        } else {
+                            gather.push(ptr::null_mut());
+                        }
+                    }
+                    if need_added || need_changed {
+                        // SAFETY: `cid` was declared in `FilteredAccessSet`.
+                        let ticks = unsafe { ec.get_change_ticks_by_id(cid) };
+                        if need_added {
+                            added_buf.push(ticks.map_or(0, |t| t.added.get()));
+                        }
+                        if need_changed {
+                            changed_buf.push(ticks.map_or(0, |t| t.changed.get()));
+                        }
+                    }
+                }
+                _ => {
+                    gather.push(ptr::null_mut());
+                    if need_added {
+                        added_buf.push(0);
+                    }
+                    if need_changed {
+                        changed_buf.push(0);
+                    }
+                }
+            }
+        }
+
+        if !any_present && (term.flags & COL_FLAG_OPTIONAL) != 0 {
+            worker.col_views.push(empty_col_view(term));
+        } else {
+            worker.col_views.push(ColView {
+                ptr: gather.as_mut_ptr().cast::<u8>(),
+                added_ticks: if need_added {
+                    added_buf.as_ptr()
+                } else {
+                    ptr::null()
+                },
+                changed_ticks: if need_changed {
+                    changed_buf.as_mut_ptr()
+                } else {
+                    ptr::null_mut()
+                },
+                stride: term.stride,
+                flags: term.flags | COL_FLAG_SPARSE,
+            });
+        }
+    }
+
+    let cols = core::mem::take(&mut worker.col_views);
+    let rel_entities = core::mem::take(&mut worker.rel_entities);
+    let mask = invoke_chunk_cb(
+        worker,
+        cb,
+        env.inner_user_data,
+        rel_entities.as_ptr(),
+        &cols,
+        row_count,
+        QUERY_KIND_RELATION_TARGET,
+    );
+    worker.col_views = cols;
+    worker.rel_entities = rel_entities;
+
+    let dirty_mask = mask & !CHUNK_STOP;
+    if dirty_mask != 0 {
+        let this_run_raw = shared.this_run.get();
+        // SAFETY: Read-only lookup into table column metadata (`AtomicTick`) for `summary_tick`.
+        let storages = unsafe { shared.world_cell.storages() };
+        for (col_idx, &term_idx) in query.data_term_indices.iter().enumerate() {
+            if (dirty_mask & (1u64 << col_idx)) == 0 {
+                continue;
+            }
+            let term = &query.terms[term_idx];
+            if (term.flags & COL_FLAG_WRITE) == 0 || (term.flags & COL_FLAG_UNTRACKED) != 0 {
+                continue;
+            }
+            let Some(cid) = term.comp_id else {
+                continue;
+            };
+            let changed_buf = &worker.rel_changed_ticks[col_idx];
+            let mut any_row_tick_written = false;
+            for (row, &src_bits) in worker.rel_entities.iter().enumerate() {
+                if changed_buf.get(row).copied() == Some(this_run_raw) {
+                    any_row_tick_written = true;
+                    stamp_entity_and_summary_tick(
+                        shared.world_cell,
+                        storages,
+                        src_bits,
+                        cid,
+                        term.is_sparse,
+                        shared.this_run,
+                    );
+                }
+            }
+            if !any_row_tick_written {
+                for &src_bits in &worker.rel_entities {
+                    stamp_entity_and_summary_tick(
+                        shared.world_cell,
+                        storages,
+                        src_bits,
+                        cid,
+                        term.is_sparse,
+                        shared.this_run,
+                    );
+                }
+            }
+        }
+    }
+
+    KalpaResult::OK
+}
+
+/// Stamps an entity's component `changed_tick` and its dense table column `summary_tick`.
+fn stamp_entity_and_summary_tick(
+    world_cell: UnsafeWorldCell<'_>,
+    storages: &Storages,
+    entity_bits: EntityBits,
+    comp_id: ComponentId,
+    is_sparse: bool,
+    this_run: Tick,
+) {
+    let Some(e) = Entity::try_from_bits(entity_bits.0) else {
+        return;
+    };
+    let Ok(ec) = world_cell.get_entity(e) else {
+        return;
+    };
+    let loc = ec.location();
+    // SAFETY: Caller declared write access on `comp_id` in `FilteredAccessSet`.
+    if let Ok(mut mut_untyped) = unsafe { ec.get_mut_by_id(comp_id) } {
+        mut_untyped.set_changed();
+    }
+    if !is_sparse
+        && let Some(table) = storages.tables.get(loc.table_id)
+        && let Some(col) = table.get_column(comp_id)
+        && let Some(summary) = col.get_summary_tick()
+    {
+        summary.set(this_run);
+    }
 }
 
 /// Returns `true` if `arch` satisfies every required and `without` term in `query`.

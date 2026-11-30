@@ -506,6 +506,7 @@ fn wasm_types_math_intrinsics_strings_options_and_control_flow() {
         symbol: "custom_ext_leaf".into(),
         params: vec![MirType::F32],
         ret: MirType::F32,
+        ..kratu::HostFnSig::default()
     });
 
     let src = r#"

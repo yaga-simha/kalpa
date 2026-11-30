@@ -102,6 +102,7 @@ fn bench_schema() -> &'static HostSchema {
             symbol: "noise_fbm3".into(),
             params: vec![MirType::Vec3, MirType::U32],
             ret: MirType::F32,
+            ..HostFnSig::default()
         });
         schema
     })

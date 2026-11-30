@@ -10,16 +10,16 @@ use kalpa_abi::{
     ABI_VERSION, COL_FLAG_OPTIONAL, COL_FLAG_READ, COL_FLAG_SPARSE, COL_FLAG_UNTRACKED,
     COL_FLAG_WRITE, COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE,
     COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, LOCAL_COMP_HANDLE_BIT, OBS_FLAG_ON_ADD,
-    OBS_FLAG_ON_REMOVE, QUERY_KIND_ECS, QUERY_KIND_MESSAGE, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT,
-    RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES, RESOLVE_KIND_STATE, SYS_FLAG_ONCE_POST,
-    SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH,
-    TERM_FILTER_WITHOUT,
+    OBS_FLAG_ON_REMOVE, QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET,
+    RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES,
+    RESOLVE_KIND_STATE, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL,
+    TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH, TERM_FILTER_WITHOUT,
 };
 
 use crate::backend_types::KratuError;
 use crate::mir::{
     MirExpr, MirField, MirModule, MirObserverKind, MirOncePhase, MirQueryAccess, MirQueryChain,
-    MirResParam, MirSink, MirSpawn, MirStmt, align_up,
+    MirResParam, MirSink, MirSpawn, MirStmt, MirWhenCond, align_up,
 };
 
 /// `wasm32` `ModuleDesc` exact byte size (`56 B`, align `4`).
@@ -65,9 +65,17 @@ pub(crate) struct WasmHandlePatch {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnitPlan {
     pub(crate) in_state_res_idx: HashMap<String, u32>,
+    pub(crate) base_in_states: Vec<String>,
     pub(crate) queries_offset: u32,
     pub(crate) res_offset: u32,
     pub(crate) res_count: u32,
+}
+
+pub(crate) struct WasmWhenWrapperPlan {
+    pub(crate) sched_idx: usize,
+    pub(crate) target_sys_idx: usize,
+    pub(crate) cond: MirWhenCond,
+    pub(crate) in_state_res_idx: HashMap<String, u32>,
 }
 
 #[derive(Default)]
@@ -194,6 +202,7 @@ pub(crate) struct WasmModuleData {
     pub(crate) has_runnables: bool,
     pub(crate) sys_plans: Vec<UnitPlan>,
     pub(crate) obs_plans: Vec<UnitPlan>,
+    pub(crate) when_wrappers: Vec<WasmWhenWrapperPlan>,
     pub(crate) str_pool: StrPool,
     pub(crate) default_slices: BTreeMap<Vec<u8>, u32>,
     defaults_bytes: Vec<u8>,
@@ -224,6 +233,7 @@ impl WasmModuleData {
     pub(crate) fn build(
         mir: &MirModule,
         sys_table_indices: &[u32],
+        when_table_indices: &[Option<u32>],
         obs_table_indices: &[u32],
     ) -> Result<Self, KratuError> {
         let mut str_pool = StrPool::default();
@@ -379,6 +389,13 @@ impl WasmModuleData {
                 for q in queries {
                     let first_qt = sections[SecId::QTerms as usize].len();
                     let mut count = 0u32;
+                    if let Some(rt) = &q.relation_target {
+                        count += 1;
+                        let h_idx = intern_handle(&mut str_pool, RESOLVE_KIND_REL, &rt.rel_name);
+                        let qt = &mut sections[SecId::QTerms as usize];
+                        qt.patched_handle(SecId::QTerms, h_idx, &mut post_type_reg_patches);
+                        qt.u32(TERM_FILTER_WITH);
+                    }
                     for t in q
                         .terms
                         .iter()
@@ -395,13 +412,18 @@ impl WasmModuleData {
                         let h_idx = intern_handle(&mut str_pool, rkind, &t.comp_name);
                         let qt = &mut sections[SecId::QTerms as usize];
                         qt.patched_handle(SecId::QTerms, h_idx, &mut post_type_reg_patches);
-                        qt.u32(query_term_flags(t.access, t.sparse));
+                        qt.u32(query_term_flags(
+                            t.access,
+                            t.sparse || q.relation_target.is_some(),
+                        ));
                     }
                     let qd = &mut sections[SecId::Queries as usize];
                     qd.opt_ptr32((count > 0).then_some((SecId::QTerms, first_qt)));
                     qd.u32(count);
                     qd.u32(if q.is_message {
                         QUERY_KIND_MESSAGE
+                    } else if q.relation_target.is_some() {
+                        QUERY_KIND_RELATION_TARGET
                     } else {
                         QUERY_KIND_ECS
                     });
@@ -420,15 +442,16 @@ impl WasmModuleData {
                 }
                 let mut in_states = Vec::new();
                 collect_in_states_stmts(body, &mut in_states);
-                for st_name in in_states {
+                for st_name in &in_states {
                     plan.in_state_res_idx
                         .insert(st_name.clone(), plan.res_count);
-                    let h_idx = intern_handle(&mut str_pool, RESOLVE_KIND_STATE, &st_name);
+                    let h_idx = intern_handle(&mut str_pool, RESOLVE_KIND_STATE, st_name);
                     let rb = &mut sections[SecId::Res as usize];
                     rb.patched_handle(SecId::Res, h_idx, &mut post_type_reg_patches);
                     rb.u32(COL_FLAG_READ);
                     plan.res_count += 1;
                 }
+                plan.base_in_states = in_states;
                 plan
             };
 
@@ -469,7 +492,8 @@ impl WasmModuleData {
             .enumerate()
             .map(|(i, s)| (s.name.as_str(), i))
             .collect();
-        for sched in &sched_entries {
+        let mut when_wrappers = Vec::new();
+        for (sched_i, sched) in sched_entries.iter().enumerate() {
             let Some(&s_idx) = sys_idx_by_name.get(sched.system.as_str()) else {
                 return Err(KratuError::Codegen(format!(
                     "schedule references unknown system `{}`",
@@ -478,6 +502,63 @@ impl WasmModuleData {
             };
             let mir_sys = &mir.systems[s_idx];
             let plan = &sys_plans[s_idx];
+
+            let (table_idx, res_offset, res_count) = if let Some(cond) = &sched.when_cond {
+                let wt = when_table_indices
+                    .get(sched_i)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| KratuError::Codegen("missing wasm when wrapper slot".into()))?;
+                let mut cond_states = Vec::new();
+                cond.collect_in_states(&mut cond_states);
+                let extra_states: Vec<String> = cond_states
+                    .into_iter()
+                    .filter(|s| !plan.in_state_res_idx.contains_key(s))
+                    .collect();
+                let (ro, rc, map) = if extra_states.is_empty() {
+                    (
+                        plan.res_offset,
+                        plan.res_count,
+                        plan.in_state_res_idx.clone(),
+                    )
+                } else {
+                    let ro = sections[SecId::Res as usize].len();
+                    let mut rc = 0u32;
+                    for p in &mir_sys.params {
+                        let h_idx = intern_handle(&mut str_pool, RESOLVE_KIND_RES, &p.res_name);
+                        let flags = if p.mutable {
+                            COL_FLAG_WRITE | COL_FLAG_READ
+                        } else {
+                            COL_FLAG_READ
+                        };
+                        let rb = &mut sections[SecId::Res as usize];
+                        rb.patched_handle(SecId::Res, h_idx, &mut post_type_reg_patches);
+                        rb.u32(flags);
+                        rc += 1;
+                    }
+                    let mut map =
+                        HashMap::with_capacity(plan.base_in_states.len() + extra_states.len());
+                    for st_name in plan.base_in_states.iter().chain(&extra_states) {
+                        map.insert(st_name.clone(), rc);
+                        let h_idx = intern_handle(&mut str_pool, RESOLVE_KIND_STATE, st_name);
+                        let rb = &mut sections[SecId::Res as usize];
+                        rb.patched_handle(SecId::Res, h_idx, &mut post_type_reg_patches);
+                        rb.u32(COL_FLAG_READ);
+                        rc += 1;
+                    }
+                    (ro, rc, map)
+                };
+                when_wrappers.push(WasmWhenWrapperPlan {
+                    sched_idx: sched_i,
+                    target_sys_idx: s_idx,
+                    cond: cond.clone(),
+                    in_state_res_idx: map,
+                });
+                (wt, ro, rc)
+            } else {
+                (sys_table_indices[s_idx], plan.res_offset, plan.res_count)
+            };
+
             let name = str_pool.intern(&sched.system);
             let sched_name = str_pool.intern(&sched.schedule);
             let set = sched.set_name.as_deref().map(|s| str_pool.intern(s));
@@ -499,11 +580,11 @@ impl WasmModuleData {
             sb.opt_str_view32(set);
             sb.opt_str_view32(before);
             sb.opt_str_view32(after);
-            sb.table_ptr32(sys_table_indices[s_idx]);
+            sb.table_ptr32(table_idx);
             sb.opt_ptr32(
                 (!mir_sys.queries.is_empty()).then_some((SecId::Queries, plan.queries_offset)),
             );
-            sb.opt_ptr32((plan.res_count > 0).then_some((SecId::Res, plan.res_offset)));
+            sb.opt_ptr32((res_count > 0).then_some((SecId::Res, res_offset)));
 
             for st_pair in [s_h, w_h] {
                 if let Some((h_idx, var)) = st_pair {
@@ -514,7 +595,7 @@ impl WasmModuleData {
                 }
             }
             sb.u16(mir_sys.queries.len() as u16);
-            sb.u16(plan.res_count as u16);
+            sb.u16(res_count as u16);
             let par = if mir_sys.is_par { SYS_FLAG_PARALLEL } else { 0 };
             let once = match sched.once_phase {
                 Some(MirOncePhase::Pre) => SYS_FLAG_ONCE_PRE,
@@ -616,6 +697,7 @@ impl WasmModuleData {
             has_runnables,
             sys_plans,
             obs_plans,
+            when_wrappers,
             str_pool,
             default_slices,
             defaults_bytes,
@@ -955,6 +1037,14 @@ fn walk_stmts<'a, F: FnMut(WalkItem<'a>)>(stmts: &'a [MirStmt], f: &mut F) {
                 walk_expr(payload, f);
             }
             MirStmt::SendMsg { payload, .. } => walk_expr(payload, f),
+            MirStmt::LetPat {
+                expr, else_body, ..
+            } => {
+                walk_expr(expr, f);
+                if let Some(eb) = else_body {
+                    walk_stmts(eb, f);
+                }
+            }
             MirStmt::QueryChain(q) => walk_query(q, f),
             MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
                 for a in args {
@@ -1033,7 +1123,7 @@ fn walk_query<'a, F: FnMut(WalkItem<'a>)>(q: &'a MirQueryChain, f: &mut F) {
             walk_expr(expr, f);
         }
         MirSink::Any { expr } => walk_expr(expr, f),
-        MirSink::Despawn | MirSink::Count => {}
+        MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => {}
     }
 }
 
@@ -1058,6 +1148,7 @@ fn walk_expr<'a, F: FnMut(WalkItem<'a>)>(e: &'a MirExpr, f: &mut F) {
         MirExpr::ConstructVec { elems, .. }
         | MirExpr::ConstructMat { elems }
         | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
         | MirExpr::MathIntrinsic { args: elems, .. }
         | MirExpr::ExternFnCall { args: elems, .. }
         | MirExpr::HelperFnCall { args: elems, .. } => {
@@ -1065,11 +1156,13 @@ fn walk_expr<'a, F: FnMut(WalkItem<'a>)>(e: &'a MirExpr, f: &mut F) {
                 walk_expr(el, f);
             }
         }
-        MirExpr::ConstructStruct { field_writes, .. } => {
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
             for (_, ex) in field_writes {
                 walk_expr(ex, f);
             }
         }
+        MirExpr::FrameTimeWrappedSecs { period, .. } => walk_expr(period, f),
         MirExpr::OptionMethod { expr, default, .. } => {
             walk_expr(expr, f);
             if let Some(d) = default {

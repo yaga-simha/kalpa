@@ -102,6 +102,7 @@ pub(crate) fn is_expr_kind(kind: SyntaxKind) -> bool {
         kind,
         SyntaxKind::Path
             | SyntaxKind::ParenExpr
+            | SyntaxKind::TupleExpr
             | SyntaxKind::ArrayExpr
             | SyntaxKind::UnaryExpr
             | SyntaxKind::BinaryExpr
@@ -110,6 +111,7 @@ pub(crate) fn is_expr_kind(kind: SyntaxKind) -> bool {
             | SyntaxKind::FieldExpr
             | SyntaxKind::IndexExpr
             | SyntaxKind::StructLitExpr
+            | SyntaxKind::RefExpr
             | SyntaxKind::InStateExpr
             | SyntaxKind::SomeExpr
             | SyntaxKind::IfExpr
@@ -199,6 +201,19 @@ pub(super) fn first_ident_name_span(node: &SyntaxNode) -> Option<(String, Range<
     first_ident(node).map(|t| (t.text().to_owned(), token_span(&t)))
 }
 
+/// Returns the `prefab` declaration name token (skipping the leading contextual `prefab` keyword).
+pub(crate) fn prefab_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::Ident)
+        .nth(1)
+}
+
+/// Returns `(name, byte_span)` for a `PrefabDecl` node.
+pub(super) fn prefab_name_span(node: &SyntaxNode) -> Option<(String, Range<usize>)> {
+    prefab_name_token(node).map(|t| (t.text().to_owned(), token_span(&t)))
+}
+
 /// Returns the last direct `Ident` token of `node` (e.g. the field/method name in `base.field`).
 pub(super) fn last_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
     node.children_with_tokens()
@@ -284,17 +299,12 @@ pub(crate) fn binary_op_kind(node: &SyntaxNode) -> Option<SyntaxKind> {
         })
 }
 
-/// Parses a Kratu integer literal (`42`, `0xDEAD_BEEF_u32`, `0b1010`, `0o755`, `10_f32`)
-/// into `(magnitude, optional_type_suffix)`.
+/// Parses a Kratu integer literal (`42`, `0xDEAD_BEEF_u32`, `0xffu32`, `0b1010`, `0o755`, `10_f32`)
+/// into `(magnitude, optional_normalized_type_suffix)`.
 ///
 /// Returns `None` if the literal overflows `u64` or contains invalid digits for its radix.
-pub(crate) fn parse_int_u64(raw: &str) -> Option<(u64, Option<&str>)> {
-    let (body, suf) = split_numeric_suffix(
-        raw,
-        &[
-            "_u8", "_u16", "_u32", "_u64", "_i8", "_i16", "_i32", "_i64", "_f32", "_f64",
-        ],
-    );
+pub(crate) fn parse_int_u64(raw: &str) -> Option<(u64, Option<&'static str>)> {
+    let (body, suf) = split_int_suffix(raw);
     let clean: String = body.chars().filter(|&c| c != '_').collect();
     let val = if let Some(h) = clean.strip_prefix("0x") {
         u64::from_str_radix(h, 16).ok()?
@@ -308,19 +318,67 @@ pub(crate) fn parse_int_u64(raw: &str) -> Option<(u64, Option<&str>)> {
     Some((val, suf))
 }
 
-/// Parses a Kratu floating-point literal (`1.5`, `3.14_f64`, `1_000.0_f32`) into `(value, suffix)`.
-pub(crate) fn parse_float_f64(raw: &str) -> Option<(f64, Option<&str>)> {
-    let (body, suf) = split_numeric_suffix(raw, &["_f32", "_f64"]);
+/// Parses a Kratu floating-point literal (`1.5`, `3.14_f64`, `0.5f32`, `1_000.0_f32`) into `(value, suffix)`.
+pub(crate) fn parse_float_f64(raw: &str) -> Option<(f64, Option<&'static str>)> {
+    let (body, suf) = split_float_suffix(raw);
     let clean: String = body.chars().filter(|&c| c != '_').collect();
     Some((clean.parse::<f64>().ok()?, suf))
 }
 
-/// Splits an optional trailing Kratu type suffix (`_u32`, `_f64`, ...) off a numeric literal.
-fn split_numeric_suffix<'a>(raw: &'a str, allowed: &[&str]) -> (&'a str, Option<&'a str>) {
-    if let Some(idx) = raw.rfind('_') {
-        let candidate = &raw[idx..];
-        if allowed.contains(&candidate) {
-            return (&raw[..idx], Some(candidate));
+/// Splits an optional trailing Kratu type suffix (`_u32` / `u32`, ...) off an integer literal.
+fn split_int_suffix(raw: &str) -> (&str, Option<&'static str>) {
+    const UNDERSCORE: &[(&str, &str)] = &[
+        ("_u8", "_u8"),
+        ("_u16", "_u16"),
+        ("_u32", "_u32"),
+        ("_u64", "_u64"),
+        ("_i8", "_i8"),
+        ("_i16", "_i16"),
+        ("_i32", "_i32"),
+        ("_i64", "_i64"),
+        ("_f32", "_f32"),
+        ("_f64", "_f64"),
+    ];
+    for &(pat, norm) in UNDERSCORE {
+        if let Some(body) = raw.strip_suffix(pat) {
+            return (body, Some(norm));
+        }
+    }
+    const BARE_INT: &[(&str, &str)] = &[
+        ("u8", "_u8"),
+        ("u16", "_u16"),
+        ("u32", "_u32"),
+        ("u64", "_u64"),
+        ("i8", "_i8"),
+        ("i16", "_i16"),
+        ("i32", "_i32"),
+        ("i64", "_i64"),
+    ];
+    for &(pat, norm) in BARE_INT {
+        if let Some(body) = raw.strip_suffix(pat) {
+            return (body, Some(norm));
+        }
+    }
+    if !raw.starts_with("0x") {
+        for &(pat, norm) in &[("f32", "_f32"), ("f64", "_f64")] {
+            if let Some(body) = raw.strip_suffix(pat) {
+                return (body, Some(norm));
+            }
+        }
+    }
+    (raw, None)
+}
+
+/// Splits an optional trailing Kratu float suffix (`_f32`/`f32`, `_f64`/`f64`) off a float literal.
+fn split_float_suffix(raw: &str) -> (&str, Option<&'static str>) {
+    for &(pat, norm) in &[
+        ("_f32", "_f32"),
+        ("_f64", "_f64"),
+        ("f32", "_f32"),
+        ("f64", "_f64"),
+    ] {
+        if let Some(body) = raw.strip_suffix(pat) {
+            return (body, Some(norm));
         }
     }
     (raw, None)

@@ -1,0 +1,362 @@
+================================================================================
+Phase 0 Extensions: Opaque Resources, Tagged Payloads, Relations, Fuel, Suffixes
+================================================================================
+
+module test::phase0_ext;
+
+extern opaque resource SpatialWorld, PhysicsPipeline;
+extern fn avian::raycast(world: &SpatialWorld, origin: vec3, dir: vec3, max_dist: f32) -> Option<RaycastHit>;
+extern fn avian::apply_impulse(world: &mut SpatialWorld, body: Entity, impulse: vec3);
+
+relation TargetOf;
+
+enum Shape {
+    Empty = 0,
+    Circle { radius: f32 = 1.0 },
+    Box { half_extents: vec3 = vec3(0.5, 0.5, 0.5) },
+}
+
+state Mode {
+    @default Ready,
+    Active { round: u32 = 1 },
+}
+
+fsm RaiderAi for entity query(tf: &Transform) {
+    @default Patrol,
+    Attack {
+        remaining: f32 = 0.75,
+    } {
+        tick |c| {
+            let x = c.tf.translation.x;
+        }
+    },
+    transition Patrol -> Attack when |c| c.tf.translation.x > 0.0;
+}
+
+@fuel(2048)
+sys inspect_physics(world: &SpatialWorld) {
+    let a = 16u32;
+    let b = 16_u32;
+    let c = 0.5f32;
+    let d = 0.5_f32;
+    let shape = Shape::Circle { radius: c + d };
+
+    match shape {
+        Shape::Circle { radius } => {
+            let r = radius;
+        }
+        Shape::Box { half_extents: he } => {
+            let v = he.x;
+        }
+        Shape::Empty => {}
+    }
+
+    if let Shape::Circle { radius, .. } = shape {
+        let hit = avian::raycast(world, vec3::ZERO, vec3::Y, radius);
+    }
+
+    let root = Entity::from_raw(0u32);
+    let child_count = query(e: Entity).children_of(root).count();
+    let rel_count = query(e: Entity).related_from<TargetOf>(root).count();
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (path
+    (identifier)
+    (identifier))
+  (extern_declaration
+    (path
+      (identifier))
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier)))))
+    (type
+      (option_type
+        (type
+          (path
+            (identifier))))))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))
+      (parameter
+        (identifier)
+        (type
+          (path)))
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))))
+  (relation_declaration
+    (identifier))
+  (enum_declaration
+    (identifier)
+    (enum_variant
+      (identifier)
+      (int_literal))
+    (enum_variant
+      (identifier)
+      (field_block
+        (field_declaration
+          (identifier)
+          (type
+            (path
+              (identifier)))
+          (float_literal))))
+    (enum_variant
+      (identifier)
+      (field_block
+        (field_declaration
+          (identifier)
+          (type
+            (path
+              (identifier)))
+          (call_expression
+            (path
+              (identifier))
+            (argument_list
+              (float_literal)
+              (float_literal)
+              (float_literal)))))))
+  (state_declaration
+    (identifier)
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier))
+    (state_variant
+      (identifier)
+      (field_block
+        (field_declaration
+          (identifier)
+          (type
+            (path
+              (identifier)))
+          (int_literal)))))
+  (fsm_declaration
+    (identifier)
+    (query_source
+      (query_term
+        (identifier)
+        (path
+          (identifier))))
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier))
+    (state_variant
+      (identifier)
+      (field_block
+        (field_declaration
+          (identifier)
+          (type
+            (path
+              (identifier)))
+          (float_literal)))
+      (fsm_variant_body
+        (fsm_hook
+          (closure
+            (identifier)
+            (block
+              (let_statement
+                (identifier)
+                (field_expression
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (identifier))))))))
+    (fsm_transition
+      (identifier)
+      (identifier)
+      (identifier)
+      (binary_expression
+        (field_expression
+          (field_expression
+            (field_expression
+              (path
+                (identifier)))
+            (field_expression)
+            (field_expression
+              (identifier)))
+          (field_expression)
+          (field_expression
+            (identifier)))
+        (field_expression)
+        (field_expression
+          (identifier)))
+      (binary_expression)
+      (binary_expression
+        (float_literal))))
+  (attribute
+    (identifier)
+    (int_literal))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (int_literal))
+      (let_statement
+        (identifier)
+        (int_literal))
+      (let_statement
+        (identifier)
+        (float_literal))
+      (let_statement
+        (identifier)
+        (float_literal))
+      (let_statement
+        (identifier)
+        (struct_expression
+          (path
+            (identifier)
+            (identifier))
+          (field_initializer_list
+            (field_initializer
+              (identifier)
+              (binary_expression
+                (path
+                  (identifier))
+                (path
+                  (identifier)))))))
+      (expression_statement
+        (match_expression
+          (path
+            (identifier))
+          (match_arm
+            (pattern
+              (struct_pattern
+                (path
+                  (identifier)
+                  (identifier))
+                (field_pattern
+                  (identifier))))
+            (block
+              (let_statement
+                (identifier)
+                (path
+                  (identifier)))))
+          (match_arm
+            (pattern
+              (struct_pattern
+                (path
+                  (identifier)
+                  (identifier))
+                (field_pattern
+                  (identifier)
+                  (pattern
+                    (path
+                      (identifier))))))
+            (block
+              (let_statement
+                (identifier)
+                (field_expression
+                  (path
+                    (identifier))
+                  (identifier)))))
+          (match_arm
+            (pattern
+              (path
+                (identifier)
+                (identifier)))
+            (block))))
+      (expression_statement
+        (if_expression
+          (pattern
+            (struct_pattern
+              (path
+                (identifier)
+                (identifier))
+              (field_pattern
+                (identifier))
+              (field_pattern)))
+          (path
+            (identifier))
+          (block
+            (let_statement
+              (identifier)
+              (call_expression
+                (path
+                  (identifier)
+                  (identifier))
+                (argument_list
+                  (path
+                    (identifier))
+                  (path
+                    (identifier)
+                    (identifier))
+                  (path
+                    (identifier)
+                    (identifier))
+                  (path
+                    (identifier))))))))
+      (let_statement
+        (identifier)
+        (call_expression
+          (path
+            (identifier))
+          (argument_list
+            (int_literal))))
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (path
+              (identifier)))
+          (chain_op)))
+      (let_statement
+        (identifier)
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)))
+          (chain_op
+            (path
+              (identifier))
+            (path
+              (identifier)))
+          (chain_op))))))

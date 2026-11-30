@@ -50,7 +50,7 @@ pub(crate) fn fmt_card(header: &str, summary: &str, example: &str) -> String {
 ///
 /// # How It Delivers
 /// Matches `name` (without the leading `@`) against supported attributes (`meta`, `default`,
-/// `sparse`, `no_pad`, `par`) and formats a card via [`fmt_card`].
+/// `sparse`, `no_pad`, `par`, `immutable`) and formats a card via [`fmt_card`].
 ///
 /// # Outcomes
 /// Returns `Some(markdown)` for known attributes or `None` for unrecognized names.
@@ -80,6 +80,16 @@ pub(crate) fn attr_doc(name: &str) -> Option<String> {
             "@par",
             "Asserts at compile time that a `sys` is safe to execute in parallel across Bevy's `ComputeTaskPool` (`E0202` if violated by conflicting access or sequential-only operations).",
             "@par\nsys integrate(time: &FrameTime) {\n    let dt = time.fixed_dt;\n    query(tf: &mut Transform, vel: &Velocity)\n        .update(|c| { c.tf.translation += c.vel.linear * dt; });\n}",
+        ),
+        "immutable" => (
+            "@immutable",
+            "Marks a user `component` as immutable (`#[component(immutable)]` in Bevy `0.20.1`). Forbids `&mut` / `?&mut` / `Option<&mut ...>` queries (`E0302`) while still permitting `spawn`, `insert` (overwrite), `remove`, and shared `&` reads.",
+            "@immutable\ncomponent Stats {\n    power: u32 = 10,\n}\n\n// Allowed: read queries + insert/remove\n// Forbidden: query(s: &mut Stats) -> E0302",
+        ),
+        "fuel" => (
+            "@fuel(N)",
+            "Overrides the default `65_536` per-invocation JIT `loop_fuel` budget on a `sys` or `on` observer for bounded `for` loops.",
+            "@fuel(4096)\nsys heavy_scan {\n    for i in 0..1024 {\n        // bounded loop using custom fuel budget\n    }\n}",
         ),
         _ => return None,
     };
@@ -209,10 +219,10 @@ pub(crate) fn hard_keyword_doc(kw: &str, prev: Option<&str>, next: Option<&str>)
             "state MatchState { @default Ready, Active }\n\nsubstate RoundStep of MatchState::Active {\n    @default Spawning,\n    Fighting,\n    Cooldown,\n}",
         ),
         "fsm" => (
-            "fsm Name(res: &Res) for entity [require(...)] [query(...)] { @default A, B  transition A -> B when ... [do |c| ...]; }",
+            "fsm Name(res: &Res) for entity [require(...)] [query(...)] { @default A { on_enter |...| { ... } tick |...| { ... } on_exit |...| { ... } }, B  transition A -> B when ... [do |c| ...]; }",
             "Per-Entity Finite State Machine",
-            "Declarative sugar that desugars into a 1-byte `#[repr(u8)]` `Component` enum plus a single fused transition `sys` (schedule the `fsm` by name inside a `schedule` block!).",
-            "fsm GuardAi(time: &FrameTime) for entity query(hp: &Health) {\n    @default Patrol,\n    Alert,\n    Flee,\n\n    transition Patrol -> Alert when |c| c.hp.current < 80.0;\n    transition Alert -> Flee when |c| c.hp.current < 20.0;\n}\n\nschedule FixedUpdate { GuardAi }",
+            "Declarative sugar that desugars into a 1-byte `#[repr(u8)]` `Component` enum plus a single fused `sys` (schedule the `fsm` by name inside a `schedule` block!). Variants may declare optional `on_enter`, `tick`, and `on_exit` behavior hooks alongside `transition` rules.",
+            "fsm GuardAi(time: &FrameTime) for entity query(hp: &mut Health) {\n    @default Patrol {\n        tick |(hp)| { hp.regen += 0.1 * time.fixed_dt; }\n    },\n    Alert {\n        on_enter |c| { warn!(\"Alert! hp={}\", c.hp.current); }\n    },\n\n    transition Patrol -> Alert when |(_, hp)| hp.current < 80.0;\n}\n\nschedule FixedUpdate { GuardAi }",
         ),
         "relation" => (
             "relation Name;",
@@ -256,11 +266,17 @@ pub(crate) fn hard_keyword_doc(kw: &str, prev: Option<&str>, next: Option<&str>)
             "Declares a pure, non-recursive module-local helper function. Cannot access ECS queries, resources, or commands (keeps `SystemParam` borrows transparent) and is banned from recursion (`E0206`).",
             "fn pulse_01(t: f32, freq: f32) -> f32 {\n    0.5 + 0.5 * sin(t * freq)\n}",
         ),
+        "prefab" => (
+            "prefab Name(param: Type, ...) { Comp { ... }, ..Base(...), children [ ... ] }",
+            "Compile-Time Entity Prefab Template",
+            "Declares a reusable, compile-time-expanded entity bundle template with POD parameters, nested `..Other(...)` composition, and optional `children [...]`. Expands inline inside `spawn`, `spawn_batch`, `.spawn(...)`, and other `prefab`s with zero runtime overhead.",
+            "prefab Turret(pos: vec3) {\n    EntityName(\"turret\"),\n    Transform { translation: pos },\n}\n\nsys setup {\n    spawn { ..Turret(vec3(5.0, 0.0, 0.0)) };\n}",
+        ),
         "let" => (
-            "let [mut] name[: Type] = expr;",
-            "Local Variable Binding",
-            "Binds a stack-allocated local value (immutable by default; add `mut` to allow reassignment). Zero heap allocation.",
-            "let speed: f32 = 4.5;\nlet mut total = 0_i32;\ntotal += 1;",
+            "let [mut] pat[: Type] = expr [else { return; }];",
+            "Local Variable / Pattern Binding",
+            "Binds a stack-allocated local value or destructured tuple / `Option` pattern (`let (a, b) = pair;`, `let Some(p) = single(...) else { return; };`). Immutable by default; zero heap allocation.",
+            "let speed: f32 = 4.5;\nlet Some((tf, hp)) = single(tf: &Transform, hp: &Health).with<Hero>() else {\n    return;\n};",
         ),
         "mut" => (
             "let mut x = ...;  |  res: &mut Resource  |  comp: &mut Component",
@@ -357,10 +373,16 @@ pub(crate) fn hard_keyword_doc(kw: &str, prev: Option<&str>, next: Option<&str>)
 pub(crate) fn contextual_keyword_doc(kw: &str) -> Option<String> {
     let (sig, title, summary, ex) = match kw {
         "query" => (
-            "query(e: Entity, a: &CompA, b: &mut CompB, opt: ?&CompC).stage()...",
+            "query(e: Entity, a: &CompA, b: &mut CompB, opt: ?&CompC | Option<&CompC>).stage()...",
             "Fluent ECS Archetype Query",
-            "Builds a zero-allocation push query over Bevy archetype chunks (`?` marks optional `Option<&T>`/`Option<&mut T>` access). Chain filters (`.with<T>()`, `.without<T>()`, `.changed<T>()`, `.filter(...)`) into a terminal sink (`.update(...)`, `.for_each(...)`, `.reduce(...)`, `.count()`, `.any(...)`, `.despawn()`).",
-            "query(e: Entity, tf: &mut Transform, vel: &Velocity)\n    .with<Active>()\n    .without<Frozen>()\n    .filter(|c| length(c.vel.linear) > 0.01)\n    .update(|c| {\n        c.tf.translation += c.vel.linear * 0.016;\n    });",
+            "Builds a zero-allocation push query over Bevy archetype chunks (`?&T`/`?&mut T` or `Option<&T>`/`Option<&mut T>` mark optional access). Closures support both cursor binding `|c|` and positional tuple destructuring `|(e, a, b, opt)|`. Chain filters (`.with<T>()`, `.without<T>()`, `.changed<T>()`, `.filter(...)`) into a terminal sink (`.update(...)`, `.for_each(...)`, `.reduce(...)`, `.count()`, `.any(...)`, `.despawn()`).",
+            "query(e: Entity, tf: &mut Transform, vel: &Velocity)\n    .with<Active>()\n    .without<Frozen>()\n    .filter(|(_, _, vel)| length(vel.linear) > 0.01)\n    .update(|(_, tf, vel)| {\n        tf.translation += vel.linear * 0.016;\n    });",
+        ),
+        "single" => (
+            "single(a: &CompA, ...)[.with<T>() | .without<T>() | .changed<T>() | .added<T>() | .filter(...) | .named(...)]",
+            "Singleton Entity Snapshot Query",
+            "Evaluates a read-only ECS query returning `Some(val)` / `Some((v0, v1, ...))` when **exactly 1** entity matches and `None` when `0` or `>= 2` entities match (graduating to `Option<Single<D, F>>` when unfiltered/non-aliased). Pair with `let Some(x) = single(...) else { return; };`.",
+            "sys track_hero {\n    let Some(hero_tf) = single(tf: &Transform).with<Hero>() else {\n        return;\n    };\n    info!(\"Hero y={}\", hero_tf.translation.y);\n}",
         ),
         "messages" => (
             "messages<MessageType>().filter(...).for_each(|m| { ... })",
@@ -380,6 +402,12 @@ pub(crate) fn contextual_keyword_doc(kw: &str) -> Option<String> {
             "Links a `substate` declaration to the specific `ParentState::Variant` in which the substate is active.",
             "substate CombatMode of MatchState::Active {\n    @default Intro,\n    Battle,\n}",
         ),
+        "opaque" => (
+            "extern opaque resource Name;",
+            "Non-POD Opaque Host Resource",
+            "Declares a non-POD host Bevy resource (such as `SpatialWorld`) borrowed exclusively via `&Name` / `&mut Name` (`Slot 4 res_ptr`) and passed by reference to direct-linked `extern fn` helpers.",
+            "extern opaque resource SpatialWorld;\nextern fn avian::raycast(world: &SpatialWorld, origin: vec3, dir: vec3, max_dist: f32) -> Option<RaycastHit>;",
+        ),
         "transition" => (
             "transition FromVariant -> ToVariant when |c| cond [do |c| { ... }];",
             "FSM Transition Rule",
@@ -387,16 +415,34 @@ pub(crate) fn contextual_keyword_doc(kw: &str) -> Option<String> {
             "fsm DoorFsm for entity query(sensor: &Proximity) {\n    @default Closed,\n    Open,\n    transition Closed -> Open when |c| c.sensor.dist < 2.0;\n    transition Open -> Closed when |c| c.sensor.dist >= 2.5;\n}",
         ),
         "when" => (
-            "schedule Update when in_state(S::V) { ... }  |  transition A -> B when cond;",
+            "schedule Update when in_state(S::A) || !in_state(S::B) { ... }  |  transition A -> B when cond;",
             "Run Condition / Transition Guard",
-            "Attaches a boolean run condition (`run_if` in Bevy) to a `schedule`, `set`, `chain`, or scheduled system, or guards an `fsm` `transition`.",
-            "schedule FixedUpdate when in_state(GameState::Running) {\n    physics_step,\n}",
+            "Attaches a boolean run condition (`run_if` in Bevy) to a `schedule`, `set`, `chain`, or scheduled system (supporting `in_state(S::V)` combined with `&&`, `||`, `!`, and `()`), or guards an `fsm` `transition`.",
+            "schedule FixedUpdate when in_state(GameState::Running) && !in_state(Pause::Paused) {\n    physics_step,\n}",
         ),
         "do" => (
             "transition A -> B when |c| cond do |c| { ... };",
             "FSM Transition Action",
-            "Executes an optional action closure (emitting events, messages, or entity commands) at the moment an `fsm` entity transitions from `A` to `B`.",
+            "Executes an optional action closure (emitting events, messages, or entity commands) at the moment an `fsm` entity transitions from `A` to `B` (after `A.on_exit` and before `B.on_enter`).",
             "transition Armed -> Exploded when |c| c.timer.left <= 0.0 do |c| {\n    trigger(Explosion { radius: 5.0 });\n};",
+        ),
+        "on_enter" => (
+            "Variant { on_enter |c| { ... } }",
+            "FSM State Entry Hook",
+            "Runs when an `fsm` entity transitions into this variant (after `from.on_exit`, state assignment, and transition `do`). Does not run when spawning directly in `@default`. Supports `|c|`, destructured `|(a, b)|`, or `||`; `return;` exits only this hook.",
+            "fsm BossAi for entity query(tf: &mut Transform, b: &mut Boss) {\n    @default Orbiting,\n    Staggered {\n        on_enter |(_, b)| { b.timer = 1.0; }\n    },\n    transition Orbiting -> Staggered when |(_, b)| b.stagger;\n}",
+        ),
+        "tick" => (
+            "Variant { tick |c| { ... } }",
+            "FSM Per-Tick State Hook",
+            "Runs once per scheduled tick while an `fsm` entity is in this variant, before evaluating outgoing `transition` guards. Supports `|c|`, destructured `|(a, b)|`, or `||`; `return;` exits only this hook.",
+            "fsm Mover for entity query(tf: &mut Transform, d: &mut Data) {\n    @default Patrol {\n        tick |(tf, d)| {\n            tf.translation.x += 1.0;\n            d.ticks += 1;\n        }\n    },\n}",
+        ),
+        "on_exit" => (
+            "Variant { on_exit |c| { ... } }",
+            "FSM State Exit Hook",
+            "Runs when an `fsm` entity transitions out of this variant, immediately before assigning the new state, running transition `do`, and running the target variant's `on_enter`. Supports `|c|`, destructured `|(a, b)|`, or `||`; `return;` exits only this hook.",
+            "fsm UnitState for entity query(st: &mut UnitStats) {\n    Moving {\n        on_exit |(st)| {\n            send(TurnEvent { code: 2 });\n        }\n    },\n    Exhausted,\n    transition Moving -> Exhausted when |(st)| st.done;\n}",
         ),
         "set" => (
             "set set_name [before(...)|after(...)] [when ...] { sys_a, sys_b }",
@@ -431,8 +477,8 @@ pub(crate) fn contextual_keyword_doc(kw: &str) -> Option<String> {
         "in_state" => (
             "in_state(StateName::Variant) -> bool",
             "World State Predicate",
-            "Checks whether `StateName` is currently in `Variant`. Usable both in `schedule ... when in_state(...)` run conditions and inside `sys` expressions.",
-            "schedule FixedUpdate when in_state(MatchState::Active) {\n    step_gameplay,\n}",
+            "Checks whether `StateName` is currently in `Variant`. Usable in composable `schedule ... when` conditions (`&&`, `||`, `!`, `()`) and inside `sys` expressions.",
+            "schedule FixedUpdate when in_state(MatchState::Active) && !in_state(PauseState::Paused) {\n    step_gameplay,\n}",
         ),
         "insert" => (
             "insert(entity, { CompA { ... }, TagB });",
@@ -538,6 +584,18 @@ pub(crate) fn method_doc(method: &str) -> Option<String> {
             "EntityName Filter",
             "Filters a `query(...)` to entities whose `EntityName` (`bevy::ecs::name::Name`) equals the given string literal.",
             "query(tf: &mut Transform).named(\"hero_cube\").update(|c| {\n    c.tf.translation.y = 2.0;\n});",
+        ),
+        "related_from" => (
+            ".related_from<Relation>(target_entity)",
+            "Relationship Target Filter",
+            "Filters a `query(...)` to entities whose `Relation` component points to `target_entity` (`QUERY_KIND_RELATION_TARGET`).",
+            "query(e: Entity, tf: &mut Transform).related_from<TargetOf>(boss).update(|c| {\n    c.tf.translation.y += 0.1;\n});",
+        ),
+        "children_of" => (
+            ".children_of(parent_entity)",
+            "Child Hierarchy Filter",
+            "Filters a `query(...)` to direct child entities whose `ChildOf.parent` equals `parent_entity`.",
+            "query(tf: &mut Transform).children_of(parent).update(|c| {\n    c.tf.translation.y += 0.2;\n});",
         ),
         "filter" => (
             ".filter(|c| predicate_bool)",
@@ -670,7 +728,7 @@ pub(crate) fn host_type_extra(name: &str) -> Option<(&'static str, &'static str)
             "extern component GlobalTransform;\n\nsys debug_world_pos {\n    query(gtf: &GlobalTransform).for_each(|c| {\n        debug::gizmo_sphere(c.gtf.translation(), 0.1, vec4(0.0, 1.0, 0.5, 1.0));\n    });\n}",
         ),
         "SurfaceParams" => (
-            "**Hot Render Sync Component (`kalpa_sync::SurfaceParams`, 48 B)** — Cache-friendly PBR material properties (`base_color`, `emissive`, `metallic`, `roughness`, `unlit`, `alpha_mode`, `cull_mode`, `shader_defs`) synced to Bevy `StandardMaterial` in `PostUpdate`. Safe to mutate every frame without touching `792 B` `SurfaceAssets`!",
+            "**Hot Render Sync Component (`kalpa_sync::SurfaceParams`, 64 B)** — Cache-friendly PBR material properties (`base_color`, `emissive`, `metallic`, `roughness`, `unlit`, `alpha_mode`, `cull_mode`, `shader_defs`, `uv_scale`, `uv_offset`) synced to Bevy `StandardMaterial` in `PostUpdate`. Safe to mutate every frame without touching `792 B` `SurfaceAssets`!",
             "extern component SurfaceParams;\n\nspawn {\n    SurfaceParams {\n        base_color: vec4(0.18, 0.76, 1.0, 1.0),\n        metallic: 0.35,\n        roughness: 0.25,\n    },\n};",
         ),
         "ShaderUniforms" => (
@@ -682,15 +740,15 @@ pub(crate) fn host_type_extra(name: &str) -> Option<(&'static str, &'static str)
             "extern component SurfaceAssets;\n\nspawn {\n    SurfaceAssets { frag_shader: \"shaders/hologram.wesl\" },\n};",
         ),
         "MeshSource" => (
-            "**Render Sync Mesh Component (`kalpa_sync::MeshSource`, 152 B)** — Procedural primitive or asset mesh selector (`kind`: `0 = Cuboid`, `1 = Sphere`, `2 = Plane`, `3 = Cylinder`, `4 = Asset`; `dims: vec4` extents/radius; `path: InlineStr<128>`).",
+            "**Render Sync Mesh Component (`kalpa_sync::MeshSource`, 152 B)** — Procedural primitive or asset mesh selector (`kind`: `0 = Cuboid`, `1 = Sphere`, `2 = Plane`, `3 = Cylinder`, `4 = Asset`, `5 = Capsule3d`, `6 = Rectangle`; `dims: vec4` extents/radius; `path: InlineStr<128>`).",
             "extern component MeshSource;\n\nspawn {\n    // kind: 0 = Cuboid (dims.xyz = size), 1 = Sphere (dims.x = radius)\n    MeshSource { kind: 0, dims: vec4(1.0, 1.0, 1.0, 0.0) },\n};",
         ),
         "LightParams" => (
-            "**Render Sync Light Component (`kalpa_sync::LightParams`, 28 B)** — Dynamic 3D light (`kind`: `0 = Point`, `1 = Directional`; `color`, `intensity` in lumens/lux, `range`, `shadows_enabled`).",
+            "**Render Sync Light Component (`kalpa_sync::LightParams`, 36 B)** — Dynamic 3D light (`kind`: `0 = Point`, `1 = Directional`, `2 = Spot`; `color`, `intensity` in lumens/lux, `range`, `shadows_enabled`, `inner_angle`, `outer_angle`).",
             "extern component Transform, LightParams;\n\nspawn {\n    Transform { translation: vec3(2.0, 4.0, 2.0) },\n    LightParams { color: vec4(1.0, 0.95, 0.8, 1.0), intensity: 2500.0, range: 16.0 },\n};",
         ),
         "CameraParams" => (
-            "**Render Sync Camera Component (`kalpa_sync::CameraParams`, 32 B)** — Declarative 3D camera (`clear_color`, `fov_deg`, `near`, `far`, `active`).",
+            "**Render Sync Camera Component (`kalpa_sync::CameraParams`, 48 B)** — Declarative camera (`clear_color`, `fov_deg`, `near`, `far`, `active`, `projection_mode`, `hdr`, `order`, `ortho_scale`).",
             "extern component Transform, CameraParams;\n\nspawn {\n    Transform { translation: vec3(0.0, 3.0, 8.0) },\n    CameraParams { fov_deg: 50.0, active: 1 },\n};",
         ),
         "EntityName" => (

@@ -1,0 +1,153 @@
+//! Camera controller synchronization (`bevy_camera_controller`).
+#![forbid(unsafe_code)]
+
+use core::time::Duration;
+
+use bevy_camera_controller::free_camera::FreeCamera;
+use bevy_camera_controller::pan_orbit_camera::prelude::PanOrbitCamera;
+use bevy_ecs::prelude::*;
+use bevy_math::Vec2;
+
+use crate::sync_util::apply_or_insert;
+
+/// Free-fly WASD + mouse-look camera parameters (`24 B`, align `4`, zero implicit padding).
+///
+/// Synced in `PostUpdate` to [`FreeCamera`].
+#[repr(C)]
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
+pub struct FlyCamParams {
+    /// Mouse pitch/yaw sensitivity multiplier (default `0.2`).
+    pub sensitivity: f32,
+    /// Base walk translation speed (default `5.0`).
+    pub walk_speed: f32,
+    /// Sprint translation speed (default `15.0`).
+    pub run_speed: f32,
+    /// Exponential mouse-wheel speed scaling factor (default `0.04879016`).
+    pub scroll_factor: f32,
+    /// Exponential velocity damping friction (default `40.0`).
+    pub friction: f32,
+    /// Non-zero enables [`FreeCamera`] (`0` = removes [`FreeCamera`]).
+    pub enabled: u8,
+    /// Explicit zero padding (`24 B`).
+    pub _pad: [u8; 3],
+}
+
+impl Default for FlyCamParams {
+    fn default() -> Self {
+        Self {
+            sensitivity: 0.2,
+            walk_speed: 5.0,
+            run_speed: 15.0,
+            scroll_factor: 0.048_790_16,
+            friction: 40.0,
+            enabled: 1,
+            _pad: [0; 3],
+        }
+    }
+}
+
+/// Pan/orbit/zoom camera controller parameters (`28 B`, align `4`, zero implicit padding).
+///
+/// Synced in `PostUpdate` to [`PanOrbitCamera`].
+#[repr(C)]
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
+pub struct PanOrbitParams {
+    /// Orbit X/Y sensitivity multiplier (default `[1.0, 1.0]`).
+    pub orbit_sensitivity: [f32; 2],
+    /// Zoom sensitivity multiplier (default `1.0`).
+    pub zoom_sensitivity: f32,
+    /// Minimum world-units per pixel zoom limit (default `1e-6`).
+    pub min_zoom: f32,
+    /// Maximum world-units per pixel zoom limit (default `1e6`).
+    pub max_zoom: f32,
+    /// Orbit input smoothing window in milliseconds (default `30.0`).
+    pub smoothing_ms: f32,
+    /// Non-zero enables pan/orbit/zoom controller (`0` = disables all motion).
+    pub enabled: u8,
+    /// Non-zero allows panning (`1` = enabled).
+    pub allow_pan: u8,
+    /// Non-zero allows orbiting (`1` = enabled).
+    pub allow_orbit: u8,
+    /// Non-zero allows zooming (`1` = enabled).
+    pub allow_zoom: u8,
+}
+
+impl Default for PanOrbitParams {
+    fn default() -> Self {
+        Self {
+            orbit_sensitivity: [1.0, 1.0],
+            zoom_sensitivity: 1.0,
+            min_zoom: 1e-6,
+            max_zoom: 1e6,
+            smoothing_ms: 30.0,
+            enabled: 1,
+            allow_pan: 1,
+            allow_orbit: 1,
+            allow_zoom: 1,
+        }
+    }
+}
+
+/// Synchronizes changed [`FlyCamParams`] into [`FreeCamera`].
+pub(crate) fn sync_fly_cam(
+    mut commands: Commands,
+    mut query: Query<(Entity, &FlyCamParams, Option<&mut FreeCamera>), Changed<FlyCamParams>>,
+) {
+    if query.is_empty() {
+        return;
+    }
+    for (entity, fp, existing) in &mut query {
+        if fp.enabled == 0 {
+            if existing.is_some() {
+                commands.entity(entity).try_remove::<FreeCamera>();
+            }
+            continue;
+        }
+        apply_or_insert(&mut commands, entity, existing, |fc| {
+            fc.sensitivity = fp.sensitivity;
+            fc.walk_speed = fp.walk_speed;
+            fc.run_speed = fp.run_speed;
+            fc.scroll_factor = fp.scroll_factor;
+            fc.friction = fp.friction;
+        });
+    }
+}
+
+/// Synchronizes changed [`PanOrbitParams`] into [`PanOrbitCamera`].
+pub(crate) fn sync_pan_orbit_cam(
+    mut commands: Commands,
+    mut query: Query<
+        (Entity, &PanOrbitParams, Option<&mut PanOrbitCamera>),
+        Changed<PanOrbitParams>,
+    >,
+) {
+    if query.is_empty() {
+        return;
+    }
+    for (entity, pp, existing) in &mut query {
+        let active = pp.enabled != 0;
+        if !active && existing.is_none() {
+            continue;
+        }
+        apply_or_insert(&mut commands, entity, existing, |poc| {
+            poc.sensitivity.orbit = Vec2::from_array(pp.orbit_sensitivity);
+            poc.sensitivity.zoom = pp.zoom_sensitivity;
+            poc.zoom_limits.min_size_per_pixel = pp.min_zoom.max(1e-9) as f64;
+            poc.zoom_limits.max_size_per_pixel = pp.max_zoom.max(pp.min_zoom) as f64;
+            let ms = pp.smoothing_ms.max(0.0);
+            poc.smoothing.orbit = Duration::from_secs_f32(ms / 1000.0);
+            poc.smoothing.pan = Duration::from_secs_f32(ms / 3000.0);
+            poc.smoothing.zoom = Duration::from_secs_f32(ms * 2.0 / 1000.0);
+            poc.enabled_motion.pan = active && pp.allow_pan != 0;
+            poc.enabled_motion.orbit = active && pp.allow_orbit != 0;
+            poc.enabled_motion.zoom = active && pp.allow_zoom != 0;
+        });
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FlyCamParams>() == 24);
+    assert!(core::mem::align_of::<FlyCamParams>() == 4);
+    assert!(core::mem::size_of::<PanOrbitParams>() == 28);
+    assert!(core::mem::align_of::<PanOrbitParams>() == 4);
+};

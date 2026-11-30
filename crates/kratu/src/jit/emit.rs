@@ -108,12 +108,12 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use kalpa_abi::{
     ABI_VERSION, CHUNK_STOP, ChunkView, ColView, FOR_EACH_PAR, FOR_EACH_SEQ, KalpaHostApi,
-    KalpaResult, LOG_LEVEL_ERROR, LOG_LEVEL_TRACE,
+    KalpaResult, LOG_LEVEL_ERROR, LOG_LEVEL_TRACE, RelationTargetQueryEnv,
 };
 
 use super::data::{
-    ModuleData, RT_HANDLES_OFFSET, RT_HOST_CTX_OFFSET, RT_MOD_CTX_OFFSET,
-    collect_query_captured_locals,
+    ModuleData, RT_HANDLES_OFFSET, RT_HOST_CTX_OFFSET, RT_MOD_CTX_OFFSET, WhenWrapperPlan,
+    collect_query_captured_locals, collect_query_opaque_res,
 };
 use super::expr::{
     alloc_stack_slot, clif_scalar_type, emit_mem_zero, load_val_from_mem, store_val_to_mem,
@@ -127,7 +127,8 @@ use super::{
 use crate::mir::passes::query_uses_entity;
 use crate::mir::{
     AssignOp, BinOp, MirExpr, MirHelperFn, MirLValue, MirModule, MirObserver, MirPattern,
-    MirQueryAccess, MirQueryChain, MirSink, MirStmt, MirSystem, MirType, align_up,
+    MirQueryAccess, MirQueryChain, MirQueryTerm, MirResParam, MirSink, MirStmt, MirSystem,
+    MirType, OptionLayout, align_up,
 };
 
 /// Frozen host ABI function-table slots invoked by Kratu JIT code.
@@ -253,6 +254,7 @@ pub(crate) struct ChunkColRuntime {
     pub(crate) opt_is_some: Option<Value>,
     pub(crate) changed_ticks_ptr: Option<Value>,
     pub(crate) non_null: bool,
+    pub(crate) comp_name: String,
 }
 
 /// One arm of a value-producing `match` expression: `(pattern, body_stmts, optional_tail_expr)`.
@@ -303,10 +305,13 @@ pub(crate) struct PendingChunkCb {
     pub(crate) captures: Vec<CaptureItem>,
     pub(crate) sink_offset: Option<i32>,
     pub(crate) sink_ty: Option<MirType>,
+    pub(crate) single_count_offset: Option<i32>,
     pub(crate) named_offset: Option<(i32, u32)>,
     pub(crate) evt_target_offset: Option<i32>,
     pub(crate) evt_payload_offset: Option<(i32, MirType)>,
     pub(crate) fuel_offset: Option<i32>,
+    pub(crate) fuel_limit: u32,
+    pub(crate) opaque_res_captures: Vec<(u32, i32)>,
     pub(crate) in_state_map: HashMap<String, u32>,
 }
 
@@ -348,7 +353,9 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) chunk_this_run_tick: Option<Value>,
     pub(crate) dirty_mask_var: Option<Variable>,
     pub(crate) loop_fuel_var: Variable,
+    pub(crate) fuel_limit: u32,
     pub(crate) fuel_ptr: Option<Value>,
+    pub(crate) opaque_res_ptrs: HashMap<u32, Value>,
     pub(crate) locals: HashMap<String, LocalBinding>,
     pub(crate) queries: HashMap<u32, ActiveQuery>,
     pub(crate) in_state_map: &'a HashMap<String, u32>,
@@ -449,7 +456,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             chunk_this_run_tick: None,
             dirty_mask_var: None,
             loop_fuel_var,
+            fuel_limit: JIT_LOOP_FUEL,
             fuel_ptr: None,
+            opaque_res_ptrs: HashMap::new(),
             locals: HashMap::new(),
             queries: HashMap::new(),
             in_state_map,
@@ -476,13 +485,31 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     // --- Zero-Cost Cranelift IR Shorthands ---
 
-    /// Initializes the per-invocation `loop_fuel` register to [`JIT_LOOP_FUEL`] (`65_536`)
+    /// Initializes the per-invocation `loop_fuel` register to `limit`
     /// and allocates a 4-byte stack slot so helper calls & sequential chunk callbacks share it.
-    pub(crate) fn init_fuel_with_slot(&mut self) {
-        let fuel = self.i32(i64::from(JIT_LOOP_FUEL));
+    pub(crate) fn init_fuel_with_slot_limit(&mut self, limit: u32) {
+        self.fuel_limit = limit;
+        let fuel = self.i32(i64::from(limit));
         self.builder.def_var(self.loop_fuel_var, fuel);
         let fp = self.alloc_stack_buf(4, 4);
         self.fuel_ptr = Some(fp);
+    }
+
+    /// Initializes the per-invocation `loop_fuel` register to [`JIT_LOOP_FUEL`] (`65_536`)
+    /// and allocates a 4-byte stack slot so helper calls & sequential chunk callbacks share it.
+    pub(crate) fn init_fuel_with_slot(&mut self) {
+        self.init_fuel_with_slot_limit(JIT_LOOP_FUEL);
+    }
+
+    /// Caches live resource pointers for `extern opaque resource` parameters once at entry.
+    pub(crate) fn cache_opaque_res_ptrs(&mut self, params: &[MirResParam]) -> Result<(), KratuError> {
+        for (idx, rp) in params.iter().enumerate() {
+            if rp.is_opaque {
+                let ptr = self.call_res_ptr(idx as u32, rp.mutable)?;
+                self.opaque_res_ptrs.insert(idx as u32, ptr);
+            }
+        }
+        Ok(())
     }
 
     /// Initializes `loop_fuel_var` by loading from an outer `fuel_ptr` (`*mut u32`).
@@ -1159,7 +1186,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 if *ty == MirType::Unit {
                     let _ = self.eval_expr(expr)?;
                 } else if clif_scalar_type(ty).is_some() {
-                    let v = self.eval_expr(expr)?;
+                    let v = self.eval_expr_for_type(expr, ty)?;
                     self.bind_local_val(name, ty, v, *mutable);
                 } else {
                     let (sz, al) = ty.layout();
@@ -1173,6 +1200,42 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                             ptr_ty: self.ptr_ty,
                         },
                     );
+                }
+            }
+            MirStmt::LetPat {
+                pat,
+                ty,
+                mutable,
+                expr,
+                else_body,
+            } => {
+                let sv = self.eval_expr_for_type(expr, ty)?;
+                let (matched, binds) = self.test_pattern(sv, ty, pat)?;
+                if let Some(eb) = else_body {
+                    let saved_dirty = self.straight_line_dirty;
+                    let (else_b, pass_b) =
+                        (self.builder.create_block(), self.builder.create_block());
+                    self.builder.ins().brif(matched, pass_b, &[], else_b, &[]);
+
+                    self.builder.switch_to_block(else_b);
+                    self.builder.seal_block(else_b);
+                    self.straight_line_dirty = saved_dirty;
+                    let saved_locals = self.locals.clone();
+                    let term = self.emit_stmts(eb)?;
+                    self.locals = saved_locals;
+                    if !term {
+                        self.builder.ins().jump(pass_b, &[]);
+                    }
+
+                    self.builder.switch_to_block(pass_b);
+                    self.builder.seal_block(pass_b);
+                    self.straight_line_dirty = saved_dirty;
+                }
+                for (bname, bty, b) in binds {
+                    if bty != MirType::Unit {
+                        let val = b.read(self);
+                        self.bind_local_val(&bname, &bty, val, *mutable);
+                    }
                 }
             }
             MirStmt::Assign { target, op, expr } => self.emit_assign(target, *op, expr)?,
@@ -1226,27 +1289,30 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             } => {
                 let c = self.eval_expr(cond)?;
                 let saved_dirty = self.straight_line_dirty;
-                let (then_b, else_b, merge_b) = (
-                    self.builder.create_block(),
-                    self.builder.create_block(),
-                    self.builder.create_block(),
-                );
+                let (then_b, else_b) = (self.builder.create_block(), self.builder.create_block());
                 self.builder.ins().brif(c, then_b, &[], else_b, &[]);
+                let mut merge_b: Option<ir::Block> = None;
                 let mut emit_arm = |blk, body| -> Result<bool, KratuError> {
                     self.builder.switch_to_block(blk);
                     self.builder.seal_block(blk);
                     self.straight_line_dirty = saved_dirty;
+                    let saved_locals = self.locals.clone();
                     let term = self.emit_stmts(body)?;
+                    self.locals = saved_locals;
                     if !term {
-                        self.builder.ins().jump(merge_b, &[]);
+                        let mb = *merge_b.get_or_insert_with(|| self.builder.create_block());
+                        self.builder.ins().jump(mb, &[]);
                     }
                     Ok(term)
                 };
                 let t = emit_arm(then_b, then_body)?;
                 let e = emit_arm(else_b, else_body)?;
-                self.builder.switch_to_block(merge_b);
-                self.builder.seal_block(merge_b);
-                self.straight_line_dirty = saved_dirty;
+                if let Some(mb) = merge_b {
+                    self.builder.switch_to_block(mb);
+                    self.builder.seal_block(mb);
+                    self.straight_line_dirty = saved_dirty;
+                    return Ok(false);
+                }
                 return Ok(t && e);
             }
             MirStmt::Match {
@@ -1254,49 +1320,45 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 scrutinee_ty,
                 arms,
             } => {
-                let sv = self.eval_expr(scrutinee)?;
+                let sv = self.eval_expr_for_type(scrutinee, scrutinee_ty)?;
                 let saved_dirty = self.straight_line_dirty;
                 let merge_b = self.builder.create_block();
-                let mut all_term = !arms.is_empty();
                 for (pat, body) in arms {
                     let (arm_b, next_arm) =
                         (self.builder.create_block(), self.builder.create_block());
-                    let (matched, opt_bind) = self.test_pattern(sv, scrutinee_ty, pat)?;
+                    let (matched, binds) = self.test_pattern(sv, scrutinee_ty, pat)?;
                     self.builder.ins().brif(matched, arm_b, &[], next_arm, &[]);
 
                     self.builder.switch_to_block(arm_b);
                     self.builder.seal_block(arm_b);
                     self.straight_line_dirty = saved_dirty;
-                    let saved = opt_bind
-                        .as_ref()
-                        .and_then(|(n, b)| self.locals.insert(n.clone(), b.clone()));
-                    let term = self.emit_stmts(body)?;
-                    if let Some((n, _)) = opt_bind {
-                        self.restore_local(&n, saved);
+                    let saved_locals = self.locals.clone();
+                    for (n, _, b) in binds {
+                        self.locals.insert(n, b);
                     }
+                    let term = self.emit_stmts(body)?;
+                    self.locals = saved_locals;
                     if !term {
                         self.builder.ins().jump(merge_b, &[]);
-                        all_term = false;
                     }
                     self.builder.switch_to_block(next_arm);
                     self.builder.seal_block(next_arm);
                     self.straight_line_dirty = saved_dirty;
                 }
-                if !all_term {
-                    self.builder.ins().jump(merge_b, &[]);
-                }
+                self.builder.ins().jump(merge_b, &[]);
                 self.builder.switch_to_block(merge_b);
                 self.builder.seal_block(merge_b);
                 self.straight_line_dirty = saved_dirty;
-                return Ok(all_term);
+                return Ok(false);
             }
             MirStmt::ForRange {
                 var,
                 start,
                 end,
                 inclusive,
+                static_trip_count,
                 body,
-            } => self.emit_for_range(var, start, end, *inclusive, body)?,
+            } => self.emit_for_range(var, start, end, *inclusive, *static_trip_count, body)?,
             MirStmt::Break | MirStmt::Continue => {
                 if let Some(t) = self.loop_stack.last().copied() {
                     let dst = if matches!(stmt, MirStmt::Break) {
@@ -1396,7 +1458,11 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         {
             match binding {
                 LocalBinding::Scalar { var, ty, .. } => {
-                    let rv = self.eval_expr(expr)?;
+                    let rv = if op == AssignOp::Assign {
+                        self.eval_expr_for_type(expr, &ty)?
+                    } else {
+                        self.eval_expr(expr)?
+                    };
                     let nv = if op == AssignOp::Assign {
                         rv
                     } else {
@@ -1409,7 +1475,11 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 LocalBinding::UserDataScalar {
                     ud_ptr, offset, ty, ..
                 } => {
-                    let rv = self.eval_expr(expr)?;
+                    let rv = if op == AssignOp::Assign {
+                        self.eval_expr_for_type(expr, &ty)?
+                    } else {
+                        self.eval_expr(expr)?
+                    };
                     let cty = clif_scalar_type(&ty).unwrap_or(self.ptr_ty);
                     let nv = if op == AssignOp::Assign {
                         rv
@@ -1424,14 +1494,15 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             }
         }
 
+        let sync_guard = self.is_sync_lvalue(target);
         let guaranteed_nn = self.lvalue_guaranteed_non_null(target);
         let (addr, qinfo) = self.eval_lvalue_addr(target)?;
         if guaranteed_nn {
-            self.emit_assign_into_addr(addr, qinfo, op, &lhs_ty, &rhs_ty, expr)
+            self.emit_assign_into_addr(addr, qinfo, op, &lhs_ty, &rhs_ty, expr, sync_guard)
         } else {
             let non_null = self.is_non_null(addr);
             self.emit_if_res(non_null, |ctx| {
-                ctx.emit_assign_into_addr(addr, qinfo, op, &lhs_ty, &rhs_ty, expr)
+                ctx.emit_assign_into_addr(addr, qinfo, op, &lhs_ty, &rhs_ty, expr, sync_guard)
             })
         }
     }
@@ -1450,6 +1521,76 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         }
     }
 
+    fn is_sync_component_name(&self, name: &str) -> bool {
+        if self
+            .mir
+            .host_imports
+            .iter()
+            .any(|hi| hi.canonical_name == name && hi.is_sync_component)
+        {
+            return true;
+        }
+        matches!(
+            name,
+            "SurfaceParams"
+                | "ShaderUniforms"
+                | "SurfaceAssets"
+                | "MeshSource"
+                | "LightParams"
+                | "CameraParams"
+                | "BodyCollider"
+                | "BodyVelocity"
+                | "BodyForce"
+                | "RigidBodyConfig"
+        )
+    }
+
+    fn is_sync_lvalue(&self, target: &MirLValue) -> bool {
+        let mut cur = target;
+        loop {
+            match cur {
+                MirLValue::QueryCol {
+                    query_idx, col_idx, ..
+                } => {
+                    if let Some(ActiveQuery::Chunk { cols, .. }) = self.queries.get(query_idx) {
+                        return cols
+                            .iter()
+                            .any(|c| c.col_idx == *col_idx && self.is_sync_component_name(&c.comp_name));
+                    }
+                    return false;
+                }
+                MirLValue::Field { base, .. } | MirLValue::Index { base, .. } => cur = base,
+                MirLValue::Local { .. } | MirLValue::Res { .. } => return false,
+            }
+        }
+    }
+
+    fn vals_not_equal(&mut self, ty: &MirType, a: Value, b: Value) -> Value {
+        if ty.is_float() {
+            self.builder.ins().fcmp(FloatCC::NotEqual, a, b)
+        } else if clif_scalar_type(ty).is_some() {
+            self.builder.ins().icmp(IntCC::NotEqual, a, b)
+        } else {
+            let eq = self
+                .apply_binary_vals(BinOp::Eq, ty, a, ty, b, &MirType::Bool)
+                .unwrap_or_else(|_| self.i8(0));
+            self.bool_not(eq)
+        }
+    }
+
+    fn simd_vecs_not_equal(&mut self, ty: &MirType, a: Value, b: Value) -> Value {
+        let lanes = vec_lanes(ty).unwrap_or(4);
+        let mut any_ne = self.i8(0);
+        for lane in 0..lanes {
+            let la = self.builder.ins().extractlane(a, lane as u8);
+            let lb = self.builder.ins().extractlane(b, lane as u8);
+            let ne = self.builder.ins().fcmp(FloatCC::NotEqual, la, lb);
+            any_ne = self.builder.ins().bor(any_ne, ne);
+        }
+        any_ne
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_assign_into_addr(
         &mut self,
         addr: Value,
@@ -1458,7 +1599,57 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         lhs_ty: &MirType,
         rhs_ty: &MirType,
         expr: &MirExpr,
+        sync_guard: bool,
     ) -> Result<(), KratuError> {
+        if sync_guard && let Some((q_idx, _, col_idx)) = qinfo {
+            if let Some(lanes) = vec_lanes(lhs_ty) {
+                let _ = lanes;
+                let old_simd = self.load_f32x4(addr, lhs_ty);
+                let new_simd = if op == AssignOp::Assign {
+                    self.eval_vec_simd(expr)?
+                } else {
+                    self.apply_vec_binary_rhs_simd(assign_to_binop(op), old_simd, rhs_ty, expr)?
+                };
+                let changed = self.simd_vecs_not_equal(lhs_ty, old_simd, new_simd);
+                self.emit_if(changed, |ctx| {
+                    ctx.store_f32x4_to_mem(addr, lhs_ty, new_simd);
+                    ctx.mark_query_col_dirty(q_idx, col_idx);
+                });
+                return Ok(());
+            } else if clif_scalar_type(lhs_ty).is_some() {
+                let old_val = load_val_from_mem(&mut self.builder, addr, lhs_ty);
+                let new_val = if op == AssignOp::Assign {
+                    self.eval_expr_for_type(expr, lhs_ty)?
+                } else {
+                    let rv = self.eval_expr(expr)?;
+                    self.apply_binary_vals(
+                        assign_to_binop(op),
+                        lhs_ty,
+                        old_val,
+                        rhs_ty,
+                        rv,
+                        lhs_ty,
+                    )?
+                };
+                let changed = self.vals_not_equal(lhs_ty, old_val, new_val);
+                self.emit_if(changed, |ctx| {
+                    store_val_to_mem(&mut ctx.builder, ctx.ptr_ty, addr, lhs_ty, new_val);
+                    ctx.mark_query_col_dirty(q_idx, col_idx);
+                });
+                return Ok(());
+            } else if op == AssignOp::Assign {
+                let (sz, al) = lhs_ty.layout();
+                let tmp = self.alloc_stack_buf(sz, al);
+                self.eval_into_mem(expr, tmp, Some(lhs_ty))?;
+                let eq = self.apply_binary_vals(BinOp::Eq, lhs_ty, addr, lhs_ty, tmp, &MirType::Bool)?;
+                let changed = self.bool_not(eq);
+                self.emit_if(changed, |ctx| {
+                    crate::jit::expr::emit_mem_copy(&mut ctx.builder, ctx.ptr_ty, addr, tmp, sz);
+                    ctx.mark_query_col_dirty(q_idx, col_idx);
+                });
+                return Ok(());
+            }
+        }
         if op == AssignOp::Assign {
             self.eval_into_mem(expr, addr, Some(lhs_ty))?;
         } else if vec_lanes(lhs_ty).is_some() {
@@ -1487,6 +1678,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         start: &MirExpr,
         end: &MirExpr,
         inclusive: bool,
+        static_trip_count: Option<u32>,
         body: &[MirStmt],
     ) -> Result<(), KratuError> {
         let var_ty = start.ty();
@@ -1496,7 +1688,8 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         let (s_val, e_val) = (self.eval_expr(start)?, self.eval_expr(end)?);
         let idx_var = self.builder.declare_var(cty);
         self.builder.def_var(idx_var, s_val);
-        let saved = self.locals.insert(
+        let saved_locals = self.locals.clone();
+        self.locals.insert(
             var_name.to_owned(),
             LocalBinding::Scalar {
                 var: idx_var,
@@ -1539,7 +1732,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
         self.builder.switch_to_block(step_b);
         self.builder.seal_block(step_b);
-        self.emit_fuel_tick(exit_b)?;
+        if static_trip_count.is_none() {
+            self.emit_fuel_tick(exit_b)?;
+        }
         let cur2 = self.builder.use_var(idx_var);
         if inclusive {
             let not_end = self.builder.ins().icmp(IntCC::NotEqual, cur2, e_val);
@@ -1553,56 +1748,116 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         self.builder.switch_to_block(exit_b);
         self.builder.seal_block(exit_b);
         self.straight_line_dirty = saved_dirty;
-        self.restore_local(var_name, saved);
+        self.locals = saved_locals;
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn test_pattern(
         &mut self,
         sv: Value,
         sty: &MirType,
         pat: &MirPattern,
-    ) -> Result<(Value, Option<(String, LocalBinding)>), KratuError> {
+    ) -> Result<(Value, Vec<(String, MirType, LocalBinding)>), KratuError> {
         match pat {
-            MirPattern::Wildcard => Ok((self.i8(1), None)),
-            MirPattern::Int(imm) => {
-                Ok((self.builder.ins().icmp_imm_s(IntCC::Equal, sv, *imm), None))
+            MirPattern::Wildcard => Ok((self.i8(1), Vec::new())),
+            MirPattern::Binding(bname) => Ok((
+                self.i8(1),
+                vec![(
+                    bname.clone(),
+                    sty.clone(),
+                    self.make_ref_binding(sty, sv, false),
+                )],
+            )),
+            MirPattern::Int(imm) => Ok((
+                self.builder.ins().icmp_imm_s(IntCC::Equal, sv, *imm),
+                Vec::new(),
+            )),
+            MirPattern::VariantStruct {
+                discriminant,
+                bindings,
+            } => {
+                let tag = self.load(ir::types::I8, sv, 0);
+                let ok = self
+                    .builder
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, tag, i64::from(*discriminant));
+                let mut binds = Vec::with_capacity(bindings.len());
+                for (_, bname, offset, fty) in bindings {
+                    if bname == "_" || *fty == MirType::Unit {
+                        continue;
+                    }
+                    let fptr = self.ptr_add(sv, i64::from(*offset));
+                    let fval = load_val_from_mem(&mut self.builder, fptr, fty);
+                    binds.push((
+                        bname.clone(),
+                        fty.clone(),
+                        self.make_ref_binding(fty, fval, false),
+                    ));
+                }
+                Ok((ok, binds))
             }
             MirPattern::Bool(b) => {
                 let nz = self.builder.ins().icmp_imm_u(IntCC::NotEqual, sv, 0);
-                Ok((if *b { nz } else { self.bool_not(nz) }, None))
+                Ok((if *b { nz } else { self.bool_not(nz) }, Vec::new()))
             }
             MirPattern::EnumVariant(d) => Ok((
                 self.builder
                     .ins()
                     .icmp_imm_u(IntCC::Equal, sv, i64::from(*d)),
-                None,
+                Vec::new(),
             )),
             MirPattern::None => {
                 let MirType::Option(inner) = sty else {
-                    return Ok((self.i8(0), None));
+                    return Ok((self.i8(0), Vec::new()));
                 };
                 let is_some = self.option_is_some_val(inner, sv);
-                Ok((self.bool_not(is_some), None))
+                Ok((self.bool_not(is_some), Vec::new()))
             }
             MirPattern::Some { binding, inner } => {
                 let MirType::Option(inner_ty) = sty else {
-                    return Ok((self.i8(0), None));
+                    return Ok((self.i8(0), Vec::new()));
                 };
                 let is_some = self.option_is_some_val(inner_ty, sv);
                 let unwrapped = self.option_unwrap_val(inner_ty, sv);
-                let (inner_ok, inner_bind) = self.test_pattern(unwrapped, inner_ty, inner)?;
+                let (inner_ok, inner_binds) = self.test_pattern(unwrapped, inner_ty, inner)?;
                 let both = self.builder.ins().band(is_some, inner_ok);
-                let out_bind = binding
-                    .as_ref()
-                    .map(|bname| {
-                        (
-                            bname.clone(),
-                            self.make_ref_binding(inner_ty, unwrapped, false),
-                        )
-                    })
-                    .or(inner_bind);
-                Ok((both, out_bind))
+                let mut binds = Vec::new();
+                if let Some(bname) = binding {
+                    binds.push((
+                        bname.clone(),
+                        (**inner_ty).clone(),
+                        self.make_ref_binding(inner_ty, unwrapped, false),
+                    ));
+                }
+                binds.extend(inner_binds);
+                Ok((both, binds))
+            }
+            MirPattern::Tuple(pats) => {
+                if pats.is_empty() && *sty == MirType::Unit {
+                    return Ok((self.i8(1), Vec::new()));
+                }
+                let MirType::Tuple(elem_tys) = sty else {
+                    return Ok((self.i8(0), Vec::new()));
+                };
+                let (_, _, offsets) = MirType::tuple_layout(elem_tys);
+                let mut all_ok = self.i8(1);
+                let mut binds = Vec::new();
+                for (i, sub_pat) in pats.iter().enumerate() {
+                    let Some(ety) = elem_tys.get(i) else {
+                        return Ok((self.i8(0), Vec::new()));
+                    };
+                    let elem_val = if *ety == MirType::Unit {
+                        self.i8(0)
+                    } else {
+                        let ep = self.ptr_add(sv, i64::from(offsets[i]));
+                        load_val_from_mem(&mut self.builder, ep, ety)
+                    };
+                    let (sub_ok, sub_binds) = self.test_pattern(elem_val, ety, sub_pat)?;
+                    all_ok = self.builder.ins().band(all_ok, sub_ok);
+                    binds.extend(sub_binds);
+                }
+                Ok((all_ok, binds))
             }
         }
     }
@@ -1650,9 +1905,11 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             self.builder.switch_to_block(blk);
             self.builder.seal_block(blk);
             self.straight_line_dirty = saved_dirty;
+            let saved_locals = self.locals.clone();
             if !self.emit_stmts(body)? {
                 self.jump_merge_tail(merge_b, tail, ty)?;
             }
+            self.locals = saved_locals;
         }
         self.builder.switch_to_block(merge_b);
         self.builder.seal_block(merge_b);
@@ -1671,7 +1928,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         arms: &[MatchExprArm],
         ty: &MirType,
     ) -> Result<Value, KratuError> {
-        let sv = self.eval_expr(scrutinee)?;
+        let sv = self.eval_expr_for_type(scrutinee, scrutinee_ty)?;
         let saved_dirty = self.straight_line_dirty;
         let merge_b = self.builder.create_block();
         if *ty != MirType::Unit {
@@ -1680,21 +1937,20 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         }
         for (pat, body, tail) in arms {
             let (arm_b, next_arm) = (self.builder.create_block(), self.builder.create_block());
-            let (matched, opt_bind) = self.test_pattern(sv, scrutinee_ty, pat)?;
+            let (matched, binds) = self.test_pattern(sv, scrutinee_ty, pat)?;
             self.builder.ins().brif(matched, arm_b, &[], next_arm, &[]);
 
             self.builder.switch_to_block(arm_b);
             self.builder.seal_block(arm_b);
             self.straight_line_dirty = saved_dirty;
-            let saved = opt_bind
-                .as_ref()
-                .and_then(|(n, b)| self.locals.insert(n.clone(), b.clone()));
+            let saved_locals = self.locals.clone();
+            for (n, _, b) in binds {
+                self.locals.insert(n, b);
+            }
             if !self.emit_stmts(body)? {
                 self.jump_merge_tail(merge_b, tail.as_deref(), ty)?;
             }
-            if let Some((n, _)) = opt_bind {
-                self.restore_local(&n, saved);
-            }
+            self.locals = saved_locals;
             self.builder.switch_to_block(next_arm);
             self.builder.seal_block(next_arm);
             self.straight_line_dirty = saved_dirty;
@@ -2134,7 +2390,10 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         let one64 = self.i64(1);
         let (out_val, sink_term) = match &chain.sink {
             MirSink::Update { body, .. } | MirSink::ForEach { body } => {
-                (one64, self.emit_stmts(body)?)
+                let saved_locals = self.locals.clone();
+                let term = self.emit_stmts(body)?;
+                self.locals = saved_locals;
+                (one64, term)
             }
             MirSink::SpawnBatch { item, .. } => {
                 self.emit_cmd_spawn(item)?;
@@ -2172,6 +2431,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             }
             MirSink::Count => (one64, false),
             MirSink::Any { expr } => (self.eval_expr(expr)?, false),
+            MirSink::Single { .. } => (one64, false),
         };
         if let Some(prev) = prev_q {
             self.queries.insert(chain.query_idx, prev);
@@ -2229,12 +2489,15 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             MirSink::Any { .. } => Some(MirType::Bool),
             MirSink::Reduce { init, .. } => Some(init.ty()),
             MirSink::Count => Some(MirType::Usize),
+            MirSink::Single { result_ty } => Some(result_ty.clone()),
             _ => (force_result || chain.bind_result.is_some()).then_some(MirType::Usize),
         };
         let sink_offset = sink_ty.as_ref().map(|st| {
             let (sz, al) = st.layout();
             alloc_ud(sz.max(8), al.max(8))
         });
+        let single_count_offset =
+            matches!(chain.sink, MirSink::Single { .. }).then(|| alloc_ud(8, 8));
 
         let (referenced_locals, uses_evt_target, uses_evt_payload) =
             collect_query_captured_locals(chain);
@@ -2299,6 +2562,13 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         } else {
             self.fuel_ptr.map(|_| alloc_ud(8, 8))
         };
+        let opaque_res_ids = collect_query_opaque_res(chain);
+        let mut opaque_res_captures = Vec::new();
+        for res_idx in opaque_res_ids {
+            if self.opaque_res_ptrs.contains_key(&res_idx) {
+                opaque_res_captures.push((res_idx, alloc_ud(8, 8)));
+            }
+        }
 
         let ud_alloc = ud_size.max(8);
         let ud_ptr = self.alloc_stack_buf(ud_alloc, 8);
@@ -2307,6 +2577,12 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         if let (Some(soff), MirSink::Reduce { init, .. }) = (sink_offset, &chain.sink) {
             let dst = self.ptr_add(ud_ptr, i64::from(soff));
             self.eval_into_mem(init, dst, Some(&init.ty()))?;
+        }
+        if let (Some(soff), MirSink::Single { result_ty }) = (sink_offset, &chain.sink)
+            && let MirType::Option(inner_ty) = result_ty
+        {
+            let dst = self.ptr_add(ud_ptr, i64::from(soff));
+            self.store_option_none(dst, inner_ty);
         }
         for cap in &captures {
             let binding = self.locals[&cap.name].clone();
@@ -2337,6 +2613,29 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 self.store(fp, ud_ptr, foff);
             }
         }
+        for &(res_idx, roff) in &opaque_res_captures {
+            if let Some(&rp) = self.opaque_res_ptrs.get(&res_idx) {
+                self.store(rp, ud_ptr, roff);
+            }
+        }
+
+        let call_ud_ptr = if let Some(rt) = &chain.relation_target {
+            let tgt_ent = self.eval_expr(&rt.target_expr)?;
+            let env_ptr = self.alloc_stack_buf(size_of::<RelationTargetQueryEnv>() as u32, 8);
+            self.store(
+                tgt_ent,
+                env_ptr,
+                offset_of!(RelationTargetQueryEnv, target_entity) as i32,
+            );
+            self.store(
+                ud_ptr,
+                env_ptr,
+                offset_of!(RelationTargetQueryEnv, inner_user_data) as i32,
+            );
+            env_ptr
+        } else {
+            ud_ptr
+        };
 
         // Dispatch unified Slot 2 `for_each_chunk(sys_ctx, query_idx, flags, cb_ptr, ud_ptr)`.
         let sys_ctx = self.sys_ctx.unwrap_or_else(|| self.ptr_const(0));
@@ -2355,7 +2654,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         self.builder.ins().call_indirect(
             s2_sig_ref,
             slot2,
-            &[sys_ctx, qidx_v, fl_v, cb_addr, ud_ptr],
+            &[sys_ctx, qidx_v, fl_v, cb_addr, call_ud_ptr],
         );
 
         if !chain.parallel {
@@ -2404,13 +2703,100 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             captures,
             sink_offset,
             sink_ty,
+            single_count_offset,
             named_offset,
             evt_target_offset,
             evt_payload_offset,
             fuel_offset,
+            fuel_limit: self.fuel_limit,
+            opaque_res_captures,
             in_state_map: self.in_state_map.clone(),
         });
         Ok(ret_val)
+    }
+
+    /// Writes `Some(...)` for a matched `single(...)` row into `dst` (matching `OptionLayout`).
+    fn store_single_some(
+        &mut self,
+        dst: Value,
+        inner_ty: &MirType,
+        chain: &MirQueryChain,
+        row_entity: Value,
+    ) -> Result<(), KratuError> {
+        let src_terms: Vec<&MirQueryTerm> =
+            chain.terms.iter().filter(|t| t.binding.is_some()).collect();
+        match MirType::option_niche_layout(inner_ty) {
+            OptionLayout::EntityNiche | OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
+                if let Some(term) = src_terms.first() {
+                    self.store_single_term_into(term, chain.query_idx, dst, row_entity)?;
+                }
+            }
+            OptionLayout::TaggedEnumNiche { size, .. } => {
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+                if let Some(term) = src_terms.first() {
+                    self.store_single_term_into(term, chain.query_idx, dst, row_entity)?;
+                }
+            }
+            OptionLayout::PodTag {
+                size, value_offset, ..
+            } => {
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+                let one = self.i8(1);
+                self.store(one, dst, 0);
+                let vp = self.ptr_add(dst, i64::from(value_offset));
+                if let MirType::Tuple(elem_tys) = inner_ty {
+                    let (_, _, offsets) = MirType::tuple_layout(elem_tys);
+                    for (i, term) in src_terms.iter().enumerate() {
+                        if let Some(&off) = offsets.get(i) {
+                            let ep = self.ptr_add(vp, i64::from(off));
+                            self.store_single_term_into(term, chain.query_idx, ep, row_entity)?;
+                        }
+                    }
+                } else if let Some(term) = src_terms.first() {
+                    self.store_single_term_into(term, chain.query_idx, vp, row_entity)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn store_single_term_into(
+        &mut self,
+        term: &MirQueryTerm,
+        query_idx: u32,
+        dst: Value,
+        row_entity: Value,
+    ) -> Result<(), KratuError> {
+        if term.access == MirQueryAccess::Entity {
+            store_val_to_mem(
+                &mut self.builder,
+                self.ptr_ty,
+                dst,
+                &MirType::Entity,
+                row_entity,
+            );
+            return Ok(());
+        }
+        let tidx = term.term_idx.unwrap_or(0);
+        let cidx = term.col_idx.unwrap_or(0);
+        if matches!(
+            term.access,
+            MirQueryAccess::OptRead | MirQueryAccess::OptWrite
+        ) {
+            let opt_val =
+                self.eval_query_col_as_option(query_idx, tidx, cidx, term.sparse, &term.ty)?;
+            store_val_to_mem(
+                &mut self.builder,
+                self.ptr_ty,
+                dst,
+                &MirType::Option(Box::new(term.ty.clone())),
+                opt_val,
+            );
+        } else {
+            let val = self.read_query_col(query_idx, tidx, cidx, false, term.sparse, &term.ty)?;
+            store_val_to_mem(&mut self.builder, self.ptr_ty, dst, &term.ty, val);
+        }
+        Ok(())
     }
 }
 
@@ -2765,11 +3151,63 @@ pub(crate) fn emit_system_fn(
         env,
         clif_out,
         |ectx, params| {
-            ectx.init_fuel_with_slot();
+            let limit = sys.fuel_limit.unwrap_or(JIT_LOOP_FUEL);
+            ectx.init_fuel_with_slot_limit(limit);
             ectx.sys_ctx = Some(params[0]);
+            ectx.cache_opaque_res_ptrs(&sys.params)?;
             if !ectx.emit_stmts(&sys.body)? {
                 ectx.builder.ins().return_(&[]);
             }
+            Ok(())
+        },
+    )
+}
+
+/// Emits a per-schedule-entry `when` boolean guard wrapper (`SystemEntryFn`) that evaluates
+/// `w.cond` via Slot 4 `DynamicStates` and tail-calls `target_sys_func(sys_ctx)` only when true.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+pub(crate) fn emit_when_wrapper_fn(
+    module: &mut JITModule,
+    data: &mut ModuleData,
+    w: &WhenWrapperPlan,
+    target_sys_func: FuncId,
+    env: &mut SharedEmitEnv<'_>,
+    clif_out: Option<&mut String>,
+) -> Result<(), KratuError> {
+    let sig = system_signature(module);
+    let mir = env.mir;
+    let cond_expr = w.cond.to_mir_expr();
+    emit_jit_fn(
+        module,
+        data,
+        mir,
+        w.func_id,
+        &w.label,
+        sig,
+        &w.in_state_res_idx,
+        env,
+        clif_out,
+        |ectx, params| {
+            ectx.init_fuel_with_slot();
+            ectx.sys_ctx = Some(params[0]);
+            let cond_val = ectx.eval_expr(&cond_expr)?;
+            let then_bb = ectx.builder.create_block();
+            let done_bb = ectx.builder.create_block();
+            ectx.builder
+                .ins()
+                .brif(cond_val, then_bb, &[], done_bb, &[]);
+
+            ectx.builder.switch_to_block(then_bb);
+            ectx.builder.seal_block(then_bb);
+            let target_ref = ectx
+                .module
+                .declare_func_in_func(target_sys_func, ectx.builder.func);
+            ectx.builder.ins().call(target_ref, &[params[0]]);
+            ectx.builder.ins().jump(done_bb, &[]);
+
+            ectx.builder.switch_to_block(done_bb);
+            ectx.builder.seal_block(done_bb);
+            ectx.builder.ins().return_(&[]);
             Ok(())
         },
     )
@@ -2802,6 +3240,7 @@ pub(crate) fn emit_observer_fn(
         |ectx, params| {
             ectx.init_fuel_with_slot();
             ectx.sys_ctx = Some(params[0]);
+            ectx.cache_opaque_res_ptrs(&obs.params)?;
             ectx.event_target = Some(params[1]);
             if let Some(tb) = &obs.target_binding {
                 ectx.bind_local_val(tb, &MirType::Entity, params[1], false);
@@ -2894,24 +3333,32 @@ pub(crate) fn emit_chunk_cb(
         clif_out,
         |ectx, params| {
             ectx.is_chunk_cb = true;
+            ectx.fuel_limit = pcb.fuel_limit;
             let ptr_ty = ectx.ptr_ty;
             let (chunk_ptr, ud_ptr) = (params[0], params[1]);
             let z64 = ectx.i64(0);
 
-            if let Some(foff) = pcb.fuel_offset {
+            let row_fuel_init = if let Some(foff) = pcb.fuel_offset {
                 if pcb.chain.parallel {
                     let cap = ectx.load(clif_types::I32, ud_ptr, foff);
-                    let max_f = ectx.i32(i64::from(JIT_LOOP_FUEL));
+                    let max_f = ectx.i32(i64::from(pcb.fuel_limit));
                     let clamped = ectx.builder.ins().umin(cap, max_f);
                     let worker_fp = ectx.alloc_stack_buf(4, 4);
                     ectx.fuel_ptr = Some(worker_fp);
                     ectx.builder.def_var(ectx.loop_fuel_var, clamped);
+                    clamped
                 } else {
                     let fp = ectx.load(ptr_ty, ud_ptr, foff);
                     ectx.init_fuel_from_ptr(fp);
+                    ectx.i32(i64::from(pcb.fuel_limit))
                 }
             } else {
-                ectx.init_fuel_with_slot();
+                ectx.init_fuel_with_slot_limit(pcb.fuel_limit);
+                ectx.i32(i64::from(pcb.fuel_limit))
+            };
+            for &(res_idx, roff) in &pcb.opaque_res_captures {
+                let rp = ectx.load(ptr_ty, ud_ptr, roff);
+                ectx.opaque_res_ptrs.insert(res_idx, rp);
             }
 
             let dm_var = ectx.builder.declare_var(clif_types::I64);
@@ -2941,7 +3388,10 @@ pub(crate) fn emit_chunk_cb(
             ectx.chunk_cmd_buf = Some(cmd_buf_ptr);
             ectx.chunk_this_run_tick = Some(this_run);
             if let Some(soff) = pcb.sink_offset
-                && !matches!(pcb.chain.sink, MirSink::Reduce { .. } | MirSink::Any { .. })
+                && !matches!(
+                    pcb.chain.sink,
+                    MirSink::Reduce { .. } | MirSink::Any { .. } | MirSink::Single { .. }
+                )
             {
                 let cnt_var = ectx.builder.declare_var(clif_types::I64);
                 ectx.builder.def_var(cnt_var, z64);
@@ -3006,7 +3456,7 @@ pub(crate) fn emit_chunk_cb(
                 col_metas.push(ColMeta {
                     col_idx: cidx,
                     access: t.access,
-                    sparse: t.sparse,
+                    sparse: t.sparse || pcb.chain.relation_target.is_some(),
                     comp_name: t.comp_name.clone(),
                     ptr: col_ptr,
                     added_ticks,
@@ -3186,6 +3636,7 @@ pub(crate) fn emit_chunk_cb(
 
             ectx.builder.switch_to_block(row_body);
             ectx.builder.seal_block(row_body);
+            ectx.builder.def_var(ectx.loop_fuel_var, row_fuel_init);
             ectx.straight_line_dirty = None;
 
             let row_entity = match ent_hoist {
@@ -3241,6 +3692,7 @@ pub(crate) fn emit_chunk_cb(
                     opt_is_some: Some(is_some),
                     changed_ticks_ptr,
                     non_null: !hc.is_opt && !hc.sparse,
+                    comp_name: hc.comp_name.clone(),
                 });
             }
 
@@ -3269,7 +3721,9 @@ pub(crate) fn emit_chunk_cb(
                 MirSink::Update { body, .. } | MirSink::ForEach { body } => {
                     matched_row_step = true;
                     ectx.chunk_row_exit = Some(row_matched_step);
+                    let saved_locals = ectx.locals.clone();
                     let term = ectx.emit_stmts(body)?;
+                    ectx.locals = saved_locals;
                     ectx.chunk_row_exit = None;
                     term
                 }
@@ -3346,6 +3800,47 @@ pub(crate) fn emit_chunk_cb(
                     let ret_mask = ectx.builder.ins().bor(dm, stop);
                     ectx.builder.ins().return_(&[ret_mask]);
                     true
+                }
+                MirSink::Single { result_ty } => {
+                    if let (Some(sc_off), Some(soff)) = (pcb.single_count_offset, pcb.sink_offset)
+                        && let MirType::Option(inner_ty) = result_ty
+                    {
+                        let cnt = ectx.load(clif_types::I64, ud_ptr, sc_off);
+                        let next_cnt = ectx.builder.ins().iadd_imm_s(cnt, 1);
+                        ectx.store(next_cnt, ud_ptr, sc_off);
+
+                        let is_first = ectx.builder.ins().icmp_imm_u(IntCC::Equal, next_cnt, 1);
+                        let (first_b, second_b, done_b) = (
+                            ectx.builder.create_block(),
+                            ectx.builder.create_block(),
+                            ectx.builder.create_block(),
+                        );
+                        ectx.builder
+                            .ins()
+                            .brif(is_first, first_b, &[], second_b, &[]);
+
+                        ectx.builder.switch_to_block(first_b);
+                        ectx.builder.seal_block(first_b);
+                        let sp = ectx.ptr_add(ud_ptr, i64::from(soff));
+                        ectx.store_single_some(sp, inner_ty, &pcb.chain, row_entity)?;
+                        ectx.builder.ins().jump(done_b, &[]);
+
+                        ectx.builder.switch_to_block(second_b);
+                        ectx.builder.seal_block(second_b);
+                        let sp2 = ectx.ptr_add(ud_ptr, i64::from(soff));
+                        ectx.store_option_none(sp2, inner_ty);
+                        if !pcb.chain.parallel {
+                            ectx.flush_fuel_to_ptr();
+                        }
+                        let dm = ectx.builder.use_var(dm_var);
+                        let stop = ectx.i64(CHUNK_STOP as i64);
+                        let ret_mask = ectx.builder.ins().bor(dm, stop);
+                        ectx.builder.ins().return_(&[ret_mask]);
+
+                        ectx.builder.switch_to_block(done_b);
+                        ectx.builder.seal_block(done_b);
+                    }
+                    false
                 }
             };
 

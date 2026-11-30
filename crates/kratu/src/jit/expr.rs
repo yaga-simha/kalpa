@@ -85,8 +85,9 @@ use super::types::{
     HOST_QUAT_FROM_EULER_SYM, KratuError, LeafAbiScalar, LeafCallConv, LeafRetKind,
 };
 use crate::mir::{
-    BinOp, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind, IntrinsicKind,
-    MirConst, MirExpr, MirLValue, MirType, OptionLayout, OptionMethodKind, UnaryOp, align_up,
+    BinOp, ExternParamMode, GlobalTransformMethodKind, InlineStrMethodKind, InputMethodKind,
+    IntrinsicKind, MirConst, MirExpr, MirLValue, MirType, OptionLayout, OptionMethodKind,
+    UnaryOp, align_up,
 };
 
 /// Native byte-order flags required by Cranelift's `bitcast` across differing vector lane counts.
@@ -113,9 +114,10 @@ pub(crate) fn clif_scalar_type(ty: &MirType) -> Option<ir::Type> {
         MirType::Option(inner) => match MirType::option_niche_layout(inner) {
             OptionLayout::EntityNiche => ir::types::I64,
             OptionLayout::BoolNiche | OptionLayout::EnumNiche => ir::types::I8,
-            OptionLayout::PodTag { .. } => return None,
+            OptionLayout::PodTag { .. } | OptionLayout::TaggedEnumNiche { .. } => return None,
         },
         MirType::Unit
+        | MirType::OpaqueResource(_)
         | MirType::Vec2
         | MirType::Vec3
         | MirType::Vec4
@@ -123,7 +125,9 @@ pub(crate) fn clif_scalar_type(ty: &MirType) -> Option<ir::Type> {
         | MirType::Mat4
         | MirType::InlineStr(_)
         | MirType::Array(_, _)
-        | MirType::Struct { .. } => return None,
+        | MirType::Struct { .. }
+        | MirType::TaggedEnum { .. }
+        | MirType::Tuple(_) => return None,
     })
 }
 
@@ -691,8 +695,16 @@ impl FnEmitCtx<'_, '_> {
                 sparse,
             } => self.read_query_opt_is_some(*query_idx, *term_idx, *col_idx, *sparse),
             MirExpr::ResRead { res_idx, ty } => {
-                let ptr = self.call_res_ptr(*res_idx, false)?;
-                self.safe_load_or_zero(ptr, ty)
+                if matches!(ty, MirType::OpaqueResource(_)) {
+                    if let Some(&cached) = self.opaque_res_ptrs.get(res_idx) {
+                        Ok(cached)
+                    } else {
+                        self.call_res_ptr(*res_idx, false)
+                    }
+                } else {
+                    let ptr = self.call_res_ptr(*res_idx, false)?;
+                    self.safe_load_or_zero(ptr, ty)
+                }
             }
             MirExpr::EventPayload(ty) => match self.event_payload.as_ref().map(|(p, _)| *p) {
                 Some(p) => self.safe_load_or_zero(p, ty),
@@ -783,6 +795,7 @@ impl FnEmitCtx<'_, '_> {
                 elems,
                 repeat,
             } => self.eval_construct_array(elem_ty, elems, *repeat),
+            MirExpr::ConstructTuple { elems, ty } => self.eval_construct_tuple(elems, ty),
             MirExpr::ConstructStruct {
                 ty,
                 default_bytes,
@@ -819,7 +832,63 @@ impl FnEmitCtx<'_, '_> {
                         self.eval_into_mem(expr, vp, Some(inner_ty))?;
                         Ok(dst)
                     }
+                    OptionLayout::TaggedEnumNiche { size, align } => {
+                        let dst = self.alloc_stack_buf(size, align);
+                        self.eval_into_mem(expr, dst, Some(inner_ty))?;
+                        Ok(dst)
+                    }
                 }
+            }
+            MirExpr::TaggedEnumLit {
+                ty,
+                size,
+                discriminant,
+                field_writes,
+                ..
+            } => {
+                let (sz, al) = ty.layout();
+                let sz = sz.max(*size);
+                let dst = self.alloc_stack_buf(sz, al);
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, sz);
+                let disc = self.i8(i64::from(*discriminant));
+                self.store(disc, dst, 0);
+                for (off, ex) in field_writes {
+                    let fptr = self.ptr_add(dst, i64::from(*off));
+                    let fty = ex.ty();
+                    self.eval_into_mem(ex, fptr, Some(&fty))?;
+                }
+                Ok(dst)
+            }
+            MirExpr::FrameTimeWrappedSecs { res_idx, period } => {
+                let ptr = self.call_res_ptr(*res_idx, false)?;
+                let p_f32 = self.eval_expr(period)?;
+                let p_f64 = self.builder.ins().fpromote(ir::types::F64, p_f32);
+                let non_null = self.is_non_null(ptr);
+                let zero_f64 = self.builder.ins().f64const(0.0);
+                let inf_f64 = self.builder.ins().f64const(f64::INFINITY);
+                let gt_zero = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::GreaterThan, p_f64, zero_f64);
+                let lt_inf = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::LessThan, p_f64, inf_f64);
+                let valid_p = self.builder.ins().band(gt_zero, lt_inf);
+                let ok = self.builder.ins().band(non_null, valid_p);
+                Ok(self.emit_branch(
+                    ok,
+                    ir::types::F32,
+                    |ctx| {
+                        let elapsed = ctx.load(ir::types::F64, ptr, 8);
+                        let q = ctx.builder.ins().fdiv(elapsed, p_f64);
+                        let fl = ctx.builder.ins().floor(q);
+                        let prod = ctx.builder.ins().fmul(fl, p_f64);
+                        let rem = ctx.builder.ins().fsub(elapsed, prod);
+                        ctx.builder.ins().fdemote(ir::types::F32, rem)
+                    },
+                    |ctx| ctx.builder.ins().f32const(0.0),
+                ))
             }
             MirExpr::OptionNone { inner_ty } => self.eval_option_none(inner_ty),
             MirExpr::OptionMethod {
@@ -844,10 +913,11 @@ impl FnEmitCtx<'_, '_> {
             MirExpr::ExternFnCall {
                 symbol,
                 params,
+                param_modes,
                 ret,
                 args,
                 ..
-            } => self.eval_extern_call(symbol, params, ret, args),
+            } => self.eval_extern_call(symbol, params, param_modes, ret, args),
             MirExpr::HelperFnCall { name, args, ret } => self.eval_helper_call(name, args, ret),
             MirExpr::InputMethod {
                 res_idx,
@@ -947,6 +1017,31 @@ impl FnEmitCtx<'_, '_> {
         Ok(dst)
     }
 
+    fn eval_construct_tuple(
+        &mut self,
+        elems: &[MirExpr],
+        ty: &MirType,
+    ) -> Result<Value, KratuError> {
+        let MirType::Tuple(elem_tys) = ty else {
+            return Ok(self.i8(0));
+        };
+        let (sz, al, offsets) = MirType::tuple_layout(elem_tys);
+        let dst = self.alloc_stack_buf(sz, al);
+        if sz > 0 {
+            emit_mem_zero(&mut self.builder, self.ptr_ty, dst, sz);
+        }
+        for (i, e) in elems.iter().enumerate() {
+            let ety = elem_tys.get(i).cloned().unwrap_or_else(|| e.ty());
+            if ety == MirType::Unit {
+                let _ = self.eval_expr(e)?;
+            } else if let Some(&off) = offsets.get(i) {
+                let ep = self.ptr_add(dst, i64::from(off));
+                self.eval_into_mem(e, ep, Some(&ety))?;
+            }
+        }
+        Ok(dst)
+    }
+
     /// Evaluates `expr`, widening/materializing string literals to `expected_ty`'s
     /// `InlineStr<cap>` capacity when `expected_ty` is `MirType::InlineStr(cap)`.
     pub(crate) fn eval_expr_for_type(
@@ -970,6 +1065,19 @@ impl FnEmitCtx<'_, '_> {
             }
             return Ok(val);
         }
+        if let MirType::Option(inner_ty) = expected_ty
+            && let MirExpr::QueryColRead {
+                query_idx,
+                term_idx,
+                col_idx,
+                is_opt: true,
+                sparse,
+                ..
+            } = expr
+        {
+            return self
+                .eval_query_col_as_option(*query_idx, *term_idx, *col_idx, *sparse, inner_ty);
+        }
         self.eval_expr(expr)
     }
 
@@ -981,6 +1089,27 @@ impl FnEmitCtx<'_, '_> {
         dst: Value,
         expected_ty: Option<&MirType>,
     ) -> Result<(), KratuError> {
+        if let Some(MirType::Option(inner_ty)) = expected_ty
+            && let MirExpr::QueryColRead {
+                query_idx,
+                term_idx,
+                col_idx,
+                is_opt: true,
+                sparse,
+                ..
+            } = expr
+        {
+            let opt_val =
+                self.eval_query_col_as_option(*query_idx, *term_idx, *col_idx, *sparse, inner_ty)?;
+            store_val_to_mem(
+                &mut self.builder,
+                self.ptr_ty,
+                dst,
+                &MirType::Option(inner_ty.clone()),
+                opt_val,
+            );
+            return Ok(());
+        }
         if let MirExpr::Literal(MirConst::Str(s)) = expr
             && let Some(MirType::InlineStr(cap)) = expected_ty
         {
@@ -1098,6 +1227,7 @@ impl FnEmitCtx<'_, '_> {
             MirConst::U64(v) => self.i64(*v as i64),
             MirConst::I64(v) => self.i64(*v),
             MirConst::Usize(v) => self.i64(*v as i64),
+            MirConst::EntityPlaceholder => self.i64(0),
             MirConst::F32(v) => self.builder.ins().f32const(*v),
             MirConst::F64(v) => self.builder.ins().f64const(*v),
             MirConst::EnumVariant { discriminant, .. } => self.i8(i64::from(*discriminant)),
@@ -1156,6 +1286,8 @@ impl FnEmitCtx<'_, '_> {
             }
         } else if *ty == MirType::Unit {
             self.i8(0)
+        } else if matches!(ty, MirType::OpaqueResource(_)) {
+            self.ptr_const(0)
         } else {
             let (sz, al) = ty.layout();
             if sz == 0 {
@@ -1188,12 +1320,84 @@ impl FnEmitCtx<'_, '_> {
 
     // --- POD `Option<T>` Niche & Tag Helpers ---
 
+    /// Materializes an optional query column (`QueryColRead { is_opt: true }`) as an `Option<T>` value.
+    pub(crate) fn eval_query_col_as_option(
+        &mut self,
+        query_idx: u32,
+        term_idx: u32,
+        col_idx: u32,
+        sparse: bool,
+        inner_ty: &MirType,
+    ) -> Result<Value, KratuError> {
+        let is_some = self.read_query_opt_is_some(query_idx, term_idx, col_idx, sparse)?;
+        match MirType::option_niche_layout(inner_ty) {
+            OptionLayout::EntityNiche | OptionLayout::EnumNiche => {
+                let res_ty = clif_scalar_type(inner_ty).unwrap_or(self.ptr_ty);
+                self.emit_branch_res(
+                    is_some,
+                    res_ty,
+                    |ctx| ctx.read_query_col(query_idx, term_idx, col_idx, true, sparse, inner_ty),
+                    |ctx| ctx.eval_option_none(inner_ty),
+                )
+            }
+            OptionLayout::BoolNiche => self.emit_branch_res(
+                is_some,
+                ir::types::I8,
+                |ctx| {
+                    let v =
+                        ctx.read_query_col(query_idx, term_idx, col_idx, true, sparse, inner_ty)?;
+                    let one = ctx.i8(1);
+                    Ok(ctx.builder.ins().band(v, one))
+                },
+                |ctx| ctx.eval_option_none(inner_ty),
+            ),
+            OptionLayout::PodTag {
+                size,
+                align,
+                value_offset,
+            } => {
+                let dst = self.alloc_stack_buf(size, align);
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+                self.emit_if_res(is_some, |ctx| {
+                    let one = ctx.i8(1);
+                    ctx.store(one, dst, 0);
+                    let val =
+                        ctx.read_query_col(query_idx, term_idx, col_idx, true, sparse, inner_ty)?;
+                    let vp = ctx.ptr_add(dst, i64::from(value_offset));
+                    store_val_to_mem(&mut ctx.builder, ctx.ptr_ty, vp, inner_ty, val);
+                    Ok::<(), KratuError>(())
+                })?;
+                Ok(dst)
+            }
+            OptionLayout::TaggedEnumNiche { size, align } => {
+                let dst = self.alloc_stack_buf(size, align);
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+                let ff = self.i8(255);
+                self.store(ff, dst, 0);
+                self.emit_if_res(is_some, |ctx| {
+                    let val =
+                        ctx.read_query_col(query_idx, term_idx, col_idx, true, sparse, inner_ty)?;
+                    store_val_to_mem(&mut ctx.builder, ctx.ptr_ty, dst, inner_ty, val);
+                    Ok::<(), KratuError>(())
+                })?;
+                Ok(dst)
+            }
+        }
+    }
+
     /// Materializes `None` for any [`OptionLayout`] (`0` / `2` / `255` / zeroed `PodTag`).
     fn eval_option_none(&mut self, inner_ty: &MirType) -> Result<Value, KratuError> {
         Ok(match MirType::option_niche_layout(inner_ty) {
             OptionLayout::EntityNiche => self.i64(0),
             OptionLayout::BoolNiche => self.i8(2),
             OptionLayout::EnumNiche => self.i8(255),
+            OptionLayout::TaggedEnumNiche { size, align } => {
+                let dst = self.alloc_stack_buf(size, align);
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+                let ff = self.i8(255);
+                self.store(ff, dst, 0);
+                dst
+            }
             OptionLayout::PodTag { size, align, .. } => {
                 let dst = self.alloc_stack_buf(size, align);
                 emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
@@ -1202,12 +1406,42 @@ impl FnEmitCtx<'_, '_> {
         })
     }
 
+    /// Writes the explicit `None` representation (`0`, `2`, `255`, or zeroed `PodTag`) at `dst`.
+    pub(crate) fn store_option_none(&mut self, dst: Value, inner_ty: &MirType) {
+        match MirType::option_niche_layout(inner_ty) {
+            OptionLayout::EntityNiche => {
+                let z = self.i64(0);
+                self.store(z, dst, 0);
+            }
+            OptionLayout::BoolNiche => {
+                let two = self.i8(2);
+                self.store(two, dst, 0);
+            }
+            OptionLayout::EnumNiche => {
+                let ff = self.i8(255);
+                self.store(ff, dst, 0);
+            }
+            OptionLayout::TaggedEnumNiche { size, .. } => {
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+                let ff = self.i8(255);
+                self.store(ff, dst, 0);
+            }
+            OptionLayout::PodTag { size, .. } => {
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, size);
+            }
+        }
+    }
+
     /// Returns a `bool` (`I8` `0`/`1`) indicating whether `opt_val` holds `Some(...)`.
     pub(crate) fn option_is_some_val(&mut self, inner_ty: &MirType, opt_val: Value) -> Value {
         match MirType::option_niche_layout(inner_ty) {
             OptionLayout::EntityNiche => self.builder.ins().icmp_imm_u(IntCC::NotEqual, opt_val, 0),
             OptionLayout::BoolNiche => self.builder.ins().icmp_imm_u(IntCC::NotEqual, opt_val, 2),
             OptionLayout::EnumNiche => self.builder.ins().icmp_imm_u(IntCC::NotEqual, opt_val, 255),
+            OptionLayout::TaggedEnumNiche { .. } => {
+                let flag = self.load(ir::types::I8, opt_val, 0);
+                self.builder.ins().icmp_imm_u(IntCC::NotEqual, flag, 255)
+            }
             OptionLayout::PodTag { .. } => {
                 let flag = self.load(ir::types::I8, opt_val, 0);
                 self.builder.ins().icmp_imm_u(IntCC::NotEqual, flag, 0)
@@ -1218,9 +1452,10 @@ impl FnEmitCtx<'_, '_> {
     /// Extracts the inner payload from an `Option<T>` known to be `Some(...)`.
     pub(crate) fn option_unwrap_val(&mut self, inner_ty: &MirType, opt_val: Value) -> Value {
         match MirType::option_niche_layout(inner_ty) {
-            OptionLayout::EntityNiche | OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
-                opt_val
-            }
+            OptionLayout::EntityNiche
+            | OptionLayout::BoolNiche
+            | OptionLayout::EnumNiche
+            | OptionLayout::TaggedEnumNiche { .. } => opt_val,
             OptionLayout::PodTag { value_offset, .. } => {
                 let vp = self.ptr_add(opt_val, i64::from(value_offset));
                 load_val_from_mem(&mut self.builder, vp, inner_ty)
@@ -1235,6 +1470,35 @@ impl FnEmitCtx<'_, '_> {
         default: Option<&MirExpr>,
         inner_ty: &MirType,
     ) -> Result<Value, KratuError> {
+        if let MirExpr::QueryColRead {
+            query_idx,
+            term_idx,
+            col_idx,
+            is_opt: true,
+            sparse,
+            ty,
+        } = expr
+        {
+            let is_some = self.read_query_opt_is_some(*query_idx, *term_idx, *col_idx, *sparse)?;
+            return match kind {
+                OptionMethodKind::IsSome => Ok(is_some),
+                OptionMethodKind::IsNone => Ok(self.bool_not(is_some)),
+                OptionMethodKind::UnwrapOr => {
+                    let def_expr = default.ok_or_else(|| {
+                        KratuError::Codegen("OptionMethod::UnwrapOr missing default".into())
+                    })?;
+                    let res_ty = clif_scalar_type(inner_ty).unwrap_or(self.ptr_ty);
+                    self.emit_branch_res(
+                        is_some,
+                        res_ty,
+                        |ctx| {
+                            ctx.read_query_col(*query_idx, *term_idx, *col_idx, true, *sparse, ty)
+                        },
+                        |ctx| ctx.eval_expr_for_type(def_expr, inner_ty),
+                    )
+                }
+            };
+        }
         let opt_val = self.eval_expr(expr)?;
         let is_some = self.option_is_some_val(inner_ty, opt_val);
         match kind {
@@ -1305,7 +1569,17 @@ impl FnEmitCtx<'_, '_> {
                 self.emit_branch_res(lv, ir::types::I8, |c| Ok(c.i8(1)), |c| c.eval_expr(rhs))
             };
         }
-        let (lty, rty) = (lhs.ty(), rhs.ty());
+        let (mut lty, mut rty) = (lhs.ty(), rhs.ty());
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let l_opt_col = matches!(lhs, MirExpr::QueryColRead { is_opt: true, .. });
+            let r_opt_col = matches!(rhs, MirExpr::QueryColRead { is_opt: true, .. });
+            if l_opt_col && (r_opt_col || matches!(rty, MirType::Option(_))) {
+                lty = MirType::Option(Box::new(lty));
+            }
+            if r_opt_col && (l_opt_col || matches!(lty, MirType::Option(_))) {
+                rty = MirType::Option(Box::new(rty));
+            }
+        }
         if vec_lanes(ty).is_some() {
             if op == BinOp::Mul {
                 match (&lty, &rty) {
@@ -1336,7 +1610,10 @@ impl FnEmitCtx<'_, '_> {
             let (lv, rv) = (self.eval_vec_simd(lhs)?, self.eval_vec_simd(rhs)?);
             return Ok(self.emit_vec_eq_simd(op, lv, rv, lanes));
         }
-        let (lv, rv) = (self.eval_expr(lhs)?, self.eval_expr(rhs)?);
+        let (lv, rv) = (
+            self.eval_expr_for_type(lhs, &lty)?,
+            self.eval_expr_for_type(rhs, &rty)?,
+        );
         self.apply_binary_vals(op, &lty, lv, &rty, rv, ty)
     }
 
@@ -1392,8 +1669,37 @@ impl FnEmitCtx<'_, '_> {
                 let eq = self.emit_pod_bytes_eq(lv, rv, size, Some(value_offset));
                 return Ok(self.maybe_negate_eq(op, eq));
             }
+            if let (MirType::Tuple(ltys), MirType::Tuple(rtys)) = (lty, rty) {
+                let (_, _, loffs) = MirType::tuple_layout(ltys);
+                let (_, _, roffs) = MirType::tuple_layout(rtys);
+                let mut eq = self.i8(1);
+                for (i, (et_l, et_r)) in ltys.iter().zip(rtys.iter()).enumerate() {
+                    if *et_l == MirType::Unit {
+                        continue;
+                    }
+                    let lp = self.ptr_add(lv, i64::from(loffs[i]));
+                    let rp = self.ptr_add(rv, i64::from(roffs[i]));
+                    let lval = load_val_from_mem(&mut self.builder, lp, et_l);
+                    let rval = load_val_from_mem(&mut self.builder, rp, et_r);
+                    let elem_eq =
+                        self.apply_binary_vals(BinOp::Eq, et_l, lval, et_r, rval, &MirType::Bool)?;
+                    eq = self.builder.ins().band(eq, elem_eq);
+                }
+                return Ok(self.maybe_negate_eq(op, eq));
+            }
             if matches!(lty, MirType::Struct { .. } | MirType::Array(_, _)) {
                 let eq = self.emit_pod_bytes_eq(lv, rv, lty.size(), None);
+                return Ok(self.maybe_negate_eq(op, eq));
+            }
+            if let MirType::TaggedEnum { variants, .. } = lty {
+                let eq = self.emit_tagged_enum_eq(lv, rv, variants)?;
+                return Ok(self.maybe_negate_eq(op, eq));
+            }
+            if let MirType::Option(inner) = lty
+                && let OptionLayout::TaggedEnumNiche { .. } = MirType::option_niche_layout(inner)
+                && let MirType::TaggedEnum { variants, .. } = &**inner
+            {
+                let eq = self.emit_tagged_enum_eq(lv, rv, variants)?;
                 return Ok(self.maybe_negate_eq(op, eq));
             }
         }
@@ -2126,6 +2432,7 @@ impl FnEmitCtx<'_, '_> {
         &mut self,
         symbol: &str,
         params: &[MirType],
+        param_modes: &[ExternParamMode],
         ret: &MirType,
         args: &[MirExpr],
     ) -> Result<Value, KratuError> {
@@ -2135,16 +2442,37 @@ impl FnEmitCtx<'_, '_> {
             return Ok(self.alloc_and_store_f32x4(&MirType::Quat, q));
         }
         let conv = LeafCallConv::plan(params, ret)?;
-        let func_id = self.require_leaf_func(symbol, params, ret)?;
+        let func_id = self.require_leaf_func(symbol, params, param_modes, ret)?;
         let mut call_args = Vec::with_capacity(conv.abi_params.len());
-        for (p_ty, arg_expr) in params.iter().zip(args.iter()) {
-            if *p_ty == MirType::Unit {
+        for (i, (p_ty, arg_expr)) in params.iter().zip(args.iter()).enumerate() {
+            let mode = param_modes.get(i).copied().unwrap_or(ExternParamMode::Value);
+            if matches!(p_ty, MirType::OpaqueResource(_)) {
+                let ptr = self.eval_expr(arg_expr)?;
+                let arg64 = if self.ptr_ty == ir::types::I64 {
+                    ptr
+                } else {
+                    self.builder.ins().uextend(ir::types::I64, ptr)
+                };
+                call_args.push(arg64);
+            } else if matches!(mode, ExternParamMode::Ref | ExternParamMode::RefMut) {
+                if *p_ty == MirType::Unit {
+                    let _ = self.eval_expr_for_type(arg_expr, p_ty)?;
+                    call_args.push(self.ptr_const(0));
+                } else if clif_scalar_type(p_ty).is_some() {
+                    let (sz, al) = p_ty.layout();
+                    let slot = self.alloc_stack_buf(sz, al);
+                    self.eval_into_mem(arg_expr, slot, Some(p_ty))?;
+                    call_args.push(slot);
+                } else {
+                    call_args.push(self.eval_expr_for_type(arg_expr, p_ty)?);
+                }
+            } else if *p_ty == MirType::Unit {
                 let _ = self.eval_expr_for_type(arg_expr, p_ty)?;
                 continue;
             } else if let Some(lanes) = vec_lanes(p_ty) {
                 let v_simd = self.eval_vec_simd(arg_expr)?;
-                for i in 0..lanes {
-                    call_args.push(self.builder.ins().extractlane(v_simd, i as u8));
+                for lane in 0..lanes {
+                    call_args.push(self.builder.ins().extractlane(v_simd, lane as u8));
                 }
             } else {
                 call_args.push(self.eval_expr_for_type(arg_expr, p_ty)?);
@@ -2200,8 +2528,11 @@ impl FnEmitCtx<'_, '_> {
         Ok(res)
     }
 
-    /// Reads a key or mouse button bit from the read-only `InputSnapshot` POD resource:
-    /// `+0..32` `keys_down: [u64; 4]`, `+32..64` `keys_just_pressed: [u64; 4]`, `+64..68` `mouse_buttons: u32`.
+    /// Reads a key, mouse button, or gamepad stick/trigger/button from the read-only `InputSnapshot` POD resource:
+    /// `+0..32` `keys_down: [u64; 4]`, `+32..64` `keys_just_pressed: [u64; 4]`, `+64..68` `mouse_buttons: u32`,
+    /// `+96..104` `gamepad_left_stick: vec2`, `+104..112` `gamepad_right_stick: vec2`,
+    /// `+112..116` `gamepad_left_trigger: f32`, `+116..120` `gamepad_right_trigger: f32`,
+    /// `+120..124` `gamepad_buttons: u32`, `+124..128` `gamepad_just_pressed: u32`.
     fn eval_input_method(
         &mut self,
         res_idx: u32,
@@ -2210,34 +2541,73 @@ impl FnEmitCtx<'_, '_> {
     ) -> Result<Value, KratuError> {
         let ptr = self.call_res_ptr(res_idx, false)?;
         let is_null = self.is_null(ptr);
-        Ok(self.emit_branch(
-            is_null,
-            ir::types::I8,
-            |ctx| ctx.i8(0),
-            |ctx| {
-                let (word, bit) = match kind {
-                    InputMethodKind::IsPressed | InputMethodKind::JustPressed => {
-                        let base_off = if kind == InputMethodKind::IsPressed {
-                            0
-                        } else {
-                            32
-                        };
-                        let w = ctx.load(
-                            ir::types::I64,
-                            ptr,
-                            base_off + (code / 64).min(3) as i32 * 8,
-                        );
-                        (w, (code % 64) as i64)
-                    }
-                    InputMethodKind::MousePressed => {
-                        (ctx.load(ir::types::I32, ptr, 64), i64::from(code & 31))
-                    }
+        match kind {
+            InputMethodKind::GamepadLeftStick | InputMethodKind::GamepadRightStick => {
+                let off = if kind == InputMethodKind::GamepadLeftStick {
+                    96
+                } else {
+                    104
                 };
-                let shifted = ctx.builder.ins().ushr_imm_u(word, bit);
-                let masked = ctx.builder.ins().band_imm_s(shifted, 1);
-                ctx.builder.ins().icmp_imm_u(IntCC::NotEqual, masked, 0)
-            },
-        ))
+                let dst = self.alloc_stack_buf(8, 4);
+                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, 8);
+                let nn = self.is_non_null(ptr);
+                self.emit_if(nn, |ctx| {
+                    let v = ctx.load(ir::types::I64, ptr, off);
+                    ctx.store(v, dst, 0);
+                });
+                Ok(dst)
+            }
+            InputMethodKind::GamepadLeftTrigger | InputMethodKind::GamepadRightTrigger => {
+                let off = if kind == InputMethodKind::GamepadLeftTrigger {
+                    112
+                } else {
+                    116
+                };
+                Ok(self.emit_branch(
+                    is_null,
+                    ir::types::F32,
+                    |ctx| ctx.builder.ins().f32const(0.0),
+                    |ctx| ctx.load(ir::types::F32, ptr, off),
+                ))
+            }
+            _ => Ok(self.emit_branch(
+                is_null,
+                ir::types::I8,
+                |ctx| ctx.i8(0),
+                |ctx| {
+                    let (word, bit) = match kind {
+                        InputMethodKind::IsPressed | InputMethodKind::JustPressed => {
+                            let base_off = if kind == InputMethodKind::IsPressed {
+                                0
+                            } else {
+                                32
+                            };
+                            let w = ctx.load(
+                                ir::types::I64,
+                                ptr,
+                                base_off + (code / 64).min(3) as i32 * 8,
+                            );
+                            (w, (code % 64) as i64)
+                        }
+                        InputMethodKind::MousePressed => {
+                            (ctx.load(ir::types::I32, ptr, 64), i64::from(code & 31))
+                        }
+                        InputMethodKind::GamepadPressed | InputMethodKind::GamepadJustPressed => {
+                            let off = if kind == InputMethodKind::GamepadPressed {
+                                120
+                            } else {
+                                124
+                            };
+                            (ctx.load(ir::types::I32, ptr, off), i64::from(code & 31))
+                        }
+                        _ => (ctx.i32(0), 0),
+                    };
+                    let shifted = ctx.builder.ins().ushr_imm_u(word, bit);
+                    let masked = ctx.builder.ins().band_imm_s(shifted, 1);
+                    ctx.builder.ins().icmp_imm_u(IntCC::NotEqual, masked, 0)
+                },
+            )),
+        }
     }
 
     // --- Bounds Guard, L-Value Resolution & Aggregate Equality ---
@@ -2472,12 +2842,77 @@ impl FnEmitCtx<'_, '_> {
         acc
     }
 
+    fn emit_tagged_enum_eq(
+        &mut self,
+        lv: Value,
+        rv: Value,
+        variants: &[crate::mir::MirEnumVariant],
+    ) -> Result<Value, KratuError> {
+        let (da, db) = (
+            self.load(ir::types::I8, lv, 0),
+            self.load(ir::types::I8, rv, 0),
+        );
+        let tags_eq = self.builder.ins().icmp(IntCC::Equal, da, db);
+        let has_payload = variants
+            .iter()
+            .any(|v| v.fields.iter().any(|f| !f.is_padding));
+        if !has_payload {
+            return Ok(tags_eq);
+        }
+        self.emit_branch_res(
+            tags_eq,
+            ir::types::I8,
+            |ctx| {
+                let merge_b = ctx.builder.create_block();
+                ctx.builder.append_block_param(merge_b, ir::types::I8);
+                for v in variants {
+                    let (arm_b, next_b) =
+                        (ctx.builder.create_block(), ctx.builder.create_block());
+                    let hit = ctx.builder.ins().icmp_imm_u(
+                        IntCC::Equal,
+                        da,
+                        i64::from(v.discriminant),
+                    );
+                    ctx.builder.ins().brif(hit, arm_b, &[], next_b, &[]);
+                    ctx.builder.switch_to_block(arm_b);
+                    ctx.builder.seal_block(arm_b);
+                    let mut eq = ctx.i8(1);
+                    for f in v.fields.iter().filter(|f| !f.is_padding) {
+                        let lp = ctx.ptr_add(lv, i64::from(f.offset));
+                        let rp = ctx.ptr_add(rv, i64::from(f.offset));
+                        let lval = load_val_from_mem(&mut ctx.builder, lp, &f.ty);
+                        let rval = load_val_from_mem(&mut ctx.builder, rp, &f.ty);
+                        let feq = ctx.apply_binary_vals(
+                            BinOp::Eq,
+                            &f.ty,
+                            lval,
+                            &f.ty,
+                            rval,
+                            &MirType::Bool,
+                        )?;
+                        eq = ctx.builder.ins().band(eq, feq);
+                    }
+                    ctx.builder.ins().jump(merge_b, &[eq.into()]);
+                    ctx.builder.switch_to_block(next_b);
+                    ctx.builder.seal_block(next_b);
+                }
+                let ok_one = ctx.i8(1);
+                ctx.builder.ins().jump(merge_b, &[ok_one.into()]);
+                ctx.builder.switch_to_block(merge_b);
+                ctx.builder.seal_block(merge_b);
+                Ok(ctx.builder.block_params(merge_b)[0])
+            },
+            |ctx| Ok(ctx.i8(0)),
+        )
+    }
+
     /// Imports a direct-linked host pure leaf symbol on first use using [`LeafCallConv::plan`],
     /// returning `Err(KratuError::MissingHostSymbol)` if absent or null.
     pub(crate) fn require_leaf_func(
         &mut self,
         symbol: &str,
         params: &[MirType],
+        param_modes: &[ExternParamMode],
         ret: &MirType,
     ) -> Result<FuncId, KratuError> {
         if let Some(&fid) = self.leaf_funcs.get(symbol) {
@@ -2490,11 +2925,38 @@ impl FnEmitCtx<'_, '_> {
             return Err(KratuError::MissingHostSymbol(symbol.to_owned()));
         }
         let conv = LeafCallConv::plan(params, ret)?;
-        let abi_params: Vec<ir::Type> = conv
-            .abi_params
+        let mut abi_params = Vec::with_capacity(conv.abi_params.len());
+        let has_custom_ref = params
             .iter()
-            .map(|&s| leaf_scalar_to_clif(s, self.ptr_ty))
-            .collect();
+            .zip(param_modes.iter())
+            .any(|(p, m)| {
+                !matches!(p, MirType::OpaqueResource(_))
+                    && matches!(m, ExternParamMode::Ref | ExternParamMode::RefMut)
+            });
+        if has_custom_ref {
+            for (i, p) in params.iter().enumerate() {
+                let mode = param_modes.get(i).copied().unwrap_or(ExternParamMode::Value);
+                if matches!(p, MirType::OpaqueResource(_)) {
+                    abi_params.push(ir::types::I64);
+                } else if matches!(mode, ExternParamMode::Ref | ExternParamMode::RefMut) {
+                    abi_params.push(self.ptr_ty);
+                } else {
+                    let sub = LeafCallConv::plan(core::slice::from_ref(p), &MirType::Unit)?;
+                    for &s in &sub.abi_params {
+                        abi_params.push(leaf_scalar_to_clif(s, self.ptr_ty));
+                    }
+                }
+            }
+            if matches!(conv.ret, LeafRetKind::OutPtr { .. }) {
+                abi_params.push(self.ptr_ty);
+            }
+        } else {
+            abi_params.extend(
+                conv.abi_params
+                    .iter()
+                    .map(|&s| leaf_scalar_to_clif(s, self.ptr_ty)),
+            );
+        }
         let abi_rets: Vec<ir::Type> = match conv.ret {
             LeafRetKind::Scalar(s) => vec![leaf_scalar_to_clif(s, self.ptr_ty)],
             LeafRetKind::Void | LeafRetKind::OutPtr { .. } => Vec::new(),

@@ -474,11 +474,15 @@ impl<'a> Parser<'a> {
                 p.expect_ident("attribute name");
                 if p.eat(LParen) {
                     p.comma_sep(RParen, |p| {
-                        p.in_node(MetaKv, |p| {
-                            p.expect_ident("metadata key");
-                            p.expect(Colon, "`:` in metadata entry");
+                        if p.at(Ident) && p.nth_is(1, Colon) {
+                            p.in_node(MetaKv, |p| {
+                                p.expect_ident("metadata key");
+                                p.expect(Colon, "`:` in metadata entry");
+                                p.parse_meta_val();
+                            });
+                        } else {
                             p.parse_meta_val();
-                        });
+                        }
                     });
                     p.expect(RParen, "`)` after attribute arguments");
                 }
@@ -551,7 +555,12 @@ impl<'a> Parser<'a> {
                     p.expect_closing_gt("`>` closing `InlineStr<N>`");
                 });
             } else if p.eat(LParen) {
-                p.expect(RParen, "`)` for unit type `()`");
+                if !p.eat(RParen) {
+                    p.in_node(TupleType, |p| {
+                        p.comma_sep1(RParen, Self::parse_type);
+                        p.expect(RParen, "`)` closing tuple type");
+                    });
+                }
             } else {
                 p.parse_path();
             }
@@ -601,6 +610,8 @@ impl<'a> Parser<'a> {
                         p.expect_ident("enum variant");
                         if p.eat(Eq) {
                             p.expect(IntLit, "integer discriminant");
+                        } else if p.at(LBrace) {
+                            p.parse_field_block();
                         }
                     });
                 });
@@ -654,6 +665,12 @@ impl<'a> Parser<'a> {
                 }
                 p.parse_block();
             }),
+            Some(Ident) if self.at_ident("prefab") => self.in_node_at(cp, PrefabDecl, |p| {
+                p.bump();
+                p.expect_ident("prefab name");
+                p.parse_param_list();
+                p.parse_spawn_body();
+            }),
             Some(KwModule) => {
                 self.push_diag(
                     "E0303",
@@ -703,13 +720,13 @@ impl<'a> Parser<'a> {
         });
     }
 
-    /// Parses `extern (fn | [entity] event | component | resource | message | sys | set) ...;`.
+    /// Parses `extern (fn | [entity] event | component | opaque? resource | message | sys | set) ...;`.
     fn parse_extern_decl(&mut self, cp: Checkpoint) {
         self.in_node_at(cp, ExternDecl, |p| {
             p.bump(); // extern
             if p.eat(KwFn) {
                 p.parse_path();
-                p.parse_param_list();
+                p.parse_extern_param_list();
                 if p.eat(ThinArrow) {
                     p.parse_type();
                 }
@@ -718,11 +735,13 @@ impl<'a> Parser<'a> {
             }
             if p.eat_ctx("entity") {
                 p.expect(KwEvent, "`event` after `extern entity`");
+            } else if p.eat_ctx("opaque") {
+                p.expect(KwResource, "`resource` after `extern opaque`");
             } else if !p.eat_any(&[KwComponent, KwResource, KwEvent, KwMessage, KwSys])
                 && !p.eat_ctx("set")
             {
                 p.err_e0002(
-                    "expected `component`, `resource`, `event`, `message`, `sys`, `set`, or `fn` after `extern`",
+                    "expected `component`, `resource`, `opaque resource`, `event`, `message`, `sys`, `set`, or `fn` after `extern`",
                     "invalid `extern` item",
                 );
             }
@@ -758,11 +777,104 @@ impl<'a> Parser<'a> {
         });
     }
 
-    /// Parses one `(@default)? Variant` inside `state`, `substate`, or `fsm`.
+    /// Parses one `(@default)? Variant FieldBlock?` inside `state` or `substate`.
     fn parse_state_variant(&mut self) {
         self.in_node(StateVariant, |p| {
             p.parse_attrs();
             p.expect_ident("state variant");
+            if p.at(LBrace) {
+                p.parse_field_block();
+            }
+        });
+    }
+
+    /// Lookahead check for `{ (@attr)* ident : ... }` inside an `fsm` state variant.
+    fn at_field_block_start(&self) -> bool {
+        if !self.at(LBrace) {
+            return false;
+        }
+        let mut n = 1usize;
+        while self.nth_is(n, At) {
+            n += 1;
+            if self.nth_is(n, Ident) {
+                n += 1;
+            }
+            if self.nth_is(n, LParen) {
+                let mut depth = 1usize;
+                n += 1;
+                while depth > 0 {
+                    if self.nth_is(n, LParen) {
+                        depth += 1;
+                    } else if self.nth_is(n, RParen) {
+                        depth -= 1;
+                    } else if self.peek_tok(n).is_none() {
+                        return false;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        self.nth_is(n, Ident) && self.nth_is(n + 1, Colon)
+    }
+
+    /// Parses one `(@default)? Variant FieldBlock? ({ hook* })?` inside `fsm`; returns `true` if a `{ ... }` body was parsed.
+    fn parse_fsm_state_variant(&mut self) -> bool {
+        let mut has_body = false;
+        self.in_node(StateVariant, |p| {
+            p.parse_attrs();
+            p.expect_ident("state variant");
+            if p.at_field_block_start() {
+                p.parse_field_block();
+                has_body = true;
+            }
+            if p.eat(LBrace) {
+                has_body = true;
+                while p.current().is_some() && !p.at(RBrace) {
+                    p.parse_fsm_hook();
+                    let _ = p.eat(Comma);
+                }
+                p.expect(RBrace, "`}` closing `fsm` state variant");
+            }
+        });
+        has_body
+    }
+
+    /// Parses `on_enter |...| { ... }`, `tick |...| { ... }`, or `on_exit |...| { ... }` inside an `fsm` variant.
+    fn parse_fsm_hook(&mut self) {
+        if self.at(Ident) {
+            let txt = self.text_at(0);
+            let is_known = matches!(txt, "on_enter" | "tick" | "on_exit");
+            if is_known || self.nth_is(1, Pipe) || self.nth_is(1, OrOr) || self.nth_is(1, LBrace) {
+                if !is_known {
+                    self.err_e0002(
+                        format!(
+                            "unknown `fsm` state hook `{txt}`; expected `on_enter`, `tick`, or `on_exit`"
+                        ),
+                        "unknown `fsm` state hook",
+                    );
+                }
+                self.in_node(FsmHook, |p| {
+                    p.bump();
+                    if p.at(Pipe) || p.at(OrOr) {
+                        p.parse_closure();
+                    } else if p.at(LBrace) {
+                        p.in_node(Closure, Self::parse_block);
+                    } else {
+                        p.err_e0002(
+                            "expected closure `|...| { ... }` after `fsm` state hook",
+                            "expected `|...|` or `{`",
+                        );
+                    }
+                });
+                return;
+            }
+        }
+        self.in_node(Error, |p| {
+            p.err_e0002(
+                "expected `on_enter`, `tick`, or `on_exit` inside `fsm` state variant",
+                "unexpected token in `fsm` state variant",
+            );
+            p.bump();
         });
     }
 
@@ -789,8 +901,8 @@ impl<'a> Parser<'a> {
             }
             p.expect(LBrace, "`{` in `fsm`");
             while p.current().is_some() && !p.at(RBrace) && !p.at_fsm_transition() {
-                p.parse_state_variant();
-                if !p.eat(Comma) {
+                let has_body = p.parse_fsm_state_variant();
+                if !p.eat(Comma) && !has_body {
                     break;
                 }
             }
@@ -801,9 +913,8 @@ impl<'a> Parser<'a> {
                     p.expect(ThinArrow, "`->` in transition");
                     p.expect_ident("target state");
                     p.expect_ctx("when");
-                    if p.eat(Pipe) {
-                        p.expect_ident("closure parameter");
-                        p.expect_tok(Pipe);
+                    if !p.eat(OrOr) && p.at(Pipe) {
+                        p.delimited(Pipe, Pipe, Self::parse_closure_param);
                     }
                     p.parse_expr(false);
                     if p.eat_ctx("do") {
@@ -931,13 +1042,25 @@ impl<'a> Parser<'a> {
         });
     }
 
-    /// Parses `(a: Type, b: Type)` parameter list on `fn` and `extern fn`.
+    /// Parses `(a: Type, b: Type)` parameter list on `fn` and `prefab`.
     fn parse_param_list(&mut self) {
+        self.parse_param_list_inner(false);
+    }
+
+    /// Parses `(a: &mut? Type, ...)` parameter list on `extern fn`.
+    fn parse_extern_param_list(&mut self) {
+        self.parse_param_list_inner(true);
+    }
+
+    fn parse_param_list_inner(&mut self, allow_ref: bool) {
         self.in_node(ParamList, |p| {
             p.delimited(LParen, RParen, |p| {
                 p.in_node(Param, |p| {
                     p.expect_ident("parameter name");
                     p.expect_tok(Colon);
+                    if allow_ref && p.eat(Amp) {
+                        let _ = p.eat(KwMut);
+                    }
                     p.parse_type();
                 });
             });
@@ -960,13 +1083,27 @@ impl<'a> Parser<'a> {
         match self.current() {
             Some(KwLet) => self.stmt_semi(LetStmt, "`;` after `let`", |p| {
                 p.bump();
-                let _ = p.eat(KwMut);
-                p.expect_ident("variable name");
-                if p.eat(Colon) {
-                    p.parse_type();
+                if p.at(KwMut)
+                    || (p.at(Ident)
+                        && !matches!(p.text_at(0), "None" | "Some")
+                        && (p.nth_is(1, Colon) || p.nth_is(1, Eq)))
+                {
+                    let _ = p.eat(KwMut);
+                    p.expect_ident("variable name");
+                    if p.eat(Colon) {
+                        p.parse_type();
+                    }
+                } else {
+                    p.parse_pattern();
+                    if p.eat(Colon) {
+                        p.parse_type();
+                    }
                 }
                 p.expect(Eq, "`=` in `let`");
                 p.parse_expr(true);
+                if p.eat(KwElse) {
+                    p.parse_block();
+                }
             }),
             Some(KwSpawn) => self.stmt_semi(SpawnStmt, "`;` after `spawn`", |p| {
                 p.bump();
@@ -1164,12 +1301,27 @@ impl<'a> Parser<'a> {
                     });
                     break;
                 }
-                p.parse_comp_init_entry();
+                if p.at(DotDot) {
+                    p.parse_prefab_spread();
+                } else {
+                    p.parse_comp_init_entry();
+                }
                 if !p.eat(Comma) {
                     break;
                 }
             }
             p.expect(RBrace, "`}` closing `spawn`");
+        });
+    }
+
+    /// Parses a compile-time prefab spread entry: `..Name(arg1, arg2, ...)`.
+    fn parse_prefab_spread(&mut self) {
+        self.in_node(PrefabSpread, |p| {
+            p.bump(); // `..`
+            p.parse_path();
+            p.expect_tok(LParen);
+            p.parse_arg_list();
+            p.expect_tok(RParen);
         });
     }
 
@@ -1191,11 +1343,14 @@ impl<'a> Parser<'a> {
     // Fluent Query & Message Chains
     // =========================================================================
 
-    /// Parses `(query(...) | messages<M>()) (.ChainOp)*`.
+    /// Parses `(query(...) | single(...) | messages<M>()) (.ChainOp)*`.
     fn parse_chain_expr(&mut self) {
         self.in_node(ChainExpr, |p| {
+            let is_single = p.at_ident("single");
             if p.at_ident("query") {
-                p.parse_query_src();
+                p.parse_query_src_kind(QuerySrc, "query");
+            } else if is_single {
+                p.parse_query_src_kind(SingleSrc, "single");
             } else {
                 p.in_node(MsgSrc, |p| {
                     p.bump(); // messages
@@ -1203,20 +1358,55 @@ impl<'a> Parser<'a> {
                     p.parens(|_| {});
                 });
             }
-            while p.eat(Dot) {
+            while p.at(Dot) {
+                if is_single && !p.at_single_chain_stage() {
+                    break;
+                }
+                p.bump();
                 p.parse_chain_op();
             }
         });
     }
 
+    fn at_single_chain_stage(&self) -> bool {
+        (self.nth_is(1, Ident) || self.nth_is(1, KwSpawn))
+            && matches!(
+                self.text_at(1),
+                "with"
+                    | "without"
+                    | "changed"
+                    | "added"
+                    | "entity"
+                    | "named"
+                    | "related_from"
+                    | "children_of"
+                    | "filter"
+                    | "probe"
+                    | "count"
+                    | "any"
+                    | "update"
+                    | "for_each"
+                    | "reduce"
+                    | "trigger"
+                    | "send"
+                    | "spawn"
+                    | "despawn"
+            )
+    }
+
     /// Parses `query(col: Entity | ?&mut? Comp, ...)` with dedicated `E0002` recovery for bare `?T`.
     fn parse_query_src(&mut self) {
-        self.in_node(QuerySrc, |p| {
-            p.bump(); // query
+        self.parse_query_src_kind(QuerySrc, "query");
+    }
+
+    /// Parses `query(...)` or `single(...)` source terms into `kind`.
+    fn parse_query_src_kind(&mut self, kind: SyntaxKind, kw: &str) {
+        self.in_node(kind, |p| {
+            p.bump(); // query / single
             p.expect_tok(LParen);
             if p.at(RParen) {
                 p.err_e0002(
-                    "`query(...)` requires at least one column binding",
+                    format!("`{kw}(...)` requires at least one column binding"),
                     "expected query term",
                 );
             } else {
@@ -1226,6 +1416,18 @@ impl<'a> Parser<'a> {
                         p.expect_tok(Colon);
                         if p.at_ident("Entity") && !p.nth_is(1, ColonColon) {
                             p.bump();
+                        } else if p.at_ident("Option") && p.nth_is(1, Lt) {
+                            p.bump_n(2); // Option <
+                            if !p.eat(Amp) {
+                                p.err_e0002_help(
+                                    "expected `&` inside `Option<...>` query term",
+                                    "expected `&`",
+                                    "write `Option<&T>`, `Option<&mut T>`, `?&T`, or `?&mut T`",
+                                );
+                            }
+                            let _ = p.eat(KwMut);
+                            p.parse_path();
+                            p.expect_closing_gt("`>` closing `Option<...>`");
                         } else {
                             if p.eat(Question) && !p.at(Amp) {
                                 p.err_e0002_help(
@@ -1254,7 +1456,14 @@ impl<'a> Parser<'a> {
                 p.angle_path();
                 p.parens(|_| {});
             }
-            (_, "entity" | "named" | "probe") => {
+            (_, "related_from") => {
+                p.bump();
+                p.angle_path();
+                p.parens(|p| {
+                    p.parse_expr(true);
+                });
+            }
+            (_, "entity" | "named" | "probe" | "children_of") => {
                 p.bump();
                 p.parens(|p| {
                     p.parse_expr(true);
@@ -1268,9 +1477,7 @@ impl<'a> Parser<'a> {
                 p.bump();
                 p.parens(|p| {
                     if !p.eat(OrOr) {
-                        p.expect_tok(Pipe);
-                        p.expect_ident("closure parameter");
-                        p.expect_tok(Pipe);
+                        p.delimited(Pipe, Pipe, Self::parse_closure_param);
                     }
                     p.parse_spawn_body();
                 });
@@ -1294,13 +1501,24 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Parses one closure parameter (`ident` or `(a, b, ...)` tuple destructuring).
+    fn parse_closure_param(&mut self) {
+        if self.at(LParen) {
+            self.in_node(ClosureTupleParam, |p| {
+                p.delimited(LParen, RParen, |p| {
+                    p.expect_ident("closure parameter");
+                });
+            });
+        } else {
+            self.expect_ident("closure parameter");
+        }
+    }
+
     /// Parses `|param1, ...| (Block | Expr)`.
     fn parse_closure(&mut self) {
         self.in_node(Closure, |p| {
             if !p.eat(OrOr) {
-                p.delimited(Pipe, Pipe, |p| {
-                    p.expect_ident("closure parameter");
-                });
+                p.delimited(Pipe, Pipe, Self::parse_closure_param);
             }
             if p.at(LBrace) {
                 p.parse_block();
@@ -1393,22 +1611,111 @@ impl<'a> Parser<'a> {
                 p.parse_expr_bp(PREFIX_R_BP, allow_struct_lit);
             }),
             Some(IntLit | FloatLit | StringLit | KwTrue | KwFalse) => self.bump(),
-            Some(LParen) => self.in_node(ParenExpr, |p| {
-                p.parens(|p| {
-                    if !p.at(RParen) {
-                        p.parse_expr(true);
+            Some(LParen) => {
+                let cp = self.checkpoint();
+                self.bump();
+                if self.eat(RParen) {
+                    self.in_node_at(cp, ParenExpr, |_| {});
+                } else {
+                    self.parse_expr(true);
+                    if self.eat(Comma) {
+                        self.in_node_at(cp, TupleExpr, |p| {
+                            p.comma_sep(RParen, |p| {
+                                p.parse_expr(true);
+                            });
+                            p.expect_tok(RParen);
+                        });
+                    } else {
+                        self.in_node_at(cp, ParenExpr, |p| {
+                            p.expect_tok(RParen);
+                        });
                     }
-                });
-            }),
+                }
+            }
             Some(LBracket) => self.in_node(ArrayExpr, |p| {
                 p.bump();
-                if !p.at(RBracket) {
+                if p.eat(DotDot) {
+                    let _ = p.eat(Comma);
+                    if !p.at(RBracket) {
+                        p.err_e0002(
+                            "sparse array `..` must be the final entry",
+                            "unexpected entry after `..`",
+                        );
+                        while !p.at(RBracket) && p.current().is_some() {
+                            p.bump();
+                        }
+                    }
+                } else if !p.at(RBracket) {
+                    let cp = p.checkpoint();
                     p.parse_expr(true);
                     if p.eat(Semi) {
                         p.parse_expr(true);
+                    } else if p.at(Colon) {
+                        p.in_node_at(cp, ArrayIndexInit, |p| {
+                            p.bump();
+                            p.parse_expr(true);
+                        });
+                        let mut saw_dotdot = false;
+                        while p.eat(Comma) && !p.at(RBracket) && p.current().is_some() {
+                            if p.eat(DotDot) {
+                                saw_dotdot = true;
+                                let _ = p.eat(Comma);
+                                if !p.at(RBracket) {
+                                    p.err_e0002(
+                                        "sparse array `..` must be the final entry",
+                                        "unexpected entry after `..`",
+                                    );
+                                    while !p.at(RBracket) && p.current().is_some() {
+                                        p.bump();
+                                    }
+                                }
+                                break;
+                            }
+                            let ecp = p.checkpoint();
+                            p.parse_expr(true);
+                            if p.at(Colon) {
+                                p.in_node_at(ecp, ArrayIndexInit, |p| {
+                                    p.bump();
+                                    p.parse_expr(true);
+                                });
+                            } else {
+                                p.err_e0002_help(
+                                    "cannot mix positional and indexed entries in sparse array literal",
+                                    "expected `index: value` or `..`",
+                                    "use `[0: val, 1: val, ..]` with `index: value` entries",
+                                );
+                            }
+                        }
+                        if !saw_dotdot {
+                            p.err_e0002_help(
+                                "sparse array initializer must end with `, ..`",
+                                "expected `, ..` before `]`",
+                                "add `, ..` to fill remaining array elements with defaults",
+                            );
+                        }
                     } else {
                         p.trailing_comma_sep(RBracket, |p| {
+                            if p.at(DotDot) {
+                                p.bump();
+                                p.err_e0002(
+                                    "cannot mix positional entries with `..` in array literal",
+                                    "unexpected `..` after positional element",
+                                );
+                                return;
+                            }
+                            let ecp = p.checkpoint();
                             p.parse_expr(true);
+                            if p.at(Colon) {
+                                p.in_node_at(ecp, ArrayIndexInit, |p| {
+                                    p.bump();
+                                    p.parse_expr(true);
+                                });
+                                p.err_e0002_help(
+                                    "cannot mix positional and indexed entries in array literal",
+                                    "unexpected `index: value` after positional element",
+                                    "use `[0: val, 1: val, ..]` for sparse arrays",
+                                );
+                            }
                         });
                     }
                 }
@@ -1419,6 +1726,7 @@ impl<'a> Parser<'a> {
             Some(LBrace) => self.parse_block(),
             Some(Ident)
                 if (self.at_ident("query") && self.nth_is(1, LParen))
+                    || (self.at_ident("single") && self.nth_is(1, LParen))
                     || (self.at_ident("messages") && self.nth_is(1, Lt)) =>
             {
                 self.parse_chain_expr();
@@ -1512,8 +1820,27 @@ impl<'a> Parser<'a> {
                 p.bump_n(2);
                 p.parse_pattern();
                 p.expect(RParen, "`)` in `Some(...)` pattern");
+            } else if p.at(LParen) {
+                p.in_node(TuplePat, |p| {
+                    p.delimited(LParen, RParen, Self::parse_pattern);
+                });
             } else {
                 p.parse_path();
+                if p.at(LBrace) {
+                    p.in_node(FieldPatList, |p| {
+                        p.delimited(LBrace, RBrace, |p| {
+                            if p.eat(DotDot) {
+                                return;
+                            }
+                            p.in_node(FieldPat, |p| {
+                                p.expect_ident("field name");
+                                if p.eat(Colon) {
+                                    p.parse_pattern();
+                                }
+                            });
+                        });
+                    });
+                }
             }
         });
     }
@@ -1536,7 +1863,15 @@ impl<'a> Parser<'a> {
     fn parse_arg_list(&mut self) {
         self.in_node(ArgList, |p| {
             p.comma_sep(RParen, |p| {
-                p.parse_expr(true);
+                if p.at(Amp) {
+                    p.in_node(RefExpr, |p| {
+                        p.bump();
+                        let _ = p.eat(KwMut);
+                        p.parse_expr(true);
+                    });
+                } else {
+                    p.parse_expr(true);
+                }
             });
         });
     }

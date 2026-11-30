@@ -39,24 +39,27 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::builtins::{VALID_SCHEDULES, is_loggable_type};
+use super::const_eval::{int_fits_negated, int_fits_nonneg};
 use super::cst::{
-    ExprRef, expr_children, expr_children_after_lparen, find_field, first_ident, has_attr,
-    is_expr_kind, key_of, last_ident, non_trivia_tokens, nth_expr_child, paths_before_lparen,
-    token_span, two_expr_children, unescape_str,
+    ExprRef, SpanKey, binary_op_kind, expr_children, expr_children_after_lparen, find_field,
+    first_ident, has_attr, is_expr_kind, key_of, last_ident, non_trivia_tokens, nth_expr_child,
+    paths_before_lparen, prefab_name_span, token_span, two_expr_children, unescape_str,
 };
 use super::query::{QueryScope, check_fsm};
 use super::{RepeatCountEval, SemaCtx, SemaTy};
 use crate::mir::types::{MirField, MirType};
 use crate::syntax::{
-    SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,
-    tokens_non_trivia,
+    SyntaxKind, SyntaxNode, SyntaxNodePtr, children_of, first_child, has_token, path_text,
+    span_of, tokens_non_trivia,
 };
 
 /// Lexical variable binding tracked inside [`BodyChecker::vars`].
 #[derive(Clone, Debug)]
 pub(super) struct VarInfo {
-    /// Resolved static type of the binding.
+    /// Resolved static type of the binding (or `I32` placeholder while `int_var` is `Some`).
     pub(super) ty: MirType,
+    /// Pending integer inference variable ID if this binding's width is still unconstrained.
+    pub(super) int_var: Option<u32>,
     /// `true` for `let mut` or `if let Some(x)` over a `?&mut T` optional query column.
     pub(super) mutable: bool,
     /// Tracks whether any expression read or assigned this binding (gates `W0102`).
@@ -68,6 +71,8 @@ pub(super) struct VarInfo {
     /// Present when introduced by `if let Some(x) = c.opt_col` (optional query column alias),
     /// enabling direct write-through when the column was queried `?&mut T`.
     pub(super) opt_col: Option<OptColInfo>,
+    /// Present when introduced by a destructured query closure `|(a, b)|`: `(scope_depth, term_idx)`.
+    pub(super) destructured_col: Option<(usize, usize)>,
 }
 
 /// Optional query column alias metadata (`?&T` or `?&mut T`).
@@ -77,10 +82,33 @@ pub(super) struct OptColInfo {
     pub(super) mutable: bool,
     /// Unwrapped component type `T`.
     pub(super) inner_ty: MirType,
+    /// Index of the matched `QueryScope` in `BodyChecker::query_scopes`.
+    pub(super) scope_depth: usize,
     /// Enclosing query cursor identifier (e.g. `c`).
     pub(super) cursor_name: String,
     /// Query column binding identifier (e.g. `opt`).
     pub(super) binding_name: String,
+}
+
+/// An unsuffixed integer literal tracked inside an unresolved [`IntVarState`].
+#[derive(Clone, Debug)]
+pub(super) struct PendingIntLit {
+    pub(super) tok_key: (u32, u32),
+    pub(super) val: u64,
+    pub(super) span: Range<usize>,
+    pub(super) negated: bool,
+}
+
+/// Union-find node for bidirectional integer literal and local variable inference.
+#[derive(Clone, Debug, Default)]
+pub(super) struct IntVarState {
+    pub(super) parent: Option<u32>,
+    pub(super) resolved: Option<MirType>,
+    pub(super) requires_signed: bool,
+    pub(super) signed_span: Option<Range<usize>>,
+    pub(super) prefer_u32: bool,
+    pub(super) literals: Vec<PendingIntLit>,
+    pub(super) nodes: Vec<SpanKey>,
 }
 
 /// Per-body semantic checker state shared across `check.rs`, `expr.rs`, and `query.rs`.
@@ -102,6 +130,8 @@ pub(super) struct BodyChecker<'a, 'b> {
     pub(super) event_target: Option<String>,
     /// Nesting depth of bounded `for` loops (gates `break`/`continue` and `W0103` `spawn`-in-loop).
     pub(super) loop_depth: u32,
+    /// When `Some(ctx)`, `return` is forbidden inside this non-returning closure/builder/predicate (`E0002`).
+    pub(super) return_forbid_ctx: Option<&'static str>,
     /// Expected return type of the enclosing `fn` (`MirType::Unit` for `sys`/`on`/`fsm`).
     pub(super) expected_ret: MirType,
     /// Messages emitted via `send(...)`/`.send(...)` in this system (for `E0201` send+read check).
@@ -112,13 +142,23 @@ pub(super) struct BodyChecker<'a, 'b> {
     pub(super) in_par_chain: bool,
     /// Tracks whether this body emits deferred ECS commands (`spawn`/`insert`/`remove`/`despawn`/etc.).
     pub(super) has_entity_cmds: bool,
-    /// Active `(cursor_name, binding_name)` pairs narrowed by `if let Some(...) = c.col`.
-    pub(super) narrowed_opt_cols: Vec<(String, String)>,
+    /// Active `(scope_depth, cursor_name, binding_name)` triples narrowed by `if let Some(...) = c.col`
+    /// or `if c.col.is_some()`.
+    pub(super) narrowed_opt_cols: Vec<(usize, String, String)>,
+    /// Enclosing system/observer/fsm static fuel ceiling (default `65_536` or `@fuel(N)`).
+    pub(super) fuel_limit: u32,
+    /// Product of enclosing constant `for` trip counts around the current statement.
+    pub(super) static_loop_multiplier: u128,
+    /// Scoped union-find table for bidirectional integer literal inference.
+    pub(super) int_vars: Vec<IntVarState>,
 }
 
 /// Pass 4 entry point: type-checks all helper functions, systems, observers, FSMs, and schedules.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub(crate) fn check_bodies(ctx: &mut SemaCtx<'_>, root: &SyntaxNode) {
+    for p in children_of(root, SyntaxKind::PrefabDecl) {
+        check_prefab(ctx, &p);
+    }
     for f in children_of(root, SyntaxKind::FnDecl) {
         check_fn(ctx, &f);
     }
@@ -154,6 +194,33 @@ fn collect_schedule_set_names(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     }
 }
 
+/// Type-checks a compile-time `prefab Name(params...) { ... }` template body.
+fn check_prefab(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
+    let Some((name, sp)) = prefab_name_span(node) else {
+        return;
+    };
+    let Some(pinfo) = ctx
+        .prefabs
+        .get(&name)
+        .filter(|info| info.decl_span == sp)
+        .cloned()
+    else {
+        return;
+    };
+    let mut bc = BodyChecker::new(ctx, true, false, Vec::new(), MirType::Unit);
+    bc.push_scope();
+    for (pname, pty, psp) in pinfo.params {
+        bc.insert_var(pname, pty, false, psp, true, None);
+    }
+    if let Some(ref sb) = pinfo.spawn_body {
+        bc.with_closure_ctrl_flow(Some("`prefab`"), |bc| {
+            bc.check_spawn_body_with_opts(sb, true, true);
+        });
+    }
+    bc.finalize_int_vars();
+    bc.pop_scope();
+}
+
 /// Type-checks a pure module-local helper `fn` body and validates its tail/return type (`E0102`).
 fn check_fn(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     let Some(tok) = first_ident(node) else {
@@ -178,12 +245,16 @@ fn check_fn(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             "type mismatch",
         );
     }
+    bc.finalize_int_vars();
     bc.pop_scope();
 }
 
 /// Type-checks a schedule-independent `sys` body and rejects same-message send+read (`E0201`).
 fn check_sys(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     let has_par = has_attr(node, "par");
+    let fuel_limit = first_ident(node)
+        .and_then(|t| ctx.sys_fuel_limits.get(t.text()).copied())
+        .unwrap_or(65_536);
     let res_params = check_sys_params(
         ctx,
         first_child(node, SyntaxKind::SysParamList)
@@ -191,10 +262,12 @@ fn check_sys(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             .or(Some(node)),
     );
     let mut bc = BodyChecker::new(ctx, false, has_par, res_params, MirType::Unit);
+    bc.fuel_limit = fuel_limit;
     bc.push_scope();
     if let Some(blk) = first_child(node, SyntaxKind::Block) {
         bc.check_block(&blk, Some(&MirType::Unit));
     }
+    bc.finalize_int_vars();
     bc.pop_scope();
     // Sending and reading the same `message M` in one system creates an ambiguous same-frame
     // flush order (`E0201`); producers and consumers belong in separate systems in a `chain`.
@@ -316,13 +389,16 @@ fn check_obs(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             );
         }
     }
+    let fuel_limit = ctx.obs_fuel_limits.get(&key_of(node)).copied().unwrap_or(65_536);
     let mut bc = BodyChecker::new(ctx, false, false, res_params, MirType::Unit);
+    bc.fuel_limit = fuel_limit;
     bc.event_payload = ev_bind;
     bc.event_target = tgt_bind;
     bc.push_scope();
     if let Some(blk) = first_child(node, SyntaxKind::Block) {
         bc.check_block(&blk, Some(&MirType::Unit));
     }
+    bc.finalize_int_vars();
     bc.pop_scope();
 }
 
@@ -430,21 +506,19 @@ fn check_schedule(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     }
 }
 
-/// Validates a `before(...)`, `after(...)`, or `when in_state(...)` schedule modifier.
+/// Validates a `before(...)`, `after(...)`, or `when <bool-expr>` schedule modifier.
 fn check_sched_mod(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     let toks = tokens_non_trivia(node);
     let mod_kw = toks.first().map_or("", |t| t.text());
     match mod_kw {
         "when" => {
-            if let Some(in_st) = first_child(node, SyntaxKind::InStateExpr) {
-                if let Some(p) = first_child(&in_st, SyntaxKind::Path) {
-                    validate_state_variant_path(ctx, &path_text(&p), span_of(&p));
-                }
+            if let Some(expr) = nth_expr_child(node, 0) {
+                check_when_expr(ctx, &expr, span_of(node));
             } else {
                 ctx.err(
                     "E0102",
                     span_of(node),
-                    "`when` schedule modifier requires `in_state(State::Variant)`",
+                    "`when` schedule modifier requires `in_state(State::Variant)` or boolean combinations (`&&`, `||`, `!`, `()`)",
                     "expected `in_state(State::Variant)`",
                 );
             }
@@ -474,6 +548,86 @@ fn check_sched_mod(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             }
         }
         _ => {}
+    }
+}
+
+/// Recursively validates a composable `when` condition (`in_state(...)`, `!`, `&&`, `||`, `()`).
+fn check_when_expr(ctx: &mut SemaCtx<'_>, expr: &ExprRef, _fallback_span: Range<usize>) {
+    match expr {
+        ExprRef::Node(n) => match n.kind() {
+            SyntaxKind::InStateExpr => {
+                if let Some(p) = first_child(n, SyntaxKind::Path) {
+                    validate_state_variant_path(ctx, &path_text(&p), span_of(&p));
+                } else {
+                    ctx.err(
+                        "E0102",
+                        span_of(n),
+                        "`in_state(...)` inside `when` requires `State::Variant`",
+                        "expected `State::Variant`",
+                    );
+                }
+            }
+            SyntaxKind::ParenExpr => {
+                if let Some(inner) = nth_expr_child(n, 0) {
+                    check_when_expr(ctx, &inner, span_of(n));
+                } else {
+                    ctx.err(
+                        "E0102",
+                        span_of(n),
+                        "empty parentheses in `when` condition",
+                        "expected `in_state(State::Variant)`",
+                    );
+                }
+            }
+            SyntaxKind::UnaryExpr => {
+                let is_bang = tokens_non_trivia(n)
+                    .first()
+                    .is_some_and(|t| t.kind() == SyntaxKind::Bang);
+                if is_bang && let Some(inner) = nth_expr_child(n, 0) {
+                    check_when_expr(ctx, &inner, span_of(n));
+                } else {
+                    ctx.err(
+                        "E0102",
+                        span_of(n),
+                        "`when` conditions only support `!`, `&&`, `||`, `()`, and `in_state(State::Variant)`",
+                        "unsupported operator in `when` condition",
+                    );
+                }
+            }
+            SyntaxKind::BinaryExpr => {
+                if matches!(
+                    binary_op_kind(n),
+                    Some(SyntaxKind::AndAnd | SyntaxKind::OrOr)
+                ) && let (Some(lhs), Some(rhs)) = two_expr_children(n)
+                {
+                    check_when_expr(ctx, &lhs, span_of(n));
+                    check_when_expr(ctx, &rhs, span_of(n));
+                } else {
+                    ctx.err(
+                        "E0102",
+                        span_of(n),
+                        "`when` conditions only support `&&`, `||`, `!`, `()`, and `in_state(State::Variant)`",
+                        "unsupported binary expression in `when` condition",
+                    );
+                }
+            }
+            _ => {
+                ctx.err(
+                    "E0102",
+                    span_of(n),
+                    "`when` conditions only support `in_state(State::Variant)` and boolean combinators (`&&`, `||`, `!`, `()`)",
+                    "expected `in_state(State::Variant)`",
+                );
+            }
+        },
+        ExprRef::Tok(t) => {
+            ctx.err(
+                "E0102",
+                token_span(t),
+                "`when` conditions only support `in_state(State::Variant)` and boolean combinators (`&&`, `||`, `!`, `()`)",
+                "expected `in_state(State::Variant)`",
+            );
+        }
     }
 }
 
@@ -589,12 +743,282 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             event_payload: None,
             event_target: None,
             loop_depth: 0,
+            return_forbid_ctx: None,
             expected_ret,
             sent_msgs: HashSet::new(),
             read_msgs: HashSet::new(),
             in_par_chain: false,
             has_entity_cmds: false,
             narrowed_opt_cols: Vec::new(),
+            fuel_limit: 65_536,
+            static_loop_multiplier: 1,
+            int_vars: Vec::new(),
+        }
+    }
+
+    fn warn_dense_churn(&mut self, comp_name: &str, sp: Range<usize>, verb: &str) {
+        if let Some(cinfo) = self.ctx.components.get(comp_name)
+            && !cinfo.sparse
+            && !cinfo.is_tag
+            && !cinfo.is_relation
+            && !cinfo.readonly
+            && !cinfo.immutable
+        {
+            self.ctx.warn(
+                "W0105",
+                sp,
+                format!("{verb} dense component `{comp_name}` triggers archetype migration; consider `@sparse`"),
+                "dense component archetype churn",
+                &format!("annotate `component {comp_name}` with `@sparse` if it is added or removed dynamically"),
+            );
+        }
+    }
+
+    // --- Bidirectional Integer Variable Union-Find ---
+
+    pub(super) fn fresh_int_var(
+        &mut self,
+        lit: Option<PendingIntLit>,
+        requires_signed: bool,
+        signed_span: Option<Range<usize>>,
+    ) -> u32 {
+        let id = self.int_vars.len() as u32;
+        self.int_vars.push(IntVarState {
+            parent: None,
+            resolved: None,
+            requires_signed,
+            signed_span,
+            prefer_u32: false,
+            literals: lit.into_iter().collect(),
+            nodes: Vec::new(),
+        });
+        id
+    }
+
+    pub(super) fn find_int_root(&mut self, id: u32) -> u32 {
+        let mut cur = id;
+        while let Some(p) = self.int_vars[cur as usize].parent {
+            cur = p;
+        }
+        let mut walk = id;
+        while let Some(p) = self.int_vars[walk as usize].parent {
+            self.int_vars[walk as usize].parent = Some(cur);
+            walk = p;
+        }
+        cur
+    }
+
+    pub(super) fn refresh_sema_ty(&mut self, ty: &SemaTy) -> SemaTy {
+        match ty {
+            SemaTy::IntVar(id) => {
+                let r = self.find_int_root(*id);
+                if let Some(mir) = self.int_vars[r as usize].resolved.clone() {
+                    SemaTy::Known(mir)
+                } else {
+                    SemaTy::IntVar(r)
+                }
+            }
+            _ => ty.clone(),
+        }
+    }
+
+    pub(super) fn refresh_known(&mut self, ty: &SemaTy) -> Option<MirType> {
+        self.refresh_sema_ty(ty).as_known().cloned()
+    }
+
+    pub(super) fn var_sema_ty(&mut self, ty: MirType, int_var: Option<u32>) -> SemaTy {
+        if let Some(id) = int_var {
+            let r = self.find_int_root(id);
+            if let Some(resolved) = self.int_vars[r as usize].resolved.clone() {
+                SemaTy::Known(resolved)
+            } else {
+                SemaTy::IntVar(r)
+            }
+        } else {
+            SemaTy::Known(ty)
+        }
+    }
+
+    pub(super) fn add_int_node(&mut self, id: u32, key: SpanKey) {
+        let r = self.find_int_root(id);
+        if let Some(mir) = self.int_vars[r as usize].resolved.clone() {
+            self.ctx.expr_types.insert(key, mir);
+        } else {
+            self.int_vars[r as usize].nodes.push(key);
+        }
+    }
+
+    pub(super) fn mark_int_signed(&mut self, id: u32, sp: Range<usize>) -> SemaTy {
+        let r = self.find_int_root(id);
+        if let Some(mir) = self.int_vars[r as usize].resolved.clone() {
+            return SemaTy::Known(mir);
+        }
+        self.int_vars[r as usize].requires_signed = true;
+        if self.int_vars[r as usize].signed_span.is_none() {
+            self.int_vars[r as usize].signed_span = Some(sp);
+        }
+        SemaTy::IntVar(r)
+    }
+
+    pub(super) fn mark_prefer_u32(&mut self, id: u32) {
+        let r = self.find_int_root(id);
+        if self.int_vars[r as usize].resolved.is_none() {
+            self.int_vars[r as usize].prefer_u32 = true;
+        }
+    }
+
+    fn fallback_int_ty(&self, r: u32) -> MirType {
+        let st = &self.int_vars[r as usize];
+        let needs_64 = st.literals.iter().any(|l| {
+            if l.negated {
+                l.val > (i32::MAX as u64) + 1
+            } else {
+                l.val > u64::from(u32::MAX)
+            }
+        });
+        if needs_64 {
+            MirType::I64
+        } else if st.prefer_u32 && !st.requires_signed {
+            MirType::U32
+        } else {
+            MirType::I32
+        }
+    }
+
+    fn commit_int_var(&mut self, r: u32, ty: &MirType) {
+        self.int_vars[r as usize].resolved = Some(ty.clone());
+        let lits = std::mem::take(&mut self.int_vars[r as usize].literals);
+        let nodes = std::mem::take(&mut self.int_vars[r as usize].nodes);
+        for lit in lits {
+            self.ctx.token_types.insert(lit.tok_key, ty.clone());
+        }
+        for nk in nodes {
+            self.ctx.expr_types.insert(nk, ty.clone());
+        }
+    }
+
+    pub(super) fn resolve_int_var_fallback(&mut self, id: u32) -> MirType {
+        let r = self.find_int_root(id);
+        if let Some(mir) = self.int_vars[r as usize].resolved.clone() {
+            return mir;
+        }
+        let fb = self.fallback_int_ty(r);
+        self.resolve_int_var(r, &fb);
+        fb
+    }
+
+    pub(super) fn resolve_int_var(&mut self, id: u32, concrete: &MirType) -> SemaTy {
+        let r = self.find_int_root(id);
+        if let Some(existing) = self.int_vars[r as usize].resolved.clone() {
+            return SemaTy::Known(existing);
+        }
+        if !concrete.is_int() {
+            let fb = self.fallback_int_ty(r);
+            return self.resolve_int_var(r, &fb);
+        }
+        let requires_signed = self.int_vars[r as usize].requires_signed;
+        let signed_span = self.int_vars[r as usize].signed_span.clone();
+        let lits = self.int_vars[r as usize].literals.clone();
+        let mut reported_unsigned = false;
+        for lit in &lits {
+            if lit.negated {
+                if !int_fits_negated(lit.val, concrete) {
+                    reported_unsigned = true;
+                    self.ctx.err(
+                        "E0102",
+                        lit.span.clone(),
+                        format!(
+                            "negated integer literal `-{}` out of range for `{}`",
+                            lit.val,
+                            concrete.canonical_name()
+                        ),
+                        "integer literal out of range",
+                    );
+                }
+            } else if !int_fits_nonneg(lit.val, concrete) {
+                self.ctx.err(
+                    "E0102",
+                    lit.span.clone(),
+                    format!(
+                        "integer literal `{}` out of range for `{}`",
+                        lit.val,
+                        concrete.canonical_name()
+                    ),
+                    "integer literal out of range",
+                );
+            }
+        }
+        if requires_signed && !concrete.is_signed_int() && !reported_unsigned {
+            let sp = signed_span
+                .or_else(|| lits.first().map(|l| l.span.clone()))
+                .unwrap_or(0..0);
+            self.ctx.err(
+                "E0102",
+                sp,
+                format!(
+                    "cannot apply unary `-` to unsigned `{}`",
+                    concrete.canonical_name()
+                ),
+                "expected signed integer type",
+            );
+        }
+        self.commit_int_var(r, concrete);
+        SemaTy::Known(concrete.clone())
+    }
+
+    pub(super) fn unify_int_vars(&mut self, a: u32, b: u32) -> SemaTy {
+        let ra = self.find_int_root(a);
+        let rb = self.find_int_root(b);
+        if ra == rb {
+            return if let Some(mir) = self.int_vars[ra as usize].resolved.clone() {
+                SemaTy::Known(mir)
+            } else {
+                SemaTy::IntVar(ra)
+            };
+        }
+        match (
+            self.int_vars[ra as usize].resolved.clone(),
+            self.int_vars[rb as usize].resolved.clone(),
+        ) {
+            (Some(ta), _) => self.resolve_int_var(rb, &ta),
+            (None, Some(tb)) => self.resolve_int_var(ra, &tb),
+            (None, None) => {
+                let b_st = std::mem::take(&mut self.int_vars[rb as usize]);
+                self.int_vars[rb as usize].parent = Some(ra);
+                let a_st = &mut self.int_vars[ra as usize];
+                a_st.requires_signed |= b_st.requires_signed;
+                if a_st.signed_span.is_none() {
+                    a_st.signed_span = b_st.signed_span;
+                }
+                a_st.prefer_u32 |= b_st.prefer_u32;
+                a_st.literals.extend(b_st.literals);
+                a_st.nodes.extend(b_st.nodes);
+                SemaTy::IntVar(ra)
+            }
+        }
+    }
+
+    pub(super) fn unify_sema_pair(&mut self, a: &SemaTy, b: &SemaTy) -> SemaTy {
+        let (ra, rb) = (self.refresh_sema_ty(a), self.refresh_sema_ty(b));
+        match (ra, rb) {
+            (SemaTy::IntVar(ia), SemaTy::IntVar(ib)) => self.unify_int_vars(ia, ib),
+            (SemaTy::IntVar(id), SemaTy::Known(k)) | (SemaTy::Known(k), SemaTy::IntVar(id)) => {
+                self.resolve_int_var(id, &k)
+            }
+            (SemaTy::Error, _) | (_, SemaTy::Error) => SemaTy::Error,
+            (SemaTy::Never, other) | (other, SemaTy::Never) => other,
+            (other, _) => other,
+        }
+    }
+
+    pub(super) fn finalize_int_vars(&mut self) {
+        let len = self.int_vars.len() as u32;
+        for id in 0..len {
+            let r = self.find_int_root(id);
+            if self.int_vars[r as usize].resolved.is_none() {
+                let fb = self.fallback_int_ty(r);
+                self.resolve_int_var(r, &fb);
+            }
         }
     }
 
@@ -632,19 +1056,95 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         is_param: bool,
         opt_col: Option<OptColInfo>,
     ) {
+        self.insert_var_with_int(name, ty, None, mutable, decl_span, is_param, opt_col);
+    }
+
+    /// Binds a local variable from a [`SemaTy`], preserving any pending [`SemaTy::IntVar`].
+    pub(super) fn insert_var_sema(
+        &mut self,
+        name: String,
+        sema_ty: SemaTy,
+        mutable: bool,
+        decl_span: Range<usize>,
+        is_param: bool,
+        opt_col: Option<OptColInfo>,
+    ) {
+        let refreshed = self.refresh_sema_ty(&sema_ty);
+        let (ty, iv) = match refreshed {
+            SemaTy::IntVar(id) => (MirType::I32, Some(id)),
+            other => (other.into_mir(), None),
+        };
+        self.insert_var_with_int(name, ty, iv, mutable, decl_span, is_param, opt_col);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_var_query(
+        &mut self,
+        name: String,
+        ty: MirType,
+        mutable: bool,
+        decl_span: Range<usize>,
+        is_param: bool,
+        opt_col: Option<OptColInfo>,
+        destructured_col: Option<(usize, usize)>,
+    ) {
         if let Some(scope) = self.vars.last_mut() {
             scope.insert(
                 name,
                 VarInfo {
                     ty,
+                    int_var: None,
                     mutable,
                     used: false,
                     decl_span,
                     is_param,
                     opt_col,
+                    destructured_col,
                 },
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_var_with_int(
+        &mut self,
+        name: String,
+        ty: MirType,
+        int_var: Option<u32>,
+        mutable: bool,
+        decl_span: Range<usize>,
+        is_param: bool,
+        opt_col: Option<OptColInfo>,
+    ) {
+        if let Some(scope) = self.vars.last_mut() {
+            scope.insert(
+                name,
+                VarInfo {
+                    ty,
+                    int_var,
+                    mutable,
+                    used: false,
+                    decl_span,
+                    is_param,
+                    opt_col,
+                    destructured_col: None,
+                },
+            );
+        }
+    }
+
+    /// Resolves `name` from innermost to outermost lexical scope (read-only).
+    pub(super) fn lookup_var(&self, name: &str) -> Option<&VarInfo> {
+        self.vars.iter().rev().find_map(|s| s.get(name))
+    }
+
+    /// Resolves `name` from innermost to outermost lexical scope along with its stack depth.
+    pub(super) fn lookup_var_with_depth(&self, name: &str) -> Option<(usize, &VarInfo)> {
+        self.vars
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(d, s)| s.get(name).map(|v| (d, v)))
     }
 
     /// Resolves `name` from innermost to outermost lexical scope for read/write tracking.
@@ -685,6 +1185,22 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Isolates `loop_depth` and optional `return` prohibition across a closure/builder boundary.
+    pub(super) fn with_closure_ctrl_flow<R>(
+        &mut self,
+        return_forbid_ctx: Option<&'static str>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev_loop = self.loop_depth;
+        let prev_ret_forbid = self.return_forbid_ctx;
+        self.loop_depth = 0;
+        self.return_forbid_ctx = return_forbid_ctx;
+        let res = f(self);
+        self.loop_depth = prev_loop;
+        self.return_forbid_ctx = prev_ret_forbid;
+        res
+    }
+
     /// Emits `E0102` when `actual` disagrees with `expected` (ignoring recovery `Error` and diverging `Never`).
     pub(super) fn expect_ty(
         &mut self,
@@ -694,16 +1210,41 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         what: &str,
         label: &str,
     ) {
-        if let (Some(a), Some(e)) = (actual.as_known(), expected.as_known())
-            && a != e
+        let ra = self.refresh_sema_ty(actual);
+        let re = self.refresh_sema_ty(expected);
+        let (a, e) = match (ra, re) {
+            (SemaTy::IntVar(id_a), SemaTy::IntVar(id_b)) => {
+                let _ = self.unify_int_vars(id_a, id_b);
+                return;
+            }
+            (SemaTy::IntVar(id), SemaTy::Known(ek)) => {
+                let res = self.resolve_int_var(id, &ek);
+                (res, SemaTy::Known(ek))
+            }
+            (SemaTy::Known(ak), SemaTy::IntVar(id)) => {
+                let res = self.resolve_int_var(id, &ak);
+                (SemaTy::Known(ak), res)
+            }
+            pair => pair,
+        };
+        if let (Some(ak), Some(ek)) = (a.as_known(), e.as_known())
+            && ak != ek
         {
-            self.ctx.err_mismatch(sp, what, e, a, label);
+            self.ctx.err_mismatch(sp, what, ek, ak, label);
+        }
+    }
+
+    pub(super) fn resolve_if_int_var(&mut self, ty: SemaTy) -> SemaTy {
+        match self.refresh_sema_ty(&ty) {
+            SemaTy::IntVar(id) => SemaTy::Known(self.resolve_int_var_fallback(id)),
+            other => other,
         }
     }
 
     /// Checks `ex` expecting `Entity`, emitting `E0102` on mismatch.
     pub(super) fn require_entity(&mut self, ex: &ExprRef, msg: &str) {
-        let ty = self.check_expr_ref(ex, Some(&MirType::Entity));
+        let raw = self.check_expr_ref(ex, Some(&MirType::Entity));
+        let ty = self.resolve_if_int_var(raw);
         if let Some(k) = ty.as_known()
             && *k != MirType::Entity
         {
@@ -713,7 +1254,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
     /// Checks `ex` expecting `bool`, emitting `E0102` on mismatch.
     pub(super) fn require_bool(&mut self, ex: &ExprRef, what: &str) {
-        let ty = self.check_expr_ref(ex, Some(&MirType::Bool));
+        let raw = self.check_expr_ref(ex, Some(&MirType::Bool));
+        let ty = self.resolve_if_int_var(raw);
         if let Some(k) = ty.as_known()
             && *k != MirType::Bool
         {
@@ -741,6 +1283,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
     /// Type-checks a `{ stmt*; tail_expr? }` block in a fresh lexical scope.
     pub(super) fn check_block(&mut self, blk: &SyntaxNode, expected: Option<&MirType>) -> SemaTy {
         self.push_scope();
+        let prev_narrow_len = self.narrowed_opt_cols.len();
         let mut diverged = false;
         let mut tail_ty = SemaTy::unit();
         let children: Vec<SyntaxNode> = blk.children().collect();
@@ -764,11 +1307,18 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         {
             tail_ty = SemaTy::Never;
         }
+        self.narrowed_opt_cols.truncate(prev_narrow_len);
         self.pop_scope();
-        self.ctx
-            .expr_types
-            .insert(key_of(blk), tail_ty.clone().into_mir());
-        tail_ty
+        let refreshed_tail = self.refresh_sema_ty(&tail_ty);
+        match &refreshed_tail {
+            SemaTy::IntVar(id) => self.add_int_node(*id, key_of(blk)),
+            _ => {
+                self.ctx
+                    .expr_types
+                    .insert(key_of(blk), refreshed_tail.clone().into_mir());
+            }
+        }
+        refreshed_tail
     }
 
     /// Type-checks one statement inside a block (commands, control flow, `let`, assignments, logs).
@@ -817,7 +1367,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     );
                 }
                 if let Some(sb) = first_child(stmt, SyntaxKind::SpawnBody) {
-                    self.check_spawn_body(&sb);
+                    self.with_closure_ctrl_flow(Some("`spawn_batch`"), |this| {
+                        this.check_spawn_body_with_opts(&sb, false, false);
+                    });
                 }
                 self.pop_scope();
             }
@@ -828,6 +1380,17 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     self.require_entity(ex, "first argument of `insert` must be `Entity`");
                 }
                 for ce in children_of(stmt, SyntaxKind::CompInitEntry) {
+                    if let Some(p) = first_child(&ce, SyntaxKind::Path) {
+                        let path = path_text(&p);
+                        let comp_key = if let Some((fsm_name, _)) = path.split_once("::")
+                            && self.ctx.fsms.contains_key(fsm_name)
+                        {
+                            fsm_name.to_owned()
+                        } else {
+                            path
+                        };
+                        self.warn_dense_churn(&comp_key, span_of(&p), "inserting");
+                    }
                     self.check_comp_init(&ce);
                 }
             }
@@ -839,15 +1402,18 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     if self
                         .ctx
                         .require_component(&cname, span_of(&p), "in `remove`")
-                        && let Some(cinfo) = self.ctx.components.get(&cname)
-                        && (cinfo.readonly || cinfo.is_relation)
+                        && let Some(cinfo) = self.ctx.components.get(&cname).cloned()
                     {
-                        self.ctx.err(
-                            "E0302",
-                            span_of(&p),
-                            format!("cannot `remove` read-only component or relation `{cname}`"),
-                            "read-only component or relation",
-                        );
+                        if cinfo.readonly || cinfo.is_relation {
+                            self.ctx.err(
+                                "E0302",
+                                span_of(&p),
+                                format!("cannot `remove` read-only component or relation `{cname}`"),
+                                "read-only component or relation",
+                            );
+                        } else {
+                            self.warn_dense_churn(&cname, span_of(&p), "removing");
+                        }
                     }
                 }
                 if let Some(ex) = expr_children_after_lparen(stmt).first() {
@@ -912,7 +1478,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     );
                 }
                 if let Some(ex) = expr_children(stmt).first() {
-                    let mty = self.check_expr_ref(ex, None);
+                    let raw = self.check_expr_ref(ex, None);
+                    let mty = self.resolve_if_int_var(raw);
                     if let Some(MirType::Struct { name, .. }) = mty.as_known()
                         && self.ctx.messages.contains_key(name)
                     {
@@ -946,22 +1513,110 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
             SyntaxKind::ForStmt => {
                 let var_tok = tokens_non_trivia(stmt).into_iter().nth(1);
-                for ex in expr_children(stmt).iter().take(2) {
-                    let bty = self.check_expr_ref(ex, Some(&MirType::I32));
-                    self.expect_ty(
-                        &bty,
-                        &SemaTy::Known(MirType::I32),
-                        ex.span(),
-                        "`for` range bound",
-                        "expected `i32`",
-                    );
+                let inclusive = has_token(stmt, SyntaxKind::DotDotEq);
+                let bounds: Vec<_> = expr_children(stmt).into_iter().take(2).collect();
+                let loop_sema = if bounds.len() == 2 {
+                    let start_ty = self.check_expr_ref(&bounds[0], None);
+                    let start_hint = self.refresh_known(&start_ty);
+                    let end_ty = self.check_expr_ref(&bounds[1], start_hint.as_ref());
+                    let unified = self.unify_sema_pair(&start_ty, &end_ty);
+                    let start_refreshed = self.refresh_sema_ty(&start_ty);
+                    let end_refreshed = self.refresh_sema_ty(&end_ty);
+                    if !unified.is_error() && !unified.is_int() {
+                        self.ctx.err(
+                            "E0102",
+                            bounds[0].span(),
+                            format!(
+                                "`for` range bounds must be integer, found `{}`",
+                                unified.canonical_name()
+                            ),
+                            "expected integer range bound",
+                        );
+                    } else if let (Some(st), Some(et)) =
+                        (start_refreshed.as_known(), end_refreshed.as_known())
+                        && st != et
+                    {
+                        self.ctx.err_mismatch(
+                            bounds[1].span(),
+                            "`for` range bound",
+                            st,
+                            et,
+                            "mismatched range bound types",
+                        );
+                    }
+                    unified
+                } else {
+                    for ex in &bounds {
+                        let bty = self.check_expr_ref(ex, None);
+                        if !bty.is_error() && !bty.is_int() {
+                            self.ctx.err(
+                                "E0102",
+                                ex.span(),
+                                format!(
+                                    "`for` range bound must be integer, found `{}`",
+                                    bty.canonical_name()
+                                ),
+                                "expected integer range bound",
+                            );
+                        }
+                    }
+                    SemaTy::Known(MirType::I32)
+                };
+                let prev_mult = self.static_loop_multiplier;
+                if bounds.len() == 2 {
+                    let vars = &self.vars;
+                    let res_params = &self.res_params;
+                    let query_scopes = &self.query_scopes;
+                    let event_payload = &self.event_payload;
+                    let event_target = &self.event_target;
+                    let is_local = |name: &str| {
+                        vars.iter().rev().any(|s| s.contains_key(name))
+                            || res_params.iter().any(|(b, _, _, _)| b == name)
+                            || query_scopes.iter().any(|q| q.cursor_name == name)
+                            || event_payload.as_ref().is_some_and(|(n, _)| n == name)
+                            || event_target.as_deref() == Some(name)
+                    };
+                    let s_val = self.ctx.eval_const_i128(&bounds[0], &is_local);
+                    let e_val = self.ctx.eval_const_i128(&bounds[1], &is_local);
+                    if let (Some(s), Some(e)) = (s_val, e_val) {
+                        let raw_trips = if inclusive {
+                            e.saturating_sub(s).saturating_add(1)
+                        } else {
+                            e.saturating_sub(s)
+                        };
+                        let trips: u128 = if raw_trips <= 0 { 0 } else { raw_trips as u128 };
+                        let total_trips = prev_mult.saturating_mul(trips);
+                        let early_exit = first_child(stmt, SyntaxKind::Block)
+                            .is_some_and(|blk| has_direct_loop_exit(&blk));
+                        if total_trips > u128::from(self.fuel_limit) {
+                            if !early_exit {
+                                self.ctx.err_help(
+                                    "E0205",
+                                    span_of(stmt),
+                                    format!(
+                                        "constant `for` loop trip count ({total_trips}) exceeds fuel limit ({})",
+                                        self.fuel_limit
+                                    ),
+                                    "exceeds static fuel budget",
+                                    "reduce loop bounds or add `@fuel(N)` to the enclosing `sys`/`on`/`fsm`",
+                                );
+                            }
+                        } else if !early_exit
+                            && let Ok(trips_u32) = u32::try_from(trips)
+                        {
+                            self.ctx
+                                .static_for_trips
+                                .insert(SyntaxNodePtr::new(stmt), trips_u32);
+                        }
+                        self.static_loop_multiplier = total_trips;
+                    }
                 }
                 self.loop_depth += 1;
                 self.push_scope();
                 if let Some(vt) = var_tok {
-                    self.insert_var(
+                    self.insert_var_sema(
                         vt.text().to_owned(),
-                        MirType::I32,
+                        loop_sema,
                         false,
                         token_span(&vt),
                         true,
@@ -973,6 +1628,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 }
                 self.pop_scope();
                 self.loop_depth -= 1;
+                self.static_loop_multiplier = prev_mult;
             }
             SyntaxKind::BreakStmt | SyntaxKind::ContinueStmt => {
                 if self.loop_depth == 0 {
@@ -986,6 +1642,15 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 return SemaTy::Never;
             }
             SyntaxKind::ReturnStmt => {
+                if let Some(ctx_label) = self.return_forbid_ctx {
+                    self.ctx.err_help(
+                        "E0002",
+                        span_of(stmt),
+                        format!("`return` is not allowed inside {ctx_label}"),
+                        "misplaced `return`",
+                        "move early `return` outside this closure/predicate or return a value from an `if`/`match` branch",
+                    );
+                }
                 let exp = self.expected_ret.clone();
                 if let Some(ex) = expr_children(stmt).first() {
                     let got = self.check_expr_ref(ex, Some(&exp));
@@ -1033,17 +1698,36 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         SemaTy::unit()
     }
 
-    /// Type-checks `let [mut] name [: Type] = expr;` and propagates optional annotation hints.
+    /// Type-checks `let [mut] (name | Pattern) [: Type] = expr [else { ... }];`.
     fn check_let_stmt(&mut self, stmt: &SyntaxNode) {
-        let mut toks = non_trivia_tokens(stmt);
-        let _ = toks.next(); // `let`
-        let mutable = has_token(stmt, SyntaxKind::KwMut);
-        let name_tok = toks.find(|t| t.kind() == SyntaxKind::Ident);
         let ann_ty =
             first_child(stmt, SyntaxKind::Type).map(|t| self.ctx.resolve_type_node_sema(&t, false));
         let hint = ann_ty.as_ref().and_then(SemaTy::as_known);
-        let init_ty =
-            nth_expr_child(stmt, 0).map_or(SemaTy::Error, |ex| self.check_expr_ref(&ex, hint));
+        let pat_node = first_child(stmt, SyntaxKind::Pattern);
+        let opt_info = if let Some(ref pat) = pat_node
+            && (non_trivia_tokens(pat)
+                .next()
+                .is_some_and(|t| t.text() == "Some")
+                || first_child(pat, SyntaxKind::Path).is_some_and(|p| path_text(&p) == "None"))
+            && let Some(ExprRef::Node(cn)) = nth_expr_child(stmt, 0)
+        {
+            let inner = super::expr::unwrap_parens_node(cn);
+            if matches!(inner.kind(), SyntaxKind::FieldExpr | SyntaxKind::Path) {
+                self.resolve_opt_col_ref(&inner)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let init_ty = if let Some(ref info) = opt_info {
+            if let Some(ex) = nth_expr_child(stmt, 0) {
+                let _ = self.check_expr_ref(&ex, None);
+            }
+            SemaTy::Known(MirType::Option(Box::new(info.inner_ty.clone())))
+        } else {
+            nth_expr_child(stmt, 0).map_or(SemaTy::Error, |ex| self.check_expr_ref(&ex, hint))
+        };
         if let Some(ref ann) = ann_ty {
             self.expect_ty(
                 &init_ty,
@@ -1053,17 +1737,134 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 "type mismatch",
             );
         }
-        let final_ty = ann_ty.unwrap_or(init_ty).into_mir();
-        self.ctx.expr_types.insert(key_of(stmt), final_ty.clone());
-        if let Some(nt) = name_tok {
-            self.insert_var(
-                nt.text().to_owned(),
-                final_ty,
-                mutable,
-                token_span(&nt),
-                false,
-                None,
+        let final_sema = ann_ty.unwrap_or_else(|| self.refresh_sema_ty(&init_ty));
+        if matches!(final_sema.as_known(), Some(MirType::OpaqueResource(_))) {
+            self.ctx.err_help(
+                "E0103",
+                span_of(stmt),
+                "opaque host resource cannot be copied or bound into a `let` variable",
+                "opaque resource cannot be moved or copied",
+                "pass `&res` or `&mut res` directly into `extern fn` calls",
             );
+        }
+        match &final_sema {
+            SemaTy::IntVar(id) => self.add_int_node(*id, key_of(stmt)),
+            _ => {
+                self.ctx
+                    .expr_types
+                    .insert(key_of(stmt), final_sema.clone().into_mir());
+            }
+        }
+
+        let else_blk = if has_token(stmt, SyntaxKind::KwElse) {
+            stmt.children_with_tokens()
+                .skip_while(|el| el.kind() != SyntaxKind::KwElse)
+                .find_map(|el| el.into_node().filter(|n| n.kind() == SyntaxKind::Block))
+        } else {
+            None
+        };
+        if let Some(ref eb) = else_blk {
+            let else_ty = self.check_block(eb, None);
+            if !else_ty.is_never() && !else_ty.is_error() {
+                self.ctx.err_help(
+                    "E0102",
+                    span_of(eb),
+                    "`else` block of `let ... else` must diverge",
+                    "expected diverging block (`return`, `break`, or `continue`)",
+                    "ensure every path in the `else` block returns, breaks, or continues",
+                );
+            }
+        }
+
+        if let Some(pat) = pat_node {
+            let scrut_mir = self.resolve_if_int_var(final_sema).as_known().cloned();
+            if let Some(info) = opt_info {
+                let (cov, direct_var) =
+                    self.check_pattern_node(&pat, scrut_mir.as_ref(), false, false);
+                if else_blk.is_none()
+                    && let Some(ref sm) = scrut_mir
+                    && !super::expr::is_pattern_irrefutable(&cov, sm)
+                {
+                    self.ctx.err_help(
+                        "E0102",
+                        span_of(&pat),
+                        "refutable pattern in local `let` binding",
+                        "pattern may fail to match",
+                        "add an `else { return; }` block for refutable patterns",
+                    );
+                }
+                let is_some_pat = non_trivia_tokens(&pat)
+                    .next()
+                    .is_some_and(|t| t.text() == "Some");
+                let is_none_pat =
+                    first_child(&pat, SyntaxKind::Path).is_some_and(|p| path_text(&p) == "None");
+                if is_some_pat {
+                    self.narrowed_opt_cols.push((
+                        info.scope_depth,
+                        info.cursor_name.clone(),
+                        info.binding_name.clone(),
+                    ));
+                }
+                if let Some((bname, bsp)) = direct_var {
+                    self.ctx
+                        .query_opt_aliases
+                        .insert(key_of(stmt), bname.clone());
+                    let is_mut = info.mutable;
+                    self.insert_var(bname, info.inner_ty.clone(), is_mut, bsp, false, Some(info));
+                } else if is_some_pat {
+                    let inner_is_wild = first_child(&pat, SyntaxKind::Pattern)
+                        .and_then(|ip| first_child(&ip, SyntaxKind::Path))
+                        .is_some_and(|p| {
+                            path_text(&p) == "_"
+                                && p.parent().is_some_and(|par| par.children().count() == 1)
+                        });
+                    if inner_is_wild {
+                        self.ctx
+                            .query_opt_aliases
+                            .insert(key_of(stmt), "_".to_owned());
+                    } else {
+                        self.ctx.err(
+                            "E0201",
+                            span_of(&pat),
+                            "optional query column `let ... else` only supports `Some(binding)`, `Some(_)`, or `None`",
+                            "nested pattern not allowed on `?&T` column",
+                        );
+                    }
+                } else if is_none_pat {
+                    self.ctx
+                        .query_opt_aliases
+                        .insert(key_of(stmt), "__none__".to_owned());
+                }
+            } else {
+                let cov = self.check_let_pattern(&pat, scrut_mir.as_ref());
+                if else_blk.is_none()
+                    && let Some(ref sm) = scrut_mir
+                    && !super::expr::is_pattern_irrefutable(&cov, sm)
+                {
+                    self.ctx.err_help(
+                        "E0102",
+                        span_of(&pat),
+                        "refutable pattern in local `let` binding",
+                        "pattern may fail to match",
+                        "add an `else { return; }` block for refutable patterns",
+                    );
+                }
+            }
+        } else {
+            let mut toks = non_trivia_tokens(stmt);
+            let _ = toks.next(); // `let`
+            let mutable = has_token(stmt, SyntaxKind::KwMut);
+            let name_tok = toks.find(|t| t.kind() == SyntaxKind::Ident);
+            if let Some(nt) = name_tok {
+                self.insert_var_sema(
+                    nt.text().to_owned(),
+                    final_sema,
+                    mutable,
+                    token_span(&nt),
+                    false,
+                    None,
+                );
+            }
         }
     }
 
@@ -1072,7 +1873,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         match two_expr_children(stmt) {
             (Some(lhs), Some(rhs)) => {
                 let lhs_ty = self.check_lvalue(&lhs);
-                let rhs_ty = self.check_expr_ref(&rhs, lhs_ty.as_known());
+                let rhs_hint = self.refresh_known(&lhs_ty);
+                let rhs_ty = self.check_expr_ref(&rhs, rhs_hint.as_ref());
                 let assign_op = tokens_non_trivia(stmt)
                     .into_iter()
                     .find(|t| t.kind().is_assign_op())
@@ -1093,9 +1895,13 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         "incompatible types",
                     );
                 }
-                if let (Some(op), Some(lt), Some(rt)) =
-                    (assign_op, lhs_ty.as_known(), rhs_ty.as_known())
-                    && op != SyntaxKind::Eq
+                let lhs_refreshed = self.refresh_sema_ty(&lhs_ty);
+                let rhs_refreshed = self.refresh_sema_ty(&rhs_ty);
+                if let (Some(op), Some(lt), Some(rt)) = (
+                    assign_op,
+                    lhs_refreshed.as_known(),
+                    rhs_refreshed.as_known(),
+                ) && op != SyntaxKind::Eq
                 {
                     let ok = match op {
                         SyntaxKind::PlusEq | SyntaxKind::MinusEq => {
@@ -1175,7 +1981,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         let exprs = expr_children(stmt);
         match exprs.as_slice() {
             [ev_ex] => {
-                let ety = self.check_expr_ref(ev_ex, None);
+                let raw = self.check_expr_ref(ev_ex, None);
+                let ety = self.resolve_if_int_var(raw);
                 if let Some(MirType::Struct { name, .. }) = ety.as_known()
                     && let Some(ev) = self.ctx.events.get(name)
                 {
@@ -1203,7 +2010,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
             [tgt_ex, ev_ex] => {
                 self.require_entity(tgt_ex, "first argument to 2-arg `trigger` must be `Entity`");
-                let ety = self.check_expr_ref(ev_ex, None);
+                let raw = self.check_expr_ref(ev_ex, None);
+                let ety = self.resolve_if_int_var(raw);
                 if let Some(MirType::Struct { name, .. }) = ety.as_known()
                     && let Some(ev) = self.ctx.events.get(name)
                 {
@@ -1258,7 +2066,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             );
         }
         for a in args.iter().skip(1) {
-            let ty = self.check_expr_ref(a, None);
+            let raw = self.check_expr_ref(a, None);
+            let ty = self.resolve_if_int_var(raw);
             if let Some(k) = ty.as_known()
                 && !is_loggable_type(k)
             {
@@ -1272,14 +2081,88 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
-    /// Recursively checks component initializers and nested `children [...]` inside `spawn`.
+    /// Recursively checks component initializers, prefab spreads, and nested `children [...]` inside `spawn`.
     pub(super) fn check_spawn_body(&mut self, sb: &SyntaxNode) {
+        self.check_spawn_body_with_opts(sb, true, false);
+    }
+
+    /// Checks a `SpawnBody`, rejecting `children [...]` and child-bearing prefabs when `!allow_children` (`spawn_batch`),
+    /// and rejecting duplicate direct components when `reject_dup_comps` (`prefab`).
+    pub(super) fn check_spawn_body_with_opts(
+        &mut self,
+        sb: &SyntaxNode,
+        allow_children: bool,
+        reject_dup_comps: bool,
+    ) {
+        for sp_node in children_of(sb, SyntaxKind::PrefabSpread) {
+            let Some(p) = first_child(&sp_node, SyntaxKind::Path) else {
+                continue;
+            };
+            let name = path_text(&p);
+            if let Some(pinfo) = self.ctx.prefabs.get(&name).cloned() {
+                self.ctx.used_items.insert(name.clone());
+                let args = first_child(&sp_node, SyntaxKind::ArgList)
+                    .map(|al| expr_children(&al))
+                    .unwrap_or_default();
+                let param_tys: Vec<MirType> =
+                    pinfo.params.iter().map(|(_, t, _)| t.clone()).collect();
+                self.check_call_args(
+                    &args,
+                    &param_tys,
+                    span_of(&sp_node),
+                    &format!("prefab `{name}`"),
+                    "E0102",
+                    ("wrong argument count", "argument type mismatch"),
+                );
+                if !allow_children && pinfo.has_children {
+                    self.ctx.err(
+                        "E0201",
+                        span_of(&sp_node),
+                        format!(
+                            "`spawn_batch` cannot spread prefab `{name}` containing `children [...]`"
+                        ),
+                        "`children [...]` not supported in `spawn_batch`",
+                    );
+                }
+            } else {
+                self.ctx.err_unknown(span_of(&p), "prefab", &name);
+            }
+        }
+        let mut seen_direct_comps: HashSet<String> = HashSet::new();
         for ce in children_of(sb, SyntaxKind::CompInitEntry) {
+            if let Some(p) = first_child(&ce, SyntaxKind::Path) {
+                let path = path_text(&p);
+                let comp_key = if path == "EntityName" || path == "DespawnOnExit" {
+                    path
+                } else if let Some((fsm_name, _)) = path.split_once("::")
+                    && self.ctx.fsms.contains_key(fsm_name)
+                {
+                    fsm_name.to_owned()
+                } else {
+                    path
+                };
+                if reject_dup_comps && !seen_direct_comps.insert(comp_key.clone()) {
+                    self.ctx.err(
+                        "E0303",
+                        span_of(&ce),
+                        format!("duplicate component `{comp_key}` in spawn body"),
+                        "duplicate component in same block",
+                    );
+                }
+            }
             self.check_comp_init(&ce);
         }
         if let Some(cb) = first_child(sb, SyntaxKind::ChildrenBlock) {
+            if !allow_children {
+                self.ctx.err(
+                    "E0201",
+                    span_of(&cb),
+                    "`children [...]` is not supported inside `spawn_batch`",
+                    "`children [...]` forbidden in `spawn_batch`",
+                );
+            }
             for child_sb in children_of(&cb, SyntaxKind::SpawnBody) {
-                self.check_spawn_body(&child_sb);
+                self.check_spawn_body_with_opts(&child_sb, true, reject_dup_comps);
             }
         }
     }
@@ -1344,6 +2227,38 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     format!("unknown variant `{var_name}` in `fsm {fsm_name}`"),
                     "undeclared variant",
                 );
+                return;
+            }
+            if let Some(MirType::TaggedEnum { variants, .. }) =
+                self.ctx.tagged_enums.get(fsm_name).cloned()
+                && let Some(ev) = variants.iter().find(|v| v.name == var_name)
+            {
+                if let Some(fil) = first_child(ce, SyntaxKind::FieldInitList) {
+                    if ev.fields.is_empty() {
+                        self.ctx.err(
+                            "E0102",
+                            span_of(&fil),
+                            format!("unit variant `{fsm_name}::{var_name}` does not take fields"),
+                            "unexpected fields",
+                        );
+                    } else {
+                        self.check_field_init_list(&fil, &ev.fields, &path);
+                    }
+                } else if !ev.fields.is_empty() {
+                    self.ctx.err(
+                        "E0102",
+                        span_of(&p),
+                        format!("variant `{fsm_name}::{var_name}` requires `{{ ... }}` fields"),
+                        "missing variant fields",
+                    );
+                }
+            } else if let Some(fil) = first_child(ce, SyntaxKind::FieldInitList) {
+                self.ctx.err(
+                    "E0102",
+                    span_of(&fil),
+                    format!("unit variant `{fsm_name}::{var_name}` does not take fields"),
+                    "unexpected fields",
+                );
             }
             return;
         }
@@ -1402,9 +2317,19 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 );
             } else if let Some(v) = self.lookup_var_mut(fname) {
                 v.used = true;
-                let vty = SemaTy::Known(v.ty.clone());
+                let (ty, iv) = (v.ty.clone(), v.int_var);
+                let vty = self.var_sema_ty(ty, iv);
                 self.expect_ty(
                     &vty,
+                    &SemaTy::Known(fty.clone()),
+                    span_of(&fi),
+                    &format!("shorthand field `{fname}`"),
+                    "type mismatch",
+                );
+            } else if let Some((cty, _, _)) = self.ctx.const_vals.get(fname).cloned() {
+                self.ctx.used_items.insert(fname.to_owned());
+                self.expect_ty(
+                    &SemaTy::Known(cty),
                     &SemaTy::Known(fty.clone()),
                     span_of(&fi),
                     &format!("shorthand field `{fname}`"),
@@ -1420,4 +2345,17 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
         }
     }
+}
+
+/// Returns `true` if `node` contains a direct `break` or `return` statement outside inner loops or closures.
+fn has_direct_loop_exit(node: &SyntaxNode) -> bool {
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::BreakStmt | SyntaxKind::ReturnStmt => return true,
+            SyntaxKind::ForStmt | SyntaxKind::Closure => {}
+            _ if has_direct_loop_exit(&child) => return true,
+            _ => {}
+        }
+    }
+    false
 }

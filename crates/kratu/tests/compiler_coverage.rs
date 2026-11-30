@@ -168,7 +168,7 @@ remove<OptComp>(Entity::from_raw(0_u32));
 
 #[test]
 fn lint_covers_all_14_rules_overrides_and_broken_syntax() {
-    assert_eq!(ALL_LINTS.len(), 14);
+    assert_eq!(ALL_LINTS.len(), 15);
     for rule in ALL_LINTS {
         assert_eq!(find_lint_rule(rule.code), Some(rule));
         assert_eq!(find_lint_rule(&rule.code.to_ascii_lowercase()), Some(rule));
@@ -655,7 +655,7 @@ fn lexer_edge_tokens_error_recovery_and_lossless_cst() {
         "let x = 0b102;",
         "let x = 0x;",
         "let x = 0x10_f32;",
-        "let x = 16u32;",
+        "let x = 16u128;",
         "let x = 16_u128;",
         "let x = 1.5_u32;",
         "let x = $;",
@@ -808,6 +808,7 @@ fn all_constructs_fmt_idempotency_and_mir_equivalence() {
         symbol: "noise_fbm3".into(),
         params: vec![kratu::mir::MirType::Vec3, kratu::mir::MirType::U32],
         ret: kratu::mir::MirType::F32,
+        ..HostFnSig::default()
     });
     schema.extern_systems.push("host::sync_bounds".into());
 
@@ -1133,6 +1134,7 @@ fn fmt_and_lint_regressions_from_spec_audit() {
         readonly: false,
         fields: Vec::new(),
         default_bytes: Vec::new(),
+        ..kratu::HostTypeSchema::default()
     });
     let rep = lint_kratu(unused_src, &schema, &LintConfig::default());
     let w0205_msgs: Vec<String> = rep

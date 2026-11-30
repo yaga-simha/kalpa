@@ -155,6 +155,8 @@ struct SurfaceParamsPod {
     cull_mode: u8,
     _pad: u8,
     shader_defs: u32,
+    uv_scale: [f32; 2],
+    uv_offset: [f32; 2],
 }
 
 impl Default for SurfaceParamsPod {
@@ -169,6 +171,8 @@ impl Default for SurfaceParamsPod {
             cull_mode: 0,
             _pad: 0,
             shader_defs: 0,
+            uv_scale: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
         }
     }
 }

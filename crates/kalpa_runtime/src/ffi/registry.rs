@@ -60,6 +60,7 @@ use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use bevy::ecs::archetype::Archetype;
@@ -70,19 +71,25 @@ use bevy::prelude::{
 };
 use bevy::ptr::OwningPtr;
 use kalpa_abi::{
-    COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE, COMP_FLAG_RELATION,
-    COMP_FLAG_RESOURCE, COMP_FLAG_SPARSE, COMP_FLAG_STATE, ComponentDesc, ExportedEntryFn,
-    HandleId, KalpaResult, LOCAL_COMP_HANDLE_BIT, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT,
-    RESOLVE_KIND_FN, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES, RESOLVE_KIND_STATE,
-    StrView,
+    COMP_FLAG_DENSE, COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE,
+    COMP_FLAG_OPAQUE_RES, COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, COMP_FLAG_SPARSE,
+    COMP_FLAG_STATE, ComponentDesc, EntityBits, ExportedEntryFn, HandleId, KalpaResult,
+    LOCAL_COMP_HANDLE_BIT, RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_FN,
+    RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES, RESOLVE_KIND_STATE, StrView,
+    TransformLayout,
 };
+use serde::Serialize;
 
 use crate::states::DynamicStates;
 use crate::types::{
     DynamicStateInfo, EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, KalpaFieldMeta,
-    KalpaInspectorExt, KalpaTypeMeta, OnceSystemInfo, TransformLayoutRes,
+    KalpaInspectorExt, KalpaLeafParam, KalpaSchemaFieldInput, KalpaTypeMeta, OnceSystemInfo,
+    TransformLayoutRes,
 };
 use crate::{CameraParams, LightParams, MeshSource, ShaderUniforms, SurfaceAssets, SurfaceParams};
+use kalpa_sync::schema::{
+    SyncFieldType, SyncItemKind, disabled_sync_feature_catalog, sync_type_schemas,
+};
 
 /// Maximum alignment (`16 B`) guaranteed directly by 16-byte-aligned `CmdBuf` slabs.
 pub(crate) const MAX_POD_STACK_ALIGN: usize = 16;
@@ -346,6 +353,54 @@ pub(crate) struct RegisteredField {
     pub(crate) size: u32,
 }
 
+/// Host-supplied field metadata recorded by [`crate::types::KalpaAppExt`] registration builders.
+#[derive(Clone, Debug)]
+pub(crate) struct HostRegField {
+    pub(crate) name: String,
+    pub(crate) type_name: String,
+    #[allow(dead_code)]
+    pub(crate) type_tag: u32,
+    pub(crate) offset: u32,
+    pub(crate) size: u32,
+    pub(crate) align: u32,
+    pub(crate) readonly: bool,
+}
+
+/// Host-supplied type metadata recorded by [`crate::types::KalpaAppExt`] registration builders.
+#[derive(Clone, Debug)]
+pub(crate) struct HostRegMeta {
+    pub(crate) readonly: bool,
+    pub(crate) is_sparse: bool,
+    pub(crate) is_opaque_res: bool,
+    #[allow(dead_code)]
+    pub(crate) is_entity_event: bool,
+    pub(crate) rust_import_path: String,
+    pub(crate) rust_plugin_path: Option<String>,
+    pub(crate) required_feature: Option<String>,
+    pub(crate) fields: Vec<HostRegField>,
+}
+
+/// Host-supplied direct-linked leaf function metadata recorded by `register_kalpa_leaf_fn`.
+#[derive(Clone, Debug)]
+pub(crate) struct RegisteredLeafFn {
+    pub(crate) path: String,
+    pub(crate) symbol: &'static str,
+    #[cfg_attr(not(feature = "kratu-jit"), allow(dead_code))]
+    pub(crate) ptr_addr: usize,
+    pub(crate) params: Vec<(String, u8)>,
+    pub(crate) ret_type_name: String,
+    pub(crate) rust_import_path: Option<String>,
+    pub(crate) required_feature: Option<String>,
+}
+
+/// Feature-gated disabled host symbol entry serialized into `disabled_catalog`.
+#[derive(Clone, Debug)]
+pub(crate) struct DisabledCatalogEntry {
+    pub(crate) canonical_name: String,
+    pub(crate) kind: ManifestHostItemKind,
+    pub(crate) required_feature: String,
+}
+
 /// Host metadata stored per registered 1-based [`HandleId`].
 #[derive(Clone, Debug)]
 pub(crate) struct RegisteredEntry {
@@ -363,6 +418,7 @@ pub(crate) struct RegisteredEntry {
     pub(crate) required_comps: Vec<HandleId>,
     pub(crate) required_closure: Vec<HandleId>,
     pub(crate) builtin_default_fn: Option<fn() -> PodBytes>,
+    pub(crate) host_meta: Option<HostRegMeta>,
 }
 
 impl RegisteredEntry {
@@ -383,6 +439,7 @@ impl RegisteredEntry {
             required_comps: Vec::new(),
             required_closure: Vec::new(),
             builtin_default_fn: None,
+            host_meta: None,
         }
     }
 }
@@ -394,6 +451,7 @@ impl RegisteredEntry {
 /// system invocations read exported function pointers with zero locking or per-call atomics.
 #[derive(Resource, Default)]
 pub(crate) struct KalpaHostRegistry {
+    builtins_initialized: bool,
     entries: Vec<RegisteredEntry>,
     by_name: HashMap<(HandleKind, String), HandleId>,
     by_comp_id: HashMap<ComponentId, HandleId>,
@@ -401,7 +459,13 @@ pub(crate) struct KalpaHostRegistry {
     exported_snapshot: Arc<Vec<Option<ExportedEntryFn>>>,
     enum_variants: HashMap<u64, Vec<String>>,
     cached_meta: Vec<KalpaTypeMeta>,
+    leaf_fns: Vec<RegisteredLeafFn>,
+    extern_sets: Vec<String>,
+    disabled_catalog: Vec<DisabledCatalogEntry>,
+    transform_layout: TransformLayout,
     pub(crate) app_exit_handle: HandleId,
+    #[cfg_attr(not(feature = "bevy_audio"), allow(dead_code))]
+    pub(crate) play_sound_handle: HandleId,
     pub(crate) entity_name_handle: HandleId,
     pub(crate) child_of_handle: HandleId,
 }
@@ -409,9 +473,10 @@ pub(crate) struct KalpaHostRegistry {
 impl KalpaHostRegistry {
     /// Pre-registers all built-in Bevy and Kalpa components, resources, relations, and messages.
     pub(crate) fn init_builtins(&mut self, world: &mut World) {
-        if !self.entries.is_empty() {
+        if self.builtins_initialized {
             return;
         }
+        self.builtins_initialized = true;
 
         macro_rules! builtin_comps {
             ($($ty:ty => $name:literal),* $(,)?) => {
@@ -428,6 +493,53 @@ impl KalpaHostRegistry {
             MeshSource => "MeshSource",
             LightParams => "LightParams",
             CameraParams => "CameraParams",
+            kalpa_sync::KalpaNotShadowCaster => "KalpaNotShadowCaster",
+            kalpa_sync::KalpaHidden => "KalpaHidden",
+        );
+
+        #[cfg(feature = "bevy_post_process")]
+        self.register_builtin_comp::<kalpa_sync::PostProcessParams>(
+            world,
+            "PostProcessParams",
+            default_pod_of::<kalpa_sync::PostProcessParams>,
+        );
+        #[cfg(feature = "bevy_gltf")]
+        self.register_builtin_comp::<kalpa_sync::SceneSource>(
+            world,
+            "SceneSource",
+            default_pod_of::<kalpa_sync::SceneSource>,
+        );
+        #[cfg(feature = "bevy_animation")]
+        self.register_builtin_comp::<kalpa_sync::AnimPlayback>(
+            world,
+            "AnimPlayback",
+            default_pod_of::<kalpa_sync::AnimPlayback>,
+        );
+        #[cfg(feature = "bevy_sprite")]
+        builtin_comps!(
+            kalpa_sync::SpriteParams => "SpriteParams",
+            kalpa_sync::SpriteAssets => "SpriteAssets",
+        );
+        #[cfg(feature = "bevy_text")]
+        builtin_comps!(
+            kalpa_sync::WorldText => "WorldText",
+            kalpa_sync::FontAsset => "FontAsset",
+        );
+        #[cfg(feature = "bevy_audio")]
+        builtin_comps!(
+            kalpa_sync::AudioEmitter => "AudioEmitter",
+            kalpa_sync::AudioAsset => "AudioAsset",
+        );
+        #[cfg(feature = "bevy_picking")]
+        self.register_builtin_comp::<kalpa_sync::KalpaPickable>(
+            world,
+            "KalpaPickable",
+            default_pod_of::<kalpa_sync::KalpaPickable>,
+        );
+        #[cfg(feature = "bevy_camera_controller")]
+        builtin_comps!(
+            kalpa_sync::FlyCamParams => "FlyCamParams",
+            kalpa_sync::PanOrbitParams => "PanOrbitParams",
         );
 
         self.entity_name_handle = self.register_builtin_comp::<EntityName>(
@@ -455,11 +567,54 @@ impl KalpaHostRegistry {
         self.register_builtin_res::<FrameTime>(world, "FrameTime");
         self.register_builtin_res::<InputSnapshot>(world, "InputSnapshot");
         self.register_builtin_res::<TransformLayoutRes>(world, "TransformLayout");
+        self.register_builtin_res::<kalpa_sync::AmbientParams>(world, "AmbientParams");
+        self.transform_layout = world
+            .get_resource::<TransformLayoutRes>()
+            .copied()
+            .unwrap_or_default()
+            .0;
 
         let mut app_exit = RegisteredEntry::new("AppExit", HandleKind::Message, 1, 1);
         app_exit.comp_flags = COMP_FLAG_MESSAGE;
         app_exit.default_bytes = PodBytes::zeroed(1);
         self.app_exit_handle = self.alloc_entry(app_exit);
+
+        #[cfg(feature = "bevy_audio")]
+        {
+            let mut play_sound = RegisteredEntry::new(
+                "PlaySound",
+                HandleKind::Message,
+                size_of::<kalpa_sync::PlaySound>(),
+                align_of::<kalpa_sync::PlaySound>(),
+            );
+            play_sound.comp_flags = COMP_FLAG_MESSAGE;
+            play_sound.default_bytes = PodBytes::from_value(kalpa_sync::PlaySound::default());
+            self.play_sound_handle = self.alloc_entry(play_sound);
+        }
+
+        #[cfg(feature = "bevy_picking")]
+        {
+            for ev_name in [
+                "PointerEventPayload",
+                "pointer_press",
+                "pointer_release",
+                "pointer_click",
+                "pointer_over",
+                "pointer_out",
+            ] {
+                let mut ev_entry = RegisteredEntry::new(
+                    ev_name,
+                    HandleKind::Event,
+                    size_of::<kalpa_sync::PointerEventPayload>(),
+                    align_of::<kalpa_sync::PointerEventPayload>(),
+                );
+                ev_entry.comp_flags = COMP_FLAG_ENTITY_EVENT;
+                ev_entry.default_bytes =
+                    PodBytes::from_value(kalpa_sync::PointerEventPayload::default());
+                self.alloc_entry(ev_entry);
+            }
+        }
+
         self.rebuild_type_meta_cache();
     }
 
@@ -793,7 +948,9 @@ impl KalpaHostRegistry {
     pub(crate) fn rebuild_type_meta_cache(&mut self) {
         self.cached_meta.clear();
         for entry in &self.entries {
-            if !matches!(entry.kind, HandleKind::Component | HandleKind::Resource) {
+            if !matches!(entry.kind, HandleKind::Component | HandleKind::Resource)
+                || (entry.comp_flags & COMP_FLAG_OPAQUE_RES) != 0
+            {
                 continue;
             }
             let fields = entry
@@ -926,6 +1083,9 @@ impl KalpaHostRegistry {
                 .get(existing)
                 .ok_or(KalpaResult::ERR_NOT_FOUND)?
                 .clone();
+            if (old.comp_flags & COMP_FLAG_OPAQUE_RES) != 0 {
+                return Err(KalpaResult::ERR_SCHEMA_MISMATCH);
+            }
             let old_comp_id = old.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
             if old.schema_hash == schema_hash && old.size == size && old.align == align {
                 // Unchanged schema: reuse live singleton entity without clobbering runtime values.
@@ -1418,27 +1578,89 @@ impl DynamicMessageQueues {
     }
 }
 
-/// Host resource tracking directed entity relation edges `(source, rel, target)`.
+/// Host resource tracking directed entity relation edges `(source, rel, target)` with
+/// O(1) target-side reverse lookup (`by_target`) and O(degree) cleanup on despawn.
 #[derive(Resource, Default, Debug)]
 pub(crate) struct RelationEdges {
     edges: HashSet<(Entity, HandleId, Entity)>,
+    by_target: HashMap<(HandleId, EntityBits), Vec<EntityBits>>,
+    outgoing: HashMap<EntityBits, Vec<(HandleId, EntityBits)>>,
+    incoming: HashMap<EntityBits, Vec<(HandleId, EntityBits)>>,
 }
 
 impl RelationEdges {
     /// Records a directed relation edge `(source, rel, target)`.
     pub(crate) fn add(&mut self, source: Entity, rel: HandleId, target: Entity) {
-        self.edges.insert((source, rel, target));
+        if self.edges.insert((source, rel, target)) {
+            let src_bits = EntityBits(source.to_bits());
+            let dst_bits = EntityBits(target.to_bits());
+            self.by_target
+                .entry((rel, dst_bits))
+                .or_default()
+                .push(src_bits);
+            self.outgoing.entry(src_bits).or_default().push((rel, dst_bits));
+            self.incoming.entry(dst_bits).or_default().push((rel, src_bits));
+        }
     }
 
     /// Removes a directed relation edge `(source, rel, target)`.
     pub(crate) fn remove(&mut self, source: Entity, rel: HandleId, target: Entity) {
-        self.edges.remove(&(source, rel, target));
+        if self.edges.remove(&(source, rel, target)) {
+            let src_bits = EntityBits(source.to_bits());
+            let dst_bits = EntityBits(target.to_bits());
+            Self::remove_from_vec_map(&mut self.by_target, (rel, dst_bits), src_bits);
+            Self::remove_from_vec_map(&mut self.outgoing, src_bits, (rel, dst_bits));
+            Self::remove_from_vec_map(&mut self.incoming, dst_bits, (rel, src_bits));
+        }
+    }
+
+    /// Removes all relation edges incident to `entity` (both outgoing and incoming) on despawn.
+    pub(crate) fn remove_entity(&mut self, entity: Entity) {
+        let e_bits = EntityBits(entity.to_bits());
+        if let Some(out_list) = self.outgoing.remove(&e_bits) {
+            for (rel, dst_bits) in out_list {
+                if let Some(dst) = Entity::try_from_bits(dst_bits.0) {
+                    self.edges.remove(&(entity, rel, dst));
+                }
+                Self::remove_from_vec_map(&mut self.by_target, (rel, dst_bits), e_bits);
+                Self::remove_from_vec_map(&mut self.incoming, dst_bits, (rel, e_bits));
+            }
+        }
+        if let Some(in_list) = self.incoming.remove(&e_bits) {
+            for (rel, src_bits) in in_list {
+                if let Some(src) = Entity::try_from_bits(src_bits.0) {
+                    self.edges.remove(&(src, rel, entity));
+                }
+                Self::remove_from_vec_map(&mut self.by_target, (rel, e_bits), src_bits);
+                Self::remove_from_vec_map(&mut self.outgoing, src_bits, (rel, e_bits));
+            }
+        }
+    }
+
+    /// Returns all recorded source entities pointing to `target` along relation `rel`.
+    pub(crate) fn sources_for_target(&self, rel: HandleId, target: EntityBits) -> &[EntityBits] {
+        self.by_target
+            .get(&(rel, target))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Returns `true` if `(source, rel, target)` is currently recorded.
     #[cfg(test)]
     pub(crate) fn contains(&self, source: Entity, rel: HandleId, target: Entity) -> bool {
         self.edges.contains(&(source, rel, target))
+    }
+
+    fn remove_from_vec_map<K: Eq + core::hash::Hash, V: PartialEq>(
+        map: &mut HashMap<K, Vec<V>>,
+        key: K,
+        val: V,
+    ) {
+        if let Some(vec) = map.get_mut(&key) {
+            vec.retain(|item| *item != val);
+            if vec.is_empty() {
+                map.remove(&key);
+            }
+        }
     }
 }
 
@@ -1645,7 +1867,7 @@ impl KalpaInspectorExt for World {
         let Some(entry) = reg.get(handle) else {
             return false;
         };
-        if entry.kind != HandleKind::Resource {
+        if entry.kind != HandleKind::Resource || (entry.comp_flags & COMP_FLAG_OPAQUE_RES) != 0 {
             return false;
         }
         let Some(comp_id) = entry.comp_id else {
@@ -1665,7 +1887,8 @@ impl KalpaInspectorExt for World {
                 .get_resource::<KalpaHostRegistry>()
                 .ok_or(KalpaResult::ERR_NOT_FOUND)?;
             let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
-            if entry.kind != HandleKind::Resource {
+            if entry.kind != HandleKind::Resource || (entry.comp_flags & COMP_FLAG_OPAQUE_RES) != 0
+            {
                 return Err(KalpaResult::ERR_INVALID_ARG);
             }
             let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
@@ -1740,3 +1963,1181 @@ fn read_quat_le(bytes: &[u8], off: usize) -> Option<Quat> {
 
 /// Ensures unused imports (`Mat4`) do not trigger warnings if `GlobalTransform` read uses `to_matrix`.
 const _: usize = size_of::<Mat4>();
+
+// ---------------------------------------------------------------------------
+// Safe Host Registration Builders & `.kalpa/schema_manifest.json` Serialization
+// ---------------------------------------------------------------------------
+
+impl KalpaHostRegistry {
+    /// Returns all registered entries (used by `build_host_schema` and manifest export).
+    #[cfg_attr(not(feature = "kratu-jit"), allow(dead_code))]
+    pub(crate) fn entries(&self) -> &[RegisteredEntry] {
+        &self.entries
+    }
+
+    /// Returns all host-registered direct-linked leaf functions.
+    #[cfg_attr(not(feature = "kratu-jit"), allow(dead_code))]
+    pub(crate) fn host_leaf_fns(&self) -> &[RegisteredLeafFn] {
+        &self.leaf_fns
+    }
+
+    /// Returns all host-registered external `SystemSet` names.
+    #[cfg_attr(not(feature = "kratu-jit"), allow(dead_code))]
+    pub(crate) fn host_extern_sets(&self) -> &[String] {
+        &self.extern_sets
+    }
+
+    /// Returns all disabled feature-gated catalog entries.
+    #[cfg_attr(not(feature = "kratu-jit"), allow(dead_code))]
+    pub(crate) fn disabled_catalog_entries(&self) -> &[DisabledCatalogEntry] {
+        &self.disabled_catalog
+    }
+
+    /// Records a disabled feature-gated symbol for `.kalpa/schema_manifest.json` diagnostics.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn push_disabled_symbol(
+        &mut self,
+        canonical_name: &str,
+        kind: ManifestHostItemKind,
+        required_feature: &str,
+    ) {
+        self.disabled_catalog.push(DisabledCatalogEntry {
+            canonical_name: canonical_name.to_owned(),
+            kind,
+            required_feature: required_feature.to_owned(),
+        });
+    }
+
+    /// Records a host external `SystemSet` name (deduplicated).
+    pub(crate) fn record_external_set(&mut self, name: &str) {
+        if !name.is_empty() && !self.extern_sets.iter().any(|existing| existing == name) {
+            self.extern_sets.push(name.to_owned());
+        }
+    }
+
+    /// Registers or updates a host-registered leaf function symbol.
+    pub(crate) fn record_leaf_fn(&mut self, leaf: RegisteredLeafFn) {
+        if let Some(existing) = self.leaf_fns.iter_mut().find(|f| f.path == leaf.path) {
+            *existing = leaf;
+        } else {
+            self.leaf_fns.push(leaf);
+        }
+    }
+
+    /// Registers or updates a host-provided type entry (`KalpaAppExt`).
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_host_type_entry(
+        &mut self,
+        name: &'static str,
+        kind: HandleKind,
+        size: usize,
+        align: usize,
+        storage_type: StorageType,
+        comp_flags: u32,
+        comp_id: Option<ComponentId>,
+        default_bytes: PodBytes,
+        fields: &[KalpaSchemaFieldInput],
+        host_meta: HostRegMeta,
+    ) -> HandleId {
+        let reg_fields = to_registered_fields(fields);
+        if let Some(existing) = self.lookup_by_name(kind, name) {
+            if let Some(cid) = comp_id {
+                self.by_comp_id.insert(cid, existing);
+            }
+            if let Some(entry) = self.get_mut(existing) {
+                entry.size = size;
+                entry.align = align.max(1);
+                entry.storage_type = storage_type;
+                entry.comp_flags = comp_flags;
+                entry.comp_id = comp_id;
+                entry.default_bytes = default_bytes;
+                entry.fields = reg_fields;
+                entry.host_meta = Some(host_meta);
+            }
+            return existing;
+        }
+        let mut entry = RegisteredEntry::new(name, kind, size, align);
+        entry.storage_type = storage_type;
+        entry.comp_flags = comp_flags;
+        entry.comp_id = comp_id;
+        entry.default_bytes = default_bytes;
+        entry.fields = reg_fields;
+        entry.host_meta = Some(host_meta);
+        self.alloc_entry(entry)
+    }
+
+    /// Serializes active host schemas and `disabled_catalog` to `path` in `kratu::HostSchema`
+    /// JSON format.
+    #[allow(unreachable_pub)]
+    pub fn write_schema_manifest(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let manifest = ManifestHostSchema::from_registry(self);
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, json)
+    }
+}
+
+fn to_registered_fields(fields: &[KalpaSchemaFieldInput]) -> Vec<RegisteredField> {
+    fields
+        .iter()
+        .map(|f| RegisteredField {
+            name: f.name.to_owned(),
+            type_hash: 0,
+            type_tag: f.type_tag,
+            offset: f.offset,
+            size: f.size,
+        })
+        .collect()
+}
+
+fn to_host_reg_fields(fields: &[KalpaSchemaFieldInput], force_readonly: bool) -> Vec<HostRegField> {
+    fields
+        .iter()
+        .map(|f| HostRegField {
+            name: f.name.to_owned(),
+            type_name: f.type_name.to_owned(),
+            type_tag: f.type_tag,
+            offset: f.offset,
+            size: f.size,
+            align: f.align.max(1),
+            readonly: force_readonly || f.readonly,
+        })
+        .collect()
+}
+
+/// Extracts deterministic, zero-padded `default_bytes` for `HostTypeSchema` without reading
+/// uninitialized Rust struct padding.
+pub(crate) fn clean_default_bytes(entry: &RegisteredEntry) -> Vec<u8> {
+    if (entry.comp_flags & COMP_FLAG_OPAQUE_RES) != 0 || entry.size == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; entry.size];
+    if entry.default_bytes.is_empty() || entry.default_bytes.as_slice().len() != entry.size {
+        return out;
+    }
+    if entry.fields.is_empty() {
+        // SAFETY: Zero-field POD values stored in `default_bytes` were constructed via `from_value`
+        // or `zeroed`; `entry.size` bytes are valid to read into `MaybeUninit`/initialized slots.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                entry.default_bytes.as_slice().as_ptr().cast::<u8>(),
+                out.as_mut_ptr(),
+                entry.size,
+            );
+        }
+    } else {
+        for f in &entry.fields {
+            let start = f.offset as usize;
+            let end = start.saturating_add(f.size as usize);
+            if end <= entry.size {
+                // SAFETY: Logical field range `start..end` inside `default_bytes` holds initialized bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        entry
+                            .default_bytes
+                            .as_slice()
+                            .as_ptr()
+                            .add(start)
+                            .cast::<u8>(),
+                        out.as_mut_ptr().add(start),
+                        end - start,
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Registers a dense POD component `T` on `world` (`KalpaAppExt::register_kalpa_pod_component`).
+pub(crate) fn register_host_pod_component<T: Component + Clone + Default + 'static>(
+    world: &mut World,
+    name: &'static str,
+    fields: &[KalpaSchemaFieldInput],
+    rust_import_path: &'static str,
+    rust_plugin_path: Option<&'static str>,
+) {
+    const {
+        assert!(
+            !core::mem::needs_drop::<T>(),
+            "POD component registered via `register_kalpa_pod_component` must not require Drop"
+        );
+    }
+    let comp_id = world.register_component::<T>();
+    let storage_type = world
+        .components()
+        .get_info(comp_id)
+        .map_or(StorageType::Table, |info| info.storage_type());
+    let is_sparse = storage_type == StorageType::SparseSet;
+    let flags = if is_sparse {
+        COMP_FLAG_SPARSE
+    } else {
+        COMP_FLAG_DENSE
+    };
+    let meta = HostRegMeta {
+        readonly: false,
+        is_sparse,
+        is_opaque_res: false,
+        is_entity_event: false,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+        fields: to_host_reg_fields(fields, false),
+    };
+    let mut reg = world.get_resource_or_init::<KalpaHostRegistry>();
+    reg.upsert_host_type_entry(
+        name,
+        HandleKind::Component,
+        size_of::<T>(),
+        align_of::<T>(),
+        storage_type,
+        flags,
+        Some(comp_id),
+        PodBytes::from_value(T::default()),
+        fields,
+        meta,
+    );
+    reg.rebuild_type_meta_cache();
+}
+
+/// Registers a read-only Bevy component `T` on `world` (`KalpaAppExt::register_kalpa_readonly_component`).
+pub(crate) fn register_host_readonly_component<T: Component + 'static>(
+    world: &mut World,
+    name: &'static str,
+    fields: &[KalpaSchemaFieldInput],
+    rust_import_path: &'static str,
+    rust_plugin_path: Option<&'static str>,
+) {
+    let comp_id = world.register_component::<T>();
+    let storage_type = world
+        .components()
+        .get_info(comp_id)
+        .map_or(StorageType::Table, |info| info.storage_type());
+    let is_sparse = storage_type == StorageType::SparseSet;
+    let flags = if is_sparse {
+        COMP_FLAG_SPARSE
+    } else {
+        COMP_FLAG_DENSE
+    };
+    let meta = HostRegMeta {
+        readonly: true,
+        is_sparse,
+        is_opaque_res: false,
+        is_entity_event: false,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+        fields: to_host_reg_fields(fields, true),
+    };
+    let mut reg = world.get_resource_or_init::<KalpaHostRegistry>();
+    reg.upsert_host_type_entry(
+        name,
+        HandleKind::Component,
+        size_of::<T>(),
+        align_of::<T>(),
+        storage_type,
+        flags,
+        Some(comp_id),
+        PodBytes::zeroed(size_of::<T>()),
+        fields,
+        meta,
+    );
+    reg.rebuild_type_meta_cache();
+}
+
+/// Registers a sparse POD component `T` on `world` (`KalpaAppExt::register_kalpa_sparse_component`).
+pub(crate) fn register_host_sparse_component<T: Component + Copy + Default + 'static>(
+    world: &mut World,
+    name: &'static str,
+    fields: &[KalpaSchemaFieldInput],
+    rust_import_path: &'static str,
+    rust_plugin_path: Option<&'static str>,
+) {
+    let comp_id = world.register_component::<T>();
+    let storage_type = world
+        .components()
+        .get_info(comp_id)
+        .map_or(StorageType::SparseSet, |info| info.storage_type());
+    let is_sparse = storage_type == StorageType::SparseSet;
+    let flags = if is_sparse {
+        COMP_FLAG_SPARSE
+    } else {
+        COMP_FLAG_DENSE
+    };
+    let meta = HostRegMeta {
+        readonly: false,
+        is_sparse: true,
+        is_opaque_res: false,
+        is_entity_event: false,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+        fields: to_host_reg_fields(fields, false),
+    };
+    let mut reg = world.get_resource_or_init::<KalpaHostRegistry>();
+    reg.upsert_host_type_entry(
+        name,
+        HandleKind::Component,
+        size_of::<T>(),
+        align_of::<T>(),
+        storage_type,
+        flags,
+        Some(comp_id),
+        PodBytes::from_value(T::default()),
+        fields,
+        meta,
+    );
+    reg.rebuild_type_meta_cache();
+}
+
+/// Registers a singleton POD resource `T` on `world` (`KalpaAppExt::register_kalpa_pod_resource`).
+pub(crate) fn register_host_pod_resource<T: Resource + Copy + Default + 'static>(
+    world: &mut World,
+    name: &'static str,
+    fields: &[KalpaSchemaFieldInput],
+    rust_import_path: &'static str,
+    rust_plugin_path: Option<&'static str>,
+) {
+    let comp_id = world.init_resource::<T>();
+    let meta = HostRegMeta {
+        readonly: false,
+        is_sparse: false,
+        is_opaque_res: false,
+        is_entity_event: false,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+        fields: to_host_reg_fields(fields, false),
+    };
+    let mut reg = world.get_resource_or_init::<KalpaHostRegistry>();
+    reg.upsert_host_type_entry(
+        name,
+        HandleKind::Resource,
+        size_of::<T>(),
+        align_of::<T>(),
+        StorageType::Table,
+        COMP_FLAG_RESOURCE,
+        Some(comp_id),
+        PodBytes::from_value(T::default()),
+        fields,
+        meta,
+    );
+    reg.rebuild_type_meta_cache();
+}
+
+/// Registers a non-POD opaque host resource `T` (`COMP_FLAG_OPAQUE_RES`, empty `default_bytes`).
+pub(crate) fn register_host_opaque_resource<T: Resource + 'static>(
+    world: &mut World,
+    name: &'static str,
+    rust_import_path: &'static str,
+    rust_plugin_path: Option<&'static str>,
+) {
+    let comp_id = world.register_component::<T>();
+    let meta = HostRegMeta {
+        readonly: false,
+        is_sparse: false,
+        is_opaque_res: true,
+        is_entity_event: false,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+        fields: Vec::new(),
+    };
+    let mut reg = world.get_resource_or_init::<KalpaHostRegistry>();
+    reg.upsert_host_type_entry(
+        name,
+        HandleKind::Resource,
+        0,
+        1,
+        StorageType::Table,
+        COMP_FLAG_OPAQUE_RES,
+        Some(comp_id),
+        PodBytes::empty(),
+        &[],
+        meta,
+    );
+    reg.rebuild_type_meta_cache();
+}
+
+/// Registers an entity-targeted POD event `T` (`COMP_FLAG_ENTITY_EVENT`).
+pub(crate) fn register_host_entity_event<T: Copy + Default + Send + Sync + 'static>(
+    world: &mut World,
+    name: &'static str,
+    fields: &[KalpaSchemaFieldInput],
+    rust_import_path: &'static str,
+    rust_plugin_path: Option<&'static str>,
+) {
+    let meta = HostRegMeta {
+        readonly: false,
+        is_sparse: false,
+        is_opaque_res: false,
+        is_entity_event: true,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+        fields: to_host_reg_fields(fields, false),
+    };
+    let mut reg = world.get_resource_or_init::<KalpaHostRegistry>();
+    reg.upsert_host_type_entry(
+        name,
+        HandleKind::Event,
+        size_of::<T>(),
+        align_of::<T>(),
+        StorageType::Table,
+        COMP_FLAG_ENTITY_EVENT,
+        None,
+        PodBytes::from_value(T::default()),
+        fields,
+        meta,
+    );
+}
+
+/// Registers a double-buffered POD message `T` (`COMP_FLAG_MESSAGE`).
+pub(crate) fn register_host_message<T: Copy + Default + Send + Sync + 'static>(
+    world: &mut World,
+    name: &'static str,
+    fields: &[KalpaSchemaFieldInput],
+    rust_import_path: &'static str,
+    rust_plugin_path: Option<&'static str>,
+) {
+    let size = size_of::<T>();
+    let align = align_of::<T>();
+    let meta = HostRegMeta {
+        readonly: false,
+        is_sparse: false,
+        is_opaque_res: false,
+        is_entity_event: false,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+        fields: to_host_reg_fields(fields, false),
+    };
+    let handle = {
+        let mut reg = world.get_resource_or_init::<KalpaHostRegistry>();
+        reg.upsert_host_type_entry(
+            name,
+            HandleKind::Message,
+            size,
+            align,
+            StorageType::Table,
+            COMP_FLAG_MESSAGE,
+            None,
+            PodBytes::from_value(T::default()),
+            fields,
+            meta,
+        )
+    };
+    if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
+        queues.ensure_channel(handle, size, 0);
+    }
+}
+
+/// Registers a direct-linked C-ABI leaf function symbol (`KalpaAppExt::register_kalpa_leaf_fn`).
+pub(crate) fn register_host_leaf_fn(
+    world: &mut World,
+    path: &'static str,
+    symbol: &'static str,
+    ptr: *const u8,
+    params: &[KalpaLeafParam],
+    ret_type_name: &'static str,
+    rust_import_path: Option<&'static str>,
+) {
+    let leaf = RegisteredLeafFn {
+        path: path.to_owned(),
+        symbol,
+        ptr_addr: ptr as usize,
+        params: params
+            .iter()
+            .map(|p| (p.type_name.to_owned(), p.mode))
+            .collect(),
+        ret_type_name: ret_type_name.to_owned(),
+        rust_import_path: rust_import_path.map(str::to_owned),
+        required_feature: None,
+    };
+    world
+        .get_resource_or_init::<KalpaHostRegistry>()
+        .record_leaf_fn(leaf);
+}
+
+/// Records an external `SystemSet` name in [`KalpaHostRegistry`].
+pub(crate) fn register_host_external_set(world: &mut World, name: &'static str) {
+    world
+        .get_resource_or_init::<KalpaHostRegistry>()
+        .record_external_set(name);
+}
+
+/// Safe wrapper implementing [`crate::KalpaWorldExt::write_schema_manifest`].
+pub(crate) fn write_schema_manifest_impl(world: &World, path: &Path) -> std::io::Result<()> {
+    let Some(reg) = world.get_resource::<KalpaHostRegistry>() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "KalpaHostRegistry resource not initialized",
+        ));
+    };
+    reg.write_schema_manifest(path)
+}
+
+// ---------------------------------------------------------------------------
+// Manifest Serialization Mirrors (`kratu::HostSchema` JSON Wire Format)
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, Serialize)]
+pub(crate) enum ManifestHostItemKind {
+    Component,
+    Resource,
+    OpaqueResource,
+    EntityEvent,
+    Message,
+}
+
+#[derive(Copy, Clone, Debug, Serialize)]
+enum ManifestExternParamMode {
+    Value,
+    Ref,
+    RefMut,
+}
+
+impl ManifestExternParamMode {
+    fn from_u8(mode: u8) -> Self {
+        match mode {
+            0 => Self::Value,
+            1 => Self::Ref,
+            _ => Self::RefMut,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ManifestMirField {
+    name: String,
+    ty: ManifestMirType,
+    offset: u32,
+    size: u32,
+    align: u32,
+    type_hash: u64,
+    type_tag: u32,
+    is_padding: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+enum ManifestMirType {
+    Unit,
+    Bool,
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    U64,
+    I64,
+    Usize,
+    F32,
+    F64,
+    Vec2,
+    Vec3,
+    Vec4,
+    Quat,
+    Mat4,
+    Entity,
+    InlineStr(u32),
+    Array(Box<ManifestMirType>, u32),
+    Struct {
+        name: String,
+        size: u32,
+        align: u32,
+        fields: Vec<ManifestMirField>,
+    },
+    OpaqueResource(String),
+    Option(Box<ManifestMirType>),
+}
+
+impl ManifestMirType {
+    fn from_sync_field(ft: SyncFieldType) -> Self {
+        match ft {
+            SyncFieldType::U8 => Self::U8,
+            SyncFieldType::I8 => Self::I8,
+            SyncFieldType::U16 => Self::U16,
+            SyncFieldType::U32 => Self::U32,
+            SyncFieldType::F32 => Self::F32,
+            SyncFieldType::Vec2 => Self::Vec2,
+            SyncFieldType::Vec3 => Self::Vec3,
+            SyncFieldType::Vec4 => Self::Vec4,
+            SyncFieldType::InlineStr(cap) => Self::InlineStr(cap as u32),
+            SyncFieldType::U32Array(n) => Self::Array(Box::new(Self::U32), n as u32),
+            SyncFieldType::Vec4Array(n) => Self::Array(Box::new(Self::Vec4), n as u32),
+            SyncFieldType::InlineStrArray { str_cap, count } => {
+                Self::Array(Box::new(Self::InlineStr(str_cap as u32)), count as u32)
+            }
+        }
+    }
+
+    fn parse_with_schemas(raw: &str, known_structs: &[ManifestHostTypeSchema]) -> Self {
+        let s = raw.trim();
+        match s {
+            "" | "()" | "Unit" => Self::Unit,
+            "bool" | "Bool" => Self::Bool,
+            "u8" | "U8" => Self::U8,
+            "i8" | "I8" => Self::I8,
+            "u16" | "U16" => Self::U16,
+            "i16" | "I16" => Self::I16,
+            "u32" | "U32" => Self::U32,
+            "i32" | "I32" => Self::I32,
+            "u64" | "U64" => Self::U64,
+            "i64" | "I64" => Self::I64,
+            "usize" | "Usize" => Self::Usize,
+            "f32" | "F32" => Self::F32,
+            "f64" | "F64" => Self::F64,
+            "vec2" | "Vec2" => Self::Vec2,
+            "vec3" | "Vec3" => Self::Vec3,
+            "vec4" | "Vec4" => Self::Vec4,
+            "quat" | "Quat" => Self::Quat,
+            "mat4" | "Mat4" => Self::Mat4,
+            "Entity" | "entity" => Self::Entity,
+            _ => {
+                if let Some(inner) = s.strip_prefix("InlineStr<").and_then(|r| r.strip_suffix('>'))
+                    && let Ok(cap) = inner.trim().parse::<u32>()
+                {
+                    return Self::InlineStr(cap);
+                }
+                if let Some(inner) = s.strip_prefix("Option<").and_then(|r| r.strip_suffix('>')) {
+                    return Self::Option(Box::new(Self::parse_with_schemas(inner, known_structs)));
+                }
+                if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+                    && let Some((elem, len_str)) = split_top_level_semicolon(inner)
+                    && let Ok(len) = len_str.trim().parse::<u32>()
+                {
+                    return Self::Array(
+                        Box::new(Self::parse_with_schemas(elem, known_structs)),
+                        len,
+                    );
+                }
+                if let Some(st) = known_structs.iter().find(|c| c.name == s && c.size > 0) {
+                    return Self::Struct {
+                        name: st.name.clone(),
+                        size: st.size,
+                        align: st.align,
+                        fields: st
+                            .fields
+                            .iter()
+                            .map(|f| ManifestMirField {
+                                name: f.name.clone(),
+                                ty: f.ty.clone(),
+                                offset: f.offset,
+                                size: f.size,
+                                align: f.align,
+                                type_hash: 0,
+                                type_tag: 0,
+                                is_padding: false,
+                            })
+                            .collect(),
+                    };
+                }
+                Self::OpaqueResource(s.to_owned())
+            }
+        }
+    }
+}
+
+fn split_top_level_semicolon(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut split_idx = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '[' | '<' | '(' => depth += 1,
+            ']' | '>' | ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => split_idx = Some(idx),
+            _ => {}
+        }
+    }
+    split_idx.map(|idx| (&s[..idx], &s[idx + 1..]))
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ManifestDisabledFeatureSymbol {
+    canonical_name: String,
+    kind: ManifestHostItemKind,
+    required_feature: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ManifestHostFieldSchema {
+    name: String,
+    ty: ManifestMirType,
+    offset: u32,
+    size: u32,
+    align: u32,
+    readonly: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ManifestHostTypeSchema {
+    name: String,
+    kind: ManifestHostItemKind,
+    schema_hash: u64,
+    size: u32,
+    align: u32,
+    readonly: bool,
+    is_sparse: bool,
+    fields: Vec<ManifestHostFieldSchema>,
+    default_bytes: Vec<u8>,
+    rust_import_path: String,
+    rust_plugin_path: Option<String>,
+    required_feature: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ManifestHostFnSig {
+    path: String,
+    symbol: String,
+    params: Vec<ManifestMirType>,
+    param_modes: Vec<ManifestExternParamMode>,
+    ret: ManifestMirType,
+    rust_import_path: Option<String>,
+    required_feature: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ManifestHostSchema {
+    components: Vec<ManifestHostTypeSchema>,
+    resources: Vec<ManifestHostTypeSchema>,
+    events: Vec<ManifestHostTypeSchema>,
+    messages: Vec<ManifestHostTypeSchema>,
+    extern_fns: Vec<ManifestHostFnSig>,
+    extern_systems: Vec<String>,
+    extern_sets: Vec<String>,
+    disabled_catalog: Vec<ManifestDisabledFeatureSymbol>,
+}
+
+struct ManifestBuf(Vec<u8>);
+
+impl ManifestBuf {
+    fn zeroed<T>() -> Self {
+        Self(vec![0u8; size_of::<T>()])
+    }
+    fn put_bytes(&mut self, offset: usize, src: &[u8]) {
+        if let Some(end) = offset.checked_add(src.len())
+            && end <= self.0.len()
+        {
+            self.0[offset..end].copy_from_slice(src);
+        }
+    }
+    fn put_u32(&mut self, offset: usize, v: u32) {
+        self.put_bytes(offset, &v.to_ne_bytes());
+    }
+    fn put_f32(&mut self, offset: usize, v: f32) {
+        self.put_bytes(offset, &v.to_ne_bytes());
+    }
+    fn put_f32s(&mut self, offset: usize, vals: &[f32]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.put_f32(offset + i * 4, *v);
+        }
+    }
+}
+
+fn manifest_builtin_type<T>(
+    name: &str,
+    kind: ManifestHostItemKind,
+    readonly: bool,
+    default_bytes: Vec<u8>,
+    rust_import_path: &str,
+    rust_plugin_path: Option<&str>,
+    fields: Vec<ManifestHostFieldSchema>,
+) -> ManifestHostTypeSchema {
+    ManifestHostTypeSchema {
+        name: name.to_owned(),
+        kind,
+        schema_hash: 0,
+        size: size_of::<T>() as u32,
+        align: align_of::<T>() as u32,
+        readonly,
+        is_sparse: false,
+        fields,
+        default_bytes,
+        rust_import_path: rust_import_path.to_owned(),
+        rust_plugin_path: rust_plugin_path.map(str::to_owned),
+        required_feature: None,
+    }
+}
+
+fn manifest_field(
+    name: &str,
+    ty: ManifestMirType,
+    offset: usize,
+    size: u32,
+    align: u32,
+    readonly: bool,
+) -> ManifestHostFieldSchema {
+    ManifestHostFieldSchema {
+        name: name.to_owned(),
+        ty,
+        offset: offset as u32,
+        size,
+        align,
+        readonly,
+    }
+}
+
+impl ManifestHostSchema {
+    fn from_registry(reg: &KalpaHostRegistry) -> Self {
+        use ManifestHostItemKind::*;
+        use ManifestMirType::*;
+
+        let tf_def = {
+            let mut b = ManifestBuf::zeroed::<Transform>();
+            b.put_f32s(
+                offset_of!(Transform, translation),
+                &Transform::IDENTITY.translation.to_array(),
+            );
+            b.put_f32s(
+                offset_of!(Transform, rotation),
+                &Transform::IDENTITY.rotation.to_array(),
+            );
+            b.put_f32s(
+                offset_of!(Transform, scale),
+                &Transform::IDENTITY.scale.to_array(),
+            );
+            b.0
+        };
+        let tl_def = {
+            let tl = reg.transform_layout;
+            let mut b = ManifestBuf::zeroed::<TransformLayout>();
+            b.put_u32(offset_of!(TransformLayout, size), tl.size);
+            b.put_u32(offset_of!(TransformLayout, align), tl.align);
+            b.put_u32(
+                offset_of!(TransformLayout, translation_offset),
+                tl.translation_offset,
+            );
+            b.put_u32(
+                offset_of!(TransformLayout, rotation_offset),
+                tl.rotation_offset,
+            );
+            b.put_u32(offset_of!(TransformLayout, scale_offset), tl.scale_offset);
+            b.put_u32(offset_of!(TransformLayout, _pad), tl._pad);
+            b.0
+        };
+
+        let mut components = vec![
+            manifest_builtin_type::<Transform>(
+                "Transform",
+                Component,
+                false,
+                tf_def,
+                "bevy::prelude::Transform",
+                None,
+                vec![
+                    manifest_field("translation", Vec3, offset_of!(Transform, translation), 12, 4, false),
+                    manifest_field("rotation", Quat, offset_of!(Transform, rotation), 16, 16, false),
+                    manifest_field("scale", Vec3, offset_of!(Transform, scale), 12, 4, false),
+                ],
+            ),
+            manifest_builtin_type::<GlobalTransform>(
+                "GlobalTransform",
+                Component,
+                true,
+                vec![0u8; size_of::<GlobalTransform>()],
+                "bevy::prelude::GlobalTransform",
+                None,
+                Vec::new(),
+            ),
+            manifest_builtin_type::<EntityName>(
+                "EntityName",
+                Component,
+                false,
+                vec![0u8; size_of::<EntityName>()],
+                "bevy::prelude::Name",
+                None,
+                vec![manifest_field("value", InlineStr(64), 0, 68, 4, false)],
+            ),
+            manifest_builtin_type::<KalpaDespawnOnExit>(
+                "DespawnOnExit",
+                Component,
+                false,
+                vec![0u8; size_of::<KalpaDespawnOnExit>()],
+                "bevy::state::state_scoped::DespawnOnExit",
+                None,
+                vec![
+                    manifest_field("state", U32, offset_of!(KalpaDespawnOnExit, state), 4, 4, false),
+                    manifest_field("variant", U32, offset_of!(KalpaDespawnOnExit, variant), 4, 4, false),
+                ],
+            ),
+            manifest_builtin_type::<ChildOf>(
+                "ChildOf",
+                Component,
+                true,
+                vec![0u8; size_of::<ChildOf>()],
+                "bevy::prelude::ChildOf",
+                None,
+                vec![manifest_field("parent", Entity, 0, 8, 8, true)],
+            ),
+        ];
+
+        let mut resources = vec![
+            manifest_builtin_type::<FrameTime>(
+                "FrameTime",
+                Resource,
+                true,
+                vec![0u8; size_of::<FrameTime>()],
+                "",
+                None,
+                vec![
+                    manifest_field("dt", F32, offset_of!(FrameTime, dt), 4, 4, true),
+                    manifest_field("fixed_dt", F32, offset_of!(FrameTime, fixed_dt), 4, 4, true),
+                    manifest_field("elapsed", F64, offset_of!(FrameTime, elapsed), 8, 8, true),
+                    manifest_field("frame", U64, offset_of!(FrameTime, frame), 8, 8, true),
+                ],
+            ),
+            manifest_builtin_type::<InputSnapshot>(
+                "InputSnapshot",
+                Resource,
+                true,
+                vec![0u8; size_of::<InputSnapshot>()],
+                "",
+                None,
+                vec![
+                    manifest_field("keys_down", Array(Box::new(U64), 4), offset_of!(InputSnapshot, keys_down), 32, 8, true),
+                    manifest_field("keys_just_pressed", Array(Box::new(U64), 4), offset_of!(InputSnapshot, keys_just_pressed), 32, 8, true),
+                    manifest_field("mouse_buttons", U32, offset_of!(InputSnapshot, mouse_buttons), 4, 4, true),
+                    manifest_field("cursor_pos", Vec2, offset_of!(InputSnapshot, cursor_pos), 8, 4, true),
+                    manifest_field("cursor_delta", Vec2, offset_of!(InputSnapshot, cursor_delta), 8, 4, true),
+                    manifest_field("scroll_delta", Vec2, offset_of!(InputSnapshot, scroll_delta), 8, 4, true),
+                    manifest_field("gamepad_left_stick", Vec2, offset_of!(InputSnapshot, gamepad_left_stick), 8, 4, true),
+                    manifest_field("gamepad_right_stick", Vec2, offset_of!(InputSnapshot, gamepad_right_stick), 8, 4, true),
+                    manifest_field("gamepad_left_trigger", F32, offset_of!(InputSnapshot, gamepad_left_trigger), 4, 4, true),
+                    manifest_field("gamepad_right_trigger", F32, offset_of!(InputSnapshot, gamepad_right_trigger), 4, 4, true),
+                    manifest_field("gamepad_buttons", U32, offset_of!(InputSnapshot, gamepad_buttons), 4, 4, true),
+                    manifest_field("gamepad_just_pressed", U32, offset_of!(InputSnapshot, gamepad_just_pressed), 4, 4, true),
+                ],
+            ),
+            manifest_builtin_type::<TransformLayout>(
+                "TransformLayout",
+                Resource,
+                true,
+                tl_def,
+                "",
+                None,
+                vec![
+                    manifest_field("size", U32, offset_of!(TransformLayout, size), 4, 4, true),
+                    manifest_field("align", U32, offset_of!(TransformLayout, align), 4, 4, true),
+                    manifest_field("translation_offset", U32, offset_of!(TransformLayout, translation_offset), 4, 4, true),
+                    manifest_field("rotation_offset", U32, offset_of!(TransformLayout, rotation_offset), 4, 4, true),
+                    manifest_field("scale_offset", U32, offset_of!(TransformLayout, scale_offset), 4, 4, true),
+                    manifest_field("pad", U32, offset_of!(TransformLayout, _pad), 4, 4, true),
+                ],
+            ),
+        ];
+
+        let mut events = Vec::new();
+        let mut messages = vec![manifest_builtin_type::<u8>(
+            "AppExit",
+            Message,
+            false,
+            vec![0u8],
+            "bevy::app::AppExit",
+            None,
+            vec![manifest_field("code", U8, 0, 1, 1, false)],
+        )];
+
+        for st in sync_type_schemas() {
+            let item_kind = match st.kind {
+                SyncItemKind::Component => Component,
+                SyncItemKind::Resource => Resource,
+                SyncItemKind::Message => Message,
+                SyncItemKind::EventPayload => EntityEvent,
+            };
+            let ty_schema = ManifestHostTypeSchema {
+                name: st.name.to_owned(),
+                kind: item_kind,
+                schema_hash: 0,
+                size: st.size,
+                align: st.align,
+                readonly: false,
+                is_sparse: false,
+                fields: st
+                    .fields
+                    .iter()
+                    .map(|f| ManifestHostFieldSchema {
+                        name: f.name.to_owned(),
+                        ty: ManifestMirType::from_sync_field(f.ty),
+                        offset: f.offset,
+                        size: f.size,
+                        align: f.align,
+                        readonly: false,
+                    })
+                    .collect(),
+                default_bytes: st.default_bytes,
+                rust_import_path: st.rust_import_path.to_owned(),
+                rust_plugin_path: Some(st.rust_plugin_path.to_owned()),
+                required_feature: Some(format!("kalpa/{}", st.required_feature)),
+            };
+            match st.kind {
+                SyncItemKind::Component => components.push(ty_schema),
+                SyncItemKind::Resource => resources.push(ty_schema),
+                SyncItemKind::Message => messages.push(ty_schema),
+                SyncItemKind::EventPayload => {
+                    if st.name == "PointerEventPayload" {
+                        for ev_name in [
+                            "pointer_press",
+                            "pointer_release",
+                            "pointer_click",
+                            "pointer_over",
+                            "pointer_out",
+                        ] {
+                            let mut alias = ty_schema.clone();
+                            alias.name = ev_name.to_owned();
+                            events.push(alias);
+                        }
+                    }
+                    events.push(ty_schema);
+                }
+            }
+        }
+
+        for entry in &reg.entries {
+            let Some(meta) = &entry.host_meta else {
+                continue;
+            };
+            let item_kind = match entry.kind {
+                HandleKind::Component => ManifestHostItemKind::Component,
+                HandleKind::Resource => {
+                    if meta.is_opaque_res {
+                        ManifestHostItemKind::OpaqueResource
+                    } else {
+                        ManifestHostItemKind::Resource
+                    }
+                }
+                HandleKind::Event => ManifestHostItemKind::EntityEvent,
+                HandleKind::Message => ManifestHostItemKind::Message,
+                _ => continue,
+            };
+            let ty_schema = ManifestHostTypeSchema {
+                name: entry.name.clone(),
+                kind: item_kind,
+                schema_hash: entry.schema_hash,
+                size: if meta.is_opaque_res { 0 } else { entry.size as u32 },
+                align: if meta.is_opaque_res { 1 } else { entry.align as u32 },
+                readonly: meta.readonly,
+                is_sparse: meta.is_sparse,
+                fields: meta
+                    .fields
+                    .iter()
+                    .map(|f| ManifestHostFieldSchema {
+                        name: f.name.clone(),
+                        ty: ManifestMirType::parse_with_schemas(&f.type_name, &components),
+                        offset: f.offset,
+                        size: f.size,
+                        align: f.align,
+                        readonly: f.readonly,
+                    })
+                    .collect(),
+                default_bytes: clean_default_bytes(entry),
+                rust_import_path: meta.rust_import_path.clone(),
+                rust_plugin_path: meta.rust_plugin_path.clone(),
+                required_feature: meta.required_feature.clone(),
+            };
+            let target_vec = match item_kind {
+                ManifestHostItemKind::Component => &mut components,
+                ManifestHostItemKind::Resource | ManifestHostItemKind::OpaqueResource => {
+                    &mut resources
+                }
+                ManifestHostItemKind::EntityEvent => &mut events,
+                ManifestHostItemKind::Message => &mut messages,
+            };
+            if let Some(existing) = target_vec.iter_mut().find(|t| t.name == ty_schema.name) {
+                *existing = ty_schema;
+            } else {
+                target_vec.push(ty_schema);
+            }
+        }
+
+        let mut extern_fns = vec![ManifestHostFnSig {
+            path: "math::quat_from_euler".to_owned(),
+            symbol: "host_quat_from_euler".to_owned(),
+            params: vec![Vec3],
+            param_modes: Vec::new(),
+            ret: Quat,
+            rust_import_path: None,
+            required_feature: None,
+        }];
+        for (path, symbol) in [
+            ("ease::cubic_in_out", "host_ease_cubic_in_out"),
+            ("ease::quad_in_out", "host_ease_quad_in_out"),
+            ("ease::smoothstep", "host_ease_smoothstep"),
+            ("ease::elastic_out", "host_ease_elastic_out"),
+            ("ease::bounce_out", "host_ease_bounce_out"),
+            ("ease::back_out", "host_ease_back_out"),
+            ("ease::sine_in_out", "host_ease_sine_in_out"),
+            ("ease::expo_out", "host_ease_expo_out"),
+        ] {
+            extern_fns.push(ManifestHostFnSig {
+                path: path.to_owned(),
+                symbol: symbol.to_owned(),
+                params: vec![F32],
+                param_modes: vec![ManifestExternParamMode::Value],
+                ret: F32,
+                rust_import_path: None,
+                required_feature: None,
+            });
+        }
+        for leaf in &reg.leaf_fns {
+            extern_fns.push(ManifestHostFnSig {
+                path: leaf.path.clone(),
+                symbol: leaf.symbol.to_owned(),
+                params: leaf
+                    .params
+                    .iter()
+                    .map(|(ty, _)| ManifestMirType::parse_with_schemas(ty, &components))
+                    .collect(),
+                param_modes: leaf
+                    .params
+                    .iter()
+                    .map(|(_, mode)| ManifestExternParamMode::from_u8(*mode))
+                    .collect(),
+                ret: ManifestMirType::parse_with_schemas(&leaf.ret_type_name, &components),
+                rust_import_path: leaf.rust_import_path.clone(),
+                required_feature: leaf.required_feature.clone(),
+            });
+        }
+
+        let mut disabled_catalog: Vec<ManifestDisabledFeatureSymbol> = reg
+            .disabled_catalog
+            .iter()
+            .map(|d| ManifestDisabledFeatureSymbol {
+                canonical_name: d.canonical_name.clone(),
+                kind: d.kind,
+                required_feature: d.required_feature.clone(),
+            })
+            .collect();
+        for (sym_name, feat) in disabled_sync_feature_catalog() {
+            if !disabled_catalog.iter().any(|d| d.canonical_name == sym_name) {
+                let kind = match sym_name {
+                    "AmbientParams" => ManifestHostItemKind::Resource,
+                    "PlaySound" => ManifestHostItemKind::Message,
+                    "PointerEventPayload" => ManifestHostItemKind::EntityEvent,
+                    _ => ManifestHostItemKind::Component,
+                };
+                disabled_catalog.push(ManifestDisabledFeatureSymbol {
+                    canonical_name: sym_name.to_owned(),
+                    kind,
+                    required_feature: format!("kalpa/{feat}"),
+                });
+            }
+        }
+
+        Self {
+            components,
+            resources,
+            events,
+            messages,
+            extern_fns,
+            extern_systems: Vec::new(),
+            extern_sets: reg.extern_sets.clone(),
+            disabled_catalog,
+        }
+    }
+}

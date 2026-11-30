@@ -166,8 +166,9 @@ typedef struct KalpaTransformLayout {
 #define KALPA_TERM_FILTER_ADDED   (UINT32_C(1) << 11)
 
 /* Query kind (`KalpaQueryDesc.flags` & `KalpaChunkView.flags`). */
-#define KALPA_QUERY_KIND_ECS     UINT32_C(0)
-#define KALPA_QUERY_KIND_MESSAGE (UINT32_C(1) << 0) /* Contiguous `DynamicMessageQueue` slice */
+#define KALPA_QUERY_KIND_ECS             UINT32_C(0)
+#define KALPA_QUERY_KIND_MESSAGE         (UINT32_C(1) << 0) /* Contiguous `DynamicMessageQueue` slice */
+#define KALPA_QUERY_KIND_RELATION_TARGET (UINT32_C(1) << 1) /* Target-side relationship traversal */
 
 /* Slot 2 (`for_each_chunk`) execution flags & `KalpaChunkCallbackFn` stop bit. */
 #define KALPA_FOR_EACH_SEQ UINT32_C(0)        /* Sequential push on calling thread */
@@ -183,6 +184,7 @@ typedef struct KalpaTransformLayout {
 #define KALPA_COMP_FLAG_RELATION     (UINT32_C(1) << 4)
 #define KALPA_COMP_FLAG_STATE        (UINT32_C(1) << 5)
 #define KALPA_COMP_FLAG_ENTITY_EVENT (UINT32_C(1) << 6)
+#define KALPA_COMP_FLAG_OPAQUE_RES   (UINT32_C(1) << 7) /* Non-POD opaque host resource (Slot 4 only) */
 
 /* Handle namespace passed to Slot 1 (`resolve_handle`). */
 #define KALPA_RESOLVE_KIND_COMP  UINT32_C(0)
@@ -393,8 +395,17 @@ typedef struct KalpaQueryTermDesc {
 typedef struct KalpaQueryDesc {
     const KalpaQueryTermDesc *terms;
     uint32_t term_count;
-    uint32_t flags; /* `KALPA_QUERY_KIND_ECS` or `KALPA_QUERY_KIND_MESSAGE` */
+    uint32_t flags; /* `KALPA_QUERY_KIND_ECS`, `KALPA_QUERY_KIND_MESSAGE`, or `KALPA_QUERY_KIND_RELATION_TARGET` */
 } KalpaQueryDesc;
+
+/* User-data envelope passed to Slot 2 (`for_each_chunk`) for `KALPA_QUERY_KIND_RELATION_TARGET` (`16 B`, align `8`). */
+typedef struct KalpaRelationTargetQueryEnv {
+    KalpaEntityBits target_entity;
+    void *inner_user_data;
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t _wasm_pad;
+#endif
+} KalpaRelationTargetQueryEnv;
 
 /* Declarative resource read/write access (`8 B`, align `4`). */
 typedef struct KalpaResourceAccessDesc {
@@ -651,6 +662,7 @@ KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr64) == 68, "KalpaInlineStr64 must be 68
 KALPA_STATIC_ASSERT(sizeof(KalpaInlineStr128) == 132, "KalpaInlineStr128 must be 132 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaTransformLayout) == 24, "KalpaTransformLayout must be 24 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaQueryTermDesc) == 8, "KalpaQueryTermDesc must be 8 B");
+KALPA_STATIC_ASSERT(sizeof(KalpaRelationTargetQueryEnv) == 16, "KalpaRelationTargetQueryEnv must be 16 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaResourceAccessDesc) == 8, "KalpaResourceAccessDesc must be 8 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaCmdHeader) == 16, "KalpaCmdHeader must be 16 B");
 KALPA_STATIC_ASSERT(sizeof(KalpaCmdCompHeader) == 16, "KalpaCmdCompHeader must be 16 B");

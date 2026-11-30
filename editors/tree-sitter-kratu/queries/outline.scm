@@ -86,3 +86,7 @@
 (fn_declaration
   "fn" @context
   name: (_) @name) @item
+
+(prefab_declaration
+  "prefab" @context
+  name: (_) @name) @item

@@ -170,7 +170,7 @@ impl LeafCallConv {
             }
             MirType::U16 | MirType::I16 => AbiShape::Scalar(LeafAbiScalar::I16),
             MirType::U32 | MirType::I32 => AbiShape::Scalar(LeafAbiScalar::I32),
-            MirType::U64 | MirType::I64 | MirType::Entity | MirType::Usize => {
+            MirType::U64 | MirType::I64 | MirType::Entity | MirType::Usize | MirType::OpaqueResource(_) => {
                 AbiShape::Scalar(LeafAbiScalar::I64)
             }
             MirType::F32 => AbiShape::Scalar(LeafAbiScalar::F32),
@@ -195,12 +195,17 @@ impl LeafCallConv {
                 OptionLayout::BoolNiche | OptionLayout::EnumNiche => {
                     AbiShape::Scalar(LeafAbiScalar::I8)
                 }
-                OptionLayout::PodTag { size, align, .. } => AbiShape::Aggregate { size, align },
+                OptionLayout::PodTag { size, align, .. }
+                | OptionLayout::TaggedEnumNiche { size, align } => {
+                    AbiShape::Aggregate { size, align }
+                }
             },
             MirType::Mat4
             | MirType::InlineStr(_)
             | MirType::Array(_, _)
-            | MirType::Struct { .. } => {
+            | MirType::Tuple(_)
+            | MirType::Struct { .. }
+            | MirType::TaggedEnum { .. } => {
                 let (size, align) = ty.layout();
                 AbiShape::Aggregate { size, align }
             }

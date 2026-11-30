@@ -1548,3 +1548,862 @@ fn once_pre_post_multi_schedule_ordering_and_faulted_skip() {
             .non_empty("PreUpdate", OncePhase::Pre)
     );
 }
+
+#[test]
+fn fifo_breadth_first_observer_wave_order() {
+    let mut app = test_app();
+    let world = app.world_mut();
+
+    static ORDER: parking_lot::Mutex<Vec<&'static str>> = parking_lot::Mutex::new(Vec::new());
+    static HANDLES: parking_lot::Mutex<[u32; 5]> = parking_lot::Mutex::new([0; 5]);
+    ORDER.lock().clear();
+
+    let descs = [
+        comp_desc("Ev1", 1, 0, 1, kalpa_abi::COMP_FLAG_GLOBAL_EVENT),
+        comp_desc("Ev2", 2, 0, 1, kalpa_abi::COMP_FLAG_GLOBAL_EVENT),
+        comp_desc("Ev1Child", 3, 0, 1, kalpa_abi::COMP_FLAG_GLOBAL_EVENT),
+        comp_desc("Ev2Child", 4, 0, 1, kalpa_abi::COMP_FLAG_GLOBAL_EVENT),
+        comp_desc("EvGrandchild", 5, 0, 1, kalpa_abi::COMP_FLAG_GLOBAL_EVENT),
+    ];
+    let hs = world.resource_scope(|w, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
+        reg.commit_components(w, &descs).unwrap()
+    });
+    *HANDLES.lock() = [hs[0].0, hs[1].0, hs[2].0, hs[3].0, hs[4].0];
+
+    /// # Safety
+    /// - `sys_ctx` must be a valid host-owned `*mut SysCtx` for the active observer invocation.
+    unsafe fn emit_trigger(sys_ctx: *mut SysCtx, ev_handle: HandleId) {
+        // SAFETY: `sys_ctx` is a valid host-owned `WorkerSysCtx`.
+        let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+        let mut buf = CmdBuf {
+            ptr: ptr::NonNull::<u8>::dangling().as_ptr(),
+            cursor: 0,
+            cap: 0,
+        };
+        // SAFETY: `sys_ctx` and `&mut buf` are valid pointers for Slot 6.
+        let grow_res = unsafe { (HOST_API.cmd_flush_or_grow.unwrap())(sys_ctx, &mut buf, 128) };
+        assert_eq!(grow_res, KalpaResult::OK);
+        // SAFETY: `buf` was grown to >= 128 bytes.
+        let mut writer = unsafe { CmdWriter::from_cmd_buf(&mut buf) }.unwrap();
+        writer
+            .write(KalpaCmd::Trigger {
+                target: EntityTarget::Root,
+                event: ev_handle,
+                bytes: &[],
+            })
+            .unwrap();
+        drop(writer);
+        worker.sync_cmd_cursor(&buf);
+    }
+
+    unsafe extern "C" fn obs_1(sys_ctx: *mut SysCtx, _: EntityBits, _: *const u8, _: usize) {
+        ORDER.lock().push("O1");
+        let child = HandleId(HANDLES.lock()[2]);
+        // SAFETY: `sys_ctx` is valid for this observer invocation.
+        unsafe { emit_trigger(sys_ctx, child) };
+    }
+    unsafe extern "C" fn obs_2(sys_ctx: *mut SysCtx, _: EntityBits, _: *const u8, _: usize) {
+        ORDER.lock().push("O2");
+        let child = HandleId(HANDLES.lock()[3]);
+        // SAFETY: `sys_ctx` is valid for this observer invocation.
+        unsafe { emit_trigger(sys_ctx, child) };
+    }
+    unsafe extern "C" fn obs_1_child(sys_ctx: *mut SysCtx, _: EntityBits, _: *const u8, _: usize) {
+        ORDER.lock().push("O1_child");
+        let grand = HandleId(HANDLES.lock()[4]);
+        // SAFETY: `sys_ctx` is valid for this observer invocation.
+        unsafe { emit_trigger(sys_ctx, grand) };
+    }
+    unsafe extern "C" fn obs_2_child(_: *mut SysCtx, _: EntityBits, _: *const u8, _: usize) {
+        ORDER.lock().push("O2_child");
+    }
+    unsafe extern "C" fn obs_grandchild(_: *mut SysCtx, _: EntityBits, _: *const u8, _: usize) {
+        ORDER.lock().push("O_grandchild");
+    }
+
+    let obs_defs = [
+        (hs[0], "obs1", obs_1 as kalpa_abi::ObserverEntryFn),
+        (hs[1], "obs2", obs_2 as kalpa_abi::ObserverEntryFn),
+        (hs[2], "obs1_c", obs_1_child as kalpa_abi::ObserverEntryFn),
+        (hs[3], "obs2_c", obs_2_child as kalpa_abi::ObserverEntryFn),
+        (hs[4], "obs_g", obs_grandchild as kalpa_abi::ObserverEntryFn),
+    ];
+    for (ev_h, name, fn_ptr) in obs_defs {
+        world
+            .resource_mut::<KalpaRuntimeState>()
+            .push_test_observer(CompiledObserver {
+                mod_id: ModId(77),
+                mod_name: Arc::from("bfs_mod"),
+                name: Arc::from(name),
+                event_handle: ev_h,
+                target_entity: EntityBits::INVALID,
+                entry_fn: fn_ptr,
+                queries: Arc::from([]),
+                resources: Arc::from([]),
+                flags: 0,
+                active: true,
+                faulted: Arc::new(AtomicBool::new(false)),
+            });
+    }
+
+    replay_cmds(world, 256, |w| {
+        w.write(KalpaCmd::Trigger {
+            target: EntityTarget::Root,
+            event: hs[0],
+            bytes: &[],
+        })
+        .unwrap();
+        w.write(KalpaCmd::Trigger {
+            target: EntityTarget::Root,
+            event: hs[1],
+            bytes: &[],
+        })
+        .unwrap();
+    });
+
+    assert_eq!(
+        *ORDER.lock(),
+        vec!["O1", "O2", "O1_child", "O2_child", "O_grandchild"]
+    );
+}
+
+#[test]
+fn opaque_resource_filtered_access_and_slot4_res_ptr() {
+    use crate::types::{KalpaAppExt, KalpaInspectorExt};
+    use bevy::ecs::system::{System, SystemAccess};
+
+    #[derive(bevy::prelude::Resource)]
+    struct OpaqueSpatialWorld {
+        label: String,
+        counter: u32,
+    }
+
+    unsafe extern "C" fn noop_sys(_: *mut SysCtx) {}
+
+    let mut app = test_app();
+    app.insert_resource(OpaqueSpatialWorld {
+        label: "bvh".to_owned(),
+        counter: 10,
+    });
+    app.register_kalpa_opaque_resource::<OpaqueSpatialWorld>(
+        "SpatialWorld",
+        "kalpa_avian3d::SpatialWorld",
+        Some("kalpa_avian3d::KalpaAvianPlugin"),
+    );
+
+    let res_h = app
+        .world()
+        .resource::<KalpaHostRegistry>()
+        .lookup_by_name(HandleKind::Resource, "SpatialWorld")
+        .unwrap();
+    let entry = app.world().resource::<KalpaHostRegistry>().get(res_h).unwrap();
+    assert_ne!(entry.comp_flags & kalpa_abi::COMP_FLAG_OPAQUE_RES, 0);
+    assert!(entry.default_bytes.is_empty());
+    let mut pod_buf = Vec::new();
+    assert!(!app.world().read_pod_resource_into(res_h, &mut pod_buf));
+    assert_eq!(
+        app.world_mut().write_pod_resource(res_h, &[]),
+        Err(KalpaResult::ERR_INVALID_ARG)
+    );
+
+    // Stage two readers and one writer using Slot 0 -> verify FilteredAccessSet compatibility/conflict.
+    let res_read_desc = [ResourceAccessDesc {
+        handle: res_h,
+        flags: COL_FLAG_READ,
+    }];
+    let res_write_desc = [ResourceAccessDesc {
+        handle: res_h,
+        flags: COL_FLAG_WRITE,
+    }];
+    let sys_descs = [
+        SystemDesc {
+            name: StrView::from_static("reader_a"),
+            schedule_name: StrView::from_static("Update"),
+            set_name: StrView::EMPTY,
+            before_set: StrView::EMPTY,
+            after_set: StrView::EMPTY,
+            entry_fn: Some(noop_sys),
+            queries: ptr::null(),
+            resources: res_read_desc.as_ptr(),
+            schedule_state_handle: HandleId::INVALID,
+            schedule_state_variant: 0,
+            when_state_handle: HandleId::INVALID,
+            when_state_variant: 0,
+            query_count: 0,
+            res_count: 1,
+            flags: kalpa_abi::SYS_FLAG_PARALLEL,
+        },
+        SystemDesc {
+            name: StrView::from_static("reader_b"),
+            schedule_name: StrView::from_static("Update"),
+            set_name: StrView::EMPTY,
+            before_set: StrView::EMPTY,
+            after_set: StrView::EMPTY,
+            entry_fn: Some(noop_sys),
+            queries: ptr::null(),
+            resources: res_read_desc.as_ptr(),
+            schedule_state_handle: HandleId::INVALID,
+            schedule_state_variant: 0,
+            when_state_handle: HandleId::INVALID,
+            when_state_variant: 0,
+            query_count: 0,
+            res_count: 1,
+            flags: kalpa_abi::SYS_FLAG_PARALLEL,
+        },
+        SystemDesc {
+            name: StrView::from_static("writer"),
+            schedule_name: StrView::from_static("Update"),
+            set_name: StrView::EMPTY,
+            before_set: StrView::EMPTY,
+            after_set: StrView::EMPTY,
+            entry_fn: Some(noop_sys),
+            queries: ptr::null(),
+            resources: res_write_desc.as_ptr(),
+            schedule_state_handle: HandleId::INVALID,
+            schedule_state_variant: 0,
+            when_state_handle: HandleId::INVALID,
+            when_state_variant: 0,
+            query_count: 0,
+            res_count: 1,
+            flags: 0,
+        },
+    ];
+    let md = ModuleDesc {
+        struct_size: size_of::<ModuleDesc>() as u32,
+        abi_version: ABI_VERSION,
+        name: StrView::from_static("opaque_sched_mod"),
+        components: ptr::null(),
+        component_count: 0,
+        state_count: 0,
+        states: ptr::null(),
+        systems: sys_descs.as_ptr(),
+        system_count: 3,
+        observer_count: 0,
+        observers: ptr::null(),
+        exports: ptr::null(),
+        export_count: 0,
+        _pad: 0,
+    };
+
+    let faulted = Arc::new(AtomicBool::new(false));
+    let mod_ctx = Box::new(ModCtxData {
+        heap: ModHeap::new(4096),
+    });
+    let host_ctx = Box::new(HostCtxData {
+        faulted: Arc::clone(&faulted),
+        registry_during_init: AtomicPtr::new(ptr::null_mut()),
+    });
+    let mut load_ctx = LoadCtxData {
+        world: app.world_mut(),
+        staged: None,
+        last_error: None,
+    };
+    // SAFETY: `load_ctx` and `&md` are valid for Slot 0.
+    let rc = unsafe { (HOST_API.register_module.unwrap())(ptr::from_mut(&mut load_ctx).cast(), &md) };
+    assert_eq!(rc, KalpaResult::OK);
+    let staged = load_ctx.staged.unwrap();
+
+    // Check compatibility via KalpaDynamicSystem::initialize directly.
+    let mut dyn_systems: Vec<super::lifecycle_ffi::KalpaDynamicSystem> = staged
+        .systems
+        .iter()
+        .map(|s| super::lifecycle_ffi::KalpaDynamicSystem::new_for_test("opaque_sched_mod", s))
+        .collect();
+    let acc_r1 = dyn_systems[0].initialize(app.world_mut());
+    let acc_r2 = dyn_systems[1].initialize(app.world_mut());
+    let acc_w = dyn_systems[2].initialize(app.world_mut());
+    let (SystemAccess::Shared(s_r1), SystemAccess::Shared(s_r2), SystemAccess::Shared(s_w)) =
+        (acc_r1, acc_r2, acc_w)
+    else {
+        panic!("expected Shared SystemAccess");
+    };
+    assert!(s_r1.is_compatible(&s_r2));
+    assert!(!s_r1.is_compatible(&s_w));
+    assert!(!s_w.is_compatible(&s_r1));
+    drop(mod_ctx);
+    drop(host_ctx);
+
+    // Verify Slot 4 res_ptr read and mut tick bumping.
+    let comp_id = app
+        .world()
+        .resource::<KalpaHostRegistry>()
+        .get(res_h)
+        .unwrap()
+        .comp_id
+        .unwrap();
+    let expected_ptr = ptr::from_ref(app.world().resource::<OpaqueSpatialWorld>()).cast::<u8>();
+    let res_acc_rw = [CompiledResAccess {
+        handle: res_h,
+        comp_id: Some(comp_id),
+        is_state: false,
+        state_slot_ptr: None,
+        writable: true,
+    }];
+    app.world_mut().increment_change_tick();
+    let tick_before = app
+        .world()
+        .get_resource_change_ticks::<OpaqueSpatialWorld>()
+        .unwrap()
+        .changed;
+    with_test_sys_ctx(
+        app.world_mut(),
+        "opaque",
+        "slot4",
+        None,
+        &[],
+        &res_acc_rw,
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` is valid for Slot 4.
+            let ro_ptr = unsafe { (HOST_API.res_ptr.unwrap())(sys_ctx, 0, 0) };
+            assert_eq!(ro_ptr.cast_const(), expected_ptr);
+        },
+    );
+    let tick_after_ro = app
+        .world()
+        .get_resource_change_ticks::<OpaqueSpatialWorld>()
+        .unwrap()
+        .changed;
+    assert_eq!(tick_after_ro, tick_before);
+
+    app.world_mut().increment_change_tick();
+    with_test_sys_ctx(
+        app.world_mut(),
+        "opaque",
+        "slot4",
+        None,
+        &[],
+        &res_acc_rw,
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` is valid for Slot 4 mutable access.
+            let rw_ptr = unsafe { (HOST_API.res_ptr.unwrap())(sys_ctx, 0, 1) };
+            assert_eq!(rw_ptr.cast_const(), expected_ptr);
+            // SAFETY: `rw_ptr` points to live `OpaqueSpatialWorld`.
+            #[allow(clippy::cast_ptr_alignment)]
+            unsafe {
+                (*rw_ptr.cast::<OpaqueSpatialWorld>()).counter += 5
+            };
+        },
+    );
+    let tick_after_rw = app
+        .world()
+        .get_resource_change_ticks::<OpaqueSpatialWorld>()
+        .unwrap()
+        .changed;
+    assert_ne!(tick_after_rw, tick_before);
+    assert_eq!(app.world().resource::<OpaqueSpatialWorld>().counter, 15);
+    assert_eq!(app.world().resource::<OpaqueSpatialWorld>().label, "bvh");
+}
+
+#[test]
+fn relation_target_query_children_and_custom_relation_with_filters_and_ticks() {
+    use kalpa_abi::{
+        COMP_FLAG_RELATION, QUERY_KIND_RELATION_TARGET, RelationTargetQueryEnv, TERM_FILTER_WITHOUT,
+    };
+
+    let mut app = test_app();
+    let world = app.world_mut();
+
+    let descs = [
+        comp_desc("Hp", 101, 4, 4, 0),
+        comp_desc("Ignored", 102, 0, 1, 0),
+        comp_desc("Targeting", 103, 8, 8, COMP_FLAG_RELATION),
+    ];
+    let hs = world.resource_scope(|w, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
+        reg.commit_components(w, &descs).unwrap()
+    });
+    let hp_h = hs[0];
+    let ign_h = hs[1];
+    let rel_h = hs[2];
+    let (child_of_h, hp_cid, ign_cid, rel_cid) = {
+        let reg = world.resource::<KalpaHostRegistry>();
+        (
+            reg.child_of_handle,
+            reg.get(hp_h).unwrap().comp_id.unwrap(),
+            reg.get(ign_h).unwrap().comp_id.unwrap(),
+            reg.get(rel_h).unwrap().comp_id.unwrap(),
+        )
+    };
+    let child_of_cid = world
+        .components()
+        .get_valid_id(core::any::TypeId::of::<bevy::prelude::ChildOf>())
+        .unwrap();
+
+    // 1. Test `ChildOf` (`Children`) target query with `Hp` write + `Without<Ignored>`.
+    let parent = world.spawn_empty().id();
+    let c1 = world.spawn_empty().id();
+    let c2 = world.spawn_empty().id();
+    let c3 = world.spawn_empty().id();
+    replay_cmds(world, 1024, |w| {
+        for (child, hp, with_ignored) in [(c1, 10.0_f32, false), (c2, 20.0_f32, true), (c3, 30.0_f32, false)]
+        {
+            w.write(KalpaCmd::AddRelation {
+                source: EntityTarget::Existing(EntityBits(child.to_bits())),
+                target: EntityTarget::Existing(EntityBits(parent.to_bits())),
+                rel: child_of_h,
+            })
+            .unwrap();
+            let comp_hp = kalpa_abi::CmdComp {
+                comp: hp_h,
+                align: 4,
+                bytes: &hp.to_le_bytes(),
+            };
+            if with_ignored {
+                w.write(KalpaCmd::Insert {
+                    target: EntityTarget::Existing(EntityBits(child.to_bits())),
+                    comps: &[
+                        comp_hp,
+                        kalpa_abi::CmdComp {
+                            comp: ign_h,
+                            align: 1,
+                            bytes: &[],
+                        },
+                    ],
+                })
+                .unwrap();
+            } else {
+                w.write(KalpaCmd::Insert {
+                    target: EntityTarget::Existing(EntityBits(child.to_bits())),
+                    comps: &[comp_hp],
+                })
+                .unwrap();
+            }
+        }
+    });
+
+    let child_queries = [CompiledQuery {
+        kind: QUERY_KIND_RELATION_TARGET,
+        schema_hash: 0,
+        terms: vec![
+            CompiledQueryTerm {
+                handle: child_of_h,
+                comp_id: Some(child_of_cid),
+                stride: 8,
+                is_sparse: false,
+                flags: 0,
+            },
+            CompiledQueryTerm {
+                handle: hp_h,
+                comp_id: Some(hp_cid),
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ | COL_FLAG_WRITE,
+            },
+            CompiledQueryTerm {
+                handle: ign_h,
+                comp_id: Some(ign_cid),
+                stride: 0,
+                is_sparse: false,
+                flags: TERM_FILTER_WITHOUT,
+            },
+        ],
+        data_term_indices: vec![1],
+    }];
+
+    struct HitLog {
+        entities: Vec<u64>,
+    }
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe extern "C" fn bump_rel_children(chunk: *const ChunkView, ud: *mut c_void) -> u64 {
+        // SAFETY: Host initialized `ChunkView` and `ud` points to `HitLog`.
+        let (c, log) = unsafe { (&*chunk, &mut *ud.cast::<HitLog>()) };
+        assert_ne!(c.flags & QUERY_KIND_RELATION_TARGET, 0);
+        // SAFETY: `c.cols` has 1 column.
+        let col = unsafe { &*c.cols };
+        assert_ne!(col.flags & COL_FLAG_SPARSE, 0);
+        let gather = col.ptr.cast::<*mut u8>().cast_const();
+        for row in 0..c.len {
+            // SAFETY: `c.entities` and `gather` have `c.len` entries.
+            let eb = unsafe { *c.entities.add(row) };
+            log.entities.push(eb.0);
+            // SAFETY: `gather[row]` points to `f32` `Hp`.
+            let hp_ptr = unsafe { *gather.add(row) }.cast::<f32>();
+            // SAFETY: Mutable write access declared for `Hp`.
+            unsafe { *hp_ptr += 5.0 };
+            if !col.changed_ticks.is_null() && row == 0 {
+                // SAFETY: `changed_ticks` has `c.len` entries.
+                unsafe { *col.changed_ticks.add(row) = c.this_run_tick };
+            }
+        }
+        1u64 << 0
+    }
+
+    world.increment_change_tick();
+    let tick_before = world.change_tick();
+    let mut hit_log = HitLog {
+        entities: Vec::new(),
+    };
+    let mut env = RelationTargetQueryEnv {
+        target_entity: EntityBits(parent.to_bits()),
+        inner_user_data: ptr::from_mut(&mut hit_log).cast::<c_void>(),
+        #[cfg(target_pointer_width = "32")]
+        _wasm_pad: 0,
+    };
+    with_test_sys_ctx(
+        world,
+        "rel_test",
+        "child_q",
+        None,
+        &child_queries,
+        &[],
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` and `&mut env` are valid for `for_each_chunk`.
+            let rc = unsafe {
+                (HOST_API.for_each_chunk.unwrap())(
+                    sys_ctx,
+                    0,
+                    FOR_EACH_SEQ,
+                    bump_rel_children,
+                    ptr::from_mut(&mut env).cast::<c_void>(),
+                )
+            };
+            assert_eq!(rc, KalpaResult::OK);
+        },
+    );
+    assert_eq!(hit_log.entities, vec![c1.to_bits(), c3.to_bits()]);
+    let c1_ticks = world.get_entity(c1).unwrap().get_change_ticks_by_id(hp_cid).unwrap();
+    let c3_ticks = world.get_entity(c3).unwrap().get_change_ticks_by_id(hp_cid).unwrap();
+    assert_eq!(c1_ticks.changed, tick_before);
+    assert_ne!(c3_ticks.changed, tick_before);
+
+    // 2. Test custom `Relation` (`Targeting`) + `Despawn` cleanup of reverse index.
+    let tgt = world.spawn_empty().id();
+    let s1 = world.spawn_empty().id();
+    let s2 = world.spawn_empty().id();
+    replay_cmds(world, 1024, |w| {
+        for (src, hp) in [(s1, 1.0_f32), (s2, 2.0_f32)] {
+            w.write(KalpaCmd::AddRelation {
+                source: EntityTarget::Existing(EntityBits(src.to_bits())),
+                target: EntityTarget::Existing(EntityBits(tgt.to_bits())),
+                rel: rel_h,
+            })
+            .unwrap();
+            w.write(KalpaCmd::Insert {
+                target: EntityTarget::Existing(EntityBits(src.to_bits())),
+                comps: &[kalpa_abi::CmdComp {
+                    comp: hp_h,
+                    align: 4,
+                    bytes: &hp.to_le_bytes(),
+                }],
+            })
+            .unwrap();
+        }
+        w.write(KalpaCmd::Despawn {
+            target: EntityTarget::Existing(EntityBits(s1.to_bits())),
+        })
+        .unwrap();
+    });
+    assert_eq!(
+        world
+            .resource::<RelationEdges>()
+            .sources_for_target(rel_h, EntityBits(tgt.to_bits())),
+        &[EntityBits(s2.to_bits())]
+    );
+
+    let rel_queries = [CompiledQuery {
+        kind: QUERY_KIND_RELATION_TARGET,
+        schema_hash: 0,
+        terms: vec![
+            CompiledQueryTerm {
+                handle: rel_h,
+                comp_id: Some(rel_cid),
+                stride: 8,
+                is_sparse: false,
+                flags: 0,
+            },
+            CompiledQueryTerm {
+                handle: hp_h,
+                comp_id: Some(hp_cid),
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ | COL_FLAG_WRITE,
+            },
+        ],
+        data_term_indices: vec![1],
+    }];
+    hit_log.entities.clear();
+    let mut env2 = RelationTargetQueryEnv {
+        target_entity: EntityBits(tgt.to_bits()),
+        inner_user_data: ptr::from_mut(&mut hit_log).cast::<c_void>(),
+        #[cfg(target_pointer_width = "32")]
+        _wasm_pad: 0,
+    };
+    with_test_sys_ctx(
+        world,
+        "rel_test",
+        "custom_rel_q",
+        None,
+        &rel_queries,
+        &[],
+        &[],
+        |sys_ctx| {
+            // SAFETY: `sys_ctx` and `&mut env2` are valid for `for_each_chunk`.
+            let rc = unsafe {
+                (HOST_API.for_each_chunk.unwrap())(
+                    sys_ctx,
+                    0,
+                    FOR_EACH_SEQ,
+                    bump_rel_children,
+                    ptr::from_mut(&mut env2).cast::<c_void>(),
+                )
+            };
+            assert_eq!(rc, KalpaResult::OK);
+        },
+    );
+    assert_eq!(hit_log.entities, vec![s2.to_bits()]);
+}
+
+#[test]
+fn safe_registration_builders_trigger_entity_event_and_manifest() {
+    use crate::types::{
+        KalpaAppExt, KalpaLeafParam, KalpaSchemaFieldInput, KalpaWorldExt,
+    };
+    use bevy::prelude::{Component, Resource, SystemSet};
+
+    #[derive(Component, Copy, Clone, Default)]
+    #[repr(C)]
+    struct CustomBody {
+        mass: f32,
+    }
+    #[derive(Component)]
+    struct CustomReadOnly {
+        _v: u32,
+    }
+    #[derive(Component, Copy, Clone, Default)]
+    #[component(storage = "SparseSet")]
+    #[repr(C)]
+    struct CustomSparse {
+        flag: u8,
+    }
+    #[derive(Resource, Copy, Clone, Default)]
+    #[repr(C)]
+    struct CustomRes {
+        gravity: f32,
+    }
+    #[derive(Resource)]
+    struct CustomOpaque {
+        _inner: String,
+    }
+    #[derive(Copy, Clone, Default)]
+    #[repr(C)]
+    struct HitEv {
+        impulse: f32,
+    }
+    #[derive(Copy, Clone, Default)]
+    #[repr(C)]
+    struct CustomMsg {
+        code: u32,
+    }
+    #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct CustomSet;
+
+    extern "C" fn leaf_double(x: f32) -> f32 {
+        x * 2.0
+    }
+
+    let mut app = App::new();
+    app.add_plugins(crate::KalpaPlugin::default());
+    app.register_kalpa_external_set("Update", "custom::CustomSet", CustomSet)
+        .register_kalpa_pod_component::<CustomBody>(
+            "CustomBody",
+            &[KalpaSchemaFieldInput {
+                name: "mass",
+                type_name: "f32",
+                type_tag: FIELD_TYPE_F32,
+                offset: 0,
+                size: 4,
+                align: 4,
+                readonly: false,
+            }],
+            "my_mod::CustomBody",
+            None,
+        )
+        .register_kalpa_readonly_component::<CustomReadOnly>(
+            "CustomReadOnly",
+            &[],
+            "my_mod::CustomReadOnly",
+            None,
+        )
+        .register_kalpa_sparse_component::<CustomSparse>(
+            "CustomSparse",
+            &[],
+            "my_mod::CustomSparse",
+            None,
+        )
+        .register_kalpa_pod_resource::<CustomRes>(
+            "CustomRes",
+            &[KalpaSchemaFieldInput {
+                name: "gravity",
+                type_name: "f32",
+                type_tag: FIELD_TYPE_F32,
+                offset: 0,
+                size: 4,
+                align: 4,
+                readonly: false,
+            }],
+            "my_mod::CustomRes",
+            None,
+        )
+        .register_kalpa_opaque_resource::<CustomOpaque>(
+            "CustomOpaque",
+            "my_mod::CustomOpaque",
+            Some("my_mod::MyPlugin"),
+        )
+        .register_kalpa_entity_event::<HitEv>(
+            "HitEv",
+            &[KalpaSchemaFieldInput {
+                name: "impulse",
+                type_name: "f32",
+                type_tag: FIELD_TYPE_F32,
+                offset: 0,
+                size: 4,
+                align: 4,
+                readonly: false,
+            }],
+            "my_mod::HitEv",
+            None,
+        )
+        .register_kalpa_message::<CustomMsg>(
+            "CustomMsg",
+            &[KalpaSchemaFieldInput {
+                name: "code",
+                type_name: "u32",
+                type_tag: FIELD_TYPE_U32,
+                offset: 0,
+                size: 4,
+                align: 4,
+                readonly: false,
+            }],
+            "my_mod::CustomMsg",
+            None,
+        )
+        .register_kalpa_leaf_fn(
+            "math::leaf_double",
+            "host_leaf_double",
+            leaf_double as *const u8,
+            &[KalpaLeafParam {
+                type_name: "f32",
+                mode: 0,
+            }],
+            "f32",
+            Some("my_mod::leaf_double"),
+        );
+
+    // Trigger entity event and verify observer fires + replays emitted CmdBuf.
+    static GOT_IMPULSE: AtomicUsize = AtomicUsize::new(0);
+    static MSG_HANDLE_RAW: AtomicUsize = AtomicUsize::new(0);
+    GOT_IMPULSE.store(0, Ordering::SeqCst);
+
+    let ev_h = app
+        .world()
+        .resource::<KalpaHostRegistry>()
+        .lookup_by_name(HandleKind::Event, "HitEv")
+        .unwrap();
+    let msg_h = app
+        .world()
+        .resource::<KalpaHostRegistry>()
+        .lookup_by_name(HandleKind::Message, "CustomMsg")
+        .unwrap();
+    MSG_HANDLE_RAW.store(msg_h.0 as usize, Ordering::SeqCst);
+
+    unsafe extern "C" fn on_hit_ev(
+        sys_ctx: *mut SysCtx,
+        _target: EntityBits,
+        ev_ptr: *const u8,
+        ev_len: usize,
+    ) {
+        assert_eq!(ev_len, size_of::<HitEv>());
+        // SAFETY: `ev_ptr` points to a valid `HitEv`.
+        let ev = unsafe { ptr::read_unaligned(ev_ptr.cast::<HitEv>()) };
+        GOT_IMPULSE.store(ev.impulse as usize, Ordering::SeqCst);
+
+        // Emit a SendMsg command to verify replay via `trigger_kalpa_entity_event`.
+        // SAFETY: `sys_ctx` is a valid host `WorkerSysCtx`.
+        let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+        let mut buf = CmdBuf {
+            ptr: ptr::NonNull::<u8>::dangling().as_ptr(),
+            cursor: 0,
+            cap: 0,
+        };
+        // SAFETY: Slot 6 grows `buf`.
+        let grow_res = unsafe { (HOST_API.cmd_flush_or_grow.unwrap())(sys_ctx, &mut buf, 128) };
+        assert_eq!(grow_res, KalpaResult::OK);
+        // SAFETY: `buf` has >= 128 bytes capacity.
+        let mut writer = unsafe { CmdWriter::from_cmd_buf(&mut buf) }.unwrap();
+        writer
+            .write(KalpaCmd::SendMsg {
+                msg: HandleId(MSG_HANDLE_RAW.load(Ordering::SeqCst) as u32),
+                bytes: &99u32.to_le_bytes(),
+            })
+            .unwrap();
+        drop(writer);
+        worker.sync_cmd_cursor(&buf);
+    }
+
+    let target = app.world_mut().spawn_empty().id();
+    app.world_mut()
+        .resource_mut::<KalpaRuntimeState>()
+        .push_test_observer(CompiledObserver {
+            mod_id: ModId(88),
+            mod_name: Arc::from("ev_mod"),
+            name: Arc::from("on_hit"),
+            event_handle: ev_h,
+            target_entity: EntityBits(target.to_bits()),
+            entry_fn: on_hit_ev,
+            queries: Arc::from([]),
+            resources: Arc::from([]),
+            flags: 0,
+            active: true,
+            faulted: Arc::new(AtomicBool::new(false)),
+        });
+
+    app.world_mut()
+        .trigger_kalpa_entity_event("HitEv", target, &HitEv { impulse: 42.0 });
+    assert_eq!(GOT_IMPULSE.load(Ordering::SeqCst), 42);
+    let mut msgs = app.world_mut().resource_mut::<DynamicMessageQueues>();
+    let q_ch = msgs.channel_mut(msg_h).unwrap().unread_slices(0);
+    assert_eq!(q_ch.1, &99u32.to_le_bytes());
+
+    app.world_mut()
+        .resource_mut::<KalpaHostRegistry>()
+        .push_disabled_symbol(
+            "SpriteParams",
+            super::registry::ManifestHostItemKind::Component,
+            "kalpa/bevy_sprite",
+        );
+
+    // Write manifest JSON and verify valid structure.
+    let manifest_path = std::env::temp_dir().join(format!(
+        "kalpa_runtime_manifest_{}.json",
+        std::process::id()
+    ));
+    app.world().write_schema_manifest(&manifest_path).unwrap();
+    let raw_json = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(raw_json.contains("CustomBody"));
+    assert!(raw_json.contains("CustomOpaque"));
+    assert!(raw_json.contains("HitEv"));
+    assert!(raw_json.contains("CustomMsg"));
+    assert!(raw_json.contains("custom::CustomSet"));
+    assert!(raw_json.contains("host_leaf_double"));
+    assert!(raw_json.contains("host_ease_cubic_in_out"));
+    assert!(raw_json.contains("gamepad_left_stick"));
+    assert!(raw_json.contains("SpriteParams"));
+
+    #[cfg(feature = "kratu-jit")]
+    {
+        let loaded = kratu::HostSchema::load_manifest(&manifest_path).unwrap();
+        let built = crate::build_host_schema(app.world());
+        assert_eq!(loaded, built);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let syms = crate::host_api_syms_for_world(app.world());
+            assert!(syms.iter().any(|(name, _)| *name == "host_leaf_double"));
+            assert!(syms.iter().any(|(name, _)| *name == "host_ease_cubic_in_out"));
+            assert!(syms.iter().any(|(name, _)| *name == "host_frame_time_wrapped_secs"));
+        }
+    }
+    let _ = std::fs::remove_file(&manifest_path);
+}

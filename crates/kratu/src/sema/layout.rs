@@ -55,7 +55,7 @@ use super::cst::{
     token_span,
 };
 use super::{SemaCtx, SemaTy};
-use crate::mir::types::{MirConst, MirField, MirType, align_up};
+use crate::mir::types::{ExternParamMode, MirConst, MirEnumVariant, MirField, MirType, align_up};
 use crate::syntax::{
     SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,
     tokens_non_trivia,
@@ -87,6 +87,7 @@ pub(crate) fn checked_pod_option_size(inner: &MirType) -> Option<u32> {
     match inner {
         MirType::Entity => Some(8),
         MirType::Bool | MirType::Enum { .. } => Some(1),
+        MirType::TaggedEnum { size, .. } => Some(*size),
         _ => {
             let (v_size, v_align) = inner.layout();
             let align = u64::from(v_align.max(1));
@@ -145,6 +146,28 @@ fn checked_type_weight_memo<'a>(
         MirType::Option(inner) => checked_type_weight_memo(inner, memo)?
             .max(u64::from(checked_pod_option_size(inner)?))
             .max(1),
+        MirType::TaggedEnum { size, variants, .. } => {
+            let mut sum = 0u64;
+            for v in variants {
+                for f in v.fields.iter().filter(|f| !f.is_padding) {
+                    sum = sum.checked_add(checked_type_weight_memo(&f.ty, memo)?.max(1))?;
+                    if sum > cap {
+                        return None;
+                    }
+                }
+            }
+            sum.max(u64::from(*size)).max(1)
+        }
+        MirType::Tuple(elems) => {
+            let mut sum = 0u64;
+            for el in elems {
+                sum = sum.checked_add(checked_type_weight_memo(el, memo)?.max(1))?;
+                if sum > cap {
+                    return None;
+                }
+            }
+            sum.max(u64::from(ty.size())).max(1)
+        }
         other => u64::from(other.size()).max(1),
     };
     (weight <= cap).then_some(weight)
@@ -223,18 +246,22 @@ impl SemaCtx<'_> {
                 continue;
             };
             let ty = self.resolve_type_node(&ty_n, true);
-            if matches!(ty, MirType::Unit | MirType::Usize) {
+            if matches!(
+                ty,
+                MirType::Unit | MirType::Usize | MirType::Tuple(_) | MirType::OpaqueResource(_)
+            ) {
                 let msg = format!(
                     "non-POD type `{}` cannot be stored in fields",
                     ty.canonical_name()
                 );
-                self.err_help(
-                    "E0103",
-                    span_of(&ty_n),
-                    msg,
-                    "banned in stored POD",
-                    "use `u32` or `u64` instead",
-                );
+                let help = if matches!(ty, MirType::Tuple(_)) {
+                    "use a named `struct` instead"
+                } else if matches!(ty, MirType::OpaqueResource(_)) {
+                    "opaque resources can only be borrowed via `&R` or `&mut R` in system headers"
+                } else {
+                    "use `u32` or `u64` instead"
+                };
+                self.err_help("E0103", span_of(&ty_n), msg, "banned in stored POD", help);
             }
 
             let (f_size, f_align) = ty.layout();
@@ -361,12 +388,16 @@ impl SemaCtx<'_> {
 
     /// Validates `Option<inner>` enum 255-sentinel (`E0105`) and POD size budget (`E0104`).
     pub(super) fn check_option_inner(&mut self, inner: &MirType, span: Range<usize>) -> bool {
-        if let MirType::Enum {
-            ref name,
-            ref variants,
-        } = *inner
-            && (variants.len() > 255 || variants.iter().any(|(_, d)| *d == 255))
-        {
+        let too_many_or_255 = match inner {
+            MirType::Enum { name, variants } => (variants.len() > 255
+                || variants.iter().any(|(_, d)| *d == 255))
+            .then_some(name.as_str()),
+            MirType::TaggedEnum { name, variants, .. } => (variants.len() > 255
+                || variants.iter().any(|v| v.discriminant == 255))
+            .then_some(name.as_str()),
+            _ => None,
+        };
+        if let Some(name) = too_many_or_255 {
             let msg = format!("`Option<{name}>` reserves discriminant 255 for `None`");
             let help = "keep variants <= 255 and avoid explicit discriminant `255`";
             self.err_help(
@@ -410,6 +441,27 @@ impl SemaCtx<'_> {
         if let Some(istr) = first_child(node, SyntaxKind::InlineStrType) {
             return SemaTy::Known(self.resolve_inline_str_type(&istr));
         }
+        if let Some(tup) = first_child(node, SyntaxKind::TupleType) {
+            let type_children = children_of(&tup, SyntaxKind::Type);
+            let has_comma = has_token(&tup, SyntaxKind::Comma);
+            if type_children.len() == 1 && !has_comma {
+                return self.resolve_type_node_sema(&type_children[0], stored);
+            }
+            let elems: Vec<MirType> = type_children
+                .iter()
+                .map(|t| self.resolve_type_node(t, stored))
+                .collect();
+            if stored {
+                self.err_help(
+                    "E0103",
+                    span_of(&tup),
+                    "tuple types cannot be stored in POD schemas",
+                    "non-POD wire type",
+                    "use a named `struct` instead",
+                );
+            }
+            return SemaTy::Known(MirType::Tuple(elems));
+        }
         if has_token(node, SyntaxKind::LParen) {
             return SemaTy::Known(MirType::Unit);
         }
@@ -426,11 +478,26 @@ impl SemaCtx<'_> {
                 SemaTy::Known(MirType::U32)
             }
             PrimitiveLookup::Unknown => {
-                if let Some(ty) = self
+                if self.opaque_resources.contains(&name) {
+                    self.err_help(
+                        "E0103",
+                        span_of(&p),
+                        format!("opaque resource `{name}` cannot be used by value or stored in POD schemas"),
+                        "opaque resource banned by value",
+                        &format!("borrow it via `&{name}` or `&mut {name}` in `sys`/`on`/`fsm` headers and `extern fn` parameters"),
+                    );
+                    SemaTy::Error
+                } else if let Some(ty) = self
                     .structs
                     .get(&name)
                     .or_else(|| self.enums.get(&name))
                     .cloned()
+                    .or_else(|| {
+                        (!stored)
+                            .then(|| self.components.get(&name).filter(|c| c.size > 0))
+                            .flatten()
+                            .map(|c| c.to_struct_type())
+                    })
                 {
                     self.used_items.insert(name);
                     SemaTy::Known(ty)
@@ -637,5 +704,115 @@ impl SemaCtx<'_> {
                 .insert(name.clone(), (ty.clone(), mc.clone(), sp.clone()));
         }
         self.const_vals.insert(name, (ty, val, sp));
+    }
+
+    /// Resolves an `extern fn` parameter's `(MirType, ExternParamMode)`, allowing `&OpaqueResource` / `&mut OpaqueResource`.
+    pub(super) fn resolve_extern_fn_param_type(
+        &mut self,
+        param: &SyntaxNode,
+    ) -> (MirType, ExternParamMode) {
+        let is_ref = has_token(param, SyntaxKind::Amp);
+        let is_mut = has_token(param, SyntaxKind::KwMut);
+        let mode = match (is_ref, is_mut) {
+            (true, true) => ExternParamMode::RefMut,
+            (true, false) => ExternParamMode::Ref,
+            (false, _) => ExternParamMode::Value,
+        };
+        let Some(ty_n) = first_child(param, SyntaxKind::Type) else {
+            return (MirType::Unit, mode);
+        };
+        if is_ref
+            && first_child(&ty_n, SyntaxKind::ArrayType).is_none()
+            && first_child(&ty_n, SyntaxKind::OptionType).is_none()
+            && first_child(&ty_n, SyntaxKind::InlineStrType).is_none()
+            && first_child(&ty_n, SyntaxKind::TupleType).is_none()
+            && let Some(p) = first_child(&ty_n, SyntaxKind::Path)
+        {
+            let name = path_text(&p);
+            if self.opaque_resources.contains(&name) {
+                self.used_items.insert(name.clone());
+                return (MirType::OpaqueResource(name), mode);
+            }
+            if let Some(rinfo) = self.resources.get(&name).cloned() {
+                self.used_items.insert(name);
+                return (rinfo.to_struct_type(), mode);
+            }
+        }
+        (self.resolve_type_node(&ty_n, false), mode)
+    }
+
+    /// Solves exact `#[repr(C, u8)]` tagged-union layout (`MirType::TaggedEnum`) for an `enum` or `fsm`.
+    ///
+    /// Returns `(total_size, max_align, solved_variants, variant_default_bytes)`.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn solve_tagged_enum_variants(
+        &mut self,
+        owner_span: Range<usize>,
+        variant_specs: &[(String, u8, SyntaxNode)],
+    ) -> (u32, u32, Vec<MirEnumVariant>, Vec<(u8, Vec<u8>)>) {
+        let mut solved_raw = Vec::with_capacity(variant_specs.len());
+        let mut max_align = 1u32;
+        let mut has_any_payload = false;
+
+        for (vname, disc, vnode) in variant_specs {
+            let (v_size, v_align, v_fields, v_defaults) =
+                if first_child(vnode, SyntaxKind::FieldBlock).is_some() {
+                    let (sz, al, fs, defs) = self.solve_field_block(vnode, false);
+                    if !fs.is_empty() || sz > 0 {
+                        has_any_payload = true;
+                    }
+                    max_align = max_align.max(al);
+                    (sz, al, fs, defs)
+                } else {
+                    (0, 1, Vec::new(), Vec::new())
+                };
+            solved_raw.push((vname.clone(), *disc, v_size, v_align, v_fields, v_defaults));
+        }
+
+        let payload_offset = if has_any_payload {
+            align_up(1, max_align)
+        } else {
+            0
+        };
+        let mut max_end = 1u32;
+        let mut mir_variants = Vec::with_capacity(solved_raw.len());
+        let mut var_defaults = Vec::with_capacity(solved_raw.len());
+
+        for (vname, disc, v_size, _v_align, mut v_fields, v_defaults) in solved_raw {
+            if v_fields.is_empty() && v_size == 0 {
+                mir_variants.push(MirEnumVariant {
+                    name: vname,
+                    discriminant: disc,
+                    payload_offset: 0,
+                    fields: Vec::new(),
+                });
+                var_defaults.push((disc, Vec::new()));
+            } else {
+                for f in &mut v_fields {
+                    f.offset = f.offset.saturating_add(payload_offset);
+                }
+                let vend = payload_offset.saturating_add(v_size);
+                max_end = max_end.max(vend);
+                mir_variants.push(MirEnumVariant {
+                    name: vname,
+                    discriminant: disc,
+                    payload_offset,
+                    fields: v_fields,
+                });
+                var_defaults.push((disc, v_defaults));
+            }
+        }
+
+        let total_size = align_up(max_end, max_align);
+        if total_size > MAX_POD_BYTES {
+            self.err(
+                "E0104",
+                owner_span,
+                format!("tagged enum size ({total_size} bytes) exceeds maximum of {MAX_POD_BYTES} bytes"),
+                "POD size exceeds compile-time limit",
+            );
+            return (1, 1, mir_variants, Vec::new());
+        }
+        (total_size, max_align, mir_variants, var_defaults)
     }
 }

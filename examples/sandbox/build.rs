@@ -35,8 +35,24 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kratu::mir::MirType;
-use kratu::{HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema};
+use kratu::mir::{MirField, MirType};
+use kratu::{
+    ExternParamMode, HostFieldSchema, HostFnSig, HostItemKind, HostSchema, HostTypeSchema,
+};
+
+/// Builds a [`MirField`] for struct-typed host return payloads in [`host_schema`].
+fn mir_field(name: &str, ty: MirType, offset: u32) -> MirField {
+    MirField {
+        name: name.to_owned(),
+        size: ty.size(),
+        align: ty.align(),
+        type_hash: ty.type_hash(),
+        type_tag: ty.abi_field_tag().unwrap_or(0),
+        ty,
+        offset,
+        is_padding: false,
+    }
+}
 
 /// Builds a [`HostFieldSchema`] from a field name, [`MirType`], byte offset, and mutability flag.
 fn field(name: &str, ty: MirType, offset: u32, readonly: bool) -> HostFieldSchema {
@@ -74,6 +90,7 @@ fn schema_type(
         readonly,
         fields,
         default_bytes,
+        ..HostTypeSchema::default()
     }
 }
 
@@ -249,6 +266,63 @@ fn host_schema() -> HostSchema {
                 vec![field("parent", MirType::Entity, 0, true)],
                 vec![0u8; 8],
             ),
+            HostTypeSchema {
+                name: "BodyCollider".to_owned(),
+                kind: HostItemKind::Component,
+                schema_hash: 0,
+                size: 32,
+                align: 4,
+                readonly: false,
+                fields: vec![
+                    field("body_kind", MirType::U8, 0, false),
+                    field("shape_kind", MirType::U8, 1, false),
+                    field("sensor", MirType::U8, 2, false),
+                    field("friction", MirType::F32, 4, false),
+                    field("restitution", MirType::F32, 8, false),
+                    field("dims", MirType::Vec4, 12, false),
+                ],
+                default_bytes: {
+                    let mut b = vec![0u8; 32];
+                    write_f32s(&mut b, 4, &[0.5, 0.0, 1.0, 1.0, 1.0, 0.0]);
+                    b
+                },
+                rust_import_path: "kalpa_avian3d::BodyCollider".to_owned(),
+                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+                required_feature: Some("kalpa/avian3d".to_owned()),
+                ..HostTypeSchema::default()
+            },
+            HostTypeSchema {
+                name: "LinearVelocity".to_owned(),
+                kind: HostItemKind::Component,
+                schema_hash: 0,
+                size: 12,
+                align: 4,
+                readonly: false,
+                fields: vec![field("value", MirType::Vec3, 0, false)],
+                default_bytes: vec![0u8; 12],
+                rust_import_path: "avian3d::prelude::LinearVelocity".to_owned(),
+                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+                required_feature: Some("kalpa/avian3d".to_owned()),
+                ..HostTypeSchema::default()
+            },
+            HostTypeSchema {
+                name: "RayProbeHit".to_owned(),
+                kind: HostItemKind::Component,
+                schema_hash: 0,
+                size: 24,
+                align: 8,
+                readonly: true,
+                fields: vec![
+                    field("entity", MirType::U64, 0, true),
+                    field("toi", MirType::F32, 8, true),
+                    field("normal", MirType::Vec3, 12, true),
+                ],
+                default_bytes: vec![0u8; 24],
+                rust_import_path: "kalpa_avian3d::RayProbeHit".to_owned(),
+                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+                required_feature: Some("kalpa/avian3d".to_owned()),
+                ..HostTypeSchema::default()
+            },
         ],
         resources: vec![
             schema_type(
@@ -304,6 +378,20 @@ fn host_schema() -> HostSchema {
                 ],
                 vec![0u8; 24],
             ),
+            HostTypeSchema {
+                name: "SpatialWorld".to_owned(),
+                kind: HostItemKind::OpaqueResource,
+                schema_hash: 0,
+                size: 0,
+                align: 1,
+                readonly: true,
+                fields: Vec::new(),
+                default_bytes: Vec::new(),
+                rust_import_path: "kalpa_avian3d::SpatialWorld".to_owned(),
+                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+                required_feature: Some("kalpa/avian3d".to_owned()),
+                ..HostTypeSchema::default()
+            },
         ],
         events: Vec::new(),
         messages: vec![schema_type(
@@ -320,16 +408,49 @@ fn host_schema() -> HostSchema {
                 symbol: "host_quat_from_euler".to_owned(),
                 params: vec![MirType::Vec3],
                 ret: MirType::Quat,
+                ..HostFnSig::default()
             },
             HostFnSig {
                 path: "noise::fbm3".to_owned(),
                 symbol: "noise_fbm3".to_owned(),
                 params: vec![MirType::Vec3, MirType::U32],
                 ret: MirType::F32,
+                ..HostFnSig::default()
+            },
+            HostFnSig {
+                path: "avian::raycast".to_owned(),
+                symbol: "avian_raycast".to_owned(),
+                params: vec![
+                    MirType::OpaqueResource("SpatialWorld".to_owned()),
+                    MirType::Vec3,
+                    MirType::Vec3,
+                    MirType::F32,
+                    MirType::Option(Box::new(MirType::Entity)),
+                ],
+                param_modes: vec![
+                    ExternParamMode::Ref,
+                    ExternParamMode::Value,
+                    ExternParamMode::Value,
+                    ExternParamMode::Value,
+                    ExternParamMode::Value,
+                ],
+                ret: MirType::Struct {
+                    name: "RayProbeHit".to_owned(),
+                    size: 24,
+                    align: 8,
+                    fields: vec![
+                        mir_field("entity", MirType::U64, 0),
+                        mir_field("toi", MirType::F32, 8),
+                        mir_field("normal", MirType::Vec3, 12),
+                    ],
+                },
+                rust_import_path: Some("kalpa_avian3d::raycast".to_owned()),
+                required_feature: Some("kalpa/avian3d".to_owned()),
             },
         ],
         extern_systems: vec!["host::sync_bounds".to_owned()],
         extern_sets: Vec::new(),
+        disabled_catalog: Vec::new(),
     }
 }
 
@@ -363,6 +484,7 @@ fn transpile_to(
 /// `arena.kratu`, `hologram_field.kratu`, and `semantics_matrix.kratu`.
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets/scripts/cube.kratu");
+    println!("cargo:rerun-if-changed=assets/scripts/arena_physics.kratu");
     println!("cargo:rerun-if-changed=tests/fixtures/arena.kratu");
     println!("cargo:rerun-if-changed=tests/fixtures/hologram_field.kratu");
     println!("cargo:rerun-if-changed=tests/fixtures/semantics_matrix.kratu");
@@ -373,6 +495,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let schema = host_schema();
 
     let cube_out = out_dir.join("orbit_cube.rs");
+    let arena_physics_out = out_dir.join("arena_physics.rs");
     let arena_out = out_dir.join("combat_arena.rs");
     let hologram_out = out_dir.join("hologram_field.rs");
     let hologram_wrapped_out = out_dir.join("hologram_field_wrapped.rs");
@@ -380,6 +503,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     transpile_to(
         &manifest_dir.join("assets/scripts/cube.kratu"),
         &cube_out,
+        &schema,
+    )?;
+    transpile_to(
+        &manifest_dir.join("assets/scripts/arena_physics.kratu"),
+        &arena_physics_out,
         &schema,
     )?;
     transpile_to(
@@ -425,6 +553,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         "#[allow(unreachable_pub)]\n\
          #[path = {:?}]\n\
          mod orbit_cube_mod;\n\
+         #[allow(unreachable_pub, clippy::derivable_impls, clippy::single_match, clippy::explicit_auto_deref)]\n\
+         #[path = {:?}]\n\
+         mod arena_physics_mod;\n\
          #[allow(unreachable_pub)]\n\
          #[path = {:?}]\n\
          mod combat_arena_mod;\n\
@@ -434,7 +565,7 @@ fn main() -> Result<(), Box<dyn Error>> {
          #[allow(unreachable_pub, clippy::zero_divided_by_zero, clippy::eq_op, clippy::collapsible_match, clippy::single_match)]\n\
          #[path = {:?}]\n\
          mod semantics_matrix_mod;\n",
-        cube_out, arena_out, hologram_wrapped_out, semantics_out
+        cube_out, arena_physics_out, arena_out, hologram_wrapped_out, semantics_out
     );
     fs::write(out_dir.join("parity_mods.rs"), mods)
         .map_err(|e| format!("write parity_mods.rs: {e}"))?;

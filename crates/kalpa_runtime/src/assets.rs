@@ -83,7 +83,7 @@ use crate::ffi::{
     discard_startup_batch, extract_mir_ui_labels,
 };
 #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]
-use crate::ffi::{discard_compiled_kratu, host_api_syms};
+use crate::ffi::{discard_compiled_kratu, host_api_syms_for_world};
 use crate::trust::{DetachedSigMap, sidecar_sig_path};
 #[cfg(feature = "kratu-jit")]
 use crate::trust::{current_trust_mode, verify_kratu_source, with_verified_load_token};
@@ -741,7 +741,7 @@ fn compile_and_commit_cascade(world: &mut World, ordered: &[AssetId<KalpaModuleA
     let trust_mode = current_trust_mode(world);
     let schema = build_host_schema(world);
     #[cfg(not(target_arch = "wasm32"))]
-    let syms = host_api_syms();
+    let syms = host_api_syms_for_world(world);
     #[cfg(target_arch = "wasm32")]
     let syms: Vec<(&'static str, *const u8)> = Vec::new();
     let compiled_batch = match compile_cascade_batch(snapshots, &trust_mode, &schema, &syms) {
@@ -1030,7 +1030,7 @@ fn rollback_cascade_commits(world: &mut World, committed: Vec<CommittedModule>) 
     let trust_mode = current_trust_mode(world);
     let schema = build_host_schema(world);
     #[cfg(not(target_arch = "wasm32"))]
-    let syms = host_api_syms();
+    let syms = host_api_syms_for_world(world);
     #[cfg(target_arch = "wasm32")]
     let syms: Vec<(&'static str, *const u8)> = Vec::new();
     for prev in committed.into_iter().rev() {
@@ -1233,7 +1233,7 @@ impl<'a> UseScanner<'a> {
                 self.pos += 1;
             } else if self.at_top_level_use_keyword() {
                 let path = self.read_import_path();
-                if !path.is_empty() && !imports.contains(&path) {
+                if !path.is_empty() && path != "kalpa::prelude" && !imports.contains(&path) {
                     imports.push(path);
                 }
             } else {

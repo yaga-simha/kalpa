@@ -50,11 +50,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::schema::standard_host_schema;
 use super::types::{
-    AssignOp, BinOp, MirConst, MirExpr, MirField, MirHelperFn, MirLValue, MirModule, MirObserver,
+    AssignOp, BinOp, EnumVariantLookup, HostItemKind, HostTypeSchema, MirConst, MirEnumVariant,
+    MirExpr, MirField, MirHelperFn, MirHostImport, MirLValue, MirModule, MirObserver,
     MirObserverKind, MirOncePhase, MirPattern, MirQueryAccess, MirQueryChain, MirQueryTerm,
-    MirResParam, MirScheduleEntry, MirSink, MirSpawn, MirSpawnComp, MirStmt, MirSystem, MirType,
-    UnaryOp,
+    MirRelationTarget, MirResParam, MirScheduleEntry, MirSink, MirSpawn, MirSpawnComp, MirStmt,
+    MirSystem, MirType, MirWhenCond, OptionMethodKind, UnaryOp, all_cov_with,
+    reachable_match_arm_indices_with,
 };
 use crate::sema::{
     CallTarget, ConstVal, ExprRef, MethodTarget, SemaCtx, TypeDefInfo, binary_op_kind,
@@ -81,13 +84,23 @@ pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
     enums.retain(|(k, _)| !ctx.fsms.contains_key(*k));
     let mut extern_fns: Vec<_> = ctx.extern_fns.values().cloned().collect();
     extern_fns.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut resources = ctx.mir_resources();
+    for r in &mut resources {
+        if r.is_extern
+            && let Some(hr) = ctx.schema.resources.iter().find(|hr| hr.name == r.name)
+        {
+            r.is_opaque = hr.is_opaque();
+        }
+    }
+    let host_imports = collect_host_imports(ctx);
     let mut mir = MirModule {
         name: ctx.module_name.clone(),
         imports: ctx.imports.clone(),
+        host_imports,
         structs: structs.into_iter().map(|(_, v)| v.clone()).collect(),
         enums: enums.into_iter().map(|(_, v)| v.clone()).collect(),
         components: ctx.mir_components(),
-        resources: ctx.mir_resources(),
+        resources,
         states: ctx
             .state_order
             .iter()
@@ -142,11 +155,123 @@ pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
                 after_set: None,
                 schedule_state: None,
                 when_state: None,
+                when_cond: None,
                 once_phase: None,
             });
         }
     }
     mir
+}
+
+/// Collects table-driven [`MirHostImport`] entries from `ctx.schema` (with [`standard_host_schema`]
+/// fallback for empty paths in custom test schemas) for all `extern` items in the module.
+fn collect_host_imports(ctx: &SemaCtx<'_>) -> Vec<MirHostImport> {
+    let std_schema = standard_host_schema();
+    let mut seen: HashSet<(String, HostItemKind)> = HashSet::new();
+    let mut out = Vec::new();
+
+    let mut push_type = |name: &str, kind_hint: HostItemKind, slice: &[HostTypeSchema], std_slice: &[HostTypeSchema]| {
+        let primary = slice.iter().find(|t| t.name == name);
+        let fallback = std_slice.iter().find(|t| t.name == name);
+        let (kind, rust_import_path, rust_plugin_path, readonly) = match (primary, fallback) {
+            (Some(p), Some(f)) => (
+                if p.kind == HostItemKind::OpaqueResource {
+                    p.kind
+                } else if p.rust_import_path.is_empty() {
+                    f.kind
+                } else {
+                    p.kind
+                },
+                if p.rust_import_path.is_empty() {
+                    f.rust_import_path.clone()
+                } else {
+                    p.rust_import_path.clone()
+                },
+                p.rust_plugin_path.clone().or_else(|| f.rust_plugin_path.clone()),
+                p.readonly,
+            ),
+            (Some(p), None) => (
+                p.kind,
+                p.rust_import_path.clone(),
+                p.rust_plugin_path.clone(),
+                p.readonly,
+            ),
+            (None, Some(f)) => (
+                f.kind,
+                f.rust_import_path.clone(),
+                f.rust_plugin_path.clone(),
+                f.readonly,
+            ),
+            (None, None) => (kind_hint, String::new(), None, false),
+        };
+        if (rust_import_path.is_empty() && rust_plugin_path.is_none())
+            || !seen.insert((name.to_owned(), kind))
+        {
+            return;
+        }
+        let is_sync_component =
+            kind == HostItemKind::Component && !readonly && rust_plugin_path.is_some();
+        out.push(MirHostImport {
+            canonical_name: name.to_owned(),
+            kind,
+            rust_import_path,
+            rust_plugin_path,
+            is_sync_component,
+        });
+    };
+
+    for n in &ctx.comp_order {
+        if ctx.components.get(n).is_some_and(|c| c.is_extern) {
+            push_type(n, HostItemKind::Component, &ctx.schema.components, &std_schema.components);
+        }
+    }
+    for n in &ctx.res_order {
+        if ctx.resources.get(n).is_some_and(|r| r.is_extern) {
+            push_type(n, HostItemKind::Resource, &ctx.schema.resources, &std_schema.resources);
+        }
+    }
+    for n in &ctx.event_order {
+        if let Some(ev) = ctx.events.get(n)
+            && ev.def.is_extern
+        {
+            let kind = if ev.def.is_entity_event {
+                HostItemKind::EntityEvent
+            } else {
+                HostItemKind::Event
+            };
+            push_type(n, kind, &ctx.schema.events, &std_schema.events);
+        }
+    }
+    for n in &ctx.msg_order {
+        if ctx.messages.get(n).is_some_and(|m| m.is_extern) {
+            push_type(n, HostItemKind::Message, &ctx.schema.messages, &std_schema.messages);
+        }
+    }
+    for sig in ctx.extern_fns.values() {
+        if let Some(rpath) = sig
+            .rust_import_path
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| {
+                std_schema
+                    .extern_fns
+                    .iter()
+                    .find(|f| f.path == sig.path)
+                    .and_then(|f| f.rust_import_path.clone())
+            })
+            && seen.insert((sig.path.clone(), HostItemKind::ExternFn))
+        {
+            out.push(MirHostImport {
+                canonical_name: sig.path.clone(),
+                kind: HostItemKind::ExternFn,
+                rust_import_path: rpath,
+                rust_plugin_path: None,
+                is_sync_component: false,
+            });
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -216,13 +341,19 @@ impl ColRef {
     }
 }
 
-/// Lexical binding inside `Lowerer::locals` (stack local or aliased optional query column).
+/// Lexical binding inside `Lowerer::locals` (stack local or aliased/destructured query binding).
 #[derive(Clone, Debug)]
 enum LocalBinding {
     /// Standard stack variable or parameter with its resolved [`MirType`].
     Local(MirType),
-    /// Unwrapped `?&T` / `?&mut T` alias from `if let Some(alias) = c.col`.
+    /// Unwrapped `?&T` / `?&mut T` alias from `if let Some(alias) = c.col` (or `= sh`).
     OptCol(ColRef),
+    /// Destructured query column or message payload binding from `|(a, b)|`.
+    QueryCol(ColRef),
+    /// Destructured `Entity` binding from `|(e, ...)|`.
+    QueryEntity(u32),
+    /// Compile-time substituted `prefab` parameter expression.
+    Subst(MirExpr),
 }
 
 /// Active query/message/FSM cursor scope during body lowering.
@@ -232,10 +363,16 @@ struct LowerQueryScope {
     query_idx: u32,
     /// `true` for `messages<M>()`.
     is_message: bool,
-    /// Closure cursor parameter name (`"c"`).
+    /// Closure cursor parameter name (`"c"`), or `""` when destructured / `||`.
     cursor_name: String,
+    /// Lexical `locals` frame depth of the closure (`let` bindings deeper than this shadow `cursor_name`).
+    local_scope_depth: usize,
     /// `true` inside `fsm` transitions where `c.entity` is implicitly available.
     allow_implicit_entity: bool,
+    /// Offset into `terms` for destructured tuple binding (`1` for `fsm` due to `__fsm_state`).
+    term_offset: usize,
+    /// Destructured tuple parameter names (`None` for `_`), if closure uses `|(a, b)|`.
+    destructured: Option<Vec<Option<String>>>,
     /// Query terms exposed on `<cursor>.<binding>`.
     terms: Vec<MirQueryTerm>,
 }
@@ -252,6 +389,8 @@ struct Lowerer<'a, 'b> {
     temp_counter: u32,
     /// `true` inside `spawn_batch` / `.spawn(|c| ...)`, scoping temp bindings inside `IfExpr`.
     in_spawn_loop: bool,
+    /// Active prefab expansion stack guarding against malformed cyclic MIR expansion.
+    prefab_stack: Vec<String>,
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -272,6 +411,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             event_target,
             temp_counter: 0,
             in_spawn_loop: false,
+            prefab_stack: Vec::new(),
         }
     }
 
@@ -293,6 +433,30 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.locals.iter().rev().find_map(|s| s.get(name))
     }
 
+    /// Resolves `name` from innermost to outermost lexical scope along with its frame depth.
+    fn lookup_local_with_depth(&self, name: &str) -> Option<(usize, &LocalBinding)> {
+        self.locals
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(d, s)| s.get(name).map(|b| (d, b)))
+    }
+
+    /// Returns `true` when `name` refers to an active query cursor not shadowed by an inner `let`.
+    fn is_active_cursor_name(&self, name: &str) -> bool {
+        let Some(qs) = self
+            .query_scopes
+            .iter()
+            .rev()
+            .find(|q| q.cursor_name == name)
+        else {
+            return false;
+        };
+        !self
+            .lookup_local_with_depth(name)
+            .is_some_and(|(vdepth, _)| vdepth > qs.local_scope_depth)
+    }
+
     /// Runs `f` inside a fresh lexical scope frame.
     fn with_local_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.locals.push(HashMap::new());
@@ -301,12 +465,52 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         res
     }
 
-    /// Pushes `scope` and a fresh lexical frame for `f`, popping both on return.
-    fn with_query_scope<R>(&mut self, scope: LowerQueryScope, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.query_scopes.push(scope);
-        let res = self.with_local_scope(f);
-        self.query_scopes.pop();
-        res
+    /// Pushes `scope` and a fresh lexical frame for `f`, binding any destructured query terms.
+    fn with_query_scope<R>(
+        &mut self,
+        mut scope: LowerQueryScope,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let destructured = scope.destructured.clone();
+        let term_offset = scope.term_offset;
+        let query_idx = scope.query_idx;
+        let is_message = scope.is_message;
+        let terms = scope.terms.clone();
+        self.with_local_scope(|this| {
+            scope.local_scope_depth = this.locals.len().saturating_sub(1);
+            this.query_scopes.push(scope);
+            if let Some(names) = destructured {
+                for (i, opt_name) in names.into_iter().enumerate() {
+                    let Some(name) = opt_name else { continue };
+                    let Some(term) = terms.get(term_offset + i) else {
+                        continue;
+                    };
+                    if is_message {
+                        this.bind_local(
+                            name,
+                            LocalBinding::QueryCol(ColRef {
+                                query_idx,
+                                term_idx: 0,
+                                col_idx: 0,
+                                is_opt: false,
+                                sparse: false,
+                                ty: term.ty.clone(),
+                            }),
+                        );
+                    } else if term.access == MirQueryAccess::Entity {
+                        this.bind_local(name, LocalBinding::QueryEntity(query_idx));
+                    } else {
+                        this.bind_local(
+                            name,
+                            LocalBinding::QueryCol(ColRef::from_term(query_idx, term)),
+                        );
+                    }
+                }
+            }
+            let res = f(this);
+            this.query_scopes.pop();
+            res
+        })
     }
 
     /// Reads the precomputed [`MirType`] for `node` from `SemaCtx::expr_types`.
@@ -358,15 +562,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .enumerate()
             .find(|(_, (b, _))| b == name)
             .map(|(idx, (_, rp))| {
-                (
-                    idx as u32,
+                let ty = if rp.is_opaque {
+                    MirType::OpaqueResource(rp.res_name.clone())
+                } else {
                     MirType::Struct {
                         name: rp.res_name.clone(),
                         size: rp.size,
                         align: rp.align,
                         fields: rp.fields.clone(),
-                    },
-                )
+                    }
+                };
+                (idx as u32, ty)
             })
     }
 
@@ -378,10 +584,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return None;
         }
         let cursor = path_text(bn);
-        self.query_scopes
+        let qs = self
+            .query_scopes
             .iter()
             .rev()
-            .find(|q| q.cursor_name == cursor)
+            .find(|q| q.cursor_name == cursor)?;
+        if self
+            .lookup_local_with_depth(&cursor)
+            .is_some_and(|(vdepth, _)| vdepth > qs.local_scope_depth)
+        {
+            return None;
+        }
+        Some(qs)
     }
 
     // ------------------------------------------------------------------------
@@ -392,23 +606,99 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn lower_block_stmts(&mut self, blk: &SyntaxNode) -> Vec<MirStmt> {
         let (mut stmts, tail) = self.lower_block(blk);
         if let Some(t) = tail {
-            push_tail_expr_as_stmt(t, &mut stmts);
+            let lookup = SemaEnumLookup(self.ctx);
+            if !matches!(
+                t,
+                MirExpr::QueryExpr(_) | MirExpr::IfExpr { .. } | MirExpr::MatchExpr { .. }
+            ) && expr_diverges(&t, &lookup)
+            {
+                emit_discard_expr(t, &mut stmts);
+            } else {
+                push_tail_expr_as_stmt(t, &mut stmts);
+            }
         }
         stmts
     }
 
     /// Lowers a `Block` into `(preceding_stmts, optional_tail_expr)`.
     fn lower_block(&mut self, blk: &SyntaxNode) -> (Vec<MirStmt>, Option<MirExpr>) {
+        let children: Vec<SyntaxNode> = blk.children().collect();
+        self.lower_block_range(blk, &children, 0)
+    }
+
+    fn lower_block_range(
+        &mut self,
+        blk: &SyntaxNode,
+        children: &[SyntaxNode],
+        start_idx: usize,
+    ) -> (Vec<MirStmt>, Option<MirExpr>) {
         self.with_local_scope(|this| {
             let mut stmts = Vec::new();
             let mut tail = None;
-            let children: Vec<SyntaxNode> = blk.children().collect();
-            for (i, ch) in children.iter().enumerate() {
+            let mut i = start_idx;
+            while i < children.len() {
+                let ch = &children[i];
+                if ch.kind() == SyntaxKind::LetStmt
+                    && let Some(alias) = this.ctx.query_opt_aliases.get(&key_of(ch)).cloned()
+                    && let Some(ExprRef::Node(cn)) = nth_expr_child(ch, 0)
+                    && let Some(col) = this.resolve_opt_col_meta(&unwrap_parens_node(cn))
+                {
+                    let else_blk = if has_token(ch, SyntaxKind::KwElse) {
+                        ch.children_with_tokens()
+                            .skip_while(|el| el.kind() != SyntaxKind::KwElse)
+                            .find_map(|el| el.into_node().filter(|n| n.kind() == SyntaxKind::Block))
+                    } else {
+                        None
+                    };
+                    let else_body = else_blk.map_or_else(Vec::new, |b| this.lower_block_stmts(&b));
+                    let (cond, binding) = if alias == "__none__" {
+                        (
+                            MirExpr::Unary {
+                                op: UnaryOp::Not,
+                                expr: Box::new(col.is_some_expr()),
+                                ty: MirType::Bool,
+                            },
+                            None,
+                        )
+                    } else {
+                        let b =
+                            (alias != "_").then_some((alias, LocalBinding::OptCol(col.clone())));
+                        (col.is_some_expr(), b)
+                    };
+                    let (mut then_body, then_val) = this.with_local_scope(|this| {
+                        if let Some((name, b)) = binding {
+                            this.bind_local(name, b);
+                        }
+                        this.lower_block_range(blk, children, i + 1)
+                    });
+                    if let Some(tv) = then_val {
+                        let tv_ty = tv.ty();
+                        if tv_ty != MirType::Unit {
+                            tail = Some(MirExpr::IfExpr {
+                                cond: Box::new(cond),
+                                then_body,
+                                then_val: Some(Box::new(tv)),
+                                else_body,
+                                else_val: None,
+                                ty: tv_ty,
+                            });
+                            return (stmts, tail);
+                        }
+                        push_tail_expr_as_stmt(tv, &mut then_body);
+                    }
+                    stmts.push(MirStmt::If {
+                        cond,
+                        then_body,
+                        else_body,
+                    });
+                    return (stmts, None);
+                }
                 if i + 1 == children.len() && is_expr_kind(ch.kind()) {
                     tail = Some(this.lower_expr_node(ch, &mut stmts));
                 } else {
                     this.lower_stmt(ch, &mut stmts);
                 }
+                i += 1;
             }
             if tail.is_none()
                 && let Some(ExprRef::Tok(t)) = expr_children(blk).last()
@@ -551,8 +841,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     .nth(1)
                     .map_or_else(|| "i".into(), |t| t.text().to_owned());
                 let (start, end, inclusive) = self.lower_range_bounds(stmt, MirConst::I32(0), out);
+                let loop_ty = start.ty();
                 let body = self.with_local_scope(|this| {
-                    this.bind_local(var.clone(), LocalBinding::Local(MirType::I32));
+                    this.bind_local(var.clone(), LocalBinding::Local(loop_ty));
                     first_child(stmt, SyntaxKind::Block)
                         .map_or_else(Vec::new, |b| this.lower_block_stmts(&b))
                 });
@@ -561,6 +852,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     start,
                     end,
                     inclusive,
+                    static_trip_count: self
+                        .ctx
+                        .static_for_trips
+                        .get(&crate::syntax::SyntaxNodePtr::new(stmt))
+                        .copied(),
                     body,
                 });
             }
@@ -609,35 +905,71 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
-    /// Lowers `let [mut] name = expr;`, synchronizing `QueryChain::bind_result` when present.
+    /// Lowers `let [mut] name = expr;` or `let <Pat> = expr [else Block];`.
     fn lower_let_stmt(&mut self, stmt: &SyntaxNode, out: &mut Vec<MirStmt>) {
         let mutable = has_token(stmt, SyntaxKind::KwMut);
-        let name = non_trivia_tokens(stmt)
-            .skip(1)
-            .find(|t| t.kind() == SyntaxKind::Ident)
-            .map_or_else(String::new, |t| t.text().to_owned());
+        let pat_node = first_child(stmt, SyntaxKind::Pattern);
+        let else_blk = if has_token(stmt, SyntaxKind::KwElse) {
+            stmt.children_with_tokens()
+                .skip_while(|el| el.kind() != SyntaxKind::KwElse)
+                .find_map(|el| el.into_node().filter(|n| n.kind() == SyntaxKind::Block))
+        } else {
+            None
+        };
         let Some(ex) = nth_expr_child(stmt, 0) else {
             return;
         };
         let mut expr = self.lower_expr_ref(&ex, out);
-        if let MirExpr::QueryExpr(ref mut q) = expr {
-            q.bind_result = Some(name.clone());
-            if let Some(slot) = self.queries.get_mut(q.query_idx as usize) {
-                *slot = (**q).clone();
-            }
-        }
         let ty = self
             .ctx
             .expr_types
             .get(&key_of(stmt))
             .cloned()
             .unwrap_or_else(|| expr.ty());
-        self.bind_local(name.clone(), LocalBinding::Local(ty.clone()));
-        out.push(MirStmt::Let {
-            name,
+
+        if pat_node.is_none() && else_blk.is_none() {
+            let name = non_trivia_tokens(stmt)
+                .skip(1)
+                .find(|t| t.kind() == SyntaxKind::Ident)
+                .map_or_else(String::new, |t| t.text().to_owned());
+            if let MirExpr::QueryExpr(ref mut q) = expr {
+                q.bind_result = Some(name.clone());
+                if let Some(slot) = self.queries.get_mut(q.query_idx as usize) {
+                    *slot = (**q).clone();
+                }
+            }
+            self.bind_local(name.clone(), LocalBinding::Local(ty.clone()));
+            out.push(MirStmt::Let {
+                name,
+                ty,
+                mutable,
+                expr,
+            });
+            return;
+        }
+
+        // Lower diverging `else` block BEFORE binding pattern variables.
+        let else_body = else_blk.map(|b| self.lower_block_stmts(&b));
+        let pat = if let Some(pn) = pat_node {
+            self.lower_pattern(&pn, &ty)
+        } else {
+            let name = non_trivia_tokens(stmt)
+                .skip(1)
+                .find(|t| t.kind() == SyntaxKind::Ident)
+                .map_or_else(String::new, |t| t.text().to_owned());
+            if name != "_" && !name.is_empty() {
+                self.bind_local(name.clone(), LocalBinding::Local(ty.clone()));
+                MirPattern::Binding(name)
+            } else {
+                MirPattern::Wildcard
+            }
+        };
+        out.push(MirStmt::LetPat {
+            pat,
             ty,
             mutable,
             expr,
+            else_body,
         });
     }
 
@@ -664,7 +996,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
         }
         let e = self.lower_expr_ref(ex, out);
-        push_tail_expr_as_stmt(e, out);
+        let lookup = SemaEnumLookup(self.ctx);
+        if !matches!(
+            e,
+            MirExpr::QueryExpr(_) | MirExpr::IfExpr { .. } | MirExpr::MatchExpr { .. }
+        ) && expr_diverges(&e, &lookup)
+        {
+            emit_discard_expr(e, out);
+        } else {
+            push_tail_expr_as_stmt(e, out);
+        }
     }
 
     fn lower_range_bounds(
@@ -747,7 +1088,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     .map_or(MirExpr::Literal(MirConst::Unit), |e| {
                         self.lower_expr_ref(e, out)
                     });
-                let scrutinee_ty = scrutinee.ty();
+                let scrutinee_ty = match cond_ref.as_ref() {
+                    Some(ExprRef::Node(n)) => self
+                        .ctx
+                        .expr_types
+                        .get(&key_of(n))
+                        .cloned()
+                        .unwrap_or_else(|| scrutinee.ty()),
+                    _ => scrutinee.ty(),
+                };
                 let (pat, then_body, then_val) = self.with_local_scope(|this| {
                     let pat = first_child(ife, SyntaxKind::Pattern)
                         .map_or(MirPattern::Wildcard, |p| {
@@ -797,13 +1146,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut Vec<MirStmt>,
         ty: &MirType,
     ) -> MirExpr {
-        let scrutinee = expr_children(me)
+        let scrut_ref = expr_children(me)
             .into_iter()
-            .find(|e| !matches!(e, ExprRef::Node(n) if n.kind() == SyntaxKind::Block))
+            .find(|e| !matches!(e, ExprRef::Node(n) if n.kind() == SyntaxKind::Block));
+        let scrutinee = scrut_ref
+            .as_ref()
             .map_or(MirExpr::Literal(MirConst::Unit), |e| {
-                self.lower_expr_ref(&e, out)
+                self.lower_expr_ref(e, out)
             });
-        let scrutinee_ty = scrutinee.ty();
+        let scrutinee_ty = match scrut_ref.as_ref() {
+            Some(ExprRef::Node(n)) => self
+                .ctx
+                .expr_types
+                .get(&key_of(n))
+                .cloned()
+                .unwrap_or_else(|| scrutinee.ty()),
+            _ => scrutinee.ty(),
+        };
         let arms = children_of(me, SyntaxKind::MatchArm)
             .iter()
             .map(|arm| {
@@ -833,8 +1192,28 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
-    /// Lowers a `Pattern` node and binds any `Some(x)` pattern variable into the arm scope.
+    /// Lowers a `Pattern` node and binds pattern variables into the current scope.
     fn lower_pattern(&mut self, pat: &SyntaxNode, scrut_ty: &MirType) -> MirPattern {
+        if let Some(tp) = first_child(pat, SyntaxKind::TuplePat) {
+            let sub_pats = children_of(&tp, SyntaxKind::Pattern);
+            let has_comma = has_token(&tp, SyntaxKind::Comma);
+            if sub_pats.len() == 1 && !has_comma {
+                return self.lower_pattern(&sub_pats[0], scrut_ty);
+            }
+            let elem_tys = match scrut_ty {
+                MirType::Tuple(ts) => ts.as_slice(),
+                _ => &[],
+            };
+            let elems = sub_pats
+                .iter()
+                .enumerate()
+                .map(|(i, sub)| {
+                    let sub_ty = elem_tys.get(i).cloned().unwrap_or(MirType::Unit);
+                    self.lower_pattern(sub, &sub_ty)
+                })
+                .collect();
+            return MirPattern::Tuple(elems);
+        }
         let toks = tokens_non_trivia(pat);
         if toks.first().is_some_and(|t| t.kind() == SyntaxKind::Minus)
             && let Some((v, _)) = toks.get(1).and_then(|t| parse_int_u64(t.text()))
@@ -871,24 +1250,66 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let txt =
             first_child(pat, SyntaxKind::Path).map_or_else(|| path_text(pat), |p| path_text(&p));
         match txt.as_str() {
-            "_" => MirPattern::Wildcard,
+            "" | "_" => MirPattern::Wildcard,
             "None" => MirPattern::None,
-            _ => txt
-                .split_once("::")
-                .and_then(|(ename, vname)| match scrut_ty {
-                    MirType::Enum { name, variants } if name == ename => variants
-                        .iter()
-                        .find(|(vn, _)| vn == vname)
-                        .map(|(_, d)| MirPattern::EnumVariant(*d)),
-                    MirType::Struct { name, .. } if name == ename => self
-                        .ctx
-                        .fsms
-                        .get(name)
-                        .and_then(|f| f.variants.iter().find(|(vn, _)| vn == vname))
-                        .map(|(_, d)| MirPattern::EnumVariant(*d)),
-                    _ => None,
-                })
-                .unwrap_or(MirPattern::Wildcard),
+            _ => {
+                if let Some((ename, vname)) = txt.split_once("::") {
+                    return match scrut_ty {
+                        MirType::Enum { name, variants } if name == ename => variants
+                            .iter()
+                            .find(|(vn, _)| vn == vname)
+                            .map_or(MirPattern::Wildcard, |(_, d)| MirPattern::EnumVariant(*d)),
+                        MirType::Struct { name, .. } if name == ename => self
+                            .ctx
+                            .fsms
+                            .get(name)
+                            .and_then(|f| f.variants.iter().find(|(vn, _)| vn == vname))
+                            .map_or(MirPattern::Wildcard, |(_, d)| MirPattern::EnumVariant(*d)),
+                        MirType::TaggedEnum { name, variants, .. } if name == ename => {
+                            if let Some(var) = variants.iter().find(|v| v.name == vname) {
+                                let mut bindings = Vec::new();
+                                if let Some(fpl) = first_child(pat, SyntaxKind::FieldPatList) {
+                                    for fp in children_of(&fpl, SyntaxKind::FieldPat) {
+                                        let ftoks = tokens_non_trivia(&fp);
+                                        let Some(fname) = ftoks.first().map(|t| t.text()) else {
+                                            continue;
+                                        };
+                                        let Some(field) =
+                                            var.fields.iter().find(|f| !f.is_padding && f.name == fname)
+                                        else {
+                                            continue;
+                                        };
+                                        let bname = first_child(&fp, SyntaxKind::Pattern)
+                                            .and_then(|sub| direct_pat_binding(&sub))
+                                            .unwrap_or_else(|| fname.to_owned());
+                                        if bname != "_" {
+                                            self.bind_local(
+                                                bname.clone(),
+                                                LocalBinding::Local(field.ty.clone()),
+                                            );
+                                        }
+                                        bindings.push((
+                                            fname.to_owned(),
+                                            bname,
+                                            field.offset,
+                                            field.ty.clone(),
+                                        ));
+                                    }
+                                }
+                                MirPattern::VariantStruct {
+                                    discriminant: var.discriminant,
+                                    bindings,
+                                }
+                            } else {
+                                MirPattern::Wildcard
+                            }
+                        }
+                        _ => MirPattern::Wildcard,
+                    };
+                }
+                self.bind_local(txt.clone(), LocalBinding::Local(scrut_ty.clone()));
+                MirPattern::Binding(txt)
+            }
         }
     }
 
@@ -896,24 +1317,309 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     // Spawn & Component Initializer Lowering
     // ------------------------------------------------------------------------
 
-    /// Recursively lowers a `spawn { ... children [...] }` body into a [`MirSpawn`] tree.
+    /// Recursively lowers a `spawn { ... children [...] }` body into a [`MirSpawn`] tree,
+    /// expanding compile-time `..Prefab(args...)` spreads and merging component/field overrides.
     fn lower_spawn_body(&mut self, sb: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirSpawn {
-        let comps = children_of(sb, SyntaxKind::CompInitEntry)
-            .iter()
-            .filter_map(|ce| self.lower_comp_init(ce, out))
-            .collect();
-        let children = first_child(sb, SyntaxKind::ChildrenBlock)
-            .map(|cb| {
-                children_of(&cb, SyntaxKind::SpawnBody)
-                    .iter()
-                    .map(|csb| self.lower_spawn_body(csb, out))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut comps: Vec<MirSpawnComp> = Vec::new();
+        let mut children: Vec<MirSpawn> = Vec::new();
+        self.lower_spawn_body_into(sb, &mut comps, &mut children, out, false);
         MirSpawn {
             comps,
             children,
             temp_slot: None,
+        }
+    }
+
+    /// Lowers a `SpawnBody` directly into `comps` and `children`, enabling sequential sparse-array
+    /// merging across sibling `..Prefab()` spreads and nested compositions when `merge` is `true`
+    /// (or when `sb` contains a spread).
+    fn lower_spawn_body_into(
+        &mut self,
+        sb: &SyntaxNode,
+        comps: &mut Vec<MirSpawnComp>,
+        children: &mut Vec<MirSpawn>,
+        out: &mut Vec<MirStmt>,
+        merge: bool,
+    ) {
+        let has_spread = merge || sb.children().any(|c| c.kind() == SyntaxKind::PrefabSpread);
+        for ch in sb.children() {
+            match ch.kind() {
+                SyntaxKind::PrefabSpread => {
+                    self.expand_prefab_spread(&ch, comps, children, out);
+                }
+                SyntaxKind::CompInitEntry => {
+                    if has_spread {
+                        self.merge_comp_init(&ch, comps, out);
+                    } else if let Some(sc) = self.lower_comp_init(&ch, out) {
+                        comps.push(sc);
+                    }
+                }
+                SyntaxKind::ChildrenBlock => {
+                    for csb in children_of(&ch, SyntaxKind::SpawnBody) {
+                        children.push(self.lower_spawn_body(&csb, out));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Expands `..Prefab(args...)` hygienically at compile time into `comps` and `children`.
+    fn expand_prefab_spread(
+        &mut self,
+        sp: &SyntaxNode,
+        comps: &mut Vec<MirSpawnComp>,
+        children: &mut Vec<MirSpawn>,
+        out: &mut Vec<MirStmt>,
+    ) {
+        let Some(p) = first_child(sp, SyntaxKind::Path) else {
+            return;
+        };
+        let name = path_text(&p);
+        if self.prefab_stack.contains(&name) {
+            return;
+        }
+        let Some(pinfo) = self.ctx.prefabs.get(&name).cloned() else {
+            return;
+        };
+        let arg_exprs = first_child(sp, SyntaxKind::ArgList)
+            .map(|al| expr_children(&al))
+            .unwrap_or_default();
+        let mut param_bindings = HashMap::with_capacity(pinfo.params.len());
+        for ((pname, _, _), arg_ref) in pinfo.params.iter().zip(arg_exprs.iter()) {
+            let binding_expr = if self.in_spawn_loop {
+                self.lower_spawn_expr(arg_ref, out)
+            } else {
+                let arg_val = self.lower_expr_ref(arg_ref, out);
+                self.ensure_reusable(&arg_val, false, out)
+            };
+            param_bindings.insert(pname.clone(), LocalBinding::Subst(binding_expr));
+        }
+
+        self.prefab_stack.push(name);
+        let saved_locals = std::mem::replace(&mut self.locals, vec![param_bindings]);
+        let saved_query_scopes = std::mem::take(&mut self.query_scopes);
+        let saved_res_params = std::mem::take(&mut self.res_params);
+        let saved_ev_payload = self.event_payload.take();
+        let saved_ev_target = self.event_target.take();
+
+        if let Some(ref psb) = pinfo.spawn_body {
+            self.lower_spawn_body_into(psb, comps, children, out, true);
+        }
+
+        self.locals = saved_locals;
+        self.query_scopes = saved_query_scopes;
+        self.res_params = saved_res_params;
+        self.event_payload = saved_ev_payload;
+        self.event_target = saved_ev_target;
+        self.prefab_stack.pop();
+    }
+
+    /// Lowers a `CompInitEntry` and merges it into `comps`, preserving prior lanes on sparse-array overrides.
+    fn merge_comp_init(
+        &mut self,
+        ce: &SyntaxNode,
+        comps: &mut Vec<MirSpawnComp>,
+        out: &mut Vec<MirStmt>,
+    ) {
+        let Some(p) = first_child(ce, SyntaxKind::Path) else {
+            return;
+        };
+        let path = path_text(&p);
+        if first_child(ce, SyntaxKind::ArgList).is_none()
+            && !(path.contains("::")
+                && path
+                    .split_once("::")
+                    .is_some_and(|(fsm, _)| self.ctx.fsms.contains_key(fsm)))
+            && let Some(cinfo) = self.ctx.components.get(&path)
+            && let Some(existing_idx) = comps.iter().position(|c| c.comp_name == path)
+        {
+            if cinfo.size == 0 {
+                return;
+            }
+            if let Some(fil) = first_child(ce, SyntaxKind::FieldInitList) {
+                for fi in children_of(&fil, SyntaxKind::FieldInit) {
+                    let Some(fname) = first_ident(&fi) else {
+                        continue;
+                    };
+                    let Some(f) = cinfo
+                        .fields
+                        .iter()
+                        .find(|f| !f.is_padding && f.name == fname)
+                    else {
+                        continue;
+                    };
+                    let offset = f.offset;
+                    let fty = f.ty.clone();
+                    let rhs_opt = expr_children(&fi).into_iter().next();
+                    if let Some(ExprRef::Node(ref arr_node)) = rhs_opt
+                        && arr_node.kind() == SyntaxKind::ArrayExpr
+                        && (has_token(arr_node, SyntaxKind::DotDot)
+                            || !children_of(arr_node, SyntaxKind::ArrayIndexInit).is_empty())
+                        && let Some(write_pos) = comps[existing_idx]
+                            .field_writes
+                            .iter()
+                            .position(|(o, _)| *o == offset)
+                    {
+                        let existing_expr = comps[existing_idx].field_writes[write_pos].1.clone();
+                        let (elem_ty, len) = match &fty {
+                            MirType::Array(e, n) => ((**e).clone(), *n),
+                            _ => (MirType::Unit, 0),
+                        };
+                        let inits = children_of(arr_node, SyntaxKind::ArrayIndexInit);
+                        let mut sparse_entries = Vec::with_capacity(inits.len());
+                        for init in &inits {
+                            let Some(MirConst::U32(idx)) = self.ctx.expr_consts.get(&key_of(init))
+                            else {
+                                continue;
+                            };
+                            if let Some(val_ref) = nth_expr_child(init, 1) {
+                                let val_expr = self.lower_spawn_expr(&val_ref, out);
+                                sparse_entries.push((*idx, val_expr));
+                            }
+                        }
+                        let merged = self.merge_sparse_array_override(
+                            existing_expr,
+                            elem_ty,
+                            len,
+                            sparse_entries,
+                            out,
+                        );
+                        comps[existing_idx].field_writes[write_pos].1 = merged;
+                        continue;
+                    }
+                    let expr = match rhs_opt {
+                        Some(ex) => self.lower_spawn_expr(&ex, out),
+                        None => self.resolve_shorthand_field_expr(&fname, &fty, out),
+                    };
+                    if let Some(slot) = comps[existing_idx]
+                        .field_writes
+                        .iter_mut()
+                        .find(|(o, _)| *o == offset)
+                    {
+                        slot.1 = expr;
+                    } else {
+                        comps[existing_idx].field_writes.push((offset, expr));
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(sc) = self.lower_comp_init(ce, out) {
+            merge_spawn_comp(comps, sc);
+        }
+    }
+
+    /// Applies sparse-array `[idx: val, ..]` overrides onto an existing array `MirExpr` without clobbering unspecified lanes.
+    fn merge_sparse_array_override(
+        &mut self,
+        existing_expr: MirExpr,
+        elem_ty: MirType,
+        len: u32,
+        sparse_entries: Vec<(u32, MirExpr)>,
+        out: &mut Vec<MirStmt>,
+    ) -> MirExpr {
+        if sparse_entries.is_empty() {
+            return existing_expr;
+        }
+        if let MirExpr::ConstructArray {
+            elem_ty: existing_elem_ty,
+            mut elems,
+            repeat,
+        } = existing_expr
+        {
+            match repeat {
+                Some(rep) if rep <= 16 => {
+                    let fill = elems.first().cloned().unwrap_or_else(|| {
+                        MirExpr::from(&self.ctx.default_const_val_for_type(&existing_elem_ty))
+                    });
+                    let mut full = vec![fill; rep as usize];
+                    for (idx, val) in sparse_entries {
+                        if let Some(slot) = full.get_mut(idx as usize) {
+                            *slot = val;
+                        }
+                    }
+                    return MirExpr::ConstructArray {
+                        elem_ty: existing_elem_ty,
+                        elems: full,
+                        repeat: None,
+                    };
+                }
+                None => {
+                    for (idx, val) in sparse_entries {
+                        if let Some(slot) = elems.get_mut(idx as usize) {
+                            *slot = val;
+                        }
+                    }
+                    return MirExpr::ConstructArray {
+                        elem_ty: existing_elem_ty,
+                        elems,
+                        repeat: None,
+                    };
+                }
+                Some(_) => {
+                    let rebuilt = MirExpr::ConstructArray {
+                        elem_ty: existing_elem_ty,
+                        elems,
+                        repeat,
+                    };
+                    return self.emit_sparse_override_temp(
+                        rebuilt,
+                        elem_ty,
+                        len,
+                        sparse_entries,
+                        out,
+                    );
+                }
+            }
+        }
+        self.emit_sparse_override_temp(existing_expr, elem_ty, len, sparse_entries, out)
+    }
+
+    /// Spills an existing array expression into a mutable temp and assigns overridden sparse indices.
+    fn emit_sparse_override_temp(
+        &mut self,
+        existing_expr: MirExpr,
+        elem_ty: MirType,
+        len: u32,
+        sparse_entries: Vec<(u32, MirExpr)>,
+        out: &mut Vec<MirStmt>,
+    ) -> MirExpr {
+        let tmp = self.fresh_temp();
+        let arr_ty = MirType::Array(Box::new(elem_ty.clone()), len);
+        let elem_size = elem_ty.size();
+        let mut stmts = Vec::with_capacity(1 + sparse_entries.len());
+        stmts.push(MirStmt::Let {
+            name: tmp.clone(),
+            ty: arr_ty.clone(),
+            mutable: true,
+            expr: existing_expr,
+        });
+        for (idx, val) in sparse_entries {
+            stmts.push(MirStmt::Assign {
+                target: MirLValue::Index {
+                    base: Box::new(MirLValue::Local {
+                        name: tmp.clone(),
+                        ty: arr_ty.clone(),
+                    }),
+                    index: Box::new(MirExpr::Literal(MirConst::U32(idx))),
+                    elem_size,
+                    len,
+                    elem_ty: elem_ty.clone(),
+                },
+                op: AssignOp::Assign,
+                expr: val,
+            });
+        }
+        let local_ref = MirExpr::Local {
+            name: tmp,
+            ty: arr_ty,
+        };
+        if self.in_spawn_loop {
+            wrap_stmts_in_if_expr(stmts, local_ref)
+        } else {
+            out.extend(stmts);
+            local_ref
         }
     }
 
@@ -949,23 +1655,66 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
         if let Some((fsm_name, var_name)) = path.split_once("::")
             && let Some(fsm) = self.ctx.fsms.get(fsm_name)
-            && let Some((_, d)) = fsm.variants.iter().find(|(v, _)| v == var_name)
         {
-            return Some(MirSpawnComp {
-                comp_name: fsm_name.to_owned(),
-                is_extern: false,
-                size: 1,
-                align: 1,
-                default_bytes: vec![fsm.default_variant as u8],
-                field_writes: vec![(
-                    0,
-                    MirExpr::Literal(MirConst::EnumVariant {
-                        enum_name: fsm_name.to_owned(),
-                        discriminant: *d,
-                        ty: fsm.enum_ty.clone(),
-                    }),
-                )],
-            });
+            if let MirType::TaggedEnum {
+                size,
+                align,
+                variants,
+                ..
+            } = &fsm.enum_ty
+                && let Some(var) = variants.iter().find(|v| v.name == var_name)
+            {
+                let mut default_bytes = vec![0u8; *size as usize];
+                if !default_bytes.is_empty() {
+                    default_bytes[0] = var.discriminant;
+                }
+                if let Some(pdefs) = self
+                    .ctx
+                    .tagged_variant_defaults
+                    .get(&(fsm_name.to_owned(), var.discriminant))
+                {
+                    let start = var.payload_offset as usize;
+                    let end = start.saturating_add(pdefs.len()).min(default_bytes.len());
+                    if end > start {
+                        default_bytes[start..end].copy_from_slice(&pdefs[..end - start]);
+                    }
+                }
+                let writes = default_tagged_variant_writes(self.ctx, fsm_name, var);
+                return Some(MirSpawnComp {
+                    comp_name: fsm_name.to_owned(),
+                    is_extern: false,
+                    size: *size,
+                    align: *align,
+                    default_bytes,
+                    field_writes: vec![(
+                        0,
+                        MirExpr::TaggedEnumLit {
+                            ty: fsm.enum_ty.clone(),
+                            variant: var.name.clone(),
+                            discriminant: var.discriminant,
+                            size: *size,
+                            field_writes: writes,
+                        },
+                    )],
+                });
+            }
+            if let Some((_, d)) = fsm.variants.iter().find(|(v, _)| v == var_name) {
+                return Some(MirSpawnComp {
+                    comp_name: fsm_name.to_owned(),
+                    is_extern: false,
+                    size: 1,
+                    align: 1,
+                    default_bytes: vec![fsm.default_variant as u8],
+                    field_writes: vec![(
+                        0,
+                        MirExpr::Literal(MirConst::EnumVariant {
+                            enum_name: fsm_name.to_owned(),
+                            discriminant: *d,
+                            ty: fsm.enum_ty.clone(),
+                        }),
+                    )],
+                });
+            }
         }
 
         let cinfo = self.ctx.components.get(&path)?;
@@ -986,21 +1735,87 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .filter_map(|fi| {
                 let fname = first_ident(fi)?;
                 let f = fields.iter().find(|f| !f.is_padding && f.name == fname)?;
+                let offset = f.offset;
+                let fty = f.ty.clone();
                 let expr = expr_children(fi)
                     .first()
                     .map(|ex| self.lower_spawn_expr(ex, out))
-                    .unwrap_or_else(|| MirExpr::Local {
-                        name: fname,
-                        ty: f.ty.clone(),
-                    });
-                Some((f.offset, expr))
+                    .unwrap_or_else(|| self.resolve_shorthand_field_expr(&fname, &fty, out));
+                Some((offset, expr))
             })
             .collect()
     }
 
-    // ------------------------------------------------------------------------
-    // L-Values & Expressions
-    // ------------------------------------------------------------------------
+    /// Resolves a shorthand field initializer (`Transform { translation }`) against locals,
+    /// substituted prefab params, constants, observer bindings, and resources.
+    fn resolve_shorthand_field_expr(
+        &mut self,
+        txt: &str,
+        ty: &MirType,
+        out: &mut Vec<MirStmt>,
+    ) -> MirExpr {
+        if self.in_spawn_loop {
+            let mut tmp = Vec::new();
+            let e = self.resolve_shorthand_ident(txt, ty, &mut tmp);
+            wrap_stmts_in_if_expr(tmp, e)
+        } else {
+            self.resolve_shorthand_ident(txt, ty, out)
+        }
+    }
+
+    fn resolve_shorthand_ident(
+        &mut self,
+        txt: &str,
+        ty: &MirType,
+        out: &mut Vec<MirStmt>,
+    ) -> MirExpr {
+        if !self.is_active_cursor_name(txt)
+            && let Some(binding) = self.lookup_local(txt)
+        {
+            return match binding {
+                LocalBinding::Local(t) => MirExpr::Local {
+                    name: txt.to_owned(),
+                    ty: t.clone(),
+                },
+                LocalBinding::OptCol(col) | LocalBinding::QueryCol(col) => col.clone().into_read(),
+                LocalBinding::QueryEntity(qidx) => MirExpr::QueryEntity(*qidx),
+                LocalBinding::Subst(expr) => expr.clone(),
+            };
+        }
+        if let Some((_, cval, _)) = self.ctx.const_vals.get(txt) {
+            if let ConstVal::SparseArray {
+                elem_ty,
+                len,
+                default,
+                entries,
+            } = cval
+            {
+                let (elem_ty, len, default_expr) =
+                    (elem_ty.clone(), *len, MirExpr::from(default.as_ref()));
+                let mir_entries = entries
+                    .iter()
+                    .map(|(idx, v)| (*idx, MirExpr::from(v)))
+                    .collect();
+                return self.emit_sparse_array_stmts(elem_ty, len, default_expr, mir_entries, out);
+            }
+            return MirExpr::from(cval);
+        }
+        if let Some((ev_name, ev_ty)) = &self.event_payload
+            && ev_name == txt
+        {
+            return MirExpr::EventPayload(ev_ty.clone());
+        }
+        if self.event_target.as_deref() == Some(txt) {
+            return MirExpr::EventTarget;
+        }
+        if let Some((res_idx, rty)) = self.find_res_param(txt) {
+            return MirExpr::ResRead { res_idx, ty: rty };
+        }
+        MirExpr::Local {
+            name: txt.to_owned(),
+            ty: ty.clone(),
+        }
+    }
 
     /// Lowers an assignment target (`OptCol`, `&mut Res`, `Local`, `c.col`, `v.x` swizzle, field, or array index).
     fn lower_lvalue(&mut self, ex: &ExprRef, out: &mut Vec<MirStmt>) -> MirLValue {
@@ -1011,8 +1826,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match node.kind() {
             SyntaxKind::Path => {
                 let name = path_text(node);
-                if let Some(LocalBinding::OptCol(col)) = self.lookup_local(&name).cloned() {
-                    return col.into_lvalue();
+                if !self.is_active_cursor_name(&name)
+                    && let Some(binding) = self.lookup_local(&name).cloned()
+                {
+                    return match binding {
+                        LocalBinding::OptCol(col) | LocalBinding::QueryCol(col) => {
+                            col.into_lvalue()
+                        }
+                        LocalBinding::Local(_)
+                        | LocalBinding::QueryEntity(_)
+                        | LocalBinding::Subst(_) => MirLValue::Local { name, ty },
+                    };
                 }
                 if let Some((res_idx, rty)) = self.find_res_param(&name) {
                     return MirLValue::Res { res_idx, ty: rty };
@@ -1094,6 +1918,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let ty = self.expr_type(node);
         match node.kind() {
             SyntaxKind::ParenExpr => self.lower_first_expr(node, MirConst::Unit, out),
+            SyntaxKind::TupleExpr => {
+                let mut elems: Vec<MirExpr> = expr_children_iter(node)
+                    .map(|e| self.lower_expr_ref(&e, out))
+                    .collect();
+                if elems.len() == 1 && !has_token(node, SyntaxKind::Comma) {
+                    return elems.pop().unwrap_or(MirExpr::Literal(MirConst::Unit));
+                }
+                MirExpr::ConstructTuple { elems, ty }
+            }
             SyntaxKind::Block => {
                 let (stmts, tail) = self.lower_block(node);
                 if stmts.is_empty() {
@@ -1144,7 +1977,27 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
             }
             SyntaxKind::ArrayExpr => {
-                if has_token(node, SyntaxKind::Semi)
+                let inits = children_of(node, SyntaxKind::ArrayIndexInit);
+                if has_token(node, SyntaxKind::DotDot) || !inits.is_empty() {
+                    let (elem_ty, len) = match &ty {
+                        MirType::Array(e, n) => ((**e).clone(), *n),
+                        _ => (MirType::Unit, 0),
+                    };
+                    let default_expr =
+                        MirExpr::from(&self.ctx.default_const_val_for_type(&elem_ty));
+                    let mut entries = Vec::with_capacity(inits.len());
+                    for init in &inits {
+                        let Some(MirConst::U32(idx)) = self.ctx.expr_consts.get(&key_of(init))
+                        else {
+                            continue;
+                        };
+                        if let Some(val_ref) = nth_expr_child(init, 1) {
+                            let val_expr = self.lower_expr_ref(&val_ref, out);
+                            entries.push((*idx, val_expr));
+                        }
+                    }
+                    self.emit_sparse_array_stmts(elem_ty, len, default_expr, entries, out)
+                } else if has_token(node, SyntaxKind::Semi)
                     && let Some(first) = nth_expr_child(node, 0)
                 {
                     let (elem_ty, count) = match &ty {
@@ -1188,6 +2041,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             SyntaxKind::StructLitExpr => {
                 let name = first_path_text(node);
+                if let Some((discriminant, sz, fields)) = match &ty {
+                    MirType::TaggedEnum { size, variants, .. } => name
+                        .split_once("::")
+                        .and_then(|(_, vn)| variants.iter().find(|v| v.name == vn))
+                        .map(|var| (var.discriminant, *size, var.fields.clone())),
+                    _ => None,
+                } {
+                    let vname = name.split_once("::").map_or("", |(_, vn)| vn).to_owned();
+                    let field_writes = first_child(node, SyntaxKind::FieldInitList)
+                        .map(|fil| self.lower_field_writes(&fil, &fields, out))
+                        .unwrap_or_default();
+                    return MirExpr::TaggedEnumLit {
+                        ty,
+                        variant: vname,
+                        discriminant,
+                        size: sz,
+                        field_writes,
+                    };
+                }
                 let (default_bytes, fields) = if let Some(ev) = self.ctx.events.get(&name) {
                     (ev.def.default_bytes.clone(), ev.def.fields.clone())
                 } else if let Some(msg) = self.ctx.messages.get(&name) {
@@ -1233,7 +2105,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             SyntaxKind::ChainExpr => MirExpr::QueryExpr(Box::new(self.lower_chain(node, out))),
             SyntaxKind::CallExpr => self.lower_call_expr(node, out),
             SyntaxKind::FieldExpr => self.lower_field_expr(node, out, &ty),
-            SyntaxKind::Path => self.lower_path_expr(node, &ty),
+            SyntaxKind::Path => self.lower_path_expr(node, out, &ty),
             _ => MirExpr::Literal(MirConst::Unit),
         }
     }
@@ -1283,6 +2155,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 path: sig.path,
                 symbol: sig.symbol,
                 params: sig.params,
+                param_modes: sig.param_modes,
                 ret: sig.ret,
                 args,
             },
@@ -1325,12 +2198,47 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             let base = self.lower_first_expr(node, MirConst::Unit, out);
             let args = self.lower_arg_list(node, out);
             return match mt {
-                MethodTarget::Option(kind, inner_ty) => MirExpr::OptionMethod {
-                    kind,
-                    expr: Box::new(base),
-                    default: args.into_iter().next().map(Box::new),
-                    inner_ty,
-                },
+                MethodTarget::Option(kind, inner_ty) => {
+                    if let MirExpr::QueryColRead {
+                        query_idx,
+                        term_idx,
+                        col_idx,
+                        is_opt: true,
+                        sparse,
+                        ..
+                    } = &base
+                    {
+                        match kind {
+                            OptionMethodKind::IsSome => {
+                                return MirExpr::QueryOptIsSome {
+                                    query_idx: *query_idx,
+                                    term_idx: *term_idx,
+                                    col_idx: *col_idx,
+                                    sparse: *sparse,
+                                };
+                            }
+                            OptionMethodKind::IsNone => {
+                                return MirExpr::Unary {
+                                    op: UnaryOp::Not,
+                                    expr: Box::new(MirExpr::QueryOptIsSome {
+                                        query_idx: *query_idx,
+                                        term_idx: *term_idx,
+                                        col_idx: *col_idx,
+                                        sparse: *sparse,
+                                    }),
+                                    ty: MirType::Bool,
+                                };
+                            }
+                            OptionMethodKind::UnwrapOr => {}
+                        }
+                    }
+                    MirExpr::OptionMethod {
+                        kind,
+                        expr: Box::new(base),
+                        default: args.into_iter().next().map(Box::new),
+                        inner_ty,
+                    }
+                }
                 MethodTarget::InlineStr(kind, cap) => MirExpr::InlineStrMethod {
                     kind,
                     expr: Box::new(base),
@@ -1344,6 +2252,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 MethodTarget::GlobalTransform(kind) => MirExpr::GlobalTransformMethod {
                     expr: Box::new(base),
                     kind,
+                },
+                MethodTarget::FrameTimeWrappedSecs(res_idx) => MirExpr::FrameTimeWrappedSecs {
+                    res_idx,
+                    period: Box::new(
+                        args.into_iter()
+                            .next()
+                            .unwrap_or(MirExpr::Literal(MirConst::F32(1.0))),
+                    ),
                 },
             };
         }
@@ -1388,7 +2304,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
 
         let base_expr = self.lower_expr_ref(&base, out);
-        let base_ty = base_expr.ty();
+        let raw_base_ty = base_expr.ty();
+        let base_ty = match (&base_expr, &raw_base_ty) {
+            (MirExpr::QueryColRead { is_opt: true, .. }, MirType::Option(inner)) => {
+                (**inner).clone()
+            }
+            _ => raw_base_ty,
+        };
         if let Some(src_lanes) = vec_lane_count(&base_ty) {
             return MirExpr::Swizzle {
                 base: Box::new(base_expr),
@@ -1408,24 +2330,113 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         MirExpr::Literal(MirConst::Unit)
     }
 
+    /// Emits a sparse fixed-array expression (`[..]` or `[idx: val, ..]`), expanding inline for
+    /// `len <= 16` and using a mutable temp array + indexed writes for `len > 16`.
+    fn emit_sparse_array_stmts(
+        &mut self,
+        elem_ty: MirType,
+        len: u32,
+        default_expr: MirExpr,
+        entries: Vec<(u32, MirExpr)>,
+        out: &mut Vec<MirStmt>,
+    ) -> MirExpr {
+        if entries.is_empty() {
+            return MirExpr::ConstructArray {
+                elem_ty,
+                elems: vec![default_expr],
+                repeat: Some(len),
+            };
+        }
+        if len <= 16 {
+            let mut full = vec![default_expr; len as usize];
+            for (idx, val) in entries {
+                if let Some(slot) = full.get_mut(idx as usize) {
+                    *slot = val;
+                }
+            }
+            return MirExpr::ConstructArray {
+                elem_ty,
+                elems: full,
+                repeat: None,
+            };
+        }
+        let tmp = self.fresh_temp();
+        let arr_ty = MirType::Array(Box::new(elem_ty.clone()), len);
+        out.push(MirStmt::Let {
+            name: tmp.clone(),
+            ty: arr_ty.clone(),
+            mutable: true,
+            expr: MirExpr::ConstructArray {
+                elem_ty: elem_ty.clone(),
+                elems: vec![default_expr],
+                repeat: Some(len),
+            },
+        });
+        let elem_size = elem_ty.size();
+        for (idx, val) in entries {
+            out.push(MirStmt::Assign {
+                target: MirLValue::Index {
+                    base: Box::new(MirLValue::Local {
+                        name: tmp.clone(),
+                        ty: arr_ty.clone(),
+                    }),
+                    index: Box::new(MirExpr::Literal(MirConst::U32(idx))),
+                    elem_size,
+                    len,
+                    elem_ty: elem_ty.clone(),
+                },
+                op: AssignOp::Assign,
+                expr: val,
+            });
+        }
+        MirExpr::Local {
+            name: tmp,
+            ty: arr_ty,
+        }
+    }
+
     /// Lowers a `Path` expression (`None`, local/OptCol, `const`, event binding, resource, vec const, or enum variant).
-    fn lower_path_expr(&self, node: &SyntaxNode, ty: &MirType) -> MirExpr {
+    fn lower_path_expr(
+        &mut self,
+        node: &SyntaxNode,
+        out: &mut Vec<MirStmt>,
+        ty: &MirType,
+    ) -> MirExpr {
         let txt = path_text(node);
         if txt == "None" {
             return MirExpr::OptionNone {
                 inner_ty: option_inner_ty(ty),
             };
         }
-        if let Some(binding) = self.lookup_local(&txt) {
+        if !self.is_active_cursor_name(&txt)
+            && let Some(binding) = self.lookup_local(&txt)
+        {
             return match binding {
                 LocalBinding::Local(t) => MirExpr::Local {
                     name: txt,
                     ty: t.clone(),
                 },
-                LocalBinding::OptCol(col) => col.clone().into_read(),
+                LocalBinding::OptCol(col) | LocalBinding::QueryCol(col) => col.clone().into_read(),
+                LocalBinding::QueryEntity(qidx) => MirExpr::QueryEntity(*qidx),
+                LocalBinding::Subst(expr) => expr.clone(),
             };
         }
         if let Some((_, cval, _)) = self.ctx.const_vals.get(&txt) {
+            if let ConstVal::SparseArray {
+                elem_ty,
+                len,
+                default,
+                entries,
+            } = cval
+            {
+                let (elem_ty, len, default_expr) =
+                    (elem_ty.clone(), *len, MirExpr::from(default.as_ref()));
+                let mir_entries = entries
+                    .iter()
+                    .map(|(idx, v)| (*idx, MirExpr::from(v)))
+                    .collect();
+                return self.emit_sparse_array_stmts(elem_ty, len, default_expr, mir_entries, out);
+            }
             return MirExpr::from(cval);
         }
         if let Some((ev_name, ev_ty)) = &self.event_payload
@@ -1443,19 +2454,45 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return builtin_const_to_expr(c);
         }
         if let Some((ename, vname)) = txt.split_once("::")
-            && let Some(en @ MirType::Enum { variants, .. }) = self.ctx.enums.get(ename)
-            && let Some((_, d)) = variants.iter().find(|(vn, _)| vn == vname)
+            && let Some(en) = self.ctx.enums.get(ename)
         {
-            return MirExpr::Literal(MirConst::EnumVariant {
-                enum_name: ename.to_owned(),
-                discriminant: *d,
-                ty: en.clone(),
-            });
+            match en {
+                MirType::Enum { variants, .. } => {
+                    if let Some((_, d)) = variants.iter().find(|(vn, _)| vn == vname) {
+                        return MirExpr::Literal(MirConst::EnumVariant {
+                            enum_name: ename.to_owned(),
+                            discriminant: *d,
+                            ty: en.clone(),
+                        });
+                    }
+                }
+                MirType::TaggedEnum { size, variants, .. } => {
+                    if let Some(var) = variants.iter().find(|v| v.name == vname) {
+                        return MirExpr::TaggedEnumLit {
+                            ty: en.clone(),
+                            variant: vname.to_owned(),
+                            discriminant: var.discriminant,
+                            size: *size,
+                            field_writes: Vec::new(),
+                        };
+                    }
+                }
+                _ => {}
+            }
         }
         MirExpr::Literal(MirConst::Unit)
     }
 
     fn resolve_opt_col_meta(&self, field_node: &SyntaxNode) -> Option<ColRef> {
+        if field_node.kind() == SyntaxKind::Path {
+            let name = path_text(field_node);
+            if let Some(LocalBinding::QueryCol(col)) = self.lookup_local(&name)
+                && col.is_opt
+            {
+                return Some(col.clone());
+            }
+            return None;
+        }
         let base = expr_children(field_node).into_iter().next()?;
         let col_name = last_member_ident(field_node)?;
         let qs = self.find_cursor_scope(&base)?;
@@ -1477,17 +2514,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     // Fluent Query & Message Chain Lowering
     // ------------------------------------------------------------------------
 
-    /// Lowers a fluent `query(...)` or `messages<M>()` chain, reserving `query_idx` before lowering closures.
+    /// Lowers a fluent `query(...)`, `single(...)`, or `messages<M>()` chain, reserving `query_idx` before lowering closures.
     fn lower_chain(&mut self, node: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirQueryChain {
         // Reserve slot up front so nested queries inside closures receive strictly higher indices.
         let query_idx = self.queries.len() as u32;
         self.queries.push(placeholder_query(query_idx));
 
         let (mut t_idx, mut c_idx) = (0u32, 0u32);
-        let (is_message, mut terms) = self.lower_chain_source(node, &mut t_idx, &mut c_idx);
+        let (is_message, is_single, mut terms) =
+            self.lower_chain_source(node, &mut t_idx, &mut c_idx);
 
         let ops = children_of(node, SyntaxKind::ChainOp);
-        let (mut named_target, mut entity_target, mut probe_label) = (None, None, None);
+        let (mut named_target, mut entity_target, mut relation_target, mut probe_label) =
+            (None, None, None, None);
 
         // Step 1: collect filter terms and query modifiers before lowering closures.
         for op in &ops {
@@ -1552,8 +2591,43 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         .first()
                         .map(|ex| self.lower_expr_ref(ex, out));
                 }
+                "children_of" => {
+                    if let Some(ex) = expr_children(op).first() {
+                        let target_expr = self.lower_expr_ref(ex, out);
+                        relation_target = Some(MirRelationTarget {
+                            rel_name: "ChildOf".into(),
+                            is_builtin_child_of: true,
+                            target_expr,
+                        });
+                    }
+                }
+                "related_from" => {
+                    if let Some(p) = first_child(op, SyntaxKind::Path)
+                        && let Some(ex) = expr_children(op).first()
+                    {
+                        let rel_name = path_text(&p);
+                        let target_expr = self.lower_expr_ref(ex, out);
+                        relation_target = Some(MirRelationTarget {
+                            is_builtin_child_of: rel_name == "ChildOf",
+                            rel_name,
+                            target_expr,
+                        });
+                    }
+                }
                 "probe" => probe_label = first_string_lit(&tokens_non_trivia(op)),
                 _ => {}
+            }
+        }
+
+        // Relation-target queries push gathered `*mut u8` pointer arrays (`COL_FLAG_SPARSE`).
+        if relation_target.is_some() {
+            for t in &mut terms {
+                if !matches!(
+                    t.access,
+                    MirQueryAccess::Entity | MirQueryAccess::With | MirQueryAccess::Without
+                ) {
+                    t.sparse = true;
+                }
             }
         }
 
@@ -1564,7 +2638,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             query_idx,
             is_message,
             cursor_name: String::new(),
+            local_scope_depth: 0,
             allow_implicit_entity: false,
+            term_offset: 0,
+            destructured: None,
             terms: terms.clone(),
         };
         for op in &ops {
@@ -1595,13 +2672,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                 }
                 "spawn" => {
-                    let var = tokens_non_trivia(op)
-                        .into_iter()
-                        .find(|t| t.kind() == SyntaxKind::Ident && t.text() != "spawn")
-                        .map_or_else(|| "c".into(), |t| t.text().to_owned());
-                    let scope = LowerQueryScope {
-                        cursor_name: var.clone(),
-                        ..base_scope.clone()
+                    let params = extract_closure_bindings(op);
+                    let scope = scope_from_closure_param(params.first(), &base_scope);
+                    let var = if scope.cursor_name.is_empty() {
+                        "__spawn_tup".into()
+                    } else {
+                        scope.cursor_name.clone()
                     };
                     let item = self.with_query_scope(scope, |this| {
                         let prev = this.in_spawn_loop;
@@ -1630,21 +2706,24 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     };
                 }
                 "reduce" => {
+                    let init_ref = nth_expr_child(op, 0);
                     let init = self.lower_first_expr(op, MirConst::I32(0), out);
-                    let init_ty = init.ty();
+                    let init_ty = match init_ref.as_ref() {
+                        Some(ExprRef::Node(n)) => self
+                            .ctx
+                            .expr_types
+                            .get(&key_of(n))
+                            .cloned()
+                            .unwrap_or_else(|| init.ty()),
+                        _ => init.ty(),
+                    };
                     let (acc_name, expr) = if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                        let params: Vec<String> = tokens_non_trivia(&cl)
-                            .into_iter()
-                            .skip(1)
-                            .take_while(|t| t.kind() != SyntaxKind::Pipe)
-                            .filter(|t| t.kind() == SyntaxKind::Ident)
-                            .map(|t| t.text().to_owned())
-                            .collect();
-                        let acc = params.first().cloned().unwrap_or_else(|| "acc".into());
-                        let scope = LowerQueryScope {
-                            cursor_name: params.get(1).cloned().unwrap_or_else(|| "c".into()),
-                            ..base_scope.clone()
+                        let params = extract_closure_bindings(&cl);
+                        let acc = match params.first() {
+                            Some(LowerClosureParam::Single(s)) => s.clone(),
+                            _ => "acc".into(),
                         };
+                        let scope = scope_from_closure_param(params.get(1), &base_scope);
                         let step = self.with_query_scope(scope, |this| {
                             this.bind_local(acc.clone(), LocalBinding::Local(init_ty));
                             this.lower_closure_value(&cl, MirConst::Unit)
@@ -1668,6 +2747,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 _ => {}
             }
         }
+        if is_single {
+            sink = MirSink::Single {
+                result_ty: single_result_ty(&terms),
+            };
+        }
 
         let chain = MirQueryChain {
             query_idx,
@@ -1675,6 +2759,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             terms,
             named_target,
             entity_target,
+            relation_target,
             filter,
             probe_label,
             sink,
@@ -1691,9 +2776,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         node: &SyntaxNode,
         t_idx: &mut u32,
         c_idx: &mut u32,
-    ) -> (bool, Vec<MirQueryTerm>) {
+    ) -> (bool, bool, Vec<MirQueryTerm>) {
         if let Some(qs) = first_child(node, SyntaxKind::QuerySrc) {
-            return (false, lower_query_src_terms(&qs, self.ctx, t_idx, c_idx));
+            return (
+                false,
+                false,
+                lower_query_src_terms(&qs, self.ctx, t_idx, c_idx),
+            );
+        }
+        if let Some(ss) = first_child(node, SyntaxKind::SingleSrc) {
+            return (
+                false,
+                true,
+                lower_query_src_terms(&ss, self.ctx, t_idx, c_idx),
+            );
         }
         if let Some(ms) = first_child(node, SyntaxKind::MsgSrc) {
             let terms = first_child(&ms, SyntaxKind::Path)
@@ -1701,16 +2797,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 .map(|m| query_term_from_def(m, None, MirQueryAccess::Read, Some(0), Some(0)))
                 .into_iter()
                 .collect();
-            return (true, terms);
+            return (true, false, terms);
         }
-        (false, Vec::new())
+        (false, false, Vec::new())
     }
 
     fn lower_closure_body(&mut self, cl: &SyntaxNode, base: &LowerQueryScope) -> Vec<MirStmt> {
-        let scope = LowerQueryScope {
-            cursor_name: closure_cursor_name(cl),
-            ..base.clone()
-        };
+        let params = extract_closure_bindings(cl);
+        let scope = scope_from_closure_param(params.first(), base);
         self.with_query_scope(scope, |this| {
             if let Some(blk) = first_child(cl, SyntaxKind::Block) {
                 this.lower_block_stmts(&blk)
@@ -1731,10 +2825,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         base: &LowerQueryScope,
         empty_block_fallback: MirConst,
     ) -> MirExpr {
-        let scope = LowerQueryScope {
-            cursor_name: closure_cursor_name(cl),
-            ..base.clone()
-        };
+        let params = extract_closure_bindings(cl);
+        let scope = scope_from_closure_param(params.first(), base);
         self.with_query_scope(scope, |this| {
             this.lower_closure_value(cl, empty_block_fallback)
         })
@@ -1794,7 +2886,7 @@ fn lower_query_src_terms(
             continue;
         };
         let access = match (
-            has_token(&qt, SyntaxKind::Question),
+            has_token(&qt, SyntaxKind::Question) || has_token(&qt, SyntaxKind::Lt),
             has_token(&qt, SyntaxKind::KwMut),
         ) {
             (true, true) => MirQueryAccess::OptWrite,
@@ -1823,6 +2915,12 @@ fn lower_res_params(list: Option<&SyntaxNode>, ctx: &SemaCtx<'_>) -> Vec<(String
         .filter_map(|sp| {
             let r = ctx.resources.get(&first_path_text(sp))?;
             let binding = first_token_text(sp);
+            let is_opaque = r.is_extern
+                && ctx
+                    .schema
+                    .resources
+                    .iter()
+                    .any(|hr| hr.name == r.name && hr.is_opaque());
             Some((
                 binding.clone(),
                 MirResParam {
@@ -1830,6 +2928,7 @@ fn lower_res_params(list: Option<&SyntaxNode>, ctx: &SemaCtx<'_>) -> Vec<(String
                     res_name: r.name.clone(),
                     mutable: has_token(sp, SyntaxKind::KwMut),
                     is_extern: r.is_extern,
+                    is_opaque,
                     size: r.size,
                     align: r.align,
                     fields: r.fields.clone(),
@@ -1850,19 +2949,26 @@ fn lower_helper_fn(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirHelperFn {
     for (pname, pty) in &params {
         lowerer.bind_local(pname.clone(), LocalBinding::Local(pty.clone()));
     }
-    let body = first_child(node, SyntaxKind::Block)
+    let lookup = SemaEnumLookup(ctx);
+    let mut body = first_child(node, SyntaxKind::Block)
         .map(|blk| {
             let (mut stmts, tail) = lowerer.lower_block(&blk);
-            if let Some(t) = tail {
+            if let Some(mut t) = tail {
                 if ret != MirType::Unit {
                     stmts.push(MirStmt::Return(Some(t)));
                 } else {
-                    push_tail_expr_as_stmt(t, &mut stmts);
+                    let (_, t_div) = rewrite_diverging_expr(&mut t, None, false, false, &lookup);
+                    if t_div {
+                        flatten_diverging_expr(t, &lookup, &mut stmts);
+                    } else {
+                        push_tail_expr_as_stmt(t, &mut stmts);
+                    }
                 }
             }
             stmts
         })
         .unwrap_or_default();
+    rewrite_diverging_stmts(&mut body, None, false, false, &lookup);
     MirHelperFn {
         name,
         params,
@@ -1877,14 +2983,19 @@ fn lower_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
     let res_params = lower_res_params(first_child(node, SyntaxKind::SysParamList).as_ref(), ctx);
     let params = res_params.iter().map(|(_, p)| p.clone()).collect();
     let mut lowerer = Lowerer::new(ctx, res_params, None, None);
-    let body = first_child(node, SyntaxKind::Block)
+    let mut body = first_child(node, SyntaxKind::Block)
         .map(|b| lowerer.lower_block_stmts(&b))
         .unwrap_or_default();
+    let lookup = SemaEnumLookup(ctx);
+    rewrite_diverging_stmts(&mut body, None, false, false, &lookup);
+    let mut queries = lowerer.queries;
+    sync_and_compact_queries(&mut body, &mut queries);
     MirSystem {
-        name,
+        name: name.clone(),
         is_par: has_attr(node, "par"),
+        fuel_limit: ctx.sys_fuel_limits.get(&name).copied(),
         params,
-        queries: lowerer.queries,
+        queries,
         body,
     }
 }
@@ -1972,9 +3083,13 @@ fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
         event_binding.clone().map(|b| (b, event_ty.clone())),
         target_binding.clone(),
     );
-    let body = first_child(node, SyntaxKind::Block)
+    let mut body = first_child(node, SyntaxKind::Block)
         .map(|b| lowerer.lower_block_stmts(&b))
         .unwrap_or_default();
+    let lookup = SemaEnumLookup(ctx);
+    rewrite_diverging_stmts(&mut body, None, false, false, &lookup);
+    let mut queries = lowerer.queries;
+    sync_and_compact_queries(&mut body, &mut queries);
 
     MirObserver {
         name: format!("__obs_{prefix}_{target_name}"),
@@ -1985,9 +3100,90 @@ fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
         target_binding,
         event_ty,
         params,
-        queries: lowerer.queries,
+        queries,
         body,
     }
+}
+
+fn decode_f32_at(bytes: &[u8], off: usize) -> Option<f32> {
+    let arr: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(f32::from_le_bytes(arr))
+}
+
+fn decode_const_from_bytes(ty: &MirType, bytes: &[u8], off: usize) -> Option<MirConst> {
+    match ty {
+        MirType::Bool => Some(MirConst::Bool(bytes.get(off).copied().unwrap_or(0) != 0)),
+        MirType::U8 => Some(MirConst::U8(bytes.get(off).copied().unwrap_or(0))),
+        MirType::I8 => Some(MirConst::I8(bytes.get(off).copied().unwrap_or(0) as i8)),
+        MirType::U16 => Some(MirConst::U16(u16::from_le_bytes(
+            bytes.get(off..off + 2)?.try_into().ok()?,
+        ))),
+        MirType::I16 => Some(MirConst::I16(i16::from_le_bytes(
+            bytes.get(off..off + 2)?.try_into().ok()?,
+        ))),
+        MirType::U32 => Some(MirConst::U32(u32::from_le_bytes(
+            bytes.get(off..off + 4)?.try_into().ok()?,
+        ))),
+        MirType::I32 => Some(MirConst::I32(i32::from_le_bytes(
+            bytes.get(off..off + 4)?.try_into().ok()?,
+        ))),
+        MirType::U64 => Some(MirConst::U64(u64::from_le_bytes(
+            bytes.get(off..off + 8)?.try_into().ok()?,
+        ))),
+        MirType::I64 => Some(MirConst::I64(i64::from_le_bytes(
+            bytes.get(off..off + 8)?.try_into().ok()?,
+        ))),
+        MirType::F32 => Some(MirConst::F32(decode_f32_at(bytes, off)?)),
+        MirType::F64 => Some(MirConst::F64(f64::from_le_bytes(
+            bytes.get(off..off + 8)?.try_into().ok()?,
+        ))),
+        MirType::Vec2 => Some(MirConst::Vec2([
+            decode_f32_at(bytes, off)?,
+            decode_f32_at(bytes, off + 4)?,
+        ])),
+        MirType::Vec3 => Some(MirConst::Vec3([
+            decode_f32_at(bytes, off)?,
+            decode_f32_at(bytes, off + 4)?,
+            decode_f32_at(bytes, off + 8)?,
+        ])),
+        MirType::Vec4 => Some(MirConst::Vec4([
+            decode_f32_at(bytes, off)?,
+            decode_f32_at(bytes, off + 4)?,
+            decode_f32_at(bytes, off + 8)?,
+            decode_f32_at(bytes, off + 12)?,
+        ])),
+        MirType::Quat => Some(MirConst::Quat([
+            decode_f32_at(bytes, off)?,
+            decode_f32_at(bytes, off + 4)?,
+            decode_f32_at(bytes, off + 8)?,
+            decode_f32_at(bytes, off + 12)?,
+        ])),
+        _ => None,
+    }
+}
+
+fn default_tagged_variant_writes(
+    ctx: &SemaCtx<'_>,
+    enum_name: &str,
+    var: &MirEnumVariant,
+) -> Vec<(u32, MirExpr)> {
+    let Some(pdefs) = ctx
+        .tagged_variant_defaults
+        .get(&(enum_name.to_owned(), var.discriminant))
+    else {
+        return Vec::new();
+    };
+    let mut writes = Vec::new();
+    for f in &var.fields {
+        if f.is_padding {
+            continue;
+        }
+        let rel = f.offset.saturating_sub(var.payload_offset) as usize;
+        if let Some(c) = decode_const_from_bytes(&f.ty, pdefs, rel) {
+            writes.push((f.offset, MirExpr::Literal(c)));
+        }
+    }
+    writes
 }
 
 /// Desugars a single-header-query `fsm` into one fused [`MirSystem`] with column `0 = &mut Fsm`.
@@ -1998,6 +3194,7 @@ fn lower_fsm_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
     let res_params = lower_res_params(first_child(node, SyntaxKind::SysParamList).as_ref(), ctx);
     let params = res_params.iter().map(|(_, p)| p.clone()).collect();
     let mut lowerer = Lowerer::new(ctx, res_params, None, None);
+    lowerer.queries.push(placeholder_query(0));
 
     let (mut t_idx, mut c_idx) = (1u32, 1u32);
     let mut terms = vec![MirQueryTerm {
@@ -2024,13 +3221,52 @@ fn lower_fsm_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
         sparse: false,
         ty: enum_ty.clone(),
     };
-    let fsm_scope = |cursor_name: String| LowerQueryScope {
+    let base_fsm_scope = LowerQueryScope {
         query_idx: 0,
         is_message: false,
-        cursor_name,
+        cursor_name: String::new(),
+        local_scope_depth: 0,
         allow_implicit_entity: true,
+        term_offset: 1,
+        destructured: None,
         terms: terms.clone(),
     };
+
+    #[derive(Default)]
+    struct FsmVariantHooks {
+        on_enter: Option<SyntaxNode>,
+        tick: Option<SyntaxNode>,
+        on_exit: Option<SyntaxNode>,
+    }
+
+    let mut variant_hooks: BTreeMap<u8, FsmVariantHooks> = BTreeMap::new();
+    for sv in children_of(node, SyntaxKind::StateVariant) {
+        let Some(vname) = first_ident(&sv) else {
+            continue;
+        };
+        let Some(disc) = fsm
+            .and_then(|f| f.variants.iter().find(|(v, _)| v == &vname))
+            .map(|(_, d)| *d)
+        else {
+            continue;
+        };
+        let entry = variant_hooks.entry(disc).or_default();
+        for hook in children_of(&sv, SyntaxKind::FsmHook) {
+            let Some(cl) = first_child(&hook, SyntaxKind::Closure) else {
+                continue;
+            };
+            let hkind = tokens_non_trivia(&hook)
+                .into_iter()
+                .find(|t| t.kind() == SyntaxKind::Ident)
+                .map(|t| t.text().to_owned());
+            match hkind.as_deref() {
+                Some("on_enter") if entry.on_enter.is_none() => entry.on_enter = Some(cl),
+                Some("tick") if entry.tick.is_none() => entry.tick = Some(cl),
+                Some("on_exit") if entry.on_exit.is_none() => entry.on_exit = Some(cl),
+                _ => {}
+            }
+        }
+    }
 
     // Group transitions by source discriminant in deterministic `BTreeMap` order.
     let mut by_from: BTreeMap<u8, Vec<SyntaxNode>> = BTreeMap::new();
@@ -2044,60 +3280,120 @@ fn lower_fsm_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
         }
     }
 
+    let variants: Vec<(String, u8)> = fsm.map_or_else(Vec::new, |f| f.variants.clone());
+    let total_variants = variants.len();
+    let mut hook_seq = 0u32;
     let mut arms: Vec<(MirPattern, Vec<MirStmt>)> = Vec::new();
-    for (from_disc, trs) in by_from {
-        let mut chain_else: Option<MirStmt> = None;
-        for tr in trs.into_iter().rev() {
-            let toks = tokens_non_trivia(&tr);
-            let to_disc = toks
-                .get(3)
-                .and_then(|to_t| {
-                    fsm.and_then(|f| f.variants.iter().find(|(v, _)| v == to_t.text()))
-                })
-                .map_or(0, |(_, d)| *d);
-            let when_cursor = toks
-                .iter()
-                .position(|t| t.kind() == SyntaxKind::Pipe)
-                .and_then(|p| toks.get(p + 1))
-                .map_or_else(|| "c".into(), |t| t.text().to_owned());
+    for (_v_name, from_disc) in variants {
+        let mut arm_stmts = Vec::new();
+        if let Some(tick_cl) = variant_hooks.get(&from_disc).and_then(|h| h.tick.as_ref()) {
+            arm_stmts.extend(lower_fsm_hook_closure(
+                &mut lowerer,
+                tick_cl,
+                &base_fsm_scope,
+                &mut hook_seq,
+            ));
+        }
 
-            let cond = lowerer.with_query_scope(fsm_scope(when_cursor), |this| {
-                let mut tmp = Vec::new();
-                let raw = this.lower_first_expr(&tr, MirConst::Bool(true), &mut tmp);
-                wrap_stmts_in_if_expr(tmp, raw)
-            });
+        if let Some(trs) = by_from.remove(&from_disc) {
+            let mut chain_else: Option<MirStmt> = None;
+            for tr in trs.into_iter().rev() {
+                let toks = tokens_non_trivia(&tr);
+                let to_disc = toks
+                    .get(3)
+                    .and_then(|to_t| {
+                        fsm.and_then(|f| f.variants.iter().find(|(v, _)| v == to_t.text()))
+                    })
+                    .map_or(0, |(_, d)| *d);
+                let when_params = extract_closure_bindings(&tr);
+                let when_scope = scope_from_closure_param(when_params.first(), &base_fsm_scope);
 
-            let mut then_body = vec![MirStmt::Assign {
-                target: state_col.clone().into_lvalue(),
-                op: AssignOp::Assign,
-                expr: MirExpr::Literal(MirConst::EnumVariant {
-                    enum_name: fsm_name.clone(),
-                    discriminant: to_disc,
-                    ty: enum_ty.clone(),
-                }),
-            }];
-            if let Some(cl) = first_child(&tr, SyntaxKind::Closure) {
-                let do_cursor = first_ident(&cl).unwrap_or_else(|| "c".into());
-                lowerer.with_query_scope(fsm_scope(do_cursor), |this| {
-                    if let Some(blk) = first_child(&cl, SyntaxKind::Block) {
-                        then_body.extend(this.lower_block_stmts(&blk));
-                    } else if let Some(ex) = expr_children(&cl).first() {
-                        let e = this.lower_expr_ref(ex, &mut then_body);
-                        push_tail_expr_as_stmt(e, &mut then_body);
+                let mut cond = lowerer.with_query_scope(when_scope, |this| {
+                    let mut tmp = Vec::new();
+                    let raw = this.lower_first_expr(&tr, MirConst::Bool(true), &mut tmp);
+                    wrap_stmts_in_if_expr(tmp, raw)
+                });
+                let lookup = SemaEnumLookup(ctx);
+                let _ = rewrite_diverging_expr(&mut cond, None, false, false, &lookup);
+
+                let mut then_body = Vec::new();
+                if let Some(exit_cl) = variant_hooks
+                    .get(&from_disc)
+                    .and_then(|h| h.on_exit.as_ref())
+                {
+                    then_body.extend(lower_fsm_hook_closure(
+                        &mut lowerer,
+                        exit_cl,
+                        &base_fsm_scope,
+                        &mut hook_seq,
+                    ));
+                }
+                let trans_expr = if let MirType::TaggedEnum { size, variants, .. } = &enum_ty
+                    && let Some(to_var) = variants.iter().find(|v| v.discriminant == to_disc)
+                {
+                    MirExpr::TaggedEnumLit {
+                        ty: enum_ty.clone(),
+                        variant: to_var.name.clone(),
+                        discriminant: to_disc,
+                        size: *size,
+                        field_writes: default_tagged_variant_writes(ctx, &fsm_name, to_var),
                     }
+                } else {
+                    MirExpr::Literal(MirConst::EnumVariant {
+                        enum_name: fsm_name.clone(),
+                        discriminant: to_disc,
+                        ty: enum_ty.clone(),
+                    })
+                };
+                then_body.push(MirStmt::Assign {
+                    target: state_col.clone().into_lvalue(),
+                    op: AssignOp::Assign,
+                    expr: trans_expr,
+                });
+                if let Some(cl) = first_child(&tr, SyntaxKind::Closure) {
+                    then_body.extend(lower_fsm_hook_closure(
+                        &mut lowerer,
+                        &cl,
+                        &base_fsm_scope,
+                        &mut hook_seq,
+                    ));
+                }
+                if let Some(enter_cl) = variant_hooks
+                    .get(&to_disc)
+                    .and_then(|h| h.on_enter.as_ref())
+                {
+                    then_body.extend(lower_fsm_hook_closure(
+                        &mut lowerer,
+                        enter_cl,
+                        &base_fsm_scope,
+                        &mut hook_seq,
+                    ));
+                }
+                chain_else = Some(MirStmt::If {
+                    cond,
+                    then_body,
+                    else_body: chain_else.take().into_iter().collect(),
                 });
             }
-            chain_else = Some(MirStmt::If {
-                cond,
-                then_body,
-                else_body: chain_else.take().into_iter().collect(),
-            });
+            if let Some(stmt) = chain_else {
+                arm_stmts.push(stmt);
+            }
         }
-        if let Some(stmt) = chain_else {
-            arms.push((MirPattern::EnumVariant(from_disc), vec![stmt]));
+        if !arm_stmts.is_empty() {
+            let pat = if matches!(enum_ty, MirType::TaggedEnum { .. }) {
+                MirPattern::VariantStruct {
+                    discriminant: from_disc,
+                    bindings: Vec::new(),
+                }
+            } else {
+                MirPattern::EnumVariant(from_disc)
+            };
+            arms.push((pat, arm_stmts));
         }
     }
-    arms.push((MirPattern::Wildcard, Vec::new()));
+    if arms.len() < total_variants {
+        arms.push((MirPattern::Wildcard, Vec::new()));
+    }
 
     let q = MirQueryChain {
         sink: MirSink::Update {
@@ -2111,13 +3407,2044 @@ fn lower_fsm_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
         terms,
         ..placeholder_query(0)
     };
-    MirSystem {
-        name: fsm_name,
-        is_par: false,
-        params,
-        queries: vec![q.clone()],
-        body: vec![MirStmt::QueryChain(Box::new(q))],
+    let mut queries = lowerer.queries;
+    if let Some(slot) = queries.get_mut(0) {
+        *slot = q.clone();
     }
+    let mut body = vec![MirStmt::QueryChain(Box::new(q))];
+    sync_and_compact_queries(&mut body, &mut queries);
+    MirSystem {
+        name: fsm_name.clone(),
+        is_par: false,
+        fuel_limit: ctx.sys_fuel_limits.get(&fsm_name).copied(),
+        params,
+        queries,
+        body,
+    }
+}
+
+/// Lowers an `fsm` hook (`on_enter`, `tick`, `on_exit`, or transition `do`) closure body,
+/// isolating any `return;` statements so they exit only this hook and never abort the outer
+/// `fsm` transition/state-update pipeline.
+fn lower_fsm_hook_closure(
+    lowerer: &mut Lowerer<'_, '_>,
+    cl: &SyntaxNode,
+    base_fsm_scope: &LowerQueryScope,
+    hook_seq: &mut u32,
+) -> Vec<MirStmt> {
+    let params = if has_token(cl, SyntaxKind::Pipe) {
+        extract_closure_bindings(cl)
+    } else {
+        Vec::new()
+    };
+    let scope = scope_from_closure_param(params.first(), base_fsm_scope);
+    let stmts = lowerer.with_query_scope(scope, |this| {
+        if let Some(blk) = first_child(cl, SyntaxKind::Block) {
+            this.lower_block_stmts(&blk)
+        } else if let Some(ex) = expr_children(cl).first() {
+            let mut out = Vec::new();
+            let e = this.lower_expr_ref(ex, &mut out);
+            push_tail_expr_as_stmt(e, &mut out);
+            out
+        } else {
+            Vec::new()
+        }
+    });
+    let lookup = SemaEnumLookup(lowerer.ctx);
+    isolate_hook_returns(stmts, hook_seq, &lookup)
+}
+
+struct SemaEnumLookup<'c, 's>(&'c SemaCtx<'s>);
+
+impl EnumVariantLookup for SemaEnumLookup<'_, '_> {
+    fn enum_variants<'a>(&'a self, t: &'a MirType) -> Option<&'a [(String, u8)]> {
+        match t {
+            MirType::Enum { variants, .. } => Some(variants.as_slice()),
+            MirType::Struct { name, .. } => self.0.enums.get(name).and_then(|e| match e {
+                MirType::Enum { variants, .. } => Some(variants.as_slice()),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn isolate_hook_returns(
+    mut stmts: Vec<MirStmt>,
+    hook_seq: &mut u32,
+    enum_variants: &dyn EnumVariantLookup,
+) -> Vec<MirStmt> {
+    let mut any_ret = false;
+    let mut any_in_loop = false;
+    scan_hook_stmts(&stmts, false, &mut any_ret, &mut any_in_loop);
+    if !any_ret {
+        rewrite_diverging_stmts(&mut stmts, None, false, false, enum_variants);
+        return stmts;
+    }
+
+    let id = *hook_seq;
+    *hook_seq += 1;
+    let ret_flag = any_in_loop.then(|| format!("__fsm_ret_{id}"));
+    rewrite_diverging_stmts(&mut stmts, ret_flag.as_deref(), false, true, enum_variants);
+
+    let mut body = Vec::with_capacity(stmts.len() + usize::from(ret_flag.is_some()));
+    if let Some(flag) = ret_flag {
+        body.push(MirStmt::Let {
+            name: flag,
+            ty: MirType::Bool,
+            mutable: true,
+            expr: MirExpr::Literal(MirConst::Bool(false)),
+        });
+    }
+    body.extend(stmts);
+    vec![MirStmt::ForRange {
+        var: format!("__fsm_hook_{id}"),
+        start: MirExpr::Literal(MirConst::I32(0)),
+        end: MirExpr::Literal(MirConst::I32(1)),
+        inclusive: false,
+        static_trip_count: Some(1),
+        body,
+    }]
+}
+
+fn scan_hook_stmts(stmts: &[MirStmt], in_loop: bool, any_ret: &mut bool, any_in_loop: &mut bool) {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Return(val) => {
+                if let Some(e) = val {
+                    scan_hook_expr(e, in_loop, any_ret, any_in_loop);
+                }
+                *any_ret = true;
+                if in_loop {
+                    *any_in_loop = true;
+                }
+            }
+            MirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                scan_hook_expr(start, in_loop, any_ret, any_in_loop);
+                scan_hook_expr(end, in_loop, any_ret, any_in_loop);
+                scan_hook_stmts(body, true, any_ret, any_in_loop);
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_hook_expr(cond, in_loop, any_ret, any_in_loop);
+                scan_hook_stmts(then_body, in_loop, any_ret, any_in_loop);
+                scan_hook_stmts(else_body, in_loop, any_ret, any_in_loop);
+            }
+            MirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                scan_hook_expr(scrutinee, in_loop, any_ret, any_in_loop);
+                for (_, body) in arms {
+                    scan_hook_stmts(body, in_loop, any_ret, any_in_loop);
+                }
+            }
+            MirStmt::LetPat {
+                expr, else_body, ..
+            } => {
+                scan_hook_expr(expr, in_loop, any_ret, any_in_loop);
+                if let Some(eb) = else_body {
+                    scan_hook_stmts(eb, in_loop, any_ret, any_in_loop);
+                }
+            }
+            MirStmt::Let { expr, .. } => scan_hook_expr(expr, in_loop, any_ret, any_in_loop),
+            MirStmt::Assign { target, expr, .. } => {
+                scan_hook_lvalue(target, in_loop, any_ret, any_in_loop);
+                scan_hook_expr(expr, in_loop, any_ret, any_in_loop);
+            }
+            MirStmt::Spawn(sp) | MirStmt::SpawnBatch { item: sp, .. } => {
+                scan_hook_spawn(sp, in_loop, any_ret, any_in_loop);
+                if let MirStmt::SpawnBatch { start, end, .. } = stmt {
+                    scan_hook_expr(start, in_loop, any_ret, any_in_loop);
+                    scan_hook_expr(end, in_loop, any_ret, any_in_loop);
+                }
+            }
+            MirStmt::Insert { entity, comps } => {
+                scan_hook_expr(entity, in_loop, any_ret, any_in_loop);
+                for c in comps {
+                    for (_, e) in &c.field_writes {
+                        scan_hook_expr(e, in_loop, any_ret, any_in_loop);
+                    }
+                }
+            }
+            MirStmt::Remove { entity, .. } | MirStmt::Despawn { entity } => {
+                scan_hook_expr(entity, in_loop, any_ret, any_in_loop);
+            }
+            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+                scan_hook_expr(src, in_loop, any_ret, any_in_loop);
+                scan_hook_expr(dst, in_loop, any_ret, any_in_loop);
+            }
+            MirStmt::Trigger {
+                target, payload, ..
+            } => {
+                if let Some(t) = target {
+                    scan_hook_expr(t, in_loop, any_ret, any_in_loop);
+                }
+                scan_hook_expr(payload, in_loop, any_ret, any_in_loop);
+            }
+            MirStmt::SendMsg { payload, .. } => {
+                scan_hook_expr(payload, in_loop, any_ret, any_in_loop);
+            }
+            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+                for a in args {
+                    scan_hook_expr(a, in_loop, any_ret, any_in_loop);
+                }
+            }
+            MirStmt::Assert { cond, .. } => scan_hook_expr(cond, in_loop, any_ret, any_in_loop),
+            MirStmt::QueryChain(q) => scan_hook_query(q, in_loop, any_ret, any_in_loop),
+            MirStmt::SetState { .. } | MirStmt::Break | MirStmt::Continue => {}
+        }
+    }
+}
+
+fn scan_hook_query(q: &MirQueryChain, in_loop: bool, any_ret: &mut bool, any_in_loop: &mut bool) {
+    if let Some(et) = &q.entity_target {
+        scan_hook_expr(et, in_loop, any_ret, any_in_loop);
+    }
+    if let Some(nt) = &q.named_target {
+        scan_hook_expr(nt, in_loop, any_ret, any_in_loop);
+    }
+    if let MirSink::Reduce { init, .. } = &q.sink {
+        scan_hook_expr(init, in_loop, any_ret, any_in_loop);
+    }
+}
+
+fn scan_hook_spawn(sp: &MirSpawn, in_loop: bool, any_ret: &mut bool, any_in_loop: &mut bool) {
+    for c in &sp.comps {
+        for (_, e) in &c.field_writes {
+            scan_hook_expr(e, in_loop, any_ret, any_in_loop);
+        }
+    }
+    for ch in &sp.children {
+        scan_hook_spawn(ch, in_loop, any_ret, any_in_loop);
+    }
+}
+
+fn scan_hook_lvalue(lv: &MirLValue, in_loop: bool, any_ret: &mut bool, any_in_loop: &mut bool) {
+    match lv {
+        MirLValue::Field { base, .. } => scan_hook_lvalue(base, in_loop, any_ret, any_in_loop),
+        MirLValue::Index { base, index, .. } => {
+            scan_hook_lvalue(base, in_loop, any_ret, any_in_loop);
+            scan_hook_expr(index, in_loop, any_ret, any_in_loop);
+        }
+        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
+    }
+}
+
+fn scan_hook_expr(expr: &MirExpr, in_loop: bool, any_ret: &mut bool, any_in_loop: &mut bool) {
+    match expr {
+        MirExpr::IfExpr {
+            cond,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ..
+        } => {
+            scan_hook_expr(cond, in_loop, any_ret, any_in_loop);
+            scan_hook_stmts(then_body, in_loop, any_ret, any_in_loop);
+            if let Some(v) = then_val {
+                scan_hook_expr(v, in_loop, any_ret, any_in_loop);
+            }
+            scan_hook_stmts(else_body, in_loop, any_ret, any_in_loop);
+            if let Some(v) = else_val {
+                scan_hook_expr(v, in_loop, any_ret, any_in_loop);
+            }
+        }
+        MirExpr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            scan_hook_expr(scrutinee, in_loop, any_ret, any_in_loop);
+            for (_, body, val) in arms {
+                scan_hook_stmts(body, in_loop, any_ret, any_in_loop);
+                if let Some(v) = val {
+                    scan_hook_expr(v, in_loop, any_ret, any_in_loop);
+                }
+            }
+        }
+        MirExpr::Field { base, .. }
+        | MirExpr::Swizzle { base, .. }
+        | MirExpr::Cast { expr: base, .. }
+        | MirExpr::Unary { expr: base, .. }
+        | MirExpr::OptionSome { expr: base, .. }
+        | MirExpr::InlineStrMethod { expr: base, .. }
+        | MirExpr::GlobalTransformMethod { expr: base, .. } => {
+            scan_hook_expr(base, in_loop, any_ret, any_in_loop);
+        }
+        MirExpr::Index { base, index, .. } => {
+            scan_hook_expr(base, in_loop, any_ret, any_in_loop);
+            scan_hook_expr(index, in_loop, any_ret, any_in_loop);
+        }
+        MirExpr::Binary { lhs, rhs, .. } => {
+            scan_hook_expr(lhs, in_loop, any_ret, any_in_loop);
+            scan_hook_expr(rhs, in_loop, any_ret, any_in_loop);
+        }
+        MirExpr::OptionMethod { expr, default, .. } => {
+            scan_hook_expr(expr, in_loop, any_ret, any_in_loop);
+            if let Some(d) = default {
+                scan_hook_expr(d, in_loop, any_ret, any_in_loop);
+            }
+        }
+        MirExpr::ConstructVec { elems, .. }
+        | MirExpr::ConstructMat { elems }
+        | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
+        | MirExpr::MathIntrinsic { args: elems, .. }
+        | MirExpr::ExternFnCall { args: elems, .. }
+        | MirExpr::HelperFnCall { args: elems, .. } => {
+            for e in elems {
+                scan_hook_expr(e, in_loop, any_ret, any_in_loop);
+            }
+        }
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
+            for (_, e) in field_writes {
+                scan_hook_expr(e, in_loop, any_ret, any_in_loop);
+            }
+        }
+        MirExpr::FrameTimeWrappedSecs { period, .. } => {
+            scan_hook_expr(period, in_loop, any_ret, any_in_loop);
+        }
+        MirExpr::QueryExpr(q) => scan_hook_query(q, in_loop, any_ret, any_in_loop),
+        MirExpr::Literal(_)
+        | MirExpr::Local { .. }
+        | MirExpr::StateHandle(_)
+        | MirExpr::QueryEntity(_)
+        | MirExpr::QueryColRead { .. }
+        | MirExpr::QueryOptIsSome { .. }
+        | MirExpr::ResRead { .. }
+        | MirExpr::EventPayload(_)
+        | MirExpr::EventTarget
+        | MirExpr::InState { .. }
+        | MirExpr::OptionNone { .. }
+        | MirExpr::InputMethod { .. } => {}
+    }
+}
+
+fn match_arms_diverge(
+    scrutinee_ty: &MirType,
+    pats_and_divs: &[(&MirPattern, bool)],
+    enum_variants: &dyn EnumVariantLookup,
+) -> bool {
+    let kept = reachable_match_arm_indices_with(
+        scrutinee_ty,
+        pats_and_divs.iter().map(|(p, _)| *p),
+        enum_variants,
+    );
+    !kept.is_empty()
+        && kept.iter().all(|&i| pats_and_divs[i].1)
+        && all_cov_with(
+            scrutinee_ty,
+            kept.iter().map(|&i| pats_and_divs[i].0),
+            enum_variants,
+        )
+}
+
+fn rewrite_diverging_stmts(
+    stmts: &mut Vec<MirStmt>,
+    ret_flag: Option<&str>,
+    in_loop: bool,
+    isolate_returns: bool,
+    enum_variants: &dyn EnumVariantLookup,
+) -> (bool, bool) {
+    let old = std::mem::take(stmts);
+    let mut found_ret = false;
+    let mut diverged = false;
+    for mut stmt in old {
+        match &mut stmt {
+            MirStmt::Return(val) => {
+                if let Some(mut e) = val.take() {
+                    let (_, e_div) = rewrite_diverging_expr(
+                        &mut e,
+                        ret_flag,
+                        in_loop,
+                        isolate_returns,
+                        enum_variants,
+                    );
+                    if e_div {
+                        flatten_diverging_expr(e, enum_variants, stmts);
+                        found_ret = true;
+                        diverged = true;
+                        break;
+                    }
+                    if isolate_returns {
+                        if e.ty() != MirType::Unit {
+                            stmts.push(MirStmt::Let {
+                                name: "_".into(),
+                                ty: e.ty(),
+                                mutable: false,
+                                expr: e,
+                            });
+                        } else {
+                            push_tail_expr_as_stmt(e, stmts);
+                        }
+                    } else {
+                        *val = Some(e);
+                    }
+                }
+                if isolate_returns {
+                    if in_loop && let Some(flag) = ret_flag {
+                        stmts.push(MirStmt::Assign {
+                            target: MirLValue::Local {
+                                name: flag.to_owned(),
+                                ty: MirType::Bool,
+                            },
+                            op: AssignOp::Assign,
+                            expr: MirExpr::Literal(MirConst::Bool(true)),
+                        });
+                    }
+                    stmts.push(MirStmt::Break);
+                } else {
+                    stmts.push(stmt);
+                }
+                found_ret = true;
+                diverged = true;
+                break;
+            }
+            MirStmt::Break | MirStmt::Continue => {
+                stmts.push(stmt);
+                diverged = true;
+                break;
+            }
+            MirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                let (s_ret, s_div) = rewrite_diverging_expr(
+                    start,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= s_ret;
+                if s_div {
+                    let e = std::mem::replace(start, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let (e_ret, e_div) =
+                    rewrite_diverging_expr(end, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= e_ret;
+                if e_div {
+                    let s = std::mem::replace(start, MirExpr::Literal(MirConst::Unit));
+                    emit_discard_expr(s, stmts);
+                    let e = std::mem::replace(end, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let (loop_had_ret, _) =
+                    rewrite_diverging_stmts(body, ret_flag, true, isolate_returns, enum_variants);
+                stmts.push(stmt);
+                if loop_had_ret {
+                    found_ret = true;
+                    if isolate_returns && let Some(flag) = ret_flag {
+                        stmts.push(MirStmt::If {
+                            cond: MirExpr::Local {
+                                name: flag.to_owned(),
+                                ty: MirType::Bool,
+                            },
+                            then_body: vec![MirStmt::Break],
+                            else_body: Vec::new(),
+                        });
+                    }
+                }
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let (c_ret, c_div) =
+                    rewrite_diverging_expr(cond, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= c_ret;
+                if c_div {
+                    let e = std::mem::replace(cond, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let (t_ret, t_div) = rewrite_diverging_stmts(
+                    then_body,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                let (e_ret, e_div) = rewrite_diverging_stmts(
+                    else_body,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= t_ret | e_ret;
+                let is_synth_blk =
+                    matches!(cond, MirExpr::Literal(MirConst::Bool(true))) && else_body.is_empty();
+                let has_else = !else_body.is_empty();
+                stmts.push(stmt);
+                if (is_synth_blk && t_div) || (has_else && t_div && e_div) {
+                    diverged = true;
+                    break;
+                }
+            }
+            MirStmt::Match {
+                scrutinee,
+                scrutinee_ty,
+                arms,
+            } => {
+                let (s_ret, s_div) = rewrite_diverging_expr(
+                    scrutinee,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= s_ret;
+                if s_div {
+                    let e = std::mem::replace(scrutinee, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let mut arm_divs = Vec::with_capacity(arms.len());
+                for (_, body) in arms.iter_mut() {
+                    let (a_ret, a_div) = rewrite_diverging_stmts(
+                        body,
+                        ret_flag,
+                        in_loop,
+                        isolate_returns,
+                        enum_variants,
+                    );
+                    found_ret |= a_ret;
+                    arm_divs.push(a_div);
+                }
+                let pats_and_divs: Vec<(&MirPattern, bool)> =
+                    arms.iter().map(|(p, _)| p).zip(arm_divs).collect();
+                let all_div = match_arms_diverge(scrutinee_ty, &pats_and_divs, enum_variants);
+                stmts.push(stmt);
+                if all_div {
+                    diverged = true;
+                    break;
+                }
+            }
+            MirStmt::LetPat {
+                expr, else_body, ..
+            } => {
+                let (e_ret, e_div) =
+                    rewrite_diverging_expr(expr, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= e_ret;
+                if let Some(eb) = else_body {
+                    let (eb_ret, _) = rewrite_diverging_stmts(
+                        eb,
+                        ret_flag,
+                        in_loop,
+                        isolate_returns,
+                        enum_variants,
+                    );
+                    found_ret |= eb_ret;
+                }
+                if e_div {
+                    let e = std::mem::replace(expr, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::Let { expr, .. } => {
+                let (e_ret, e_div) =
+                    rewrite_diverging_expr(expr, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= e_ret;
+                if e_div {
+                    let e = std::mem::replace(expr, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::Assign { target, expr, .. } => {
+                let (lv_ret, lv_div) = rewrite_diverging_lvalue(
+                    target,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= lv_ret;
+                if lv_div {
+                    flatten_lvalue_diverging(target, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let (e_ret, e_div) =
+                    rewrite_diverging_expr(expr, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= e_ret;
+                if e_div {
+                    let e = std::mem::replace(expr, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::Spawn(sp) => {
+                let (s_ret, s_div) =
+                    rewrite_diverging_spawn(sp, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= s_ret;
+                if s_div {
+                    flatten_spawn_diverging(sp, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::SpawnBatch {
+                start, end, item, ..
+            } => {
+                let (s_ret, s_div) = rewrite_diverging_expr(
+                    start,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= s_ret;
+                if s_div {
+                    let e = std::mem::replace(start, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let (e_ret, e_div) =
+                    rewrite_diverging_expr(end, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= e_ret;
+                if e_div {
+                    let s = std::mem::replace(start, MirExpr::Literal(MirConst::Unit));
+                    emit_discard_expr(s, stmts);
+                    let e = std::mem::replace(end, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let _ = rewrite_diverging_spawn(item, None, false, false, enum_variants);
+                stmts.push(stmt);
+            }
+            MirStmt::Insert { entity, comps } => {
+                let (e_ret, e_div) = rewrite_diverging_expr(
+                    entity,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= e_ret;
+                if e_div {
+                    let e = std::mem::replace(entity, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let mut div = false;
+                for c in comps.iter_mut() {
+                    for (_, e) in &mut c.field_writes {
+                        let (fw_ret, fw_div) = rewrite_diverging_expr(
+                            e,
+                            ret_flag,
+                            in_loop,
+                            isolate_returns,
+                            enum_variants,
+                        );
+                        found_ret |= fw_ret;
+                        div |= fw_div;
+                    }
+                }
+                if div {
+                    let ent = std::mem::replace(entity, MirExpr::Literal(MirConst::Unit));
+                    emit_discard_expr(ent, stmts);
+                    'outer: for c in comps.iter_mut() {
+                        for (_, e) in &mut c.field_writes {
+                            let owned = std::mem::replace(e, MirExpr::Literal(MirConst::Unit));
+                            if expr_diverges(&owned, enum_variants) {
+                                flatten_diverging_expr(owned, enum_variants, stmts);
+                                break 'outer;
+                            }
+                            emit_discard_expr(owned, stmts);
+                        }
+                    }
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::Remove { entity, .. } | MirStmt::Despawn { entity } => {
+                let (e_ret, e_div) = rewrite_diverging_expr(
+                    entity,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= e_ret;
+                if e_div {
+                    let e = std::mem::replace(entity, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(e, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+                let (s_ret, s_div) =
+                    rewrite_diverging_expr(src, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= s_ret;
+                if s_div {
+                    let s = std::mem::replace(src, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(s, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                let (d_ret, d_div) =
+                    rewrite_diverging_expr(dst, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= d_ret;
+                if d_div {
+                    let s = std::mem::replace(src, MirExpr::Literal(MirConst::Unit));
+                    emit_discard_expr(s, stmts);
+                    let d = std::mem::replace(dst, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(d, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::Trigger {
+                target, payload, ..
+            } => {
+                let mut t_div_flag = false;
+                if let Some(t) = target {
+                    let (t_ret, t_div) = rewrite_diverging_expr(
+                        t,
+                        ret_flag,
+                        in_loop,
+                        isolate_returns,
+                        enum_variants,
+                    );
+                    found_ret |= t_ret;
+                    t_div_flag = t_div;
+                }
+                if t_div_flag {
+                    if let Some(t) = target.take() {
+                        flatten_diverging_expr(t, enum_variants, stmts);
+                    }
+                    diverged = true;
+                    break;
+                }
+                let (p_ret, p_div) = rewrite_diverging_expr(
+                    payload,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= p_ret;
+                if p_div {
+                    if let Some(t) = target.take() {
+                        emit_discard_expr(t, stmts);
+                    }
+                    let p = std::mem::replace(payload, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(p, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::SendMsg { payload, .. } => {
+                let (p_ret, p_div) = rewrite_diverging_expr(
+                    payload,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found_ret |= p_ret;
+                if p_div {
+                    let p = std::mem::replace(payload, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(p, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+                let mut div = false;
+                for a in args.iter_mut() {
+                    let (a_ret, a_div) = rewrite_diverging_expr(
+                        a,
+                        ret_flag,
+                        in_loop,
+                        isolate_returns,
+                        enum_variants,
+                    );
+                    found_ret |= a_ret;
+                    div |= a_div;
+                }
+                if div {
+                    for a in std::mem::take(args) {
+                        if expr_diverges(&a, enum_variants) {
+                            flatten_diverging_expr(a, enum_variants, stmts);
+                            break;
+                        }
+                        emit_discard_expr(a, stmts);
+                    }
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::Assert { cond, .. } => {
+                let (c_ret, c_div) =
+                    rewrite_diverging_expr(cond, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= c_ret;
+                if c_div {
+                    let c = std::mem::replace(cond, MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(c, enum_variants, stmts);
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::QueryChain(q) => {
+                let (q_ret, q_div) =
+                    rewrite_diverging_query(q, ret_flag, in_loop, isolate_returns, enum_variants);
+                found_ret |= q_ret;
+                if q_div {
+                    if let MirStmt::QueryChain(owned_q) = stmt {
+                        flatten_diverging_query(*owned_q, enum_variants, stmts);
+                    }
+                    diverged = true;
+                    break;
+                }
+                stmts.push(stmt);
+            }
+            MirStmt::SetState { .. } => {
+                stmts.push(stmt);
+            }
+        }
+    }
+    (found_ret, diverged)
+}
+
+fn rewrite_diverging_query(
+    q: &mut MirQueryChain,
+    ret_flag: Option<&str>,
+    in_loop: bool,
+    isolate_returns: bool,
+    enum_variants: &dyn EnumVariantLookup,
+) -> (bool, bool) {
+    let mut found_ret = false;
+    if let Some(et) = &mut q.entity_target {
+        let (r, d) = rewrite_diverging_expr(et, ret_flag, in_loop, isolate_returns, enum_variants);
+        found_ret |= r;
+        if d {
+            return (found_ret, true);
+        }
+    }
+    if let Some(nt) = &mut q.named_target {
+        let (r, d) = rewrite_diverging_expr(nt, ret_flag, in_loop, isolate_returns, enum_variants);
+        found_ret |= r;
+        if d && q.entity_target.is_none() {
+            return (found_ret, true);
+        }
+    }
+    if let Some(flt) = &mut q.filter {
+        let _ = rewrite_diverging_expr(flt, None, false, false, enum_variants);
+    }
+    match &mut q.sink {
+        MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+            let _ = rewrite_diverging_stmts(body, None, false, false, enum_variants);
+        }
+        MirSink::SpawnBatch { item, .. } => {
+            let _ = rewrite_diverging_spawn(item, None, false, false, enum_variants);
+        }
+        MirSink::Trigger {
+            payload, target, ..
+        } => {
+            if let Some(t) = target {
+                let _ = rewrite_diverging_expr(t, None, false, false, enum_variants);
+            }
+            let _ = rewrite_diverging_expr(payload, None, false, false, enum_variants);
+        }
+        MirSink::SendMsg { payload, .. } | MirSink::Any { expr: payload } => {
+            let _ = rewrite_diverging_expr(payload, None, false, false, enum_variants);
+        }
+        MirSink::Reduce { init, expr, .. } => {
+            let (ir, id) =
+                rewrite_diverging_expr(init, ret_flag, in_loop, isolate_returns, enum_variants);
+            found_ret |= ir;
+            let _ = rewrite_diverging_expr(expr, None, false, false, enum_variants);
+            if id {
+                return (found_ret, true);
+            }
+        }
+        MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => {}
+    }
+    (found_ret, false)
+}
+
+fn flatten_diverging_query(
+    mut q: MirQueryChain,
+    enum_variants: &dyn EnumVariantLookup,
+    out: &mut Vec<MirStmt>,
+) {
+    let has_entity = q.entity_target.is_some();
+    if let Some(et) = q.entity_target.take() {
+        if expr_diverges(&et, enum_variants) {
+            flatten_diverging_expr(et, enum_variants, out);
+            return;
+        }
+        emit_discard_expr(et, out);
+    }
+    if !has_entity && let Some(nt) = q.named_target.take() {
+        if expr_diverges(&nt, enum_variants) {
+            flatten_diverging_expr(nt, enum_variants, out);
+            return;
+        }
+        emit_discard_expr(nt, out);
+    }
+    if let MirSink::Reduce { init, .. } = q.sink
+        && expr_diverges(&init, enum_variants)
+    {
+        if let Some(nt) = q.named_target.take() {
+            emit_discard_expr(nt, out);
+        }
+        flatten_diverging_expr(init, enum_variants, out);
+    }
+}
+
+fn rewrite_diverging_spawn(
+    sp: &mut MirSpawn,
+    ret_flag: Option<&str>,
+    in_loop: bool,
+    isolate_returns: bool,
+    enum_variants: &dyn EnumVariantLookup,
+) -> (bool, bool) {
+    let mut found = false;
+    let mut div = false;
+    for c in &mut sp.comps {
+        for (_, e) in &mut c.field_writes {
+            let (r, d) =
+                rewrite_diverging_expr(e, ret_flag, in_loop, isolate_returns, enum_variants);
+            found |= r;
+            div |= d;
+        }
+    }
+    for ch in &mut sp.children {
+        let (r, d) = rewrite_diverging_spawn(ch, ret_flag, in_loop, isolate_returns, enum_variants);
+        found |= r;
+        div |= d;
+    }
+    (found, div)
+}
+
+fn rewrite_diverging_lvalue(
+    lv: &mut MirLValue,
+    ret_flag: Option<&str>,
+    in_loop: bool,
+    isolate_returns: bool,
+    enum_variants: &dyn EnumVariantLookup,
+) -> (bool, bool) {
+    match lv {
+        MirLValue::Field { base, .. } => {
+            rewrite_diverging_lvalue(base, ret_flag, in_loop, isolate_returns, enum_variants)
+        }
+        MirLValue::Index { base, index, .. } => {
+            let (br, bd) =
+                rewrite_diverging_lvalue(base, ret_flag, in_loop, isolate_returns, enum_variants);
+            let (ir, id) =
+                rewrite_diverging_expr(index, ret_flag, in_loop, isolate_returns, enum_variants);
+            (br | ir, bd | id)
+        }
+        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {
+            (false, false)
+        }
+    }
+}
+
+fn is_synthetic_block_if_expr(
+    cond: &MirExpr,
+    else_body: &[MirStmt],
+    else_val: Option<&MirExpr>,
+) -> bool {
+    matches!(cond, MirExpr::Literal(MirConst::Bool(true)))
+        && else_body.is_empty()
+        && else_val.is_none()
+}
+
+fn rewrite_diverging_expr(
+    expr: &mut MirExpr,
+    ret_flag: Option<&str>,
+    in_loop: bool,
+    isolate_returns: bool,
+    enum_variants: &dyn EnumVariantLookup,
+) -> (bool, bool) {
+    match expr {
+        MirExpr::IfExpr {
+            cond,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ..
+        } => {
+            let (mut found, c_div) =
+                rewrite_diverging_expr(cond, ret_flag, in_loop, isolate_returns, enum_variants);
+            let (tb_ret, tb_div) = rewrite_diverging_stmts(
+                then_body,
+                ret_flag,
+                in_loop,
+                isolate_returns,
+                enum_variants,
+            );
+            found |= tb_ret;
+            let then_div = if tb_div {
+                *then_val = None;
+                true
+            } else if let Some(v) = then_val {
+                let (vr, vd) =
+                    rewrite_diverging_expr(v, ret_flag, in_loop, isolate_returns, enum_variants);
+                found |= vr;
+                if vd {
+                    let tv = std::mem::replace(v.as_mut(), MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(tv, enum_variants, then_body);
+                    *then_val = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let (eb_ret, eb_div) = rewrite_diverging_stmts(
+                else_body,
+                ret_flag,
+                in_loop,
+                isolate_returns,
+                enum_variants,
+            );
+            found |= eb_ret;
+            let else_div = if eb_div {
+                *else_val = None;
+                true
+            } else if let Some(v) = else_val {
+                let (vr, vd) =
+                    rewrite_diverging_expr(v, ret_flag, in_loop, isolate_returns, enum_variants);
+                found |= vr;
+                if vd {
+                    let ev = std::mem::replace(v.as_mut(), MirExpr::Literal(MirConst::Unit));
+                    flatten_diverging_expr(ev, enum_variants, else_body);
+                    *else_val = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let div = if is_synthetic_block_if_expr(cond, else_body, else_val.as_deref()) {
+                then_div
+            } else {
+                c_div || (then_div && else_div)
+            };
+            (found, div)
+        }
+        MirExpr::MatchExpr {
+            scrutinee,
+            scrutinee_ty,
+            arms,
+            ..
+        } => {
+            let (mut found, s_div) = rewrite_diverging_expr(
+                scrutinee,
+                ret_flag,
+                in_loop,
+                isolate_returns,
+                enum_variants,
+            );
+            let mut arm_divs = Vec::with_capacity(arms.len());
+            for (_, body, val) in arms.iter_mut() {
+                let (b_ret, b_div) = rewrite_diverging_stmts(
+                    body,
+                    ret_flag,
+                    in_loop,
+                    isolate_returns,
+                    enum_variants,
+                );
+                found |= b_ret;
+                let a_div = if b_div {
+                    *val = None;
+                    true
+                } else if let Some(v) = val {
+                    let (vr, vd) = rewrite_diverging_expr(
+                        v,
+                        ret_flag,
+                        in_loop,
+                        isolate_returns,
+                        enum_variants,
+                    );
+                    found |= vr;
+                    if vd {
+                        let av = std::mem::replace(v.as_mut(), MirExpr::Literal(MirConst::Unit));
+                        flatten_diverging_expr(av, enum_variants, body);
+                        *val = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                arm_divs.push(a_div);
+            }
+            let pats_and_divs: Vec<(&MirPattern, bool)> =
+                arms.iter().map(|(p, _, _)| p).zip(arm_divs).collect();
+            let arms_div = match_arms_diverge(scrutinee_ty, &pats_and_divs, enum_variants);
+            (found, s_div || arms_div)
+        }
+        MirExpr::Field { base, .. }
+        | MirExpr::Swizzle { base, .. }
+        | MirExpr::Cast { expr: base, .. }
+        | MirExpr::Unary { expr: base, .. }
+        | MirExpr::OptionSome { expr: base, .. }
+        | MirExpr::InlineStrMethod { expr: base, .. }
+        | MirExpr::GlobalTransformMethod { expr: base, .. } => {
+            rewrite_diverging_expr(base, ret_flag, in_loop, isolate_returns, enum_variants)
+        }
+        MirExpr::Index { base, index, .. } => {
+            let (br, bd) =
+                rewrite_diverging_expr(base, ret_flag, in_loop, isolate_returns, enum_variants);
+            let (ir, id) =
+                rewrite_diverging_expr(index, ret_flag, in_loop, isolate_returns, enum_variants);
+            (br | ir, bd | id)
+        }
+        MirExpr::Binary { op, lhs, rhs, ty } => {
+            let (lr, ld) =
+                rewrite_diverging_expr(lhs, ret_flag, in_loop, isolate_returns, enum_variants);
+            let (rr, rd) =
+                rewrite_diverging_expr(rhs, ret_flag, in_loop, isolate_returns, enum_variants);
+            if matches!(op, BinOp::And | BinOp::Or) {
+                if !ld && rd {
+                    let cond = std::mem::replace(lhs.as_mut(), MirExpr::Literal(MirConst::Unit));
+                    let div_rhs = std::mem::replace(rhs.as_mut(), MirExpr::Literal(MirConst::Unit));
+                    let mut div_stmts = Vec::new();
+                    flatten_diverging_expr(div_rhs, enum_variants, &mut div_stmts);
+                    let is_and = *op == BinOp::And;
+                    let (then_body, else_body) = if is_and {
+                        (div_stmts, Vec::new())
+                    } else {
+                        (Vec::new(), div_stmts)
+                    };
+                    *expr = MirExpr::IfExpr {
+                        cond: Box::new(cond),
+                        then_body,
+                        then_val: if is_and {
+                            None
+                        } else {
+                            Some(Box::new(MirExpr::Literal(MirConst::Bool(true))))
+                        },
+                        else_body,
+                        else_val: if is_and {
+                            Some(Box::new(MirExpr::Literal(MirConst::Bool(false))))
+                        } else {
+                            None
+                        },
+                        ty: ty.clone(),
+                    };
+                    return (lr | rr, false);
+                }
+                return (lr | rr, ld);
+            }
+            (lr | rr, ld | rd)
+        }
+        MirExpr::OptionMethod { expr, default, .. } => {
+            let (mut found, mut div) =
+                rewrite_diverging_expr(expr, ret_flag, in_loop, isolate_returns, enum_variants);
+            if let Some(d) = default {
+                let (dr, dd) =
+                    rewrite_diverging_expr(d, ret_flag, in_loop, isolate_returns, enum_variants);
+                found |= dr;
+                div |= dd;
+            }
+            (found, div)
+        }
+        MirExpr::ConstructVec { elems, .. }
+        | MirExpr::ConstructMat { elems }
+        | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
+        | MirExpr::MathIntrinsic { args: elems, .. }
+        | MirExpr::ExternFnCall { args: elems, .. }
+        | MirExpr::HelperFnCall { args: elems, .. } => {
+            let mut found = false;
+            let mut div = false;
+            for e in elems {
+                let (er, ed) =
+                    rewrite_diverging_expr(e, ret_flag, in_loop, isolate_returns, enum_variants);
+                found |= er;
+                div |= ed;
+            }
+            (found, div)
+        }
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
+            let mut found = false;
+            let mut div = false;
+            for (_, e) in field_writes {
+                let (er, ed) =
+                    rewrite_diverging_expr(e, ret_flag, in_loop, isolate_returns, enum_variants);
+                found |= er;
+                div |= ed;
+            }
+            (found, div)
+        }
+        MirExpr::FrameTimeWrappedSecs { period, .. } => {
+            rewrite_diverging_expr(period, ret_flag, in_loop, isolate_returns, enum_variants)
+        }
+        MirExpr::QueryExpr(q) => {
+            rewrite_diverging_query(q, ret_flag, in_loop, isolate_returns, enum_variants)
+        }
+        MirExpr::Literal(_)
+        | MirExpr::Local { .. }
+        | MirExpr::StateHandle(_)
+        | MirExpr::QueryEntity(_)
+        | MirExpr::QueryColRead { .. }
+        | MirExpr::QueryOptIsSome { .. }
+        | MirExpr::ResRead { .. }
+        | MirExpr::EventPayload(_)
+        | MirExpr::EventTarget
+        | MirExpr::InState { .. }
+        | MirExpr::OptionNone { .. }
+        | MirExpr::InputMethod { .. } => (false, false),
+    }
+}
+
+fn emit_discard_expr(expr: MirExpr, out: &mut Vec<MirStmt>) {
+    match expr {
+        MirExpr::Literal(_) => {}
+        MirExpr::QueryExpr(q) => out.push(MirStmt::QueryChain(q)),
+        other => {
+            let ty = other.ty();
+            if ty == MirType::Unit {
+                push_tail_expr_as_stmt(other, out);
+            } else {
+                out.push(MirStmt::Let {
+                    name: "_".into(),
+                    ty,
+                    mutable: false,
+                    expr: other,
+                });
+            }
+        }
+    }
+}
+
+fn stmts_diverge(stmts: &[MirStmt], enum_variants: &dyn EnumVariantLookup) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    match last {
+        MirStmt::Break | MirStmt::Continue | MirStmt::Return(_) => true,
+        MirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_diverges(cond, enum_variants)
+                || (matches!(cond, MirExpr::Literal(MirConst::Bool(true)))
+                    && else_body.is_empty()
+                    && stmts_diverge(then_body, enum_variants))
+                || (!else_body.is_empty()
+                    && stmts_diverge(then_body, enum_variants)
+                    && stmts_diverge(else_body, enum_variants))
+        }
+        MirStmt::Match {
+            scrutinee,
+            scrutinee_ty,
+            arms,
+        } => {
+            if expr_diverges(scrutinee, enum_variants) {
+                return true;
+            }
+            let pats_and_divs: Vec<(&MirPattern, bool)> = arms
+                .iter()
+                .map(|(p, b)| (p, stmts_diverge(b, enum_variants)))
+                .collect();
+            match_arms_diverge(scrutinee_ty, &pats_and_divs, enum_variants)
+        }
+        _ => false,
+    }
+}
+
+fn expr_diverges(expr: &MirExpr, enum_variants: &dyn EnumVariantLookup) -> bool {
+    match expr {
+        MirExpr::IfExpr {
+            cond,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ..
+        } => {
+            if expr_diverges(cond, enum_variants) {
+                return true;
+            }
+            let td = stmts_diverge(then_body, enum_variants)
+                || then_val
+                    .as_deref()
+                    .is_some_and(|v| expr_diverges(v, enum_variants));
+            if is_synthetic_block_if_expr(cond, else_body, else_val.as_deref()) {
+                return td;
+            }
+            let ed = stmts_diverge(else_body, enum_variants)
+                || else_val
+                    .as_deref()
+                    .is_some_and(|v| expr_diverges(v, enum_variants));
+            td && ed
+        }
+        MirExpr::MatchExpr {
+            scrutinee,
+            scrutinee_ty,
+            arms,
+            ..
+        } => {
+            if expr_diverges(scrutinee, enum_variants) {
+                return true;
+            }
+            let pats_and_divs: Vec<(&MirPattern, bool)> = arms
+                .iter()
+                .map(|(p, b, v)| {
+                    let d = stmts_diverge(b, enum_variants)
+                        || v.as_deref()
+                            .is_some_and(|ve| expr_diverges(ve, enum_variants));
+                    (p, d)
+                })
+                .collect();
+            match_arms_diverge(scrutinee_ty, &pats_and_divs, enum_variants)
+        }
+        MirExpr::QueryExpr(q) => {
+            q.entity_target
+                .as_ref()
+                .is_some_and(|e| expr_diverges(e, enum_variants))
+                || (q.entity_target.is_none()
+                    && q.named_target
+                        .as_ref()
+                        .is_some_and(|e| expr_diverges(e, enum_variants)))
+                || matches!(&q.sink, MirSink::Reduce { init, .. } if expr_diverges(init, enum_variants))
+        }
+        MirExpr::Field { base, .. }
+        | MirExpr::Swizzle { base, .. }
+        | MirExpr::Cast { expr: base, .. }
+        | MirExpr::Unary { expr: base, .. }
+        | MirExpr::OptionSome { expr: base, .. }
+        | MirExpr::InlineStrMethod { expr: base, .. }
+        | MirExpr::GlobalTransformMethod { expr: base, .. } => expr_diverges(base, enum_variants),
+        MirExpr::Index { base, index, .. } => {
+            expr_diverges(base, enum_variants) || expr_diverges(index, enum_variants)
+        }
+        MirExpr::Binary { op, lhs, rhs, .. } => {
+            if matches!(op, BinOp::And | BinOp::Or) {
+                expr_diverges(lhs, enum_variants)
+            } else {
+                expr_diverges(lhs, enum_variants) || expr_diverges(rhs, enum_variants)
+            }
+        }
+        MirExpr::OptionMethod { expr, default, .. } => {
+            expr_diverges(expr, enum_variants)
+                || default
+                    .as_deref()
+                    .is_some_and(|d| expr_diverges(d, enum_variants))
+        }
+        MirExpr::ConstructVec { elems, .. }
+        | MirExpr::ConstructMat { elems }
+        | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
+        | MirExpr::MathIntrinsic { args: elems, .. }
+        | MirExpr::ExternFnCall { args: elems, .. }
+        | MirExpr::HelperFnCall { args: elems, .. } => {
+            elems.iter().any(|e| expr_diverges(e, enum_variants))
+        }
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => field_writes
+            .iter()
+            .any(|(_, e)| expr_diverges(e, enum_variants)),
+        _ => false,
+    }
+}
+
+fn flatten_diverging_expr(
+    expr: MirExpr,
+    enum_variants: &dyn EnumVariantLookup,
+    out: &mut Vec<MirStmt>,
+) {
+    match expr {
+        MirExpr::IfExpr {
+            cond,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ty,
+        } => {
+            if expr_diverges(&cond, enum_variants) {
+                flatten_diverging_expr(*cond, enum_variants, out);
+            } else if is_synthetic_block_if_expr(&cond, &else_body, else_val.as_deref()) {
+                out.extend(then_body);
+                if let Some(v) = then_val {
+                    if expr_diverges(&v, enum_variants) {
+                        flatten_diverging_expr(*v, enum_variants, out);
+                    } else {
+                        emit_discard_expr(*v, out);
+                    }
+                }
+            } else {
+                push_tail_expr_as_stmt(
+                    MirExpr::IfExpr {
+                        cond,
+                        then_body,
+                        then_val,
+                        else_body,
+                        else_val,
+                        ty,
+                    },
+                    out,
+                );
+            }
+        }
+        MirExpr::MatchExpr {
+            scrutinee,
+            scrutinee_ty,
+            arms,
+            ty,
+        } => {
+            if expr_diverges(&scrutinee, enum_variants) {
+                flatten_diverging_expr(*scrutinee, enum_variants, out);
+            } else {
+                push_tail_expr_as_stmt(
+                    MirExpr::MatchExpr {
+                        scrutinee,
+                        scrutinee_ty,
+                        arms,
+                        ty,
+                    },
+                    out,
+                );
+            }
+        }
+        MirExpr::Field { base, .. }
+        | MirExpr::Swizzle { base, .. }
+        | MirExpr::Cast { expr: base, .. }
+        | MirExpr::Unary { expr: base, .. }
+        | MirExpr::OptionSome { expr: base, .. }
+        | MirExpr::InlineStrMethod { expr: base, .. }
+        | MirExpr::GlobalTransformMethod { expr: base, .. } => {
+            flatten_diverging_expr(*base, enum_variants, out);
+        }
+        MirExpr::Index { base, index, .. }
+        | MirExpr::Binary {
+            lhs: base,
+            rhs: index,
+            ..
+        } => {
+            if expr_diverges(&base, enum_variants) {
+                flatten_diverging_expr(*base, enum_variants, out);
+            } else {
+                emit_discard_expr(*base, out);
+                flatten_diverging_expr(*index, enum_variants, out);
+            }
+        }
+        MirExpr::OptionMethod { expr, default, .. } => {
+            if expr_diverges(&expr, enum_variants) {
+                flatten_diverging_expr(*expr, enum_variants, out);
+            } else {
+                emit_discard_expr(*expr, out);
+                if let Some(d) = default {
+                    flatten_diverging_expr(*d, enum_variants, out);
+                }
+            }
+        }
+        MirExpr::ConstructVec { elems, .. }
+        | MirExpr::ConstructMat { elems }
+        | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
+        | MirExpr::MathIntrinsic { args: elems, .. }
+        | MirExpr::ExternFnCall { args: elems, .. }
+        | MirExpr::HelperFnCall { args: elems, .. } => {
+            for e in elems {
+                if expr_diverges(&e, enum_variants) {
+                    flatten_diverging_expr(e, enum_variants, out);
+                    break;
+                }
+                emit_discard_expr(e, out);
+            }
+        }
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
+            for (_, e) in field_writes {
+                if expr_diverges(&e, enum_variants) {
+                    flatten_diverging_expr(e, enum_variants, out);
+                    break;
+                }
+                emit_discard_expr(e, out);
+            }
+        }
+        MirExpr::QueryExpr(q) => flatten_diverging_query(*q, enum_variants, out),
+        other => emit_discard_expr(other, out),
+    }
+}
+
+fn flatten_lvalue_diverging(
+    lv: &mut MirLValue,
+    enum_variants: &dyn EnumVariantLookup,
+    out: &mut Vec<MirStmt>,
+) {
+    match lv {
+        MirLValue::Field { base, .. } => flatten_lvalue_diverging(base, enum_variants, out),
+        MirLValue::Index { base, index, .. } => {
+            if lvalue_diverges(base, enum_variants) {
+                flatten_lvalue_diverging(base, enum_variants, out);
+            } else {
+                let idx = std::mem::replace(index.as_mut(), MirExpr::Literal(MirConst::Unit));
+                flatten_diverging_expr(idx, enum_variants, out);
+            }
+        }
+        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
+    }
+}
+
+fn lvalue_diverges(lv: &MirLValue, enum_variants: &dyn EnumVariantLookup) -> bool {
+    match lv {
+        MirLValue::Field { base, .. } => lvalue_diverges(base, enum_variants),
+        MirLValue::Index { base, index, .. } => {
+            lvalue_diverges(base, enum_variants) || expr_diverges(index, enum_variants)
+        }
+        MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => false,
+    }
+}
+
+fn spawn_diverges(sp: &MirSpawn, enum_variants: &dyn EnumVariantLookup) -> bool {
+    sp.comps.iter().any(|c| {
+        c.field_writes
+            .iter()
+            .any(|(_, e)| expr_diverges(e, enum_variants))
+    }) || sp
+        .children
+        .iter()
+        .any(|ch| spawn_diverges(ch, enum_variants))
+}
+
+fn flatten_spawn_diverging(
+    sp: &mut MirSpawn,
+    enum_variants: &dyn EnumVariantLookup,
+    out: &mut Vec<MirStmt>,
+) {
+    for c in &mut sp.comps {
+        for (_, e) in &mut c.field_writes {
+            let owned = std::mem::replace(e, MirExpr::Literal(MirConst::Unit));
+            if expr_diverges(&owned, enum_variants) {
+                flatten_diverging_expr(owned, enum_variants, out);
+                return;
+            }
+            emit_discard_expr(owned, out);
+        }
+    }
+    for ch in &mut sp.children {
+        if spawn_diverges(ch, enum_variants) {
+            flatten_spawn_diverging(ch, enum_variants, out);
+            return;
+        }
+        emit_discard_spawn(ch, out);
+    }
+}
+
+fn emit_discard_spawn(sp: &mut MirSpawn, out: &mut Vec<MirStmt>) {
+    for c in &mut sp.comps {
+        for (_, e) in &mut c.field_writes {
+            let owned = std::mem::replace(e, MirExpr::Literal(MirConst::Unit));
+            emit_discard_expr(owned, out);
+        }
+    }
+    for ch in &mut sp.children {
+        emit_discard_spawn(ch, out);
+    }
+}
+
+fn sync_and_compact_queries(body: &mut [MirStmt], queries: &mut Vec<MirQueryChain>) {
+    if queries.is_empty() {
+        return;
+    }
+    fn collect_stmt_q(stmt: &MirStmt, seen: &mut BTreeMap<u32, MirQueryChain>) {
+        match stmt {
+            MirStmt::QueryChain(q) => collect_query(q, seen),
+            MirStmt::Let { expr, .. }
+            | MirStmt::SendMsg { payload: expr, .. }
+            | MirStmt::Despawn { entity: expr }
+            | MirStmt::Remove { entity: expr, .. }
+            | MirStmt::Return(Some(expr))
+            | MirStmt::Assert { cond: expr, .. } => collect_expr_q(expr, seen),
+            MirStmt::LetPat {
+                expr, else_body, ..
+            } => {
+                collect_expr_q(expr, seen);
+                if let Some(eb) = else_body {
+                    eb.iter().for_each(|s| collect_stmt_q(s, seen));
+                }
+            }
+            MirStmt::Assign { target, expr, .. } => {
+                collect_lv_q(target, seen);
+                collect_expr_q(expr, seen);
+            }
+            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+                collect_expr_q(src, seen);
+                collect_expr_q(dst, seen);
+            }
+            MirStmt::Trigger {
+                target, payload, ..
+            } => {
+                if let Some(t) = target {
+                    collect_expr_q(t, seen);
+                }
+                collect_expr_q(payload, seen);
+            }
+            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+                args.iter().for_each(|a| collect_expr_q(a, seen));
+            }
+            MirStmt::Spawn(sp) => collect_spawn_q(sp, seen),
+            MirStmt::SpawnBatch {
+                start, end, item, ..
+            } => {
+                collect_expr_q(start, seen);
+                collect_expr_q(end, seen);
+                collect_spawn_q(item, seen);
+            }
+            MirStmt::Insert { entity, comps } => {
+                collect_expr_q(entity, seen);
+                for c in comps {
+                    for (_, e) in &c.field_writes {
+                        collect_expr_q(e, seen);
+                    }
+                }
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_expr_q(cond, seen);
+                then_body.iter().for_each(|s| collect_stmt_q(s, seen));
+                else_body.iter().for_each(|s| collect_stmt_q(s, seen));
+            }
+            MirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_q(scrutinee, seen);
+                for (_, b) in arms {
+                    b.iter().for_each(|s| collect_stmt_q(s, seen));
+                }
+            }
+            MirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_expr_q(start, seen);
+                collect_expr_q(end, seen);
+                body.iter().for_each(|s| collect_stmt_q(s, seen));
+            }
+            MirStmt::SetState { .. }
+            | MirStmt::Break
+            | MirStmt::Continue
+            | MirStmt::Return(None) => {}
+        }
+    }
+    fn collect_query(q: &MirQueryChain, seen: &mut BTreeMap<u32, MirQueryChain>) {
+        seen.insert(q.query_idx, q.clone());
+        if let Some(nt) = &q.named_target {
+            collect_expr_q(nt, seen);
+        }
+        if let Some(et) = &q.entity_target {
+            collect_expr_q(et, seen);
+        }
+        if let Some(rt) = &q.relation_target {
+            collect_expr_q(&rt.target_expr, seen);
+        }
+        if let Some(f) = &q.filter {
+            collect_expr_q(f, seen);
+        }
+        match &q.sink {
+            MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                body.iter().for_each(|s| collect_stmt_q(s, seen));
+            }
+            MirSink::SpawnBatch { item, .. } => collect_spawn_q(item, seen),
+            MirSink::Trigger {
+                payload, target, ..
+            } => {
+                if let Some(t) = target {
+                    collect_expr_q(t, seen);
+                }
+                collect_expr_q(payload, seen);
+            }
+            MirSink::SendMsg { payload, .. } | MirSink::Any { expr: payload } => {
+                collect_expr_q(payload, seen);
+            }
+            MirSink::Reduce { init, expr, .. } => {
+                collect_expr_q(init, seen);
+                collect_expr_q(expr, seen);
+            }
+            MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => {}
+        }
+    }
+    fn collect_spawn_q(sp: &MirSpawn, seen: &mut BTreeMap<u32, MirQueryChain>) {
+        for c in &sp.comps {
+            for (_, e) in &c.field_writes {
+                collect_expr_q(e, seen);
+            }
+        }
+        for ch in &sp.children {
+            collect_spawn_q(ch, seen);
+        }
+    }
+    fn collect_lv_q(lv: &MirLValue, seen: &mut BTreeMap<u32, MirQueryChain>) {
+        match lv {
+            MirLValue::Field { base, .. } => collect_lv_q(base, seen),
+            MirLValue::Index { base, index, .. } => {
+                collect_lv_q(base, seen);
+                collect_expr_q(index, seen);
+            }
+            MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => {}
+        }
+    }
+    fn collect_expr_q(expr: &MirExpr, seen: &mut BTreeMap<u32, MirQueryChain>) {
+        match expr {
+            MirExpr::QueryExpr(q) => collect_query(q, seen),
+            MirExpr::IfExpr {
+                cond,
+                then_body,
+                then_val,
+                else_body,
+                else_val,
+                ..
+            } => {
+                collect_expr_q(cond, seen);
+                then_body.iter().for_each(|s| collect_stmt_q(s, seen));
+                if let Some(v) = then_val {
+                    collect_expr_q(v, seen);
+                }
+                else_body.iter().for_each(|s| collect_stmt_q(s, seen));
+                if let Some(v) = else_val {
+                    collect_expr_q(v, seen);
+                }
+            }
+            MirExpr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_q(scrutinee, seen);
+                for (_, b, v) in arms {
+                    b.iter().for_each(|s| collect_stmt_q(s, seen));
+                    if let Some(ve) = v {
+                        collect_expr_q(ve, seen);
+                    }
+                }
+            }
+            MirExpr::Field { base, .. }
+            | MirExpr::Swizzle { base, .. }
+            | MirExpr::Cast { expr: base, .. }
+            | MirExpr::Unary { expr: base, .. }
+            | MirExpr::OptionSome { expr: base, .. }
+            | MirExpr::InlineStrMethod { expr: base, .. }
+            | MirExpr::GlobalTransformMethod { expr: base, .. } => collect_expr_q(base, seen),
+            MirExpr::Index { base, index, .. } => {
+                collect_expr_q(base, seen);
+                collect_expr_q(index, seen);
+            }
+            MirExpr::Binary { lhs, rhs, .. } => {
+                collect_expr_q(lhs, seen);
+                collect_expr_q(rhs, seen);
+            }
+            MirExpr::OptionMethod { expr, default, .. } => {
+                collect_expr_q(expr, seen);
+                if let Some(d) = default {
+                    collect_expr_q(d, seen);
+                }
+            }
+            MirExpr::ConstructVec { elems, .. }
+            | MirExpr::ConstructMat { elems }
+            | MirExpr::ConstructArray { elems, .. }
+            | MirExpr::ConstructTuple { elems, .. }
+            | MirExpr::MathIntrinsic { args: elems, .. }
+            | MirExpr::ExternFnCall { args: elems, .. }
+            | MirExpr::HelperFnCall { args: elems, .. } => {
+                elems.iter().for_each(|e| collect_expr_q(e, seen));
+            }
+            MirExpr::ConstructStruct { field_writes, .. }
+            | MirExpr::TaggedEnumLit { field_writes, .. } => {
+                field_writes
+                    .iter()
+                    .for_each(|(_, e)| collect_expr_q(e, seen));
+            }
+            MirExpr::FrameTimeWrappedSecs { period, .. } => collect_expr_q(period, seen),
+            _ => {}
+        }
+    }
+    fn remap_stmt_q(stmt: &mut MirStmt, remap: &HashMap<u32, u32>) {
+        match stmt {
+            MirStmt::QueryChain(q) => remap_query(q, remap),
+            MirStmt::Let { expr, .. }
+            | MirStmt::SendMsg { payload: expr, .. }
+            | MirStmt::Despawn { entity: expr }
+            | MirStmt::Remove { entity: expr, .. }
+            | MirStmt::Return(Some(expr))
+            | MirStmt::Assert { cond: expr, .. } => remap_expr_q(expr, remap),
+            MirStmt::LetPat {
+                expr, else_body, ..
+            } => {
+                remap_expr_q(expr, remap);
+                if let Some(eb) = else_body {
+                    eb.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+                }
+            }
+            MirStmt::Assign { target, expr, .. } => {
+                remap_lv_q(target, remap);
+                remap_expr_q(expr, remap);
+            }
+            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+                remap_expr_q(src, remap);
+                remap_expr_q(dst, remap);
+            }
+            MirStmt::Trigger {
+                target, payload, ..
+            } => {
+                if let Some(t) = target {
+                    remap_expr_q(t, remap);
+                }
+                remap_expr_q(payload, remap);
+            }
+            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+                args.iter_mut().for_each(|a| remap_expr_q(a, remap));
+            }
+            MirStmt::Spawn(sp) => remap_spawn_q(sp, remap),
+            MirStmt::SpawnBatch {
+                start, end, item, ..
+            } => {
+                remap_expr_q(start, remap);
+                remap_expr_q(end, remap);
+                remap_spawn_q(item, remap);
+            }
+            MirStmt::Insert { entity, comps } => {
+                remap_expr_q(entity, remap);
+                for c in comps {
+                    for (_, e) in &mut c.field_writes {
+                        remap_expr_q(e, remap);
+                    }
+                }
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                remap_expr_q(cond, remap);
+                then_body.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+                else_body.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+            }
+            MirStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                remap_expr_q(scrutinee, remap);
+                for (_, b) in arms {
+                    b.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+                }
+            }
+            MirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                remap_expr_q(start, remap);
+                remap_expr_q(end, remap);
+                body.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+            }
+            MirStmt::SetState { .. }
+            | MirStmt::Break
+            | MirStmt::Continue
+            | MirStmt::Return(None) => {}
+        }
+    }
+    fn remap_query(q: &mut MirQueryChain, remap: &HashMap<u32, u32>) {
+        if let Some(&new_idx) = remap.get(&q.query_idx) {
+            q.query_idx = new_idx;
+        }
+        if let Some(nt) = &mut q.named_target {
+            remap_expr_q(nt, remap);
+        }
+        if let Some(et) = &mut q.entity_target {
+            remap_expr_q(et, remap);
+        }
+        if let Some(rt) = &mut q.relation_target {
+            remap_expr_q(&mut rt.target_expr, remap);
+        }
+        if let Some(f) = &mut q.filter {
+            remap_expr_q(f, remap);
+        }
+        match &mut q.sink {
+            MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                body.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+            }
+            MirSink::SpawnBatch { item, .. } => remap_spawn_q(item, remap),
+            MirSink::Trigger {
+                payload, target, ..
+            } => {
+                if let Some(t) = target {
+                    remap_expr_q(t, remap);
+                }
+                remap_expr_q(payload, remap);
+            }
+            MirSink::SendMsg { payload, .. } | MirSink::Any { expr: payload } => {
+                remap_expr_q(payload, remap);
+            }
+            MirSink::Reduce { init, expr, .. } => {
+                remap_expr_q(init, remap);
+                remap_expr_q(expr, remap);
+            }
+            MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => {}
+        }
+    }
+    fn remap_spawn_q(sp: &mut MirSpawn, remap: &HashMap<u32, u32>) {
+        for c in &mut sp.comps {
+            for (_, e) in &mut c.field_writes {
+                remap_expr_q(e, remap);
+            }
+        }
+        for ch in &mut sp.children {
+            remap_spawn_q(ch, remap);
+        }
+    }
+    fn remap_lv_q(lv: &mut MirLValue, remap: &HashMap<u32, u32>) {
+        match lv {
+            MirLValue::QueryCol { query_idx, .. } => {
+                if let Some(&new_idx) = remap.get(query_idx) {
+                    *query_idx = new_idx;
+                }
+            }
+            MirLValue::Field { base, .. } => remap_lv_q(base, remap),
+            MirLValue::Index { base, index, .. } => {
+                remap_lv_q(base, remap);
+                remap_expr_q(index, remap);
+            }
+            MirLValue::Local { .. } | MirLValue::Res { .. } => {}
+        }
+    }
+    fn remap_expr_q(expr: &mut MirExpr, remap: &HashMap<u32, u32>) {
+        match expr {
+            MirExpr::QueryExpr(q) => remap_query(q, remap),
+            MirExpr::QueryEntity(qi)
+            | MirExpr::QueryColRead { query_idx: qi, .. }
+            | MirExpr::QueryOptIsSome { query_idx: qi, .. } => {
+                if let Some(&new_idx) = remap.get(qi) {
+                    *qi = new_idx;
+                }
+            }
+            MirExpr::IfExpr {
+                cond,
+                then_body,
+                then_val,
+                else_body,
+                else_val,
+                ..
+            } => {
+                remap_expr_q(cond, remap);
+                then_body.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+                if let Some(v) = then_val {
+                    remap_expr_q(v, remap);
+                }
+                else_body.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+                if let Some(v) = else_val {
+                    remap_expr_q(v, remap);
+                }
+            }
+            MirExpr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                remap_expr_q(scrutinee, remap);
+                for (_, b, v) in arms {
+                    b.iter_mut().for_each(|s| remap_stmt_q(s, remap));
+                    if let Some(ve) = v {
+                        remap_expr_q(ve, remap);
+                    }
+                }
+            }
+            MirExpr::Field { base, .. }
+            | MirExpr::Swizzle { base, .. }
+            | MirExpr::Cast { expr: base, .. }
+            | MirExpr::Unary { expr: base, .. }
+            | MirExpr::OptionSome { expr: base, .. }
+            | MirExpr::InlineStrMethod { expr: base, .. }
+            | MirExpr::GlobalTransformMethod { expr: base, .. } => remap_expr_q(base, remap),
+            MirExpr::Index { base, index, .. } => {
+                remap_expr_q(base, remap);
+                remap_expr_q(index, remap);
+            }
+            MirExpr::Binary { lhs, rhs, .. } => {
+                remap_expr_q(lhs, remap);
+                remap_expr_q(rhs, remap);
+            }
+            MirExpr::OptionMethod { expr, default, .. } => {
+                remap_expr_q(expr, remap);
+                if let Some(d) = default {
+                    remap_expr_q(d, remap);
+                }
+            }
+            MirExpr::ConstructVec { elems, .. }
+            | MirExpr::ConstructMat { elems }
+            | MirExpr::ConstructArray { elems, .. }
+            | MirExpr::ConstructTuple { elems, .. }
+            | MirExpr::MathIntrinsic { args: elems, .. }
+            | MirExpr::ExternFnCall { args: elems, .. }
+            | MirExpr::HelperFnCall { args: elems, .. } => {
+                elems.iter_mut().for_each(|e| remap_expr_q(e, remap));
+            }
+            MirExpr::ConstructStruct { field_writes, .. }
+            | MirExpr::TaggedEnumLit { field_writes, .. } => {
+                field_writes
+                    .iter_mut()
+                    .for_each(|(_, e)| remap_expr_q(e, remap));
+            }
+            MirExpr::FrameTimeWrappedSecs { period, .. } => remap_expr_q(period, remap),
+            _ => {}
+        }
+    }
+
+    let mut seen = BTreeMap::new();
+    body.iter().for_each(|s| collect_stmt_q(s, &mut seen));
+    if seen.len() == queries.len() {
+        for (idx, q) in seen {
+            if let Some(slot) = queries.get_mut(idx as usize) {
+                *slot = q;
+            }
+        }
+        return;
+    }
+    let mut remap = HashMap::new();
+    let mut compacted = Vec::with_capacity(seen.len());
+    for (new_idx, (old_idx, mut q)) in seen.into_iter().enumerate() {
+        remap.insert(old_idx, new_idx as u32);
+        q.query_idx = new_idx as u32;
+        compacted.push(q);
+    }
+    body.iter_mut().for_each(|s| remap_stmt_q(s, &remap));
+    for q in &mut compacted {
+        remap_query(q, &remap);
+    }
+    *queries = compacted;
 }
 
 // ============================================================================
@@ -2132,7 +5459,15 @@ struct SchedCtx<'a> {
     set_name: Option<String>,
     before: Option<String>,
     after: Option<String>,
-    when: Option<(String, u32)>,
+    when: Option<MirWhenCond>,
+}
+
+fn combine_when_and(a: Option<MirWhenCond>, b: Option<MirWhenCond>) -> Option<MirWhenCond> {
+    match (a, b) {
+        (Some(l), Some(r)) => Some(MirWhenCond::And(Box::new(l), Box::new(r))),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 impl<'a> SchedCtx<'a> {
@@ -2144,7 +5479,7 @@ impl<'a> SchedCtx<'a> {
             set_name: self.set_name.clone(),
             before: b.or_else(|| self.before.clone()),
             after: a.or_else(|| self.after.clone()),
-            when: w.or_else(|| self.when.clone()),
+            when: combine_when_and(self.when.clone(), w),
         }
     }
 }
@@ -2296,6 +5631,19 @@ fn lower_sched_node(
                 let is_extern_sys = ctx.extern_systems.contains(&sys_name)
                     || (!ctx.local_systems.contains_key(&sys_name)
                         && !ctx.fsms.contains_key(&sys_name));
+                let (when_state, when_cond) = if once_phase.is_some() {
+                    (None, None)
+                } else {
+                    match eff.when {
+                        Some(MirWhenCond::InState { state, variant })
+                            if !matches!(eff.schedule, "OnEnter" | "OnExit") =>
+                        {
+                            (Some((state, variant)), None)
+                        }
+                        Some(other) => (None, Some(other)),
+                        None => (None, None),
+                    }
+                };
                 out.push(MirScheduleEntry {
                     system: sys_name,
                     is_extern_sys,
@@ -2304,7 +5652,8 @@ fn lower_sched_node(
                     before_set: eff.before,
                     after_set: eff.after,
                     schedule_state: eff.schedule_state,
-                    when_state: eff.when,
+                    when_state,
+                    when_cond,
                     once_phase,
                 });
             }
@@ -2312,27 +5661,55 @@ fn lower_sched_node(
     }
 }
 
-/// Extracts `(before, after, when in_state)` schedule modifiers attached to `node`.
+/// Lowers a validated `when` condition CST expression into [`MirWhenCond`].
+fn lower_when_expr(expr: &ExprRef, ctx: &SemaCtx<'_>) -> Option<MirWhenCond> {
+    let ExprRef::Node(n) = expr else {
+        return None;
+    };
+    match n.kind() {
+        SyntaxKind::InStateExpr => first_child(n, SyntaxKind::Path)
+            .and_then(|p| resolve_state_var(ctx, &path_text(&p)))
+            .map(|(state, variant)| MirWhenCond::InState { state, variant }),
+        SyntaxKind::ParenExpr => nth_expr_child(n, 0).and_then(|e| lower_when_expr(&e, ctx)),
+        SyntaxKind::UnaryExpr => nth_expr_child(n, 0)
+            .and_then(|e| lower_when_expr(&e, ctx))
+            .map(|c| MirWhenCond::Not(Box::new(c))),
+        SyntaxKind::BinaryExpr => {
+            let (Some(lhs), Some(rhs)) = two_expr_children(n) else {
+                return None;
+            };
+            let l = Box::new(lower_when_expr(&lhs, ctx)?);
+            let r = Box::new(lower_when_expr(&rhs, ctx)?);
+            match binary_op_kind(n) {
+                Some(SyntaxKind::AndAnd) => Some(MirWhenCond::And(l, r)),
+                Some(SyntaxKind::OrOr) => Some(MirWhenCond::Or(l, r)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `(before, after, when_cond)` schedule modifiers attached to `node`.
 fn read_sched_mods(
     node: &SyntaxNode,
     ctx: &SemaCtx<'_>,
-) -> (Option<String>, Option<String>, Option<(String, u32)>) {
-    let (mut before, mut after, mut when_st) = (None, None, None);
+) -> (Option<String>, Option<String>, Option<MirWhenCond>) {
+    let (mut before, mut after, mut when_cond) = (None, None, None);
     for m in children_of(node, SyntaxKind::SchedMod) {
         match first_token_text(&m).as_str() {
             "before" => before = first_child(&m, SyntaxKind::Path).map(|p| path_text(&p)),
             "after" => after = first_child(&m, SyntaxKind::Path).map(|p| path_text(&p)),
             "when" => {
-                if let Some(in_st) = first_child(&m, SyntaxKind::InStateExpr)
-                    && let Some(p) = first_child(&in_st, SyntaxKind::Path)
-                {
-                    when_st = resolve_state_var(ctx, &path_text(&p));
+                if let Some(expr) = nth_expr_child(&m, 0) {
+                    let cur = lower_when_expr(&expr, ctx);
+                    when_cond = combine_when_and(when_cond, cur);
                 }
             }
             _ => {}
         }
     }
-    (before, after, when_st)
+    (before, after, when_cond)
 }
 
 // ============================================================================
@@ -2360,6 +5737,33 @@ impl From<&ConstVal> for MirExpr {
                 elems: vec![MirExpr::from(val.as_ref())],
                 repeat: Some(*len),
             },
+            ConstVal::SparseArray {
+                elem_ty,
+                len,
+                default,
+                entries,
+            } => {
+                let def = MirExpr::from(default.as_ref());
+                if entries.is_empty() {
+                    MirExpr::ConstructArray {
+                        elem_ty: elem_ty.clone(),
+                        elems: vec![def],
+                        repeat: Some(*len),
+                    }
+                } else {
+                    let mut elems = vec![def; *len as usize];
+                    for (idx, val) in entries {
+                        if let Some(slot) = elems.get_mut(*idx as usize) {
+                            *slot = MirExpr::from(val);
+                        }
+                    }
+                    MirExpr::ConstructArray {
+                        elem_ty: elem_ty.clone(),
+                        elems,
+                        repeat: None,
+                    }
+                }
+            }
             ConstVal::Struct {
                 ty,
                 bytes,
@@ -2495,6 +5899,23 @@ fn spawn_comp_from_def(info: &TypeDefInfo, field_writes: Vec<(u32, MirExpr)>) ->
     }
 }
 
+fn merge_spawn_comp(comps: &mut Vec<MirSpawnComp>, incoming: MirSpawnComp) {
+    if let Some(existing) = comps.iter_mut().find(|c| c.comp_name == incoming.comp_name) {
+        if incoming.size == 0 {
+            return;
+        }
+        for (off, expr) in incoming.field_writes {
+            if let Some(slot) = existing.field_writes.iter_mut().find(|(eo, _)| *eo == off) {
+                slot.1 = expr;
+            } else {
+                existing.field_writes.push((off, expr));
+            }
+        }
+    } else {
+        comps.push(incoming);
+    }
+}
+
 fn query_term_from_def(
     info: &TypeDefInfo,
     binding: Option<String>,
@@ -2528,6 +5949,7 @@ fn placeholder_query(query_idx: u32) -> MirQueryChain {
         terms: Vec::new(),
         named_target: None,
         entity_target: None,
+        relation_target: None,
         filter: None,
         probe_label: None,
         parallel: false,
@@ -2607,12 +6029,87 @@ fn last_ident(node: &SyntaxNode) -> Option<String> {
         .map(|t| t.text().to_owned())
 }
 
-fn closure_cursor_name(cl: &SyntaxNode) -> String {
-    if has_token(cl, SyntaxKind::OrOr) {
-        String::new()
-    } else {
-        first_ident(cl).unwrap_or_else(|| "c".into())
+#[derive(Clone, Debug)]
+enum LowerClosureParam {
+    Single(String),
+    Tuple(Vec<Option<String>>),
+}
+
+fn extract_closure_bindings(node: &SyntaxNode) -> Vec<LowerClosureParam> {
+    let mut in_pipes = false;
+    let mut out = Vec::new();
+    for el in node.children_with_tokens() {
+        match el {
+            rowan::NodeOrToken::Token(t) => {
+                if !in_pipes && t.kind() == SyntaxKind::OrOr {
+                    return Vec::new();
+                }
+                if t.kind() == SyntaxKind::Pipe {
+                    if in_pipes {
+                        break;
+                    }
+                    in_pipes = true;
+                } else if in_pipes && t.kind() == SyntaxKind::Ident {
+                    out.push(LowerClosureParam::Single(t.text().to_owned()));
+                }
+            }
+            rowan::NodeOrToken::Node(n)
+                if in_pipes && n.kind() == SyntaxKind::ClosureTupleParam =>
+            {
+                let names = tokens_non_trivia(&n)
+                    .into_iter()
+                    .filter(|t| t.kind() == SyntaxKind::Ident)
+                    .map(|t| (t.text() != "_").then(|| t.text().to_owned()))
+                    .collect();
+                out.push(LowerClosureParam::Tuple(names));
+            }
+            rowan::NodeOrToken::Node(_) => {}
+        }
     }
+    out
+}
+
+fn scope_from_closure_param(
+    param: Option<&LowerClosureParam>,
+    base: &LowerQueryScope,
+) -> LowerQueryScope {
+    match param {
+        Some(LowerClosureParam::Single(c)) => LowerQueryScope {
+            cursor_name: c.clone(),
+            destructured: None,
+            ..base.clone()
+        },
+        Some(LowerClosureParam::Tuple(names)) => LowerQueryScope {
+            cursor_name: String::new(),
+            destructured: Some(names.clone()),
+            ..base.clone()
+        },
+        None => LowerQueryScope {
+            cursor_name: String::new(),
+            destructured: None,
+            ..base.clone()
+        },
+    }
+}
+
+fn single_result_ty(terms: &[MirQueryTerm]) -> MirType {
+    let mut elem_tys: Vec<MirType> = terms
+        .iter()
+        .filter(|t| t.binding.is_some())
+        .map(|t| {
+            if matches!(t.access, MirQueryAccess::OptRead | MirQueryAccess::OptWrite) {
+                MirType::Option(Box::new(t.ty.clone()))
+            } else {
+                t.ty.clone()
+            }
+        })
+        .collect();
+    let inner = if elem_tys.len() == 1 {
+        elem_tys.pop().unwrap_or(MirType::Unit)
+    } else {
+        MirType::Tuple(elem_tys)
+    };
+    MirType::Option(Box::new(inner))
 }
 
 fn direct_pat_binding(inner_p: &SyntaxNode) -> Option<String> {
@@ -2625,7 +6122,7 @@ fn direct_pat_binding(inner_p: &SyntaxNode) -> Option<String> {
         return None;
     }
     let txt = path_text(&p);
-    if matches!(txt.as_str(), "_" | "None" | "true" | "false") || txt.contains("::") {
+    if matches!(txt.as_str(), "_" | "None" | "Some" | "true" | "false") || txt.contains("::") {
         return None;
     }
     Some(txt)
@@ -2695,6 +6192,16 @@ fn wrap_stmts_in_if_expr(stmts: Vec<MirStmt>, val: MirExpr) -> MirExpr {
             ty,
         }
     }
+}
+
+fn unwrap_parens_node(mut node: SyntaxNode) -> SyntaxNode {
+    while node.kind() == SyntaxKind::ParenExpr {
+        let Some(ExprRef::Node(inner)) = nth_expr_child(&node, 0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
 }
 
 /// Converts a statement-position [`MirExpr`] (`QueryExpr`, `IfExpr`, `MatchExpr`) into [`MirStmt`].

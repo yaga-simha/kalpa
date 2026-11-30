@@ -88,10 +88,13 @@
   name: (_) @type)
 
 (sys_declaration
-  name: (_) @function)
+  name: _ @function)
 
 (fn_declaration
-  name: (_) @function)
+  name: _ @function)
+
+(prefab_declaration
+  name: (_) @type)
 
 (extern_declaration
   "fn"
@@ -107,16 +110,19 @@
 
 ; Fields, Properties & Parameters
 (field_declaration
-  name: (_) @property)
+  name: _ @property)
 
 (field_expression
-  field: (_) @property)
+  field: _ @property)
 
 (field_initializer
-  field: (_) @property)
+  field: _ @property)
+
+(field_pattern
+  field: _ @property)
 
 (parameter
-  name: (_) @variable.parameter)
+  name: _ @variable.parameter)
 
 (sys_param
   name: (_) @variable.parameter
@@ -135,7 +141,7 @@
   event: (path (_) @type))
 
 (query_term
-  name: (_) @variable.parameter
+  name: _ @variable.parameter
   component: (path (_) @type))
 
 (closure
@@ -157,11 +163,20 @@
 (component_init_entry
   component: (path (_) @type))
 
+(prefab_spread_entry
+  prefab: (path (_) @type))
+
 (struct_expression
+  name: (path (_) @type))
+
+(struct_pattern
   name: (path (_) @type))
 
 (chain_op
   component: (path (_) @type))
+
+(chain_op
+  relation: (path (_) @type))
 
 (messages_source
   message: (path (_) @type))
@@ -265,13 +280,16 @@
 (require_clause "require" @keyword)
 (substate_declaration "of" @keyword)
 (extern_declaration "entity" @keyword)
+(extern_declaration "opaque" @keyword)
 (event_declaration "entity" @keyword)
 (fsm_declaration "entity" @keyword)
+(fsm_hook kind: _ @keyword)
 (fsm_transition ["transition" "when" "do"] @keyword)
 (schedule_modifier ["before" "after" "when"] @keyword)
 (schedule_group kind: _ @keyword)
 (schedule_once phase: _ @keyword)
 (children_block "children" @keyword)
+(prefab_declaration "prefab" @keyword)
 (in_state_expression "in_state" @keyword)
 (query_source "query" @keyword)
 (messages_source "messages" @keyword)

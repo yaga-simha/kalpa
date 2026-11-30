@@ -1,0 +1,135 @@
+================================================================================
+Self-Contained `fsm` Behavior (`on_enter`, `tick`, `on_exit`) & `sys tick` Compatibility
+================================================================================
+
+module test::m5_syntax;
+
+component Ai { ticks: u32 = 0 }
+
+fsm GuardAi for entity query(tf: &mut Transform, ai: &mut Ai) {
+    @default Patrol {
+        on_enter |c| {
+            c.tf.translation.y = 1.0;
+        }
+        tick |(tf, ai)| {
+            tf.translation.x += 1.0;
+            ai.ticks += 1;
+        }
+        on_exit || {
+            info!("leaving patrol");
+        }
+    },
+    Alert,
+    transition Patrol -> Alert when |(_, ai)| ai.ticks >= 5 do |c| {
+        c.ai.ticks = 0;
+    };
+}
+
+sys tick {
+    let x = 1;
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (path
+    (identifier)
+    (identifier))
+  (component_declaration
+    (identifier)
+    (field_block
+      (field_declaration
+        (identifier)
+        (type
+          (path
+            (identifier)))
+        (int_literal))))
+  (fsm_declaration
+    (identifier)
+    (query_source
+      (query_term
+        (identifier)
+        (path
+          (identifier)))
+      (query_term
+        (identifier)
+        (path
+          (identifier))))
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier)
+      (fsm_variant_body
+        (fsm_hook
+          (closure
+            (identifier)
+            (block
+              (assignment_statement
+                (field_expression
+                  (field_expression
+                    (field_expression
+                      (path
+                        (identifier))
+                      (identifier))
+                    (identifier))
+                  (identifier))
+                (float_literal)))))
+        (fsm_hook
+          (closure
+            (closure_tuple_param
+              (identifier)
+              (identifier))
+            (block
+              (assignment_statement
+                (field_expression
+                  (field_expression
+                    (path
+                      (identifier))
+                    (identifier))
+                  (identifier))
+                (float_literal))
+              (assignment_statement
+                (field_expression
+                  (path
+                    (identifier))
+                  (identifier))
+                (int_literal)))))
+        (fsm_hook
+          (closure
+            (block
+              (log_statement
+                (string_literal)))))))
+    (state_variant
+      (identifier))
+    (fsm_transition
+      (identifier)
+      (identifier)
+      (closure_tuple_param
+        (identifier)
+        (identifier))
+      (binary_expression
+        (field_expression
+          (path
+            (identifier)))
+        (field_expression)
+        (field_expression
+          (identifier)))
+      (binary_expression)
+      (binary_expression
+        (int_literal))
+      (closure
+        (identifier)
+        (block
+          (assignment_statement
+            (field_expression
+              (field_expression
+                (path
+                  (identifier))
+                (identifier))
+              (identifier))
+            (int_literal))))))
+  (sys_declaration
+    (block
+      (let_statement
+        (identifier)
+        (int_literal)))))

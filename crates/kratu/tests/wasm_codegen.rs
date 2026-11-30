@@ -613,3 +613,221 @@ schedule Update { tick }
     assert!(stdout.contains("\"spin1\":4.5"), "{stdout}");
     assert!(stdout.contains("hi=30 u8=255"), "{stdout}");
 }
+
+#[test]
+fn wasm_lexical_locals_scoping_adv8_for_match_and_exprs_in_node() {
+    let Ok(ver) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !ver.status.success() {
+        return;
+    }
+
+    let src = r#"
+module wasm_lexical_scoping;
+
+component Spin { speed: f32 = 1.5 }
+
+sys test_scoping {
+    // Adv8_a0: init a = 0 -> else { let r = 2; } -> a=2, r=0
+    let mut a0: i32 = 0;
+    let mut r0: i32 = 0;
+    if a0 > 0 {
+        r0 = 1;
+    } else {
+        let r0: i32 = 2;
+        a0 = r0;
+    }
+    info!("a0={} r0={}", a0, r0);
+
+    // Adv8_a1: init a = 1 -> then { r = 1; } -> a=1, r=1
+    let mut a1: i32 = 1;
+    let mut r1: i32 = 0;
+    if a1 > 0 {
+        r1 = 1;
+    } else {
+        let r1: i32 = 2;
+        a1 = r1;
+    }
+    info!("a1={} r1={}", a1, r1);
+
+    // for_shadow
+    let mut rf: i32 = 5;
+    let mut af: i32 = 0;
+    for _i in 0..1 {
+        let rf: i32 = 99;
+        af = rf;
+    }
+    info!("for={}/{}", af, rf);
+
+    // match_shadow
+    let mut rm: i32 = 5;
+    let mut am: i32 = 0;
+    match am {
+        0 => {
+            let rm: i32 = 99;
+            am = rm;
+        }
+        _ => {}
+    }
+    info!("match={}/{}", am, rm);
+
+    // if_expr + match_expr shadow
+    let mut re: i32 = 5;
+    let x = if am == 99 {
+        let re: i32 = 12;
+        re
+    } else {
+        let re: i32 = 77;
+        re
+    };
+    let y = match re {
+        5 => {
+            let re: i32 = 34;
+            re
+        }
+        _ => 0,
+    };
+    info!("expr={}/{}/{}", x, y, re);
+
+    // let...else shadow
+    let mut rl: i32 = 5;
+    let mut al: i32 = 0;
+    let opt: Option<i32> = None;
+    for _i in 0..1 {
+        let Some(v) = opt else {
+            let rl: i32 = 77;
+            al = rl;
+            break;
+        };
+        al = v;
+    }
+    info!("letelse={}/{}", al, rl);
+
+    // .update closure shadow
+    let mut rq: i32 = 5;
+    query(s: &mut Spin).update(|(s)| {
+        let _s = s.speed;
+        let rq: i32 = 88;
+        s.speed = rq as f32;
+    });
+    info!("foreach={}", rq);
+    let _touch = (rf, rm, re, rl, rq);
+}
+
+schedule Update { test_scoping }
+"#;
+
+    let parsed = parse(src);
+    assert!(
+        !parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == kratu::Severity::Error),
+        "parse errors: {:?}",
+        parsed.diagnostics
+    );
+    let mir = analyze(&parsed, common::standard_host_schema()).expect("analyze");
+    let compiled = compile_wasm(&mir).expect("compile_wasm");
+
+    let stdout = run_wasm_module_in_node("exec_lexical_scoping", &compiled.wasm_bytes)
+        .unwrap_or_else(|e| panic!("node wasm lexical scoping failed:\n{e}"));
+    assert!(stdout.contains("a0=2 r0=0"), "{stdout}");
+    assert!(stdout.contains("a1=1 r1=1"), "{stdout}");
+    assert!(stdout.contains("for=99/5"), "{stdout}");
+    assert!(stdout.contains("match=99/5"), "{stdout}");
+    assert!(stdout.contains("expr=12/34/5"), "{stdout}");
+    assert!(stdout.contains("letelse=77/5"), "{stdout}");
+    assert!(stdout.contains("\"spin0\":88"), "{stdout}");
+    assert!(stdout.contains("foreach=5"), "{stdout}");
+}
+
+#[test]
+fn wasm_tier5_outer_scalar_capture_writeback_and_coliseum_in_node() {
+    // 1. Verify `coliseum.kratu` compiles cleanly to Wasm and passes V8 WebAssembly.Module validation.
+    let coliseum_src =
+        include_str!("../../../examples/sandbox/assets/scripts/games/coliseum.kratu");
+    let col_parsed = parse(coliseum_src);
+    assert!(
+        !col_parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == kratu::Severity::Error),
+        "coliseum.kratu parse errors: {:?}",
+        col_parsed.diagnostics
+    );
+    let col_mir = analyze(&col_parsed, &kratu::standard_host_schema()).expect("coliseum analyze");
+    let col_wasm = compile_wasm(&col_mir).expect("coliseum compile_wasm");
+    let (_sec, col_exports, has_dylink, non_empty) = parse_wasm_sections(&col_wasm.wasm_bytes);
+    assert!(has_dylink && non_empty);
+    assert!(col_exports.contains(&"kalpa_module_init".to_owned()));
+    validate_with_node_v8("coliseum_tier5", &col_wasm.wasm_bytes);
+
+    let Ok(ver) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !ver.status.success() {
+        return;
+    }
+
+    // 2. Execute outer scalar capture mutations (`+=`, `=`, nested `if`, early `return;` row skip,
+    //    and chained query reuse) in Node V8 against the 13-slot host ABI harness.
+    let src = r#"
+module wasm_tier5_cap;
+
+component Spin { speed: f32 = 1.5 }
+resource Counter { value: u32 = 0 }
+
+sys run_cap(cnt_res: &mut Counter) {
+    let mut total: f32 = 0.0;
+    let mut cnt: u32 = 0_u32;
+    let mut hits64: i64 = 0_i64;
+    let mut flag: bool = false;
+    query(s: &mut Spin).update(|(s,)| {
+        total += s.speed;
+        cnt += 1_u32;
+        if s.speed > 1.0 {
+            hits64 += 10_i64;
+            flag = true;
+        }
+        s.speed += 1.0;
+    });
+
+    let mut extra: f32 = 0.0;
+    query(s: &Spin).for_each(|(s,)| {
+        if s.speed < 4.0 {
+            return;
+        }
+        extra += s.speed;
+        total += s.speed;
+    });
+
+    cnt_res.value = cnt;
+    info!("cap total={} cnt={} hits64={} extra={} flag={}", total, cnt, hits64, extra, flag);
+}
+
+schedule Update { run_cap }
+"#;
+    let parsed = parse(src);
+    assert!(
+        !parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == kratu::Severity::Error),
+        "parse errors: {:?}",
+        parsed.diagnostics
+    );
+    let mir = analyze(&parsed, common::standard_host_schema()).expect("analyze");
+    let compiled = compile_wasm(&mir).expect("compile_wasm");
+
+    let stdout = run_wasm_module_in_node("tier5_scalar_cap", &compiled.wasm_bytes)
+        .unwrap_or_else(|e| panic!("node wasm scalar capture execution failed:\n{e}"));
+    // Input rows: [2.0, 4.0] -> mutated to [3.0, 5.0]; total = 2 + 4 + 5 = 11, cnt = 2, hits64 = 20, extra = 5, flag = true
+    assert!(stdout.contains("\"spin0\":3"), "{stdout}");
+    assert!(stdout.contains("\"spin1\":5"), "{stdout}");
+    assert!(stdout.contains("\"counter\":2"), "{stdout}");
+    assert!(
+        stdout.contains("cap total=11.000 cnt=2 hits64=20 extra=5.000 flag=true"),
+        "{stdout}"
+    );
+}

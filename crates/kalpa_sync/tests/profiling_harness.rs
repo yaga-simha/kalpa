@@ -2,11 +2,14 @@
 //! and `kalpa_sync` `PostUpdate` synchronization pipelines.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "profiling")]
+#[cfg(all(feature = "profiling", feature = "bevy_pbr"))]
 mod harness {
     use std::hint::black_box;
 
-    use bevy::prelude::*;
+    use bevy_app::prelude::*;
+    use bevy_asset::Assets;
+    use bevy_ecs::prelude::*;
+    use bevy_mesh::Mesh;
     use kalpa_abi::{
         CmdBatchComp, CmdComp, CmdOpcode, CmdWriter, EntityBits, EntityTarget, GIZMO_KIND_LINE,
         HandleId, InlineStr, KalpaCmd,
@@ -165,7 +168,6 @@ mod harness {
 
         // 2. kalpa_sync PostUpdate pipelines
         {
-            // Cold static dedup + 1000 meshes
             for _ in 0..10 {
                 let mut app = build_sync_app();
                 let batch: Vec<_> = (0..1_000usize)
@@ -189,7 +191,6 @@ mod harness {
                 });
             }
 
-            // COW fork + animated in-place + 0% noop
             let mut app = build_sync_app();
             let entities: Vec<Entity> = (0..1_000usize)
                 .map(|i| {
@@ -210,7 +211,6 @@ mod harness {
                 .collect();
             app.update();
 
-            // 10% COW fork
             for (idx, &e) in entities.iter().enumerate() {
                 if idx % 10 == 0
                     && let Some(mut s) = app.world_mut().get_mut::<SurfaceParams>(e)
@@ -222,7 +222,6 @@ mod harness {
                 app.update();
             });
 
-            // 100% animated owned + lights + cameras
             for &e in &entities {
                 if let Some(mut s) = app.world_mut().get_mut::<SurfaceParams>(e) {
                     s.metallic = 0.9;
@@ -248,7 +247,6 @@ mod harness {
                 });
             }
 
-            // 0% noop frames
             for _ in 0..50 {
                 hotpath::measure_block!("sync_noop_0pct_1000_frame", {
                     app.update();

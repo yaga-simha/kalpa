@@ -29,7 +29,11 @@
 //! let (mir, warnings) = kratu::sema::analyze_with_warnings(&parsed, &schema)?;
 //! ```
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use kratu::mir::*;
 
@@ -54,7 +58,7 @@ macro_rules! host_type {
         let mut db = vec![0u8; $sz as usize];
         ($init as fn(&mut [u8]))(&mut db);
         let schema_hash = compute_schema_hash($n, $sz, $al, $fl, &mfs);
-        HostTypeSchema { name: $n.into(), schema_hash, size: $sz, align: $al, readonly: $ro, fields, default_bytes: db }
+        HostTypeSchema { name: $n.into(), schema_hash, size: $sz, align: $al, readonly: $ro, fields, default_bytes: db, ..HostTypeSchema::default() }
     }};
 }
 
@@ -76,6 +80,10 @@ fn write_f32s(b: &mut [u8], o: usize, vs: &[f32]) {
 }
 
 static DEFAULT_HOST_SCHEMA: OnceLock<HostSchema> = OnceLock::new();
+static DEFAULT_HOST_SCHEMA_ARC: OnceLock<Arc<HostSchema>> = OnceLock::new();
+
+/// Relative path under a workspace or crate root where `kalpa-dump-schemas` writes the host schema.
+pub const SCHEMA_MANIFEST_REL_PATH: &str = ".kalpa/schema_manifest.json";
 
 /// Returns a shared `'static` reference to the cached built-in Kalpa [`HostSchema`].
 ///
@@ -84,6 +92,11 @@ static DEFAULT_HOST_SCHEMA: OnceLock<HostSchema> = OnceLock::new();
 /// with zero heap allocation.
 pub fn cached_host_schema() -> &'static HostSchema {
     DEFAULT_HOST_SCHEMA.get_or_init(build_default_host_schema)
+}
+
+/// Returns a shared `Arc<HostSchema>` pointing to the cached built-in fallback schema.
+pub fn cached_host_schema_arc() -> Arc<HostSchema> {
+    Arc::clone(DEFAULT_HOST_SCHEMA_ARC.get_or_init(|| Arc::new(cached_host_schema().clone())))
 }
 
 /// Returns a cloned copy of the cached built-in Kalpa [`HostSchema`] for Kratu host types and
@@ -95,31 +108,218 @@ pub fn default_host_schema() -> HostSchema {
     cached_host_schema().clone()
 }
 
+/// Decodes a `file://` URI into a local filesystem [`PathBuf`], returning `None` for non-file URIs.
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    let raw_bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%'
+            && let Some(hi) = raw_bytes.get(i + 1).and_then(|&b| hex_nibble(b))
+            && let Some(lo) = raw_bytes.get(i + 2).and_then(|&b| hex_nibble(b))
+        {
+            bytes.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    // Handle Windows-style `file:///C:/foo` -> `C:/foo` when present.
+    let normalized = if decoded.starts_with('/')
+        && decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && decoded.as_bytes().get(2) == Some(&b':')
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    Some(PathBuf::from(normalized))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Discovers `.kalpa/schema_manifest.json` by walking upward from `start` through parent directories.
+pub fn discover_manifest_from(start: &Path) -> Option<PathBuf> {
+    let base = if start.is_dir() {
+        start
+    } else {
+        start.parent().unwrap_or(start)
+    };
+    for ancestor in base.ancestors().take(32) {
+        let candidate = ancestor.join(SCHEMA_MANIFEST_REL_PATH);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Mtime-cached `.kalpa/schema_manifest.json` loader with zero-allocation fallback to [`cached_host_schema`].
+///
+/// # Intent
+/// Let `kratu-lsp` pick up project-specific host schemas (such as `avian3d`, `bevy_sprite`, or
+/// custom `HostSchema` manifests dumped by `kalpa-dump-schemas`) without re-parsing JSON on
+/// every `didChange` keystroke, preserving the `< 1 ms` latency SLA.
+#[derive(Debug)]
+pub struct ManifestSchemaCache {
+    default_schema: Arc<HostSchema>,
+    active_schema: Arc<HostSchema>,
+    workspace_roots: Vec<PathBuf>,
+    manifest_path: Option<PathBuf>,
+    manifest_mtime: Option<SystemTime>,
+    dir_probe_cache: HashMap<PathBuf, Option<PathBuf>>,
+    load_count: u64,
+}
+
+impl Default for ManifestSchemaCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManifestSchemaCache {
+    /// Creates a new cache initialized to [`cached_host_schema_arc`].
+    pub fn new() -> Self {
+        let default_schema = cached_host_schema_arc();
+        Self {
+            active_schema: Arc::clone(&default_schema),
+            default_schema,
+            workspace_roots: Vec::new(),
+            manifest_path: None,
+            manifest_mtime: None,
+            dir_probe_cache: HashMap::new(),
+            load_count: 0,
+        }
+    }
+
+    /// Updates workspace root directories discovered during LSP `initialize` and clears directory probe cache.
+    pub fn set_workspace_roots(&mut self, roots: Vec<PathBuf>) {
+        self.workspace_roots = roots;
+        self.dir_probe_cache.clear();
+    }
+
+    /// Returns the currently active [`HostSchema`].
+    pub fn active_schema(&self) -> &Arc<HostSchema> {
+        &self.active_schema
+    }
+
+    /// Returns the path of the currently loaded `.kalpa/schema_manifest.json`, if any.
+    pub fn active_manifest_path(&self) -> Option<&Path> {
+        self.manifest_path.as_deref()
+    }
+
+    /// Returns the number of times a manifest JSON file was parsed from disk (for cache diagnostics/tests).
+    pub fn manifest_load_count(&self) -> u64 {
+        self.load_count
+    }
+
+    /// Resolves the [`HostSchema`] for `uri`, checking cached `mtime` and falling back to default when absent.
+    ///
+    /// When `reprobe_if_missing` is `false` (on hot `didChange` keystrokes), previously probed directories
+    /// with no manifest return the cached fallback immediately without walking parent directories.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    pub fn resolve_for_uri(&mut self, uri: &str, reprobe_if_missing: bool) -> &Arc<HostSchema> {
+        let doc_dir = uri_to_path(uri).map(|p| {
+            if p.is_dir() {
+                p
+            } else {
+                p.parent().map_or_else(|| p.clone(), Path::to_path_buf)
+            }
+        });
+        let probe_key = doc_dir.or_else(|| self.workspace_roots.first().cloned());
+
+        let discovered = if let Some(dir) = probe_key {
+            if !reprobe_if_missing
+                && let Some(cached) = self.dir_probe_cache.get(&dir)
+            {
+                cached.clone()
+            } else {
+                let found = discover_manifest_from(&dir).or_else(|| {
+                    self.workspace_roots
+                        .iter()
+                        .find_map(|root| discover_manifest_from(root))
+                });
+                self.dir_probe_cache.insert(dir, found.clone());
+                found
+            }
+        } else {
+            None
+        };
+
+        if let Some(path) = discovered {
+            let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if self.manifest_path.as_ref() == Some(&path)
+                && self.manifest_mtime.is_some()
+                && self.manifest_mtime == mtime
+            {
+                return &self.active_schema;
+            }
+            match HostSchema::load_manifest(&path) {
+                Ok(loaded) => {
+                    self.active_schema = Arc::new(loaded);
+                    self.manifest_path = Some(path);
+                    self.manifest_mtime = mtime;
+                    self.load_count += 1;
+                }
+                Err(_) => {
+                    if self.manifest_path.as_ref() != Some(&path) {
+                        self.active_schema = Arc::clone(&self.default_schema);
+                        self.manifest_path = None;
+                        self.manifest_mtime = None;
+                    }
+                }
+            }
+        } else if self.manifest_path.is_some() {
+            self.active_schema = Arc::clone(&self.default_schema);
+            self.manifest_path = None;
+            self.manifest_mtime = None;
+        }
+
+        &self.active_schema
+    }
+}
+
 fn build_default_host_schema() -> HostSchema {
+    #[allow(unused_imports)]
+    use core::f32::consts::FRAC_PI_4;
     use MirType::*;
     let ef = HostFnSig {
         path: "math::quat_from_euler".into(),
         symbol: "host_quat_from_euler".into(),
         params: vec![Vec3],
+        param_modes: vec![ExternParamMode::Value],
         ret: Quat,
+        ..HostFnSig::default()
     };
     HostSchema {
         components: vec![
             host_type!("Transform", 48, 16, false, 0, [translation: Vec3 => 0, rotation: Quat => 16, scale: Vec3 => 32], |b| write_f32s(b, 28, &[1.0; 4])),
             host_type!("GlobalTransform", 64, 16, true, 0, [], |_| {}),
-            host_type!("SurfaceParams", 48, 4, false, 0, [base_color: Vec4 => 0, emissive: Vec4 => 16, metallic: F32 => 32, roughness: F32 => 36, unlit: U8 => 40, alpha_mode: U8 => 41, cull_mode: U8 => 42, shader_defs: U32 => 44], |b| { write_f32s(b, 0, &[1.0; 4]); write_f32s(b, 36, &[0.5]); }),
+            host_type!("SurfaceParams", 64, 4, false, 0, [base_color: Vec4 => 0, emissive: Vec4 => 16, metallic: F32 => 32, roughness: F32 => 36, unlit: U8 => 40, alpha_mode: U8 => 41, cull_mode: U8 => 42, shader_defs: U32 => 44, uv_scale: Vec2 => 48, uv_offset: Vec2 => 56], |b| { write_f32s(b, 0, &[1.0; 4]); write_f32s(b, 36, &[0.5]); write_f32s(b, 48, &[1.0, 1.0]); }),
             host_type!("ShaderUniforms", 128, 4, false, 0, [params: Array(Box::new(Vec4), 8) => 0], |_| {}),
             host_type!("SurfaceAssets", 792, 4, false, 0, [vert_shader: InlineStr(128) => 0, frag_shader: InlineStr(128) => 132, tex_paths: Array(Box::new(InlineStr(128)), 4) => 264], |_| {}),
             host_type!("MeshSource", 152, 4, false, 0, [kind: U8 => 0, dims: Vec4 => 4, path: InlineStr(128) => 20], |_| {}),
-            host_type!("LightParams", 28, 4, false, 0, [color: Vec4 => 0, intensity: F32 => 16, range: F32 => 20, shadows_enabled: U8 => 24, kind: U8 => 25], |b| { write_f32s(b, 0, &[1.0, 1.0, 1.0, 1.0, 1000.0, 20.0]); b[24] = 1; }),
-            host_type!("CameraParams", 32, 4, false, 0, [clear_color: Vec4 => 0, fov_deg: F32 => 16, near: F32 => 20, far: F32 => 24, active: U8 => 28], |b| { write_f32s(b, 0, &[0.0, 0.0, 0.0, 1.0, 45.0, 0.1, 1000.0]); b[28] = 1; }),
+            host_type!("LightParams", 36, 4, false, 0, [color: Vec4 => 0, intensity: F32 => 16, range: F32 => 20, shadows_enabled: U8 => 24, kind: U8 => 25, inner_angle: F32 => 28, outer_angle: F32 => 32], |b| { write_f32s(b, 0, &[1.0, 1.0, 1.0, 1.0, 1000.0, 20.0]); b[24] = 1; write_f32s(b, 32, &[FRAC_PI_4]); }),
+            host_type!("CameraParams", 48, 4, false, 0, [clear_color: Vec4 => 0, fov_deg: F32 => 16, near: F32 => 20, far: F32 => 24, active: U8 => 28, projection_mode: U8 => 29, hdr: U8 => 30, order: I8 => 31, ortho_scale: F32 => 32], |b| { write_f32s(b, 0, &[0.05, 0.05, 0.07, 1.0, 45.0, 0.1, 1000.0]); b[28] = 1; write_f32s(b, 32, &[1.0]); }),
             host_type!("EntityName", 68, 4, false, 0, [value: InlineStr(64) => 0], |_| {}),
             host_type!("DespawnOnExit", 8, 4, false, 0, [state: U32 => 0, variant: U32 => 4], |_| {}),
             host_type!("ChildOf", 8, 8, true, 0, [parent: Entity => 0], |_| {}),
         ],
         resources: vec![
             host_type!("FrameTime", 24, 8, true, 2, [dt: F32 => 0, fixed_dt: F32 => 4, elapsed: F64 => 8, frame: U64 => 16], |_| {}),
-            host_type!("InputSnapshot", 96, 8, true, 2, [cursor_pos: Vec2 => 72, cursor_delta: Vec2 => 80, scroll_delta: Vec2 => 88], |_| {}),
+            host_type!("InputSnapshot", 128, 8, true, 2, [cursor_pos: Vec2 => 72, cursor_delta: Vec2 => 80, scroll_delta: Vec2 => 88, gamepad_left_stick: Vec2 => 96, gamepad_right_stick: Vec2 => 104, gamepad_left_trigger: F32 => 112, gamepad_right_trigger: F32 => 116, gamepad_buttons: U32 => 120, gamepad_just_pressed: U32 => 124], |_| {}),
             host_type!("TransformLayout", 24, 4, true, 2, [size: U32 => 0, align: U32 => 4, translation_offset: U32 => 8, rotation_offset: U32 => 12, scale_offset: U32 => 16], |b| for (d, v) in b.as_chunks_mut::<4>().0.iter_mut().zip([48u32, 16, 0, 16, 32]) { d.copy_from_slice(&v.to_le_bytes()); }),
         ],
         events: vec![],
@@ -127,5 +327,6 @@ fn build_default_host_schema() -> HostSchema {
         extern_fns: vec![ef],
         extern_systems: vec![],
         extern_sets: vec![],
+        disabled_catalog: vec![],
     }
 }

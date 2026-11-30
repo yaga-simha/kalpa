@@ -30,8 +30,10 @@
 
 use crate::backend_types::HOST_QUAT_FROM_EULER_SYM;
 use crate::mir::{
-    HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirField, MirType, compute_schema_hash,
+    ExternParamMode, HostFieldSchema, HostFnSig, HostItemKind, HostSchema, HostTypeSchema,
+    MirField, MirType, compute_schema_hash,
 };
+use std::path::Path;
 
 /// ABI flag for dense host components (`COMP_FLAG_DENSE`).
 const HOST_FLAG_COMPONENT: u32 = 0;
@@ -79,14 +81,40 @@ macro_rules! host_type {
         let mut default_bytes = vec![0u8; $size as usize];
         ($init as fn(&mut [u8]))(&mut default_bytes);
         let schema_hash = compute_schema_hash($name, $size, $align, $flags, &mir_fields);
+        let kind = match $flags {
+            HOST_FLAG_RESOURCE => HostItemKind::Resource,
+            HOST_FLAG_MESSAGE => HostItemKind::Message,
+            _ => HostItemKind::Component,
+        };
+        let rust_import_path = match $name {
+            "SurfaceParams" | "ShaderUniforms" | "SurfaceAssets" | "MeshSource"
+            | "LightParams" | "CameraParams" => format!("kalpa_sync::{}", $name),
+            "Transform" | "GlobalTransform" | "ChildOf" => {
+                format!("bevy::prelude::{}", $name)
+            }
+            "EntityName" => "bevy::prelude::Name".to_owned(),
+            "DespawnOnExit" => "bevy::state::state_scoped::DespawnOnExit".to_owned(),
+            "AppExit" => "bevy::app::AppExit".to_owned(),
+            _ => String::new(),
+        };
+        let rust_plugin_path = match $name {
+            "SurfaceParams" | "ShaderUniforms" | "SurfaceAssets" | "MeshSource"
+            | "LightParams" | "CameraParams" => Some("kalpa_sync::KalpaSyncPlugin".to_owned()),
+            _ => None,
+        };
         HostTypeSchema {
             name: $name.into(),
+            kind,
             schema_hash,
             size: $size,
             align: $align,
             readonly: $readonly,
+            is_sparse: false,
             fields,
             default_bytes,
+            rust_import_path,
+            rust_plugin_path,
+            required_feature: None,
         }
     }};
 }
@@ -157,10 +185,10 @@ pub fn standard_host_schema() -> HostSchema {
                 [],
                 |_| {}
             ),
-            // SurfaceParams::default(): base_color = [1, 1, 1, 1] (@0..16), roughness = 0.5 (@36)
+            // SurfaceParams::default(): base_color = [1, 1, 1, 1] (@0..16), roughness = 0.5 (@36), uv_scale = [1, 1] (@48..56)
             host_type!(
                 "SurfaceParams",
-                48,
+                64,
                 4,
                 false,
                 HOST_FLAG_COMPONENT,
@@ -173,10 +201,13 @@ pub fn standard_host_schema() -> HostSchema {
                     alpha_mode: U8 => 41,
                     cull_mode: U8 => 42,
                     shader_defs: U32 => 44,
+                    uv_scale: Vec2 => 48,
+                    uv_offset: Vec2 => 56,
                 ],
                 |b| {
                     write_f32s(b, 0, &[1.0; 4]);
                     write_f32s(b, 36, &[0.5]);
+                    write_f32s(b, 48, &[1.0, 1.0]);
                 }
             ),
             host_type!(
@@ -210,10 +241,10 @@ pub fn standard_host_schema() -> HostSchema {
                 [kind: U8 => 0, dims: Vec4 => 4, path: InlineStr(128) => 20],
                 |_| {}
             ),
-            // LightParams::default(): color = [1, 1, 1, 1], intensity = 1000.0, range = 20.0, shadows_enabled = 1
+            // LightParams::default(): color = [1, 1, 1, 1], intensity = 1000.0, range = 20.0, shadows_enabled = 1, outer_angle = FRAC_PI_4
             host_type!(
                 "LightParams",
-                28,
+                36,
                 4,
                 false,
                 HOST_FLAG_COMPONENT,
@@ -223,16 +254,19 @@ pub fn standard_host_schema() -> HostSchema {
                     range: F32 => 20,
                     shadows_enabled: U8 => 24,
                     kind: U8 => 25,
+                    inner_angle: F32 => 28,
+                    outer_angle: F32 => 32,
                 ],
                 |b| {
                     write_f32s(b, 0, &[1.0, 1.0, 1.0, 1.0, 1000.0, 20.0]);
                     write_u8(b, 24, 1);
+                    write_f32s(b, 32, &[core::f32::consts::FRAC_PI_4]);
                 }
             ),
-            // CameraParams::default(): clear_color = [0, 0, 0, 1], fov_deg = 45.0, near = 0.1, far = 1000.0, active = 1
+            // CameraParams::default(): clear_color = [0.05, 0.05, 0.07, 1.0], fov_deg = 45.0, near = 0.1, far = 1000.0, active = 1, ortho_scale = 1.0
             host_type!(
                 "CameraParams",
-                32,
+                48,
                 4,
                 false,
                 HOST_FLAG_COMPONENT,
@@ -242,10 +276,15 @@ pub fn standard_host_schema() -> HostSchema {
                     near: F32 => 20,
                     far: F32 => 24,
                     active: U8 => 28,
+                    projection_mode: U8 => 29,
+                    hdr: U8 => 30,
+                    order: I8 => 31,
+                    ortho_scale: F32 => 32,
                 ],
                 |b| {
-                    write_f32s(b, 0, &[0.0, 0.0, 0.0, 1.0, 45.0, 0.1, 1000.0]);
+                    write_f32s(b, 0, &[0.05, 0.05, 0.07, 1.0, 45.0, 0.1, 1000.0]);
                     write_u8(b, 28, 1);
+                    write_f32s(b, 32, &[1.0]);
                 }
             ),
             host_type!(
@@ -288,11 +327,21 @@ pub fn standard_host_schema() -> HostSchema {
             ),
             host_type!(
                 "InputSnapshot",
-                96,
+                128,
                 8,
                 true,
                 HOST_FLAG_RESOURCE,
-                [cursor_pos: Vec2 => 72, cursor_delta: Vec2 => 80, scroll_delta: Vec2 => 88],
+                [
+                    cursor_pos: Vec2 => 72,
+                    cursor_delta: Vec2 => 80,
+                    scroll_delta: Vec2 => 88,
+                    gamepad_left_stick: Vec2 => 96,
+                    gamepad_right_stick: Vec2 => 104,
+                    gamepad_left_trigger: F32 => 112,
+                    gamepad_right_trigger: F32 => 116,
+                    gamepad_buttons: U32 => 120,
+                    gamepad_just_pressed: U32 => 124,
+                ],
                 |_| {}
             ),
             host_type!(
@@ -325,10 +374,14 @@ pub fn standard_host_schema() -> HostSchema {
             path: "math::quat_from_euler".into(),
             symbol: HOST_QUAT_FROM_EULER_SYM.into(),
             params: vec![Vec3],
+            param_modes: vec![ExternParamMode::Value],
             ret: Quat,
+            rust_import_path: None,
+            required_feature: None,
         }],
         extern_systems: Vec::new(),
         extern_sets: Vec::new(),
+        disabled_catalog: Vec::new(),
     }
 }
 
@@ -338,6 +391,25 @@ impl HostSchema {
     /// Equivalent to calling [`standard_host_schema`].
     pub fn standard() -> Self {
         standard_host_schema()
+    }
+
+    /// Serializes this schema into deterministic pretty-printed `.kalpa/schema_manifest.json`.
+    pub fn to_manifest_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize HostSchema manifest: {e}"))
+    }
+
+    /// Parses a `.kalpa/schema_manifest.json` string into a [`HostSchema`].
+    pub fn from_manifest_json(json: &str) -> Result<Self, String> {
+        serde_json::from_str(json)
+            .map_err(|e| format!("failed to parse HostSchema manifest: {e}"))
+    }
+
+    /// Loads a [`HostSchema`] manifest file from disk.
+    pub fn load_manifest(path: &Path) -> Result<Self, String> {
+        let json = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        Self::from_manifest_json(&json)
     }
 }
 
@@ -359,12 +431,12 @@ mod tests {
         let expected_components = [
             ("Transform", 48, 16, false),
             ("GlobalTransform", 64, 16, true),
-            ("SurfaceParams", 48, 4, false),
+            ("SurfaceParams", 64, 4, false),
             ("ShaderUniforms", 128, 4, false),
             ("SurfaceAssets", 792, 4, false),
             ("MeshSource", 152, 4, false),
-            ("LightParams", 28, 4, false),
-            ("CameraParams", 32, 4, false),
+            ("LightParams", 36, 4, false),
+            ("CameraParams", 48, 4, false),
             ("EntityName", 68, 4, false),
             ("DespawnOnExit", 8, 4, false),
             ("ChildOf", 8, 8, true),
@@ -385,7 +457,7 @@ mod tests {
 
         let expected_resources = [
             ("FrameTime", 24, 8, true),
-            ("InputSnapshot", 96, 8, true),
+            ("InputSnapshot", 128, 8, true),
             ("TransformLayout", 24, 4, true),
         ];
         assert_eq!(schema.resources.len(), expected_resources.len());

@@ -183,20 +183,22 @@ use std::ops::Range;
 
 use kalpa_abi::{
     COMP_FLAG_DENSE, COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE,
-    COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, COMP_FLAG_SPARSE,
+    COMP_FLAG_OPAQUE_RES, COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, COMP_FLAG_SPARSE,
 };
 
+use builtins::lookup_ease_leaf;
 use cst::{first_ident, first_ident_name_span, token_span, type_mentions_any};
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::mir::types::{
-    HostFieldSchema, HostFnSig, HostSchema, HostTypeSchema, MirComponent, MirConst, MirEvent,
-    MirField, MirModule, MirResource, MirState, MirType, compute_schema_hash,
+    ExternParamMode, HostFieldSchema, HostFnSig, HostItemKind as MirHostItemKind, HostSchema,
+    HostTypeSchema, MirComponent, MirConst, MirEnumVariant, MirEvent, MirField, MirHostImport,
+    MirModule, MirResource, MirState, MirType, compute_schema_hash,
 };
 use crate::mir::{lower, passes};
 use crate::syntax::{
-    ParseOutput, SyntaxKind, SyntaxNode, children_of, first_child, path_text, span_of,
-    tokens_non_trivia,
+    ParseOutput, SyntaxKind, SyntaxNode, SyntaxNodePtr, children_of, first_child, path_text,
+    span_of, tokens_non_trivia,
 };
 
 /// Internal semantic type representation keeping `MirType::Unit` strict while allowing
@@ -204,6 +206,8 @@ use crate::syntax::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SemaTy {
     Known(MirType),
+    /// Unconstrained integer literal/variable resolved via union-find before MIR lowering.
+    IntVar(u32),
     Never,
     Error,
 }
@@ -224,24 +228,25 @@ impl SemaTy {
     pub(super) fn into_mir(self) -> MirType {
         match self {
             Self::Known(ty) => ty,
-            Self::Never | Self::Error => MirType::Unit,
+            Self::IntVar(_) | Self::Never | Self::Error => MirType::Unit,
         }
     }
 
     pub(super) fn as_known(&self) -> Option<&MirType> {
         match self {
             Self::Known(ty) => Some(ty),
-            Self::Never | Self::Error => None,
+            Self::IntVar(_) | Self::Never | Self::Error => None,
         }
     }
 
     pub(super) fn is_int(&self) -> bool {
-        matches!(self, Self::Known(ty) if ty.is_int())
+        matches!(self, Self::Known(ty) if ty.is_int()) || matches!(self, Self::IntVar(_))
     }
 
     pub(super) fn canonical_name(&self) -> String {
         match self {
             Self::Known(ty) => ty.canonical_name(),
+            Self::IntVar(_) => "{integer}".into(),
             Self::Never => "!".into(),
             Self::Error => "<error>".into(),
         }
@@ -346,11 +351,15 @@ pub(crate) struct TypeDefInfo {
     pub(crate) is_relation: bool,
     /// `true` for `@sparse` components (`COMP_FLAG_SPARSE`).
     pub(crate) sparse: bool,
-    /// `true` for immutable host types, `ChildOf`, and `relation`s (`E0302` on `&mut`).
+    /// `true` for `extern opaque resource` (`COMP_FLAG_OPAQUE_RES`).
+    pub(crate) is_opaque: bool,
+    /// `true` for immutable host types, `ChildOf`, and `relation`s (`E0302` on `&mut` and no direct construct).
     pub(crate) readonly: bool,
-    /// Total `#[repr(C)]` byte size (`0` for tags).
+    /// `true` for user-declared `@immutable component`s (`E0302` on `&mut`; `spawn`/`insert` allowed).
+    pub(crate) immutable: bool,
+    /// Total `#[repr(C)]` byte size (`0` for tags and opaque resources).
     pub(crate) size: u32,
-    /// Total `#[repr(C)]` alignment (`1` for tags).
+    /// Total `#[repr(C)]` alignment (`1` for tags and opaque resources).
     pub(crate) align: u32,
     /// ABI `COMP_FLAG_*` bitflags.
     pub(crate) flags: u32,
@@ -362,6 +371,8 @@ pub(crate) struct TypeDefInfo {
     pub(crate) default_bytes: Vec<u8>,
     /// Component names listed in `require(...)` (`MirComponent::required_comps`).
     pub(crate) required_comps: Vec<String>,
+    /// Tagged-union variant layouts when this component is a payload `fsm`.
+    pub(crate) tagged_variants: Option<Vec<MirEnumVariant>>,
     /// Source span of the declaration (used for `W0102` and `E0303` secondary notes).
     pub(crate) decl_span: Range<usize>,
 }
@@ -384,7 +395,9 @@ impl TypeDefInfo {
             is_tag: false,
             is_relation: false,
             sparse: flags == COMP_FLAG_SPARSE,
+            is_opaque: false,
             readonly: false,
+            immutable: false,
             size,
             align,
             flags,
@@ -392,6 +405,7 @@ impl TypeDefInfo {
             fields,
             default_bytes,
             required_comps: Vec::new(),
+            tagged_variants: None,
             decl_span,
         }
     }
@@ -423,6 +437,8 @@ impl TypeDefInfo {
                 Vec::new()
             },
             enum_variants: None,
+            tagged_variants: self.tagged_variants.clone(),
+            immutable: self.immutable,
         }
     }
 }
@@ -470,6 +486,19 @@ pub(crate) struct FsmInfo {
     pub(crate) enum_ty: MirType,
 }
 
+/// Solved signature and CST body reference for a compile-time `prefab Name(params...) { ... }` template.
+#[derive(Clone, Debug)]
+pub(crate) struct PrefabInfo {
+    /// Ordered POD parameters `(name, resolved_ty, span)`.
+    pub(crate) params: Vec<(String, MirType, Range<usize>)>,
+    /// Direct `SpawnBody` CST node for Pass 4 checking and MIR compile-time expansion.
+    pub(crate) spawn_body: Option<SyntaxNode>,
+    /// Source span of the prefab name identifier.
+    pub(crate) decl_span: Range<usize>,
+    /// `true` when this prefab (or any transitively spread prefab) declares `children [...]`.
+    pub(crate) has_children: bool,
+}
+
 /// Resolved target of a `CallExpr` recorded in `SemaCtx::call_targets` for zero-recomputation lowering.
 #[derive(Clone, Debug)]
 pub(crate) enum CallTarget {
@@ -499,6 +528,8 @@ pub(crate) enum MethodTarget {
     Input(u32, crate::mir::InputMethodKind, u32),
     /// `GlobalTransform` read-only accessor (`.translation()`, `.forward()`, `.right()`, `.up()`).
     GlobalTransform(crate::mir::GlobalTransformMethodKind),
+    /// `FrameTime::wrapped_secs(period)` periodic phase helper.
+    FrameTimeWrappedSecs(u32),
 }
 
 /// Central semantic-analysis context and side-table registry shared with `mir::lower`.
@@ -514,14 +545,19 @@ pub(crate) struct SemaCtx<'a> {
     pub(crate) diags: Vec<Diagnostic>,
     pub(crate) module_name: String,
     pub(crate) imports: Vec<String>,
+    pub(crate) has_prelude: bool,
+    pub(crate) prelude_items: HashSet<String>,
     pub(crate) top_names: HashMap<String, Range<usize>>,
     pub(crate) components: HashMap<String, TypeDefInfo>,
     pub(crate) comp_order: Vec<String>,
     pub(crate) resources: HashMap<String, TypeDefInfo>,
     pub(crate) res_order: Vec<String>,
+    pub(crate) opaque_resources: HashSet<String>,
     pub(crate) structs: HashMap<String, MirType>,
     pub(crate) struct_defaults: HashMap<String, Vec<u8>>,
     pub(crate) enums: HashMap<String, MirType>,
+    pub(crate) tagged_enums: HashMap<String, MirType>,
+    pub(crate) tagged_variant_defaults: HashMap<(String, u8), Vec<u8>>,
     pub(crate) states: HashMap<String, MirState>,
     pub(crate) state_order: Vec<String>,
     pub(crate) relations: Vec<String>,
@@ -537,9 +573,18 @@ pub(crate) struct SemaCtx<'a> {
     pub(crate) extern_sets: HashSet<String>,
     pub(crate) local_systems: HashMap<String, Range<usize>>,
     pub(crate) fsms: HashMap<String, FsmInfo>,
+    pub(crate) prefabs: HashMap<String, PrefabInfo>,
     pub(crate) used_items: HashSet<String>,
     pub(crate) scheduled_systems: HashSet<String>,
     pub(crate) schedule_sets: HashSet<String>,
+    pub(crate) sys_fuel_limits: HashMap<String, u32>,
+    pub(crate) obs_fuel_limits: HashMap<SpanKey, u32>,
+    pub(crate) static_for_trips: HashMap<SyntaxNodePtr, u32>,
+    pub(crate) host_imports: Vec<MirHostImport>,
+    pub(crate) candidate_host_imports: HashMap<String, MirHostImport>,
+    deferred_tagged_enums: HashMap<String, Vec<(String, u8, SyntaxNode)>>,
+    #[allow(clippy::type_complexity)]
+    deferred_tagged_fsms: HashMap<String, (SyntaxNode, Range<usize>, Vec<(String, u8, SyntaxNode)>, u32)>,
     // Side-tables keyed by CST SpanKey / token range for zero-recomputation MIR lowering.
     pub(crate) expr_types: HashMap<SpanKey, MirType>,
     pub(crate) token_types: HashMap<(u32, u32), MirType>,
@@ -553,22 +598,25 @@ pub(crate) struct SemaCtx<'a> {
 
 /// Category of a `HostTypeSchema` imported via `extern` or pre-seeded as built-in (`ChildOf`).
 #[derive(Copy, Clone)]
-enum HostItemKind {
+enum SemaHostItemKind {
     /// `extern component ...`
     Component,
     /// `extern resource ...`
     Resource,
+    /// `extern opaque resource ...`
+    OpaqueResource,
     /// `extern [entity] event ...`
     Event { is_entity: bool },
     /// `extern message ...`
     Message,
 }
 
-impl HostItemKind {
-    /// Maps an `extern` keyword token pair to its [`HostItemKind`].
-    fn from_kw(kw: &str, is_entity_ev: bool) -> Option<Self> {
+impl SemaHostItemKind {
+    /// Maps an `extern` keyword token pair to its [`SemaHostItemKind`].
+    fn from_kw(kw: &str, is_entity_ev: bool, is_opaque_res: bool) -> Option<Self> {
         Some(match kw {
             "component" => Self::Component,
+            "resource" if is_opaque_res => Self::OpaqueResource,
             "resource" => Self::Resource,
             "event" => Self::Event {
                 is_entity: is_entity_ev,
@@ -578,11 +626,23 @@ impl HostItemKind {
         })
     }
 
+    fn to_mir_kind(self) -> MirHostItemKind {
+        match self {
+            Self::Component => MirHostItemKind::Component,
+            Self::Resource => MirHostItemKind::Resource,
+            Self::OpaqueResource => MirHostItemKind::OpaqueResource,
+            Self::Event { is_entity: true } => MirHostItemKind::EntityEvent,
+            Self::Event { is_entity: false } => MirHostItemKind::Event,
+            Self::Message => MirHostItemKind::Message,
+        }
+    }
+
     /// Returns `(kratu_keyword, host_schema_field)` for clear `E0101` error messages.
     fn label_and_schema(self) -> (&'static str, &'static str) {
         match self {
             Self::Component => ("component", "HostSchema::components"),
             Self::Resource => ("resource", "HostSchema::resources"),
+            Self::OpaqueResource => ("opaque resource", "HostSchema::resources"),
             Self::Event { .. } => ("event", "HostSchema::events"),
             Self::Message => ("message", "HostSchema::messages"),
         }
@@ -592,7 +652,7 @@ impl HostItemKind {
     fn schema_slice(self, schema: &HostSchema) -> &[HostTypeSchema] {
         match self {
             Self::Component => &schema.components,
-            Self::Resource => &schema.resources,
+            Self::Resource | Self::OpaqueResource => &schema.resources,
             Self::Event { .. } => &schema.events,
             Self::Message => &schema.messages,
         }
@@ -626,6 +686,8 @@ impl<'a> SemaCtx<'a> {
             diags: Vec::new(),
             module_name: String::new(),
             imports: Vec::new(),
+            has_prelude: false,
+            prelude_items: HashSet::new(),
             top_names: HashMap::new(),
             components: HashMap::new(),
             comp_order: Vec::new(),
@@ -649,9 +711,20 @@ impl<'a> SemaCtx<'a> {
             extern_sets: HashSet::new(),
             local_systems: HashMap::new(),
             fsms: HashMap::new(),
+            prefabs: HashMap::new(),
             used_items: HashSet::new(),
             scheduled_systems: HashSet::new(),
             schedule_sets: HashSet::new(),
+            opaque_resources: HashSet::new(),
+            tagged_enums: HashMap::new(),
+            tagged_variant_defaults: HashMap::new(),
+            sys_fuel_limits: HashMap::new(),
+            obs_fuel_limits: HashMap::new(),
+            static_for_trips: HashMap::new(),
+            host_imports: Vec::new(),
+            candidate_host_imports: HashMap::new(),
+            deferred_tagged_enums: HashMap::new(),
+            deferred_tagged_fsms: HashMap::new(),
             expr_types: HashMap::new(),
             token_types: HashMap::new(),
             expr_consts: HashMap::new(),
@@ -675,6 +748,7 @@ impl<'a> SemaCtx<'a> {
                 size: 8,
                 align: 8,
                 readonly: true,
+                rust_import_path: "bevy::prelude::ChildOf".into(),
                 fields: vec![HostFieldSchema {
                     name: "parent".into(),
                     ty: MirType::Entity,
@@ -684,8 +758,9 @@ impl<'a> SemaCtx<'a> {
                     readonly: true,
                 }],
                 default_bytes: vec![0; 8],
+                ..HostTypeSchema::default()
             });
-        ctx.insert_host_type(&child_of, HostItemKind::Component, 0..0, false);
+        ctx.insert_host_type(&child_of, SemaHostItemKind::Component, 0..0, false);
         ctx
     }
 
@@ -833,11 +908,150 @@ impl<'a> SemaCtx<'a> {
             self.module_name = path_text(&mod_path);
         }
 
+        self.validate_attrs(root);
         self.collect_pass_1(root);
         self.collect_pass_2(root);
         self.check_fn_recursion(root);
+        self.check_prefab_cycles(root);
         check::check_bodies(self, root);
+        self.collect_referenced_host_imports();
         self.emit_unused_warnings();
+    }
+
+    /// Collects sorted `MirHostImport` entries for every referenced host item.
+    fn collect_referenced_host_imports(&mut self) {
+        let mut names: HashSet<&str> = HashSet::new();
+        for n in &self.used_items {
+            names.insert(n.as_str());
+        }
+        for n in &self.scheduled_systems {
+            names.insert(n.as_str());
+        }
+        for n in &self.schedule_sets {
+            names.insert(n.as_str());
+        }
+        let mut sorted: Vec<&str> = names.into_iter().collect();
+        sorted.sort_unstable();
+        for name in sorted {
+            if let Some(imp) = self.candidate_host_imports.get(name) {
+                self.host_imports.push(imp.clone());
+            }
+        }
+    }
+
+    /// Validates attribute placement and arguments (`@immutable`, `@fuel(N)`).
+    fn validate_attrs(&mut self, root: &SyntaxNode) {
+        for attr in root.descendants().filter(|n| n.kind() == SyntaxKind::Attr) {
+            let name = cst::attr_name(&attr);
+            if name == "immutable" {
+                let on_comp = attr
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::CompDecl);
+                if !on_comp {
+                    self.err(
+                        "E0002",
+                        span_of(&attr),
+                        "`@immutable` is only supported on `component` declarations",
+                        "invalid `@immutable` placement",
+                    );
+                }
+                if tokens_non_trivia(&attr)
+                    .iter()
+                    .any(|t| t.kind() == SyntaxKind::LParen)
+                {
+                    self.err(
+                        "E0002",
+                        span_of(&attr),
+                        "`@immutable` does not accept arguments",
+                        "unexpected attribute arguments",
+                    );
+                }
+            } else if name == "fuel" {
+                let parent = attr.parent();
+                let valid_parent = parent.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        SyntaxKind::SysDecl | SyntaxKind::ObsDecl | SyntaxKind::FsmDecl
+                    )
+                });
+                if !valid_parent {
+                    self.err(
+                        "E0002",
+                        span_of(&attr),
+                        "`@fuel(N)` is only supported on `sys`, `on`, and `fsm` declarations",
+                        "invalid `@fuel` placement",
+                    );
+                    continue;
+                }
+                let inner: Vec<_> = attr
+                    .descendants_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .filter(|t| !matches!(t.kind(), SyntaxKind::Whitespace | SyntaxKind::LineComment | SyntaxKind::BlockComment))
+                    .skip_while(|t| t.kind() != SyntaxKind::LParen)
+                    .skip(1)
+                    .take_while(|t| t.kind() != SyntaxKind::RParen)
+                    .collect();
+                let fuel_val = match inner.as_slice() {
+                    [tok] if tok.kind() == SyntaxKind::IntLit => match parse_int_u64(tok.text()) {
+                        Some((v, suf))
+                            if v >= 1
+                                && v <= u32::MAX as u64
+                                && !matches!(suf, Some("_f32" | "_f64")) =>
+                        {
+                            Some(v as u32)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(val) = fuel_val else {
+                    self.err(
+                        "E0002",
+                        span_of(&attr),
+                        "`@fuel(N)` requires a single positive integer literal `N >= 1`",
+                        "invalid `@fuel` argument",
+                    );
+                    continue;
+                };
+                if let Some(p) = parent {
+                    match p.kind() {
+                        SyntaxKind::SysDecl | SyntaxKind::FsmDecl => {
+                            if let Some(id) = first_ident(&p) {
+                                let owner = id.text().to_owned();
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    self.sys_fuel_limits.entry(owner.clone())
+                                {
+                                    e.insert(val);
+                                } else {
+                                    self.err(
+                                        "E0002",
+                                        span_of(&attr),
+                                        format!("duplicate `@fuel` attribute on `{owner}`"),
+                                        "duplicate `@fuel`",
+                                    );
+                                }
+                            }
+                        }
+                        SyntaxKind::ObsDecl => {
+                            let k = key_of(&p);
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                self.obs_fuel_limits.entry(k)
+                            {
+                                e.insert(val);
+                            } else {
+                                self.err(
+                                    "E0002",
+                                    span_of(&attr),
+                                    "duplicate `@fuel` attribute on `on` observer",
+                                    "duplicate `@fuel`",
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     /// Registers a top-level item name, emitting `E0303` with secondary span if already declared.
@@ -909,6 +1123,10 @@ impl<'a> SemaCtx<'a> {
     }
 
     /// Records a `use path;` import, rejecting self-imports (`E0301`).
+    ///
+    /// `use kalpa::prelude;` is a virtual import that registers the standard Kalpa host schema
+    /// (`Transform`, `FrameTime`, `InputSnapshot`, `SurfaceParams`, `AppExit`,
+    /// `math::quat_from_euler`, etc.) idempotently without adding a module dependency.
     fn collect_use(&mut self, node: &SyntaxNode) {
         let Some(p) = first_child(node, SyntaxKind::Path) else {
             return;
@@ -921,9 +1139,117 @@ impl<'a> SemaCtx<'a> {
                 format!("module `{txt}` cannot import itself"),
                 "self-import",
             );
+        } else if txt == "kalpa::prelude" {
+            self.import_kalpa_prelude(span_of(&p));
         } else if !self.imports.contains(&txt) {
             self.imports.push(txt);
         }
+    }
+
+    /// Idempotently registers every item in `HostSchema::standard()`, preferring entries from
+    /// `self.schema` (e.g. runtime `TransformLayout` offsets) with `standard_host_schema()` fallback.
+    fn import_kalpa_prelude(&mut self, sp: Range<usize>) {
+        if self.has_prelude {
+            return;
+        }
+        self.has_prelude = true;
+        let std_schema = crate::mir::standard_host_schema();
+        for std_c in &std_schema.components {
+            if std_c.name == "ChildOf" {
+                // `ChildOf` is pre-seeded in `SemaCtx::new` with `record_order = false`.
+                self.prelude_items.insert("ChildOf".to_owned());
+                continue;
+            }
+            let ht = self
+                .schema
+                .components
+                .iter()
+                .find(|c| c.name == std_c.name)
+                .unwrap_or(std_c);
+            self.register_prelude_type(ht, SemaHostItemKind::Component, sp.clone());
+        }
+        for std_r in &std_schema.resources {
+            let ht = self
+                .schema
+                .resources
+                .iter()
+                .find(|r| r.name == std_r.name)
+                .unwrap_or(std_r);
+            self.register_prelude_type(ht, SemaHostItemKind::Resource, sp.clone());
+        }
+        for std_m in &std_schema.messages {
+            let ht = self
+                .schema
+                .messages
+                .iter()
+                .find(|m| m.name == std_m.name)
+                .unwrap_or(std_m);
+            self.register_prelude_type(ht, SemaHostItemKind::Message, sp.clone());
+        }
+        for std_e in &std_schema.events {
+            let ht = self
+                .schema
+                .events
+                .iter()
+                .find(|e| e.name == std_e.name)
+                .unwrap_or(std_e);
+            self.register_prelude_type(
+                ht,
+                SemaHostItemKind::Event { is_entity: false },
+                sp.clone(),
+            );
+        }
+        for std_f in &std_schema.extern_fns {
+            let sig = self
+                .schema
+                .extern_fns
+                .iter()
+                .find(|f| f.path == std_f.path)
+                .unwrap_or(std_f)
+                .clone();
+            if self.extern_fns.contains_key(&sig.path) {
+                continue;
+            }
+            if self.register_top_name(&sig.path, sp.clone()) {
+                self.prelude_items.insert(sig.path.clone());
+                self.record_fn_host_import(&sig);
+                self.extern_fns.insert(sig.path.clone(), sig);
+            }
+        }
+    }
+
+    /// Registers one prelude host type idempotently against prior explicit `extern` declarations,
+    /// while preserving `E0303` on local declaration collisions.
+    fn register_prelude_type(
+        &mut self,
+        ht: &HostTypeSchema,
+        kind: SemaHostItemKind,
+        sp: Range<usize>,
+    ) {
+        if self.top_names.contains_key(&ht.name) {
+            let already_extern = match kind {
+                SemaHostItemKind::Component => {
+                    self.components.get(&ht.name).is_some_and(|i| i.is_extern)
+                }
+                SemaHostItemKind::Resource | SemaHostItemKind::OpaqueResource => {
+                    self.resources.get(&ht.name).is_some_and(|i| i.is_extern)
+                }
+                SemaHostItemKind::Event { .. } => {
+                    self.events.get(&ht.name).is_some_and(|i| i.def.is_extern)
+                }
+                SemaHostItemKind::Message => {
+                    self.messages.get(&ht.name).is_some_and(|i| i.is_extern)
+                }
+            };
+            if already_extern {
+                return;
+            }
+            let _ = self.register_top_name(&ht.name, sp);
+            return;
+        }
+        self.top_names.insert(ht.name.clone(), sp.clone());
+        self.prelude_items.insert(ht.name.clone());
+        self.insert_host_type(ht, kind, sp, true);
     }
 
     /// Registers one or more zero-sized `tag A, B;` components (`size = 0, align = 1`).
@@ -984,7 +1310,7 @@ impl<'a> SemaCtx<'a> {
         self.relations.push(name);
     }
 
-    /// Imports `extern component/resource/event/message/sys/set/fn` symbols from [`HostSchema`].
+    /// Imports `extern [opaque] component/resource/event/message/sys/set/fn` symbols from [`HostSchema`].
     fn collect_extern(&mut self, node: &SyntaxNode) {
         let toks = tokens_non_trivia(node);
         let Some(second) = toks.get(1) else { return };
@@ -994,7 +1320,8 @@ impl<'a> SemaCtx<'a> {
         }
 
         let is_entity_ev = second.text() == "entity";
-        let kind_kw = if is_entity_ev {
+        let is_opaque_res = second.text() == "opaque";
+        let kind_kw = if is_entity_ev || is_opaque_res {
             toks.get(2).map_or("", |t| t.text())
         } else {
             second.text()
@@ -1002,7 +1329,7 @@ impl<'a> SemaCtx<'a> {
 
         for p in children_of(node, SyntaxKind::Path) {
             let (name, sp) = (path_text(&p), span_of(&p));
-            if let Some(kind) = HostItemKind::from_kw(kind_kw, is_entity_ev) {
+            if let Some(kind) = SemaHostItemKind::from_kw(kind_kw, is_entity_ev, is_opaque_res) {
                 self.import_host_type(&name, sp, kind);
             } else if matches!(kind_kw, "sys" | "set") {
                 let is_sys = kind_kw == "sys";
@@ -1012,22 +1339,72 @@ impl<'a> SemaCtx<'a> {
                     (&self.schema.extern_sets, "extern_sets")
                 };
                 if allowed.contains(&name) {
-                    if self.register_top_name(&name, sp) {
+                    if !self.prelude_items.remove(&name) && self.register_top_name(&name, sp) {
                         if is_sys {
                             self.extern_systems.insert(name);
                         } else {
+                            self.candidate_host_imports.insert(
+                                name.clone(),
+                                MirHostImport {
+                                    canonical_name: name.clone(),
+                                    kind: MirHostItemKind::Set,
+                                    rust_import_path: name.clone(),
+                                    rust_plugin_path: None,
+                                    is_sync_component: false,
+                                },
+                            );
                             self.extern_sets.insert(name);
                         }
                     }
                 } else {
-                    self.err(
-                        "E0101",
+                    let expected_kind = if is_sys { None } else { Some(MirHostItemKind::Set) };
+                    self.emit_missing_host_item_err(
                         sp,
                         format!("unknown `extern {kind_kw} {name}`"),
                         format!("not found in `HostSchema::{field}`"),
+                        &name,
+                        expected_kind,
                     );
                 }
             }
+        }
+    }
+
+    /// Emits `E0101` with a Cargo feature hint if `name` is registered in `schema.disabled_catalog`.
+    fn emit_missing_host_item_err(
+        &mut self,
+        sp: Range<usize>,
+        msg: String,
+        label: String,
+        name: &str,
+        expected_kind: Option<MirHostItemKind>,
+    ) {
+        let disabled = self.schema.disabled_catalog.iter().find(|entry| {
+            entry.canonical_name == name && expected_kind.is_none_or(|k| entry.kind == k)
+        });
+        if let Some(entry) = disabled {
+            let help = format!("enable Cargo feature `{}` on host", entry.required_feature);
+            self.err_help("E0101", sp, msg, label, &help);
+        } else {
+            self.err("E0101", sp, msg, label);
+        }
+    }
+
+    /// Records a candidate [`MirHostImport`] for an active [`HostFnSig`] (if it carries a Rust path).
+    fn record_fn_host_import(&mut self, sig: &HostFnSig) {
+        if let Some(ref rust_import_path) = sig.rust_import_path
+            && !rust_import_path.is_empty()
+        {
+            self.candidate_host_imports.insert(
+                sig.path.clone(),
+                MirHostImport {
+                    canonical_name: sig.path.clone(),
+                    kind: MirHostItemKind::ExternFn,
+                    rust_import_path: rust_import_path.clone(),
+                    rust_plugin_path: None,
+                    is_sync_component: rust_import_path.starts_with("kalpa_sync::"),
+                },
+            );
         }
     }
 
@@ -1037,31 +1414,79 @@ impl<'a> SemaCtx<'a> {
             return;
         };
         let path = path_text(&p);
-        let params: Vec<MirType> = first_child(node, SyntaxKind::ParamList)
-            .into_iter()
-            .flat_map(|pl| children_of(&pl, SyntaxKind::Param))
-            .filter_map(|param| first_child(&param, SyntaxKind::Type))
-            .map(|ty_n| self.resolve_type_node(&ty_n, false))
-            .collect();
-        let ret = first_child(node, SyntaxKind::Type)
-            .map_or(MirType::Unit, |t| self.resolve_type_node(&t, false));
+        let mut params = Vec::new();
+        let mut param_modes = Vec::new();
+        if let Some(pl) = first_child(node, SyntaxKind::ParamList) {
+            for param in children_of(&pl, SyntaxKind::Param) {
+                let (ty, mode) = self.resolve_extern_fn_param_type(&param);
+                params.push(ty);
+                param_modes.push(mode);
+            }
+        }
+        let ret = first_child(node, SyntaxKind::Type).map_or(MirType::Unit, |t| {
+            let rty = self.resolve_type_node(&t, false);
+            if matches!(rty, MirType::OpaqueResource(_)) {
+                self.err_help(
+                    "E0103",
+                    span_of(&t),
+                    "opaque host resources cannot be returned by value from `extern fn`",
+                    "opaque resource return type",
+                    "borrow opaque resources via `&R` / `&mut R` parameters",
+                );
+            }
+            rty
+        });
 
-        let Some(sig) = self
+        let sig = self
             .schema
             .extern_fns
             .iter()
             .find(|f| f.path == path)
             .cloned()
-        else {
-            self.err(
-                "E0101",
+            .or_else(|| {
+                let in_disabled = self
+                    .schema
+                    .disabled_catalog
+                    .iter()
+                    .any(|e| e.canonical_name == path);
+                if in_disabled {
+                    None
+                } else {
+                    lookup_ease_leaf(&path).map(|(sym, ps, r)| HostFnSig {
+                        path: path.clone(),
+                        symbol: sym.to_owned(),
+                        params: ps.to_vec(),
+                        param_modes: Vec::new(),
+                        ret: r,
+                        rust_import_path: None,
+                        required_feature: None,
+                    })
+                }
+            });
+
+        let Some(sig) = sig else {
+            self.emit_missing_host_item_err(
                 span_of(&p),
                 format!("unknown `extern fn {path}`"),
-                "not found in `HostSchema::extern_fns`",
+                "not found in `HostSchema::extern_fns`".to_owned(),
+                &path,
+                Some(MirHostItemKind::ExternFn),
             );
             return;
         };
-        if sig.params != params || sig.ret != ret {
+        let sig_modes = if sig.param_modes.is_empty() {
+            vec![ExternParamMode::Value; sig.params.len()]
+        } else {
+            sig.param_modes.clone()
+        };
+        let params_match = sig.params.len() == params.len()
+            && sig
+                .params
+                .iter()
+                .zip(params.iter())
+                .all(|(a, b)| mir_type_structurally_matches(a, b));
+        if !params_match || sig_modes != param_modes || !mir_type_structurally_matches(&sig.ret, &ret)
+        {
             let msg = format!("`extern fn {path}` signature does not match `HostSchema`");
             let help = "align parameter and return types with the registered `HostFnSig`";
             self.err_help(
@@ -1071,13 +1496,18 @@ impl<'a> SemaCtx<'a> {
                 "signature mismatch with host function",
                 help,
             );
-        } else if self.register_top_name(&path, span_of(&p)) {
-            self.extern_fns.insert(path, sig);
+        } else if !self.prelude_items.remove(&path) && self.register_top_name(&path, span_of(&p)) {
+            let mut resolved_sig = sig;
+            resolved_sig.params = params;
+            resolved_sig.param_modes = param_modes;
+            resolved_sig.ret = ret;
+            self.record_fn_host_import(&resolved_sig);
+            self.extern_fns.insert(path, resolved_sig);
         }
     }
 
     /// Resolves a named host item from `HostSchema` into `SemaCtx` (`ChildOf` merges without duplicate errors).
-    fn import_host_type(&mut self, name: &str, sp: Range<usize>, kind: HostItemKind) {
+    fn import_host_type(&mut self, name: &str, sp: Range<usize>, kind: SemaHostItemKind) {
         let Some(ht) = kind
             .schema_slice(self.schema)
             .iter()
@@ -1085,17 +1515,43 @@ impl<'a> SemaCtx<'a> {
             .cloned()
         else {
             let (label_kw, schema_field) = kind.label_and_schema();
-            self.err(
-                "E0101",
+            self.emit_missing_host_item_err(
                 sp,
                 format!("unknown `extern {label_kw} {name}`"),
                 format!("not found in `{schema_field}`"),
+                name,
+                Some(kind.to_mir_kind()),
             );
             return;
         };
-        let is_child_of = matches!(kind, HostItemKind::Component) && name == "ChildOf";
-        if is_child_of || self.register_top_name(name, sp.clone()) {
-            self.insert_host_type(&ht, kind, sp, !is_child_of);
+        if matches!(kind, SemaHostItemKind::OpaqueResource) && !ht.is_opaque() {
+            self.err_help(
+                "E0102",
+                sp,
+                format!("`{name}` is a POD resource, not an opaque resource"),
+                "expected opaque host resource",
+                &format!("declare with `extern resource {name};`"),
+            );
+            return;
+        }
+        if matches!(kind, SemaHostItemKind::Resource) && ht.is_opaque() {
+            self.err_help(
+                "E0103",
+                sp,
+                format!("`{name}` is an opaque host resource and cannot be imported as POD"),
+                "opaque resource requires `opaque` qualifier",
+                &format!("declare with `extern opaque resource {name};`"),
+            );
+            return;
+        }
+        let is_child_of = matches!(kind, SemaHostItemKind::Component) && name == "ChildOf";
+        if is_child_of {
+            self.prelude_items.remove(name);
+            self.insert_host_type(&ht, kind, sp, false);
+        } else if self.prelude_items.remove(name) {
+            // Already registered idempotently via `use kalpa::prelude;`.
+        } else if self.register_top_name(name, sp.clone()) {
+            self.insert_host_type(&ht, kind, sp, true);
         }
     }
 
@@ -1103,7 +1559,7 @@ impl<'a> SemaCtx<'a> {
     fn insert_host_type(
         &mut self,
         ht: &HostTypeSchema,
-        kind: HostItemKind,
+        kind: SemaHostItemKind,
         decl_span: Range<usize>,
         record_order: bool,
     ) {
@@ -1126,30 +1582,65 @@ impl<'a> SemaCtx<'a> {
         } else {
             vec![0; ht.size as usize]
         };
+        let effective_kind = if matches!(kind, SemaHostItemKind::Resource) && ht.is_opaque() {
+            SemaHostItemKind::OpaqueResource
+        } else {
+            kind
+        };
+        let is_opaque = matches!(effective_kind, SemaHostItemKind::OpaqueResource);
+        let is_sparse = matches!(effective_kind, SemaHostItemKind::Component) && ht.is_sparse;
         let make_info = |flags, readonly| TypeDefInfo {
             name: ht.name.clone(),
             is_extern: true,
             is_tag: false,
             is_relation: false,
-            sparse: false,
+            sparse: is_sparse,
+            is_opaque,
             readonly,
-            size: ht.size,
-            align: ht.align,
+            immutable: false,
+            size: if is_opaque { 0 } else { ht.size },
+            align: if is_opaque { 1 } else { ht.align },
             flags,
             schema_hash: ht.schema_hash,
-            fields: fields.clone(),
-            default_bytes: default_bytes.clone(),
+            fields: if is_opaque { Vec::new() } else { fields.clone() },
+            default_bytes: if is_opaque {
+                Vec::new()
+            } else {
+                default_bytes.clone()
+            },
             required_comps: Vec::new(),
+            tagged_variants: None,
             decl_span: decl_span.clone(),
         };
 
-        let (order, name) = match kind {
-            HostItemKind::Resource => {
+        if !ht.rust_import_path.is_empty() {
+            let is_sync_component = ht.rust_import_path.starts_with("kalpa_sync::")
+                || ht.rust_plugin_path.as_deref() == Some("kalpa_sync::KalpaSyncPlugin");
+            self.candidate_host_imports.insert(
+                ht.name.clone(),
+                MirHostImport {
+                    canonical_name: ht.name.clone(),
+                    kind: effective_kind.to_mir_kind(),
+                    rust_import_path: ht.rust_import_path.clone(),
+                    rust_plugin_path: ht.rust_plugin_path.clone(),
+                    is_sync_component,
+                },
+            );
+        }
+
+        let (order, name) = match effective_kind {
+            SemaHostItemKind::Resource => {
                 self.resources
                     .insert(ht.name.clone(), make_info(COMP_FLAG_RESOURCE, ht.readonly));
                 (&mut self.res_order, ht.name.clone())
             }
-            HostItemKind::Event { is_entity } => {
+            SemaHostItemKind::OpaqueResource => {
+                self.opaque_resources.insert(ht.name.clone());
+                self.resources
+                    .insert(ht.name.clone(), make_info(COMP_FLAG_OPAQUE_RES, ht.readonly));
+                (&mut self.res_order, ht.name.clone())
+            }
+            SemaHostItemKind::Event { is_entity } => {
                 let def = MirEvent {
                     name: ht.name.clone(),
                     is_extern: true,
@@ -1164,15 +1655,20 @@ impl<'a> SemaCtx<'a> {
                     .insert(ht.name.clone(), EventInfo { def, decl_span });
                 (&mut self.event_order, ht.name.clone())
             }
-            HostItemKind::Message => {
+            SemaHostItemKind::Message => {
                 self.messages
                     .insert(ht.name.clone(), make_info(COMP_FLAG_MESSAGE, ht.readonly));
                 (&mut self.msg_order, ht.name.clone())
             }
-            HostItemKind::Component => {
+            SemaHostItemKind::Component => {
                 let ro = ht.readonly || ht.name == "ChildOf";
+                let flags = if ht.is_sparse {
+                    COMP_FLAG_SPARSE
+                } else {
+                    COMP_FLAG_DENSE
+                };
                 self.components
-                    .insert(ht.name.clone(), make_info(COMP_FLAG_DENSE, ro));
+                    .insert(ht.name.clone(), make_info(flags, ro));
                 (&mut self.comp_order, ht.name.clone())
             }
         };
@@ -1181,7 +1677,7 @@ impl<'a> SemaCtx<'a> {
         }
     }
 
-    /// Collects a `#[repr(u8)]` `enum`, validating `0..=255` discriminants and uniqueness (`E0105`/`E0303`).
+    /// Collects a `#[repr(u8)]` unit `enum` or defers a `#[repr(C, u8)]` tagged-union `enum` to Pass 2 (`E0105`/`E0303`).
     fn collect_enum(&mut self, node: &SyntaxNode) {
         let Some((name, sp)) = first_ident_name_span(node) else {
             return;
@@ -1189,8 +1685,10 @@ impl<'a> SemaCtx<'a> {
         if !self.register_top_name(&name, sp) {
             return;
         }
-        let (mut variants, mut seen_disc, mut seen_names, mut next_disc) =
-            (Vec::new(), HashSet::new(), HashSet::new(), 0u16);
+        let mut variant_nodes = Vec::new();
+        let (mut seen_disc, mut seen_names, mut next_disc) =
+            (HashSet::new(), HashSet::new(), 0u16);
+        let mut has_payload = false;
 
         for v in children_of(node, SyntaxKind::EnumVariant) {
             let vtoks = tokens_non_trivia(&v);
@@ -1205,6 +1703,10 @@ impl<'a> SemaCtx<'a> {
                     format!("duplicate enum variant `{name}::{vname}`"),
                     "duplicate variant",
                 );
+                continue;
+            }
+            if first_child(&v, SyntaxKind::FieldBlock).is_some() {
+                has_payload = true;
             }
             let disc = if let Some(int_tok) = vtoks.iter().find(|t| t.kind() == SyntaxKind::IntLit)
             {
@@ -1247,10 +1749,19 @@ impl<'a> SemaCtx<'a> {
                     "duplicate discriminant",
                 );
             }
-            variants.push((vname, disc));
+            variant_nodes.push((vname, disc, v));
         }
-        self.enums
-            .insert(name.clone(), MirType::Enum { name, variants });
+
+        if has_payload {
+            self.deferred_tagged_enums.insert(name, variant_nodes);
+        } else {
+            let variants: Vec<(String, u8)> = variant_nodes
+                .into_iter()
+                .map(|(vn, d, _)| (vn, d))
+                .collect();
+            self.enums
+                .insert(name.clone(), MirType::Enum { name, variants });
+        }
     }
 
     /// Collects a `state` or `substate` declaration and its `@default` variant (`E0109`).
@@ -1331,6 +1842,17 @@ impl<'a> SemaCtx<'a> {
                 );
                 continue;
             }
+            if node.kind() != SyntaxKind::FsmDecl
+                && first_child(&v, SyntaxKind::FieldBlock).is_some()
+            {
+                self.err_help(
+                    "E0105",
+                    span_of(&v),
+                    format!("`state {owner}` variant `{vname}` cannot carry fields"),
+                    "fields are only allowed on `enum` and `fsm` variants",
+                    "use `fsm` or `enum` for POD tagged-union variant payloads",
+                );
+            }
             let idx = variants.len();
             variants.push(vname);
             for attr in children_of(&v, SyntaxKind::Attr) {
@@ -1351,7 +1873,7 @@ impl<'a> SemaCtx<'a> {
         (variants, default_idx.unwrap_or(0))
     }
 
-    /// Registers an `fsm` declaration as both a 1-byte dense `#[repr(u8)]` component and a `MirType::Enum`.
+    /// Registers an `fsm` declaration as a dense component and `Enum` / `TaggedEnum`.
     fn collect_fsm_header(&mut self, node: &SyntaxNode) {
         let Some((name, sp)) = first_ident_name_span(node) else {
             return;
@@ -1372,13 +1894,41 @@ impl<'a> SemaCtx<'a> {
                 "split into sub-states or reduce variants to <= 256",
             );
         }
+        let default_variant = default_variant.min(255);
+        let variant_nodes: Vec<SyntaxNode> = children_of(node, SyntaxKind::StateVariant);
+        let has_payload = variant_nodes
+            .iter()
+            .any(|v| first_child(v, SyntaxKind::FieldBlock).is_some());
+
+        if has_payload {
+            let mut specs = Vec::new();
+            let mut seen = HashSet::new();
+            for v in variant_nodes {
+                let Some(tok) = first_ident(&v) else {
+                    continue;
+                };
+                let vname = tok.text().to_owned();
+                if !seen.insert(vname.clone()) {
+                    continue;
+                }
+                let disc = specs.len();
+                if disc >= 256 {
+                    break;
+                }
+                specs.push((vname, disc as u8, v));
+            }
+            self.comp_order.push(name.clone());
+            self.deferred_tagged_fsms
+                .insert(name, (node.clone(), sp, specs, default_variant));
+            return;
+        }
+
         let variants: Vec<(String, u8)> = var_names
             .into_iter()
             .take(256)
             .enumerate()
             .map(|(i, n)| (n, i as u8))
             .collect();
-        let default_variant = default_variant.min(255);
         let enum_ty = MirType::Enum {
             name: name.clone(),
             variants: variants.clone(),
@@ -1418,30 +1968,30 @@ impl<'a> SemaCtx<'a> {
 
     // --- Pass 2: Dependency-Ordered POD Layout, Constants & Helper Signatures ---
 
-    /// Pass 2: solves constants, structs, components, resources, events, messages, `require(...)`,
-    /// and pure helper `fn` signatures in strict dependency order.
+    /// Pass 2: solves constants, structs, tagged enums/FSMs, components, resources, events,
+    /// messages, `require(...)`, and pure helper `fn` signatures in strict dependency order.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn collect_pass_2(&mut self, root: &SyntaxNode) {
         let struct_nodes = children_of(root, SyntaxKind::StructDecl);
-        let struct_names: HashSet<String> = struct_nodes
+        let mut deferred_type_names: HashSet<String> = struct_nodes
             .iter()
             .filter_map(|s| first_ident(s).map(|t| t.text().to_owned()))
             .collect();
+        deferred_type_names.extend(self.deferred_tagged_enums.keys().cloned());
+        deferred_type_names.extend(self.deferred_tagged_fsms.keys().cloned());
 
-        // Scalar/array-length `const`s resolve before `struct`s so `[T; N]` fields can use them;
-        // struct-typed `const`s resolve immediately after `struct` layouts are solved.
+        // Scalar/array-length `const`s resolve before `struct`s/tagged enums so `[T; N]` fields can use them;
+        // struct/tagged-enum-typed `const`s resolve immediately after layouts are solved.
         let const_nodes = children_of(root, SyntaxKind::ConstDecl);
         let (deferred_consts, early_consts): (Vec<_>, Vec<_>) = const_nodes.iter().partition(|c| {
-            first_child(c, SyntaxKind::Type).is_some_and(|t| type_mentions_any(&t, &struct_names))
+            first_child(c, SyntaxKind::Type)
+                .is_some_and(|t| type_mentions_any(&t, &deferred_type_names))
         });
 
         for c in early_consts {
             self.collect_const(c);
         }
-        let struct_order = self.topo_sort_structs(&struct_nodes);
-        for idx in struct_order {
-            self.collect_struct(&struct_nodes[idx]);
-        }
+        self.solve_layout_decls_topo(&struct_nodes);
         for c in deferred_consts {
             self.collect_const(c);
         }
@@ -1488,32 +2038,89 @@ impl<'a> SemaCtx<'a> {
         for f in children_of(root, SyntaxKind::FnDecl) {
             self.collect_fn_sig(&f);
         }
+        for p in children_of(root, SyntaxKind::PrefabDecl) {
+            self.collect_prefab_sig(&p);
+        }
     }
 
-    /// Topologically orders `struct` declarations so forward references resolve in any order
-    /// and cyclic `struct` definitions are rejected (`E0104`).
-    fn topo_sort_structs(&mut self, nodes: &[SyntaxNode]) -> Vec<usize> {
-        let mut first_idx = HashMap::new();
-        for (i, n) in nodes.iter().enumerate() {
-            if let Some(tok) = first_ident(n) {
-                first_idx.entry(tok.text().to_owned()).or_insert(i);
-            }
+    /// Topologically orders `struct`s, tagged `enum`s, and tagged `fsm`s (`E0104` on layout cycles).
+    fn solve_layout_decls_topo(&mut self, struct_nodes: &[SyntaxNode]) {
+        enum LayoutDeclItem {
+            Struct(SyntaxNode),
+            TaggedEnum(String),
+            TaggedFsm(String),
         }
-        let mut deps: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(); nodes.len()];
-        for (i, n) in nodes.iter().enumerate() {
-            if let Some(fb) = first_child(n, SyntaxKind::FieldBlock) {
-                for fd in children_of(&fb, SyntaxKind::FieldDecl) {
+
+        let mut items: Vec<LayoutDeclItem> = Vec::new();
+        let mut first_idx: HashMap<String, usize> = HashMap::new();
+
+        for n in struct_nodes {
+            let idx = items.len();
+            if let Some(tok) = first_ident(n) {
+                first_idx.entry(tok.text().to_owned()).or_insert(idx);
+            }
+            items.push(LayoutDeclItem::Struct(n.clone()));
+        }
+        let mut tagged_enum_names: Vec<String> =
+            self.deferred_tagged_enums.keys().cloned().collect();
+        tagged_enum_names.sort();
+        for name in tagged_enum_names {
+            let idx = items.len();
+            first_idx.entry(name.clone()).or_insert(idx);
+            items.push(LayoutDeclItem::TaggedEnum(name));
+        }
+        let mut tagged_fsm_names: Vec<String> =
+            self.deferred_tagged_fsms.keys().cloned().collect();
+        tagged_fsm_names.sort();
+        for name in tagged_fsm_names {
+            let idx = items.len();
+            first_idx.entry(name.clone()).or_insert(idx);
+            items.push(LayoutDeclItem::TaggedFsm(name));
+        }
+
+        let collect_fb_deps =
+            |fb: &SyntaxNode, first_idx: &HashMap<String, usize>, out: &mut Vec<(usize, Range<usize>)>| {
+                for fd in children_of(fb, SyntaxKind::FieldDecl) {
                     if let Some(ty) = first_child(&fd, SyntaxKind::Type) {
                         for p in ty.descendants().filter(|d| d.kind() == SyntaxKind::Path) {
-                            let name = path_text(&p);
-                            if let Some(&dep_i) = first_idx.get(&name) {
-                                deps[i].push((dep_i, span_of(&p)));
+                            let dep_name = path_text(&p);
+                            if let Some(&dep_i) = first_idx.get(&dep_name) {
+                                out.push((dep_i, span_of(&p)));
+                            }
+                        }
+                    }
+                }
+            };
+
+        let mut deps: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(); items.len()];
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                LayoutDeclItem::Struct(n) => {
+                    if let Some(fb) = first_child(n, SyntaxKind::FieldBlock) {
+                        collect_fb_deps(&fb, &first_idx, &mut deps[i]);
+                    }
+                }
+                LayoutDeclItem::TaggedEnum(name) => {
+                    if let Some(specs) = self.deferred_tagged_enums.get(name) {
+                        for (_, _, vnode) in specs {
+                            if let Some(fb) = first_child(vnode, SyntaxKind::FieldBlock) {
+                                collect_fb_deps(&fb, &first_idx, &mut deps[i]);
+                            }
+                        }
+                    }
+                }
+                LayoutDeclItem::TaggedFsm(name) => {
+                    if let Some((_, _, specs, _)) = self.deferred_tagged_fsms.get(name) {
+                        for (_, _, vnode) in specs {
+                            if let Some(fb) = first_child(vnode, SyntaxKind::FieldBlock) {
+                                collect_fb_deps(&fb, &first_idx, &mut deps[i]);
                             }
                         }
                     }
                 }
             }
         }
+
         fn visit(
             ctx: &mut SemaCtx<'_>,
             idx: usize,
@@ -1530,8 +2137,8 @@ impl<'a> SemaCtx<'a> {
                     ctx.err(
                         "E0104",
                         sp.clone(),
-                        "cyclic `struct` field layout is infinite size",
-                        "cyclic struct reference",
+                        "cyclic type field layout is infinite size",
+                        "cyclic layout reference",
                     );
                 } else if state[*dep] == 0 {
                     visit(ctx, *dep, deps, state, order);
@@ -1540,12 +2147,125 @@ impl<'a> SemaCtx<'a> {
             state[idx] = 2;
             order.push(idx);
         }
-        let mut state = vec![0u8; nodes.len()];
-        let mut order = Vec::with_capacity(nodes.len());
-        for i in 0..nodes.len() {
+
+        let mut state = vec![0u8; items.len()];
+        let mut order = Vec::with_capacity(items.len());
+        for i in 0..items.len() {
             visit(self, i, &deps, &mut state, &mut order);
         }
-        order
+
+        for idx in order {
+            match &items[idx] {
+                LayoutDeclItem::Struct(n) => self.collect_struct(n),
+                LayoutDeclItem::TaggedEnum(name) => self.solve_tagged_enum(name),
+                LayoutDeclItem::TaggedFsm(name) => self.solve_tagged_fsm(name),
+            }
+        }
+    }
+
+    fn record_tagged_variant_defaults(&mut self, name: &str, var_defaults: &[(u8, Vec<u8>)]) {
+        for (disc, pdefs) in var_defaults {
+            self.tagged_variant_defaults
+                .insert((name.to_owned(), *disc), pdefs.clone());
+        }
+    }
+
+    /// Computes `#[repr(C, u8)]` tagged-union enum layout and registers it into `enums` / `tagged_enums`.
+    fn solve_tagged_enum(&mut self, name: &str) {
+        let Some(specs) = self.deferred_tagged_enums.get(name).cloned() else {
+            return;
+        };
+        let sp = self.top_names.get(name).cloned().unwrap_or(0..0);
+        let (size, align, variants, var_defaults) =
+            self.solve_tagged_enum_variants(sp, &specs);
+        self.record_tagged_variant_defaults(name, &var_defaults);
+        let default_bytes =
+            Self::build_tagged_enum_default_bytes(size, &variants, &var_defaults, 0);
+        let tagged_ty = MirType::TaggedEnum {
+            name: name.to_owned(),
+            size,
+            align,
+            variants,
+        };
+        self.struct_defaults.insert(name.to_owned(), default_bytes);
+        self.enums.insert(name.to_owned(), tagged_ty.clone());
+        self.tagged_enums.insert(name.to_owned(), tagged_ty);
+    }
+
+    /// Computes `#[repr(C, u8)]` tagged-union `fsm` component layout and registers `components` / `fsms`.
+    fn solve_tagged_fsm(&mut self, name: &str) {
+        let Some((node, sp, specs, default_variant)) = self.deferred_tagged_fsms.get(name).cloned()
+        else {
+            return;
+        };
+        let default_idx = (default_variant as usize).min(specs.len().saturating_sub(1));
+        let (size, align, variants, var_defaults) =
+            self.solve_tagged_enum_variants(sp.clone(), &specs);
+        self.record_tagged_variant_defaults(name, &var_defaults);
+        let default_bytes =
+            Self::build_tagged_enum_default_bytes(size, &variants, &var_defaults, default_idx);
+        let tagged_ty = MirType::TaggedEnum {
+            name: name.to_owned(),
+            size,
+            align,
+            variants: variants.clone(),
+        };
+        let unit_variants: Vec<(String, u8)> = variants
+            .iter()
+            .map(|v| (v.name.clone(), v.discriminant))
+            .collect();
+        let field = MirField {
+            name: "state".into(),
+            ty: tagged_ty.clone(),
+            offset: 0,
+            size,
+            align,
+            type_hash: tagged_ty.type_hash(),
+            type_tag: tagged_ty.abi_field_tag().unwrap_or(20),
+            is_padding: false,
+        };
+        let mut info = TypeDefInfo::local(
+            name.to_owned(),
+            size,
+            align,
+            COMP_FLAG_DENSE,
+            vec![field],
+            default_bytes,
+            sp,
+        );
+        info.required_comps = collect_require_names(&node);
+        info.tagged_variants = Some(variants);
+        self.components.insert(name.to_owned(), info);
+        self.enums.insert(name.to_owned(), tagged_ty.clone());
+        self.tagged_enums.insert(name.to_owned(), tagged_ty.clone());
+        self.fsms.insert(
+            name.to_owned(),
+            FsmInfo {
+                variants: unit_variants,
+                default_variant,
+                enum_ty: tagged_ty,
+            },
+        );
+    }
+
+    /// Builds the full `size`-byte default image for the `idx`-th tagged-union variant.
+    fn build_tagged_enum_default_bytes(
+        size: u32,
+        variants: &[MirEnumVariant],
+        var_defaults: &[(u8, Vec<u8>)],
+        idx: usize,
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; size as usize];
+        if let (Some(v), Some((_, pdefs))) = (variants.get(idx), var_defaults.get(idx)) {
+            if !buf.is_empty() {
+                buf[0] = v.discriminant;
+            }
+            let off = v.payload_offset as usize;
+            if let Some(dst) = buf.get_mut(off..off.saturating_add(pdefs.len())) {
+                dst.copy_from_slice(pdefs);
+            }
+        }
+        buf
     }
 
     /// Solves a POD `struct` layout and caches its `default_bytes` for field defaults and literals.
@@ -1606,6 +2326,7 @@ impl<'a> SemaCtx<'a> {
                 }
                 let mut info =
                     TypeDefInfo::local(name.clone(), size, align, flags, fields, default_bytes, sp);
+                info.immutable = has_attr(node, "immutable");
                 info.required_comps = collect_require_names(node);
                 self.components.insert(name.clone(), info);
                 self.comp_order.push(name);
@@ -1699,6 +2420,58 @@ impl<'a> SemaCtx<'a> {
         );
     }
 
+    /// Collects a compile-time `prefab Name(params...) { ... }` signature and enforces POD parameter types (`E0103`).
+    fn collect_prefab_sig(&mut self, node: &SyntaxNode) {
+        let Some((name, sp)) = cst::prefab_name_span(node) else {
+            return;
+        };
+        if !self.register_top_name(&name, sp.clone()) {
+            return;
+        }
+        let mut seen_params = HashSet::new();
+        let params: Vec<(String, MirType, Range<usize>)> = first_child(node, SyntaxKind::ParamList)
+            .into_iter()
+            .flat_map(|pl| children_of(&pl, SyntaxKind::Param))
+            .map(|p| {
+                let p_name = first_ident(&p).map_or_else(String::new, |t| t.text().to_owned());
+                let p_sp = span_of(&p);
+                if !p_name.is_empty() && !seen_params.insert(p_name.clone()) {
+                    self.err(
+                        "E0303",
+                        p_sp.clone(),
+                        format!("duplicate parameter `{p_name}` in `prefab {name}`"),
+                        "duplicate parameter",
+                    );
+                }
+                let p_ty = first_child(&p, SyntaxKind::Type).map_or(MirType::Unit, |t| {
+                    let st = self.resolve_type_node_sema(&t, true);
+                    let ty = st.into_mir();
+                    if ty == MirType::Unit {
+                        self.err_help(
+                            "E0103",
+                            span_of(&t),
+                            "non-POD unit type `()` cannot be used as a `prefab` parameter",
+                            "non-POD parameter type",
+                            "use a concrete POD type such as `f32`, `u32`, `vec3`, or `struct`",
+                        );
+                    }
+                    ty
+                });
+                (p_name, p_ty, p_sp)
+            })
+            .collect();
+        let spawn_body = first_child(node, SyntaxKind::SpawnBody);
+        self.prefabs.insert(
+            name,
+            PrefabInfo {
+                params,
+                spawn_body,
+                decl_span: sp,
+                has_children: false,
+            },
+        );
+    }
+
     // --- Pass 3: Helper Function Call-Graph Cycle Detection (E0206) ---
 
     /// Runs a 3-color DFS over local `fn` definitions to reject direct and mutual recursion (`E0206`).
@@ -1735,6 +2508,109 @@ impl<'a> SemaCtx<'a> {
                 "recursion is forbidden in Kratu",
                 "use a bounded `for i in 0..N` loop or an `extern fn`",
             );
+        }
+    }
+
+    /// Runs a 3-color DFS over `prefab` spreads (`E0206`) and computes transitive `has_children`.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    fn check_prefab_cycles(&mut self, root: &SyntaxNode) {
+        let mut adj: HashMap<String, Vec<(String, Range<usize>)>> = HashMap::new();
+        let mut direct_spreads: HashMap<String, Vec<String>> = HashMap::new();
+        let mut direct_children: HashMap<String, bool> = HashMap::new();
+
+        for pnode in children_of(root, SyntaxKind::PrefabDecl) {
+            let Some((name, sp)) = cst::prefab_name_span(&pnode) else {
+                continue;
+            };
+            if !self
+                .prefabs
+                .get(&name)
+                .is_some_and(|info| info.decl_span == sp)
+            {
+                continue;
+            }
+            let edges: Vec<(String, Range<usize>)> = pnode
+                .descendants()
+                .filter(|n| n.kind() == SyntaxKind::PrefabSpread)
+                .filter_map(|spread| first_child(&spread, SyntaxKind::Path))
+                .filter_map(|p| {
+                    let target = path_text(&p);
+                    self.prefabs
+                        .contains_key(&target)
+                        .then(|| (target, span_of(&p)))
+                })
+                .collect();
+            adj.insert(name.clone(), edges);
+
+            if let Some(sb) = first_child(&pnode, SyntaxKind::SpawnBody) {
+                direct_children.insert(
+                    name.clone(),
+                    first_child(&sb, SyntaxKind::ChildrenBlock).is_some(),
+                );
+                let spreads: Vec<String> = children_of(&sb, SyntaxKind::PrefabSpread)
+                    .iter()
+                    .filter_map(|spread| first_child(spread, SyntaxKind::Path))
+                    .map(|p| path_text(&p))
+                    .collect();
+                direct_spreads.insert(name, spreads);
+            }
+        }
+
+        let mut visit = HashMap::new();
+        let mut names: Vec<String> = self.prefabs.keys().cloned().collect();
+        names.sort();
+        for name in &names {
+            self.dfs_graph_cycle(
+                name,
+                &adj,
+                &mut visit,
+                "E0206",
+                "cyclic `prefab` template recursion involving",
+                "cyclic prefab spread is forbidden in Kratu",
+                "break the cycle between `prefab` templates",
+            );
+        }
+
+        fn has_children_rec(
+            name: &str,
+            direct_children: &HashMap<String, bool>,
+            direct_spreads: &HashMap<String, Vec<String>>,
+            visiting: &mut HashSet<String>,
+            memo: &mut HashMap<String, bool>,
+        ) -> bool {
+            if let Some(&cached) = memo.get(name) {
+                return cached;
+            }
+            if !visiting.insert(name.to_owned()) {
+                return false;
+            }
+            let mut has = direct_children.get(name).copied().unwrap_or(false);
+            if !has && let Some(targets) = direct_spreads.get(name) {
+                for t in targets {
+                    if has_children_rec(t, direct_children, direct_spreads, visiting, memo) {
+                        has = true;
+                        break;
+                    }
+                }
+            }
+            visiting.remove(name);
+            memo.insert(name.to_owned(), has);
+            has
+        }
+
+        let mut visiting = HashSet::new();
+        let mut memo = HashMap::new();
+        for name in &names {
+            let has = has_children_rec(
+                name,
+                &direct_children,
+                &direct_spreads,
+                &mut visiting,
+                &mut memo,
+            );
+            if let Some(info) = self.prefabs.get_mut(name) {
+                info.has_children = has;
+            }
         }
     }
 
@@ -1855,6 +2731,7 @@ impl<'a> SemaCtx<'a> {
             .map(|r| MirResource {
                 name: r.name.clone(),
                 is_extern: r.is_extern,
+                is_opaque: r.is_opaque,
                 readonly: r.readonly,
                 size: r.size,
                 align: r.align,
@@ -1872,6 +2749,45 @@ impl<'a> SemaCtx<'a> {
             .filter_map(|n| self.messages.get(n))
             .map(|m| m.to_mir_component(false))
             .collect()
+    }
+}
+
+/// Structural [`MirType`] equivalence allowing manifest-loaded structs (`type_hash == 0`,
+/// omitting `_kalpa_pad_N`) to match compiler-solved component structs cleanly.
+fn mir_type_structurally_matches(a: &MirType, b: &MirType) -> bool {
+    match (a, b) {
+        (MirType::Option(x), MirType::Option(y)) => mir_type_structurally_matches(x, y),
+        (MirType::Array(x, nx), MirType::Array(y, ny)) => {
+            nx == ny && mir_type_structurally_matches(x, y)
+        }
+        (
+            MirType::Struct {
+                name: na,
+                size: sa,
+                align: aa,
+                fields: fa,
+            },
+            MirType::Struct {
+                name: nb,
+                size: sb,
+                align: ab,
+                fields: fb,
+            },
+        ) => {
+            if na != nb || sa != sb || aa != ab {
+                return false;
+            }
+            let fa_nonpad: Vec<_> = fa.iter().filter(|f| !f.is_padding).collect();
+            let fb_nonpad: Vec<_> = fb.iter().filter(|f| !f.is_padding).collect();
+            fa_nonpad.len() == fb_nonpad.len()
+                && fa_nonpad.into_iter().zip(fb_nonpad).all(|(x, y)| {
+                    x.name == y.name
+                        && x.offset == y.offset
+                        && x.size == y.size
+                        && mir_type_structurally_matches(&x.ty, &y.ty)
+                })
+        }
+        _ => a == b,
     }
 }
 
@@ -2189,5 +3105,329 @@ mod tests {
             schedule Update { s }
         "#;
         assert!(analyze(&parse(forward_ok), &HostSchema::default()).is_ok());
+    }
+
+    fn run_sema<'a>(src: &'a str, schema: &'a HostSchema) -> Result<SemaCtx<'a>, Vec<Diagnostic>> {
+        let parsed = crate::parse(src);
+        let parse_errs: Vec<_> = parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .cloned()
+            .collect();
+        if !parse_errs.is_empty() {
+            return Err(parse_errs);
+        }
+        let Some(root) = parsed.root() else {
+            return Err(Vec::new());
+        };
+        let mut ctx = SemaCtx::new(schema, src);
+        ctx.collect_and_check(&root);
+        let errs: Vec<_> = ctx
+            .diags
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .cloned()
+            .collect();
+        if errs.is_empty() {
+            Ok(ctx)
+        } else {
+            Err(errs)
+        }
+    }
+
+    #[test]
+    fn disabled_catalog_emits_feature_hint_and_collects_host_imports() {
+        use crate::mir::types::{DisabledFeatureSymbol, HostItemKind as MKind};
+
+        let mut schema = HostSchema::standard();
+        schema.disabled_catalog.push(DisabledFeatureSymbol {
+            canonical_name: "avian::raycast".into(),
+            kind: MKind::ExternFn,
+            required_feature: "kalpa/avian3d".into(),
+        });
+        schema.disabled_catalog.push(DisabledFeatureSymbol {
+            canonical_name: "SpatialWorld".into(),
+            kind: MKind::OpaqueResource,
+            required_feature: "kalpa/avian3d".into(),
+        });
+        let missing_src = "module d;\nextern opaque resource SpatialWorld;\nextern fn avian::raycast() -> bool;\n";
+        let errs = run_sema(missing_src, &schema)
+            .err()
+            .expect("expected E0101 errors");
+        let hinted: Vec<_> = errs.iter().filter(|d| d.code == "E0101").collect();
+        assert_eq!(hinted.len(), 2, "{errs:#?}");
+        assert!(
+            hinted
+                .iter()
+                .all(|d| d.help.as_deref() == Some("enable Cargo feature `kalpa/avian3d` on host")),
+            "{hinted:#?}"
+        );
+
+        let used_src = r#"
+            module hi;
+            use kalpa::prelude;
+            sys s(time: &FrameTime) {
+                let _ = query(tf: &mut Transform, sp: &SurfaceParams).update(|c| {
+                    c.tf.translation.x += time.dt;
+                });
+            }
+            schedule Update { s }
+        "#;
+        let std_schema = HostSchema::standard();
+        let ctx = run_sema(used_src, &std_schema).unwrap();
+        let names: Vec<&str> = ctx
+            .host_imports
+            .iter()
+            .map(|h| h.canonical_name.as_str())
+            .collect();
+        assert!(names.contains(&"Transform"), "{names:?}");
+        assert!(names.contains(&"SurfaceParams"), "{names:?}");
+        assert!(!names.contains(&"SurfaceAssets"), "{names:?}");
+    }
+
+    #[test]
+    fn opaque_resource_borrows_and_restrictions() {
+        use crate::mir::types::HostItemKind as MKind;
+
+        let mut schema = HostSchema::standard();
+        schema.resources.push(HostTypeSchema {
+            name: "SpatialWorld".into(),
+            kind: MKind::OpaqueResource,
+            size: 0,
+            align: 1,
+            readonly: false,
+            rust_import_path: "kalpa_avian3d::SpatialWorld".into(),
+            ..HostTypeSchema::default()
+        });
+        schema.extern_fns.push(HostFnSig {
+            path: "avian::raycast".into(),
+            symbol: "host_avian_raycast".into(),
+            params: vec![
+                MirType::OpaqueResource("SpatialWorld".into()),
+                MirType::Vec3,
+            ],
+            param_modes: vec![ExternParamMode::Ref, ExternParamMode::Value],
+            ret: MirType::Bool,
+            rust_import_path: Some("kalpa_avian3d::raycast".into()),
+            required_feature: Some("kalpa/avian3d".into()),
+        });
+        schema.extern_fns.push(HostFnSig {
+            path: "avian::step".into(),
+            symbol: "host_avian_step".into(),
+            params: vec![MirType::OpaqueResource("SpatialWorld".into()), MirType::F32],
+            param_modes: vec![ExternParamMode::RefMut, ExternParamMode::Value],
+            ret: MirType::Unit,
+            ..HostFnSig::default()
+        });
+
+        let ok = r#"
+            module opq;
+            extern opaque resource SpatialWorld;
+            extern fn avian::raycast(w: &SpatialWorld, p: vec3) -> bool;
+            extern fn avian::step(w: &mut SpatialWorld, dt: f32);
+            sys tick(w: &mut SpatialWorld) {
+                let _a = avian::raycast(&w, vec3(0.0));
+                let _b = avian::raycast(w, vec3(1.0));
+                avian::step(&mut w, 0.016f32);
+                avian::step(w, 0.016);
+            }
+            schedule Update { tick }
+        "#;
+        let ctx = run_sema(ok, &schema).expect("valid opaque resource calls");
+        assert!(ctx.opaque_resources.contains("SpatialWorld"));
+        assert!(ctx.mir_resources().iter().any(|r| r.name == "SpatialWorld" && r.is_opaque));
+
+        for bad in [
+            "module b;\nextern opaque resource SpatialWorld;\nsys s(w: &SpatialWorld) { let _x = w; }\nschedule Update { s }\n",
+            "module b;\nextern opaque resource SpatialWorld;\nsys s(w: &SpatialWorld) { let _x = w.foo; }\nschedule Update { s }\n",
+            "module b;\nextern opaque resource SpatialWorld;\nsys s { let _x = SpatialWorld {}; }\nschedule Update { s }\n",
+            "module b;\nextern opaque resource SpatialWorld;\ncomponent Bad { w: SpatialWorld }\n",
+            "module b;\nextern opaque resource SpatialWorld;\nextern fn avian::step(w: &mut SpatialWorld, dt: f32);\nsys s(w: &SpatialWorld) { avian::step(&mut w, 0.1); }\nschedule Update { s }\n",
+        ] {
+            assert!(run_sema(bad, &schema).is_err(), "expected failure for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn tagged_union_enum_and_fsm_layout_patterns_and_exhaustiveness() {
+        let ok = r#"
+            module te;
+            enum Packet {
+                Empty,
+                Hit { flag: bool, dist: f32 },
+            }
+            fsm AiState for entity {
+                @default
+                Idle,
+                Attack { remaining: f32, count: u16 },
+                transition Idle -> Attack when || false;
+            }
+            sys s {
+                let mut pkt = Packet::Hit { flag: true, dist: 2.5f32 };
+                let _x = match pkt {
+                    Packet::Empty => 0.0,
+                    Packet::Hit { dist, .. } => dist,
+                };
+                if let Packet::Hit { dist: d, flag } = pkt {
+                    let _ = (d, flag);
+                }
+                let _opt: Option<Packet> = Some(Packet::Empty);
+            }
+            schedule Update { s, AiState }
+        "#;
+        let def_schema = HostSchema::default();
+        let ctx = run_sema(ok, &def_schema).expect("tagged enum & fsm");
+        // #[repr(C, u8)] for Hit { flag: bool (1/1 @0), dist: f32 (4/4 @4) } inside union:
+        // inner size=8, align=4 -> payload_offset = align_up(1, 4) = 4, total_size = align_up(4+8, 4) = 12.
+        let pkt_ty = ctx.tagged_enums.get("Packet").expect("Packet in tagged_enums");
+        assert_eq!(pkt_ty.size(), 12);
+        assert_eq!(pkt_ty.align(), 4);
+        assert_eq!(
+            MirType::Option(Box::new(pkt_ty.clone())).option_layout(),
+            Some(crate::mir::types::OptionLayout::TaggedEnumNiche { size: 12, align: 4 })
+        );
+        // AiState: remaining: f32 (@0, 4B), count: u16 (@4, 2B) => inner=8, align=4; payload_offset=4; size=12.
+        let fsm_comp = ctx.components.get("AiState").expect("AiState component");
+        assert_eq!(fsm_comp.size, 12);
+        assert_eq!(fsm_comp.align, 4);
+        assert!(fsm_comp.tagged_variants.is_some());
+
+        let non_exhaustive = r#"
+            module te2;
+            enum Packet { Empty, Hit { x: f32 } }
+            sys s {
+                let _ = match Packet::Empty { Packet::Empty => 1 };
+            }
+            schedule Update { s }
+        "#;
+        assert!(
+            run_sema(non_exhaustive, &HostSchema::default())
+                .err()
+                .expect("expected E0112")
+                .iter()
+                .any(|d| d.code == "E0112")
+        );
+
+        let bad_state_fields = "module st;\nstate S { A { x: f32 } }\n";
+        assert!(
+            run_sema(bad_state_fields, &HostSchema::default())
+                .err()
+                .expect("expected E0105")
+                .iter()
+                .any(|d| d.code == "E0105")
+        );
+    }
+
+    #[test]
+    fn disjoint_nested_entity_lookup_and_relation_traversal_and_w0105() {
+        let src = r#"
+            module q2;
+            component Pos { x: f32 }
+            @sparse
+            component FastTag { v: u32 }
+            tag Player;
+            tag Enemy;
+            relation TargetOf;
+
+            sys s {
+                query(p: &mut Pos, rel: &TargetOf)
+                    .with<Player>()
+                    .update(|c| {
+                        let _ = query(tp: &Pos)
+                            .without<Player>()
+                            .entity(c.rel.target)
+                            .for_each(|t| {
+                                let _ = t.tp.x;
+                            });
+                    });
+                let mut target_e: Option<Entity> = None;
+                query(parent: Entity).for_each(|p| {
+                    target_e = Some(p.parent);
+                });
+                if let Some(te) = target_e {
+                    query(e: Entity, pos: &Pos).children_of(te).for_each(|c| {
+                        insert(c.e, { Pos { x: 1.0 } });
+                        insert(c.e, { FastTag { v: 2 } });
+                    });
+                    query(e: Entity).related_from<TargetOf>(te).for_each(|c| {
+                        remove<Pos>(c.e);
+                    });
+                }
+            }
+            schedule Update { s }
+        "#;
+        let def_schema = HostSchema::default();
+        let ctx = run_sema(src, &def_schema).expect("disjoint nested query + traversal");
+        let w0105_count = ctx.diags.iter().filter(|d| d.code == "W0105").count();
+        // Pos insert + Pos remove -> 2 W0105 warnings; FastTag is @sparse -> 0 warnings.
+        assert_eq!(w0105_count, 2, "{:#?}", ctx.diags);
+
+        let non_disjoint = r#"
+            module q3;
+            component Pos { x: f32 }
+            relation TargetOf;
+            sys s {
+                query(p: &mut Pos, rel: &TargetOf).update(|c| {
+                    let _ = query(tp: &Pos).entity(c.rel.target).count();
+                });
+            }
+            schedule Update { s }
+        "#;
+        assert!(
+            run_sema(non_disjoint, &HostSchema::default())
+                .err()
+                .expect("expected E0201")
+                .iter()
+                .any(|d| d.code == "E0201")
+        );
+    }
+
+    #[test]
+    fn static_for_trips_fuel_wrapped_secs_gamepad_and_ease() {
+        let ok = r#"
+            module f2;
+            use kalpa::prelude;
+
+            @fuel(128000)
+            sys heavy(time: &FrameTime, input: &InputSnapshot) {
+                let phase = time.wrapped_secs(2.0f32);
+                let curve = ease::cubic_in_out(phase);
+                let stick = input.gamepad_left_stick();
+                let trig = input.gamepad_right_trigger();
+                let btn = input.gamepad_pressed(GamepadButton::South);
+                let jbtn = input.gamepad_just_pressed(GamepadButton::East);
+                let mut acc = curve + stick.x + trig;
+                if btn || jbtn { acc += 1.0; }
+                for i in 0..400 {
+                    for j in 0..300 {
+                        acc += 0.001;
+                    }
+                }
+            }
+            schedule Update { heavy }
+        "#;
+        let std_schema = HostSchema::standard();
+        let ctx = run_sema(ok, &std_schema).expect("@fuel + builtins");
+        assert_eq!(ctx.sys_fuel_limits.get("heavy").copied(), Some(128_000));
+        assert_eq!(ctx.static_for_trips.len(), 2);
+
+        let exceed_default = r#"
+            module f3;
+            sys too_much {
+                for i in 0..300 {
+                    for j in 0..300 {
+                    }
+                }
+            }
+            schedule Update { too_much }
+        "#;
+        assert!(
+            run_sema(exceed_default, &HostSchema::default())
+                .err()
+                .expect("expected E0205")
+                .iter()
+                .any(|d| d.code == "E0205")
+        );
     }
 }

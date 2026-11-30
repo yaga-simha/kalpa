@@ -43,7 +43,7 @@ use std::time::Duration;
 use bevy::MinimalPlugins;
 use bevy::asset::AssetPlugin;
 use bevy::math::Vec3;
-use bevy::prelude::{App, Entity, FixedUpdate, Name, Transform, World};
+use bevy::prelude::{App, Entity, FixedUpdate, Name, Transform, TransformPlugin, World};
 use bevy::state::app::StatesPlugin;
 use bevy::time::TimeUpdateStrategy;
 use kalpa_runtime::{EntityName, KalpaPlugin, ModLifecycleFlush, ShaderUniforms, SurfaceParams};
@@ -110,7 +110,12 @@ impl TestApp {
     /// drive `FixedUpdate` explicitly via [`Self::run_fixed`].
     pub(crate) fn minimal() -> Self {
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, StatesPlugin, KalpaPlugin::default()));
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            StatesPlugin,
+            KalpaPlugin::default(),
+        ));
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
         Self { app }
     }
@@ -121,6 +126,7 @@ impl TestApp {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
+            TransformPlugin,
             AssetPlugin {
                 file_path: asset_dir.to_string_lossy().into_owned(),
                 ..Default::default()

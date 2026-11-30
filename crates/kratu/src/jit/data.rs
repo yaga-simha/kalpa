@@ -84,18 +84,18 @@ use kalpa_abi::{
     COL_FLAG_WRITE, COMP_FLAG_ENTITY_EVENT, COMP_FLAG_GLOBAL_EVENT, COMP_FLAG_MESSAGE,
     COMP_FLAG_RELATION, COMP_FLAG_RESOURCE, ComponentDesc, FieldDesc, KALPA_HOST_API_SLOT_COUNT,
     LOCAL_COMP_HANDLE_BIT, ModuleDesc, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE, ObserverDesc,
-    QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QueryDesc, QueryTermDesc, RESOLVE_KIND_COMP,
-    RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES, RESOLVE_KIND_STATE,
-    ResourceAccessDesc, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE, SYS_FLAG_PARALLEL, StateDesc,
-    StrView, SystemDesc, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH,
-    TERM_FILTER_WITHOUT,
+    QUERY_KIND_ECS, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, QueryDesc, QueryTermDesc,
+    RESOLVE_KIND_COMP, RESOLVE_KIND_EVENT, RESOLVE_KIND_MSG, RESOLVE_KIND_REL, RESOLVE_KIND_RES,
+    RESOLVE_KIND_STATE, ResourceAccessDesc, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE,
+    SYS_FLAG_PARALLEL, StateDesc, StrView, SystemDesc, TERM_FILTER_ADDED, TERM_FILTER_CHANGED,
+    TERM_FILTER_WITH, TERM_FILTER_WITHOUT,
 };
 
 use super::types::KratuError;
 use crate::mir::{
     MirExpr, MirField, MirLValue, MirModule, MirObserver, MirObserverKind, MirOncePhase,
     MirQueryAccess, MirQueryChain, MirResParam, MirScheduleEntry, MirSink, MirSpawn, MirState,
-    MirStmt, MirSystem, align_up,
+    MirStmt, MirSystem, MirWhenCond, align_up,
 };
 
 /// Byte offset of `host_ctx` in `__kalpa_rt` (immediately after 13 × 8 B ABI slot pointers).
@@ -165,9 +165,19 @@ pub(crate) enum PatchTarget {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnitPlan {
     pub(crate) in_state_res_idx: HashMap<String, u32>,
+    pub(crate) base_in_states: Vec<String>,
     pub(crate) queries_offset: u32,
     pub(crate) res_offset: u32,
     pub(crate) res_count: u32,
+}
+
+/// Planned per-schedule-entry `when` boolean guard wrapper function.
+pub(crate) struct WhenWrapperPlan {
+    pub(crate) func_id: FuncId,
+    pub(crate) target_sys_idx: usize,
+    pub(crate) cond: MirWhenCond,
+    pub(crate) in_state_res_idx: HashMap<String, u32>,
+    pub(crate) label: String,
 }
 
 /// Complete planned static data layout and declared Cranelift `DataId`s for a [`MirModule`].
@@ -187,6 +197,7 @@ pub(crate) struct ModuleData {
     pub(crate) has_runnables: bool,
     pub(crate) sys_plans: Vec<UnitPlan>,
     pub(crate) obs_plans: Vec<UnitPlan>,
+    pub(crate) when_wrappers: Vec<WhenWrapperPlan>,
     pub(crate) str_pool: StrPool,
     pub(crate) defaults_data: Option<DataId>,
     pub(crate) default_slices: BTreeMap<Vec<u8>, u32>,
@@ -541,6 +552,16 @@ impl ModulePlanner {
         for q in queries {
             let first_qt = self.qterms.len();
             let mut count = 0u32;
+            if let Some(rt) = &q.relation_target {
+                count += 1;
+                let h_idx = self.intern_handle(RESOLVE_KIND_REL, &rt.rel_name);
+                self.qterms.patched_handle(
+                    PatchTarget::QueryTerms,
+                    h_idx,
+                    &mut self.post_type_reg_patches,
+                );
+                self.qterms.u32(TERM_FILTER_WITH);
+            }
             for t in q
                 .terms
                 .iter()
@@ -561,7 +582,10 @@ impl ModulePlanner {
                     h_idx,
                     &mut self.post_type_reg_patches,
                 );
-                self.qterms.u32(query_term_flags(t.access, t.sparse));
+                self.qterms.u32(query_term_flags(
+                    t.access,
+                    t.sparse || q.relation_target.is_some(),
+                ));
             }
             // QueryDesc (16 B)
             self.queries
@@ -569,6 +593,8 @@ impl ModulePlanner {
             self.queries.u32(count);
             self.queries.u32(if q.is_message {
                 QUERY_KIND_MESSAGE
+            } else if q.relation_target.is_some() {
+                QUERY_KIND_RELATION_TARGET
             } else {
                 QUERY_KIND_ECS
             });
@@ -592,10 +618,10 @@ impl ModulePlanner {
 
         let mut in_states = Vec::new();
         collect_in_states_stmts(body, &mut in_states);
-        for st_name in in_states {
+        for st_name in &in_states {
             plan.in_state_res_idx
                 .insert(st_name.clone(), plan.res_count);
-            let h_idx = self.intern_handle(RESOLVE_KIND_STATE, &st_name);
+            let h_idx = self.intern_handle(RESOLVE_KIND_STATE, st_name);
             self.res.patched_handle(
                 PatchTarget::ResAccess,
                 h_idx,
@@ -604,8 +630,63 @@ impl ModulePlanner {
             self.res.u32(COL_FLAG_READ);
             plan.res_count += 1;
         }
+        plan.base_in_states = in_states;
 
         plan
+    }
+
+    /// Emits an extended `ResourceAccessDesc[]` slice for a `when` wrapper when `cond` references
+    /// states beyond `base_plan.base_in_states`, keeping indices `0..base_plan.res_count` identical.
+    fn extend_when_resources(
+        &mut self,
+        mir_sys: &MirSystem,
+        base_plan: &UnitPlan,
+        cond: &MirWhenCond,
+    ) -> (u32, u32, HashMap<String, u32>) {
+        let mut cond_states = Vec::new();
+        cond.collect_in_states(&mut cond_states);
+        let extra_states: Vec<String> = cond_states
+            .into_iter()
+            .filter(|s| !base_plan.in_state_res_idx.contains_key(s))
+            .collect();
+        if extra_states.is_empty() {
+            return (
+                base_plan.res_offset,
+                base_plan.res_count,
+                base_plan.in_state_res_idx.clone(),
+            );
+        }
+
+        let res_offset = self.res.len();
+        let mut res_count = 0u32;
+        for p in &mir_sys.params {
+            let h_idx = self.intern_handle(RESOLVE_KIND_RES, &p.res_name);
+            let flags = if p.mutable {
+                COL_FLAG_WRITE | COL_FLAG_READ
+            } else {
+                COL_FLAG_READ
+            };
+            self.res.patched_handle(
+                PatchTarget::ResAccess,
+                h_idx,
+                &mut self.post_type_reg_patches,
+            );
+            self.res.u32(flags);
+            res_count += 1;
+        }
+        let mut map = HashMap::with_capacity(base_plan.base_in_states.len() + extra_states.len());
+        for st_name in base_plan.base_in_states.iter().chain(&extra_states) {
+            map.insert(st_name.clone(), res_count);
+            let h_idx = self.intern_handle(RESOLVE_KIND_STATE, st_name);
+            self.res.patched_handle(
+                PatchTarget::ResAccess,
+                h_idx,
+                &mut self.post_type_reg_patches,
+            );
+            self.res.u32(COL_FLAG_READ);
+            res_count += 1;
+        }
+        (res_offset, res_count, map)
     }
 
     /// Serializes one 128 B [`SystemDesc`].
@@ -613,7 +694,9 @@ impl ModulePlanner {
         &mut self,
         sched: &MirScheduleEntry,
         mir_sys: &MirSystem,
-        plan: &UnitPlan,
+        queries_offset: u32,
+        res_offset: u32,
+        res_count: u32,
         entry_fn: FuncId,
     ) {
         let name = self.intern_str(&sched.system);
@@ -628,11 +711,10 @@ impl ModulePlanner {
         self.systems.opt_str_view(before);
         self.systems.opt_str_view(after);
         self.systems.func_ptr(entry_fn);
-        self.systems.opt_ptr(
-            (!mir_sys.queries.is_empty()).then_some((RelocSym::Queries, plan.queries_offset)),
-        );
         self.systems
-            .opt_ptr((plan.res_count > 0).then_some((RelocSym::Res, plan.res_offset)));
+            .opt_ptr((!mir_sys.queries.is_empty()).then_some((RelocSym::Queries, queries_offset)));
+        self.systems
+            .opt_ptr((res_count > 0).then_some((RelocSym::Res, res_offset)));
 
         for state_pair in [&sched.schedule_state, &sched.when_state] {
             if let Some((st, var)) = state_pair {
@@ -649,7 +731,7 @@ impl ModulePlanner {
         }
 
         self.systems.u16(mir_sys.queries.len() as u16);
-        self.systems.u16(plan.res_count as u16);
+        self.systems.u16(res_count as u16);
         let par = if mir_sys.is_par { SYS_FLAG_PARALLEL } else { 0 };
         let once = match sched.once_phase {
             Some(MirOncePhase::Pre) => SYS_FLAG_ONCE_PRE,
@@ -768,6 +850,7 @@ impl ModuleData {
         module: &mut M,
         mir: &MirModule,
         sys_funcs: &[FuncId],
+        when_funcs: &[Option<FuncId>],
         obs_funcs: &[FuncId],
     ) -> Result<Self, KratuError> {
         let mut p = ModulePlanner::from_mir(mir);
@@ -817,18 +900,41 @@ impl ModuleData {
             .enumerate()
             .map(|(i, s)| (s.name.as_str(), i))
             .collect();
-        for sched in &sched_entries {
+        let mut when_wrappers = Vec::new();
+        for (sched_i, sched) in sched_entries.iter().enumerate() {
             let Some(&s_idx) = sys_idx_by_name.get(sched.system.as_str()) else {
                 return Err(KratuError::Codegen(format!(
                     "schedule references unknown system `{}`",
                     sched.system
                 )));
             };
+            let mir_sys = &mir.systems[s_idx];
+            let base_plan = &sys_plans[s_idx];
+            let (entry_fn, res_offset, res_count) = if let Some(cond) = &sched.when_cond {
+                let wf_id = when_funcs
+                    .get(sched_i)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| KratuError::Codegen("missing when wrapper FuncId".into()))?;
+                let (ro, rc, in_state_res_idx) = p.extend_when_resources(mir_sys, base_plan, cond);
+                when_wrappers.push(WhenWrapperPlan {
+                    func_id: wf_id,
+                    target_sys_idx: s_idx,
+                    cond: cond.clone(),
+                    in_state_res_idx,
+                    label: format!("when_guard_{sched_i}_{}", sched.system),
+                });
+                (wf_id, ro, rc)
+            } else {
+                (sys_funcs[s_idx], base_plan.res_offset, base_plan.res_count)
+            };
             p.emit_system(
                 sched,
-                &mir.systems[s_idx],
-                &sys_plans[s_idx],
-                sys_funcs[s_idx],
+                mir_sys,
+                base_plan.queries_offset,
+                res_offset,
+                res_count,
+                entry_fn,
             );
         }
         for (o_idx, obs) in mir.observers.iter().enumerate() {
@@ -949,6 +1055,7 @@ impl ModuleData {
             has_runnables,
             sys_plans,
             obs_plans,
+            when_wrappers,
             str_pool: p.str_pool,
             defaults_data: syms[RelocSym::Defaults as usize],
             default_slices: p.default_slices,
@@ -1157,6 +1264,21 @@ pub(crate) fn collect_query_captured_locals(
     (names, uses_evt_target, uses_evt_payload)
 }
 
+/// Collects sorted `res_idx` values for any `OpaqueResource` reads inside `chain`.
+pub(crate) fn collect_query_opaque_res(chain: &MirQueryChain) -> Vec<u32> {
+    let mut ids = std::collections::BTreeSet::new();
+    walk_query(chain, &mut |item| {
+        if let WalkItem::Expr(MirExpr::ResRead {
+            res_idx,
+            ty: crate::mir::MirType::OpaqueResource(_),
+        }) = item
+        {
+            ids.insert(*res_idx);
+        }
+    });
+    ids.into_iter().collect()
+}
+
 /// Node yielded by the generic MIR statement/expression tree walker.
 enum WalkItem<'a> {
     Stmt(&'a MirStmt),
@@ -1175,6 +1297,14 @@ fn walk_stmts(stmts: &[MirStmt], cb: &mut dyn FnMut(WalkItem<'_>)) {
             | MirStmt::Remove { entity: expr, .. }
             | MirStmt::Despawn { entity: expr }
             | MirStmt::SendMsg { payload: expr, .. } => walk_expr(expr, cb),
+            MirStmt::LetPat {
+                expr, else_body, ..
+            } => {
+                walk_expr(expr, cb);
+                if let Some(eb) = else_body {
+                    walk_stmts(eb, cb);
+                }
+            }
             MirStmt::Assign { target, expr, .. } => {
                 walk_lvalue(target, cb);
                 walk_expr(expr, cb);
@@ -1268,9 +1398,14 @@ fn walk_spawn_exprs(sp: &MirSpawn, cb: &mut dyn FnMut(WalkItem<'_>)) {
 
 /// Visits expressions inside a `MirQueryChain` (targets, filter, and sink bodies).
 fn walk_query(q: &MirQueryChain, cb: &mut dyn FnMut(WalkItem<'_>)) {
-    for opt in [&q.named_target, &q.entity_target, &q.filter]
-        .into_iter()
-        .flatten()
+    for opt in [
+        &q.named_target,
+        &q.entity_target,
+        &q.filter,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(q.relation_target.as_ref().map(|rt| &rt.target_expr))
     {
         walk_expr(opt, cb);
     }
@@ -1290,7 +1425,7 @@ fn walk_query(q: &MirQueryChain, cb: &mut dyn FnMut(WalkItem<'_>)) {
             walk_expr(init, cb);
             walk_expr(expr, cb);
         }
-        MirSink::Despawn | MirSink::Count => {}
+        MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => {}
     }
 }
 
@@ -1316,6 +1451,7 @@ fn walk_expr(e: &MirExpr, cb: &mut dyn FnMut(WalkItem<'_>)) {
         MirExpr::ConstructVec { elems, .. }
         | MirExpr::ConstructMat { elems }
         | MirExpr::ConstructArray { elems, .. }
+        | MirExpr::ConstructTuple { elems, .. }
         | MirExpr::MathIntrinsic { args: elems, .. }
         | MirExpr::ExternFnCall { args: elems, .. }
         | MirExpr::HelperFnCall { args: elems, .. } => {
@@ -1323,11 +1459,13 @@ fn walk_expr(e: &MirExpr, cb: &mut dyn FnMut(WalkItem<'_>)) {
                 walk_expr(a, cb);
             }
         }
-        MirExpr::ConstructStruct { field_writes, .. } => {
+        MirExpr::ConstructStruct { field_writes, .. }
+        | MirExpr::TaggedEnumLit { field_writes, .. } => {
             for (_, ex) in field_writes {
                 walk_expr(ex, cb);
             }
         }
+        MirExpr::FrameTimeWrappedSecs { period, .. } => walk_expr(period, cb),
         MirExpr::OptionMethod { expr, default, .. } => {
             walk_expr(expr, cb);
             if let Some(d) = default {
@@ -1411,6 +1549,8 @@ mod tests {
                 default_bytes: vec![0; 4],
                 required_comps: vec![],
                 enum_variants: None,
+                tagged_variants: None,
+                immutable: false,
             }],
             ..MirModule::default()
         });

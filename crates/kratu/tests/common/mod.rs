@@ -492,6 +492,7 @@ impl HostTypeBuilder {
             readonly: false,
             fields: Vec::new(),
             default_bytes: vec![0; size as usize],
+            ..HostTypeSchema::default()
         })
     }
 
@@ -637,16 +638,19 @@ pub(crate) fn standard_host_schema() -> &'static HostSchema {
                 symbol: HOST_QUAT_FROM_EULER_SYM.into(),
                 params: vec![MirType::Vec3],
                 ret: MirType::Quat,
+                ..HostFnSig::default()
             },
             HostFnSig {
                 path: "noise::fbm3".into(),
                 symbol: "noise_fbm3".into(),
                 params: vec![MirType::Vec3, MirType::U32],
                 ret: MirType::F32,
+                ..HostFnSig::default()
             },
         ],
         extern_systems: vec!["host::sync_bounds".into()],
         extern_sets: Vec::new(),
+        disabled_catalog: Vec::new(),
     })
 }
 
@@ -865,7 +869,12 @@ pub(crate) fn run_full_pipeline(label: &str, src: &str) -> (CompiledKratuModule,
     let (mir, warnings) = analyze_with_warnings(&parsed, standard_host_schema())
         .unwrap_or_else(|e| panic!("{label}: sema errors: {e:#?}"));
     let analyze_ms = t_analyze.elapsed().as_secs_f64() * 1000.0;
-    assert!(warnings.is_empty(), "{label}: warnings: {warnings:#?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|w| label == "combat_arena" && w.code == "W0105"),
+        "{label}: warnings: {warnings:#?}"
+    );
     verify_query_sync(&mir);
 
     let (compiled, clif, jit_ms) = compile_clean_clif(&mir);
@@ -1324,6 +1333,7 @@ impl QueryBuilder {
                 terms: Vec::new(),
                 named_target: None,
                 entity_target: None,
+                relation_target: None,
                 filter: None,
                 probe_label: None,
                 parallel: false,
@@ -1470,6 +1480,7 @@ impl SystemBuilder {
         Self(MirSystem {
             name: name.into(),
             is_par: false,
+            fuel_limit: None,
             params: Vec::new(),
             queries: Vec::new(),
             body: Vec::new(),
@@ -1495,6 +1506,7 @@ impl SystemBuilder {
             res_name: res_name.into(),
             mutable,
             is_extern,
+            is_opaque: false,
             size,
             align,
             fields: Vec::new(),
@@ -1592,6 +1604,7 @@ impl ScheduleBuilder {
             after_set: None,
             schedule_state: None,
             when_state: None,
+            when_cond: None,
             once_phase: None,
         })
     }
@@ -1659,6 +1672,8 @@ impl MirModuleBuilder {
             default_bytes,
             required_comps: required_comps.iter().map(|&s| s.into()).collect(),
             enum_variants: None,
+            tagged_variants: None,
+            immutable: false,
         });
         self
     }
@@ -1697,6 +1712,8 @@ impl MirModuleBuilder {
             default_bytes,
             required_comps: Vec::new(),
             enum_variants: None,
+            tagged_variants: None,
+            immutable: false,
         });
         self
     }
@@ -1725,6 +1742,8 @@ impl MirModuleBuilder {
             default_bytes: vec![0; size as usize],
             required_comps: Vec::new(),
             enum_variants: None,
+            tagged_variants: None,
+            immutable: false,
         });
         self
     }
@@ -1734,6 +1753,7 @@ impl MirModuleBuilder {
         self.0.resources.push(MirResource {
             name: name.into(),
             is_extern: true,
+            is_opaque: false,
             readonly,
             size,
             align,
@@ -1757,6 +1777,7 @@ impl MirModuleBuilder {
         self.0.resources.push(MirResource {
             name: name.into(),
             is_extern: false,
+            is_opaque: false,
             readonly: false,
             size,
             align,
@@ -1842,6 +1863,8 @@ impl MirModuleBuilder {
             default_bytes: vec![0; size as usize],
             required_comps: Vec::new(),
             enum_variants: None,
+            tagged_variants: None,
+            immutable: false,
         });
         self
     }
@@ -1858,6 +1881,7 @@ impl MirModuleBuilder {
             symbol: symbol.into(),
             params,
             ret,
+            ..HostFnSig::default()
         });
         self
     }

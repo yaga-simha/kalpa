@@ -3,7 +3,7 @@
 > **Design North Star:** Make **Kratu** (`.kratu`) live-scripting a native-speed entry point for Bevy `0.20.1` worlds—with zero regression to Bevy's parallel ECS scheduler, host-isolated `ModHeap` sandboxing for native helper DLLs, compile-before-swap hot-reload safety, and zero-overhead graduation to standalone Bevy Rust `Plugin`s.
 >
 > **Companion Documents:**
-> - [`docs/LEARNING_PATH.md`](docs/LEARNING_PATH.md) — Recommended source-reading curriculum across all 6 crates.
+> - [`docs/LEARNING_PATH.md`](docs/LEARNING_PATH.md) — Recommended source-reading curriculum across the workspace crates.
 > - [`docs/TRANSPILER_AND_JIT.md`](docs/TRANSPILER_AND_JIT.md) — End-to-end Kratu compiler deep dive (CST → MIR → JIT vs. Rust).
 > - [`CONTRACTS.md`](CONTRACTS.md) — Exact `#[repr(C)]` wire layouts, `CmdOpcode` payloads, and MIR definitions.
 > - [`DECISIONS.md`](DECISIONS.md) — Architectural Decision Records (`ADR-01`–`ADR-13`).
@@ -14,39 +14,49 @@
 
 ### Intent
 
-Separate **what changes rapidly during development** (`.kratu` gameplay scripts, `.wesl` shaders, optional native helper `.cdylib`s) from **what must remain rock-solid and fast** (Bevy's ECS storage, parallel `ComputeTaskPool` scheduler, GPU asset caches, and memory safety).
+Separate **what changes rapidly during development** (`.kratu` gameplay scripts, `.wesl` shaders, optional native helper `.cdylib`s) from **what must remain rock-solid and fast** (Bevy's ECS storage, parallel `ComputeTaskPool` scheduler, GPU asset caches, physics stepping, and memory safety).
 
 ### How It Delivers
 
 ```mermaid
 flowchart TD
-    subgraph Authoring["Authoring Loop & App Starter UI"]
+    subgraph Authoring["Authoring Loop, CLI & App Starter UI"]
         ZED["Zed + tree-sitter-kratu + kratu-lsp\n(crates/kratu_lsp, editors/)"]
-        DISK[".kratu & .wesl files on disk\n(Bevy AssetServer + file_watcher)"]
-        APP["examples/sandbox\n(Game-owned native bevy_feathers HUD +\nSimTransport hotkeys + KalpaPlugin)"]
+        CLI["crates/kalpa_cli (kalpa CLI)\nProject scaffolding & workflow tools"]
+        DISK[".kratu, .kratu.layout, .wesl & .kalpa/schema_manifest.json"]
+        VED["crates/ved (VedPlugin)\nBlender-dark-slate runtime overlay"]
+        APP["examples/sandbox\n(Game-owned native bevy_feathers HUD +\nKalpaDefaultPlugins)"]
         ZED <--> DISK
     end
 
     subgraph Compiler["crates/kratu (#![forbid(unsafe_code)], 0 Bevy deps)"]
         FE["Lexer + Lossless CST + Sema + MIR\n(9 primitives + 4 zero-magic ECS passes)"]
         JIT["compile_jit(): cranelift-jit\n(zero-heap, zero-trap, loop_fuel = 65_536,\nscalar IR + direct-linked leaves)"]
-        RS["transpile_rust(): Standalone Rust\n(#![forbid(unsafe_code)] Bevy Plugin +\noptional kalpa_sync import, 0 CmdBuf)"]
+        RS["transpile_rust(): Standalone Rust\n(#![forbid(unsafe_code)] Bevy Plugin +\noptional kalpa_sync / kalpa_avian3d import)"]
         FE --> JIT
         FE --> RS
     end
 
     subgraph NarrowWaist["crates/kalpa_abi (#![no_std], 0 external deps)"]
-        ABI["Frozen 13-Slot KalpaHostApi (0..=12)\n64B ChunkView · 32B ColView · 24B CmdBuf\n64B ComponentDesc · 128B SystemDesc"]
+        ABI["Frozen 13-Slot KalpaHostApi (0..=12)\n64B ChunkView · 32B ColView · 16B CmdBuf\n64B ComponentDesc · 128B SystemDesc"]
+    end
+
+    subgraph Umbrella["crates/kalpa (#![forbid(unsafe_code)] Lockstep Umbrella)"]
+        UM["KalpaDefaultPlugins · Lockstep Bevy 0.20.1 profiles\n(default_app, 2d, 3d, audio, avian3d, kratu-jit)\n+ kalpa-dump-schemas -> .kalpa/schema_manifest.json"]
     end
 
     subgraph Runtime["crates/kalpa_runtime (UI-free Bevy 0.20.1 Plugin)"]
-        FFI["src/ffi/ (Quarantined unsafe)\nChunkPush · CmdReplay · ModHeap (TalcLock)\nRegistry · Lifecycle · JitLoader"]
+        FFI["src/ffi/ (Quarantined unsafe)\nChunkPush · CmdReplay · ModHeap (TalcLock)\nRegistry · Lifecycle · JitLoader · write_schema_manifest"]
         SAFE["Safe Host Systems (#![forbid(unsafe_code)])\nDynamicStates · KalpaModuleAsset DAG\nFrameTime · InputSnapshot · KalpaLogLayer"]
         FFI <--> SAFE
     end
 
     subgraph Sync["crates/kalpa_sync (#![forbid(unsafe_code)], 0 UI/JIT deps)"]
-        MAT["PostUpdate Changed<T> Sync\n48B SurfaceParams + 128B ShaderUniforms\n+ 792B SurfaceAssets -> COW AbstractMaterial"]
+        MAT["PostUpdate Changed<T> Sync (feature-gated 2D/3D/Audio/Picking)\n64B SurfaceParams + 128B ShaderUniforms\n+ 792B SurfaceAssets -> COW AbstractMaterial"]
+    end
+
+    subgraph Physics["crates/kalpa_avian3d (#![forbid(unsafe_code)], optional)"]
+        AV["Avian3D 0.8.0 Zero-Copy POD Bridge\nBodyCollider · LinearVelocity · RayProbeHit\nOpaque SpatialWorld + avian::raycast / shapecast"]
     end
 
     EXT["Native Helper .cdylib\n(#[global_allocator] -> Slots 7..=9 ModHeap)"]
@@ -56,14 +66,35 @@ flowchart TD
     EXT --> ABI
     ABI --> FFI
     SAFE --> MAT
+    AV --> SAFE
+    UM --> SAFE
+    UM --> AV
     RS --> MAT
-    APP --> SAFE
+    RS --> AV
+    APP --> UM
+    APP --> VED
+    CLI --> FE
 ```
+
+#### Workspace Crate Topology (10 Crates)
+
+| Crate | Path | Safety & Isolation | Responsibility |
+|---|---|---|---|
+| `kalpa_abi` | `crates/kalpa_abi` | `#![no_std]`, 0 external deps | Frozen 13-slot `KalpaHostApi`, POD wire descriptors, 16 B-aligned `CmdBuf` opcodes, `InlineStr<N>`, `kalpa_abi.h`. |
+| `kalpa_sync` | `crates/kalpa_sync` | `#![forbid(unsafe_code)]`, 0 UI/JIT deps | Feature-gated Bevy `0.20.1` `PostUpdate` sync (`bevy_pbr`, `bevy_light`, `bevy_camera`, `bevy_sprite`, `bevy_text`, `bevy_audio`, `bevy_picking`, etc.) & COW `AbstractMaterial`. |
+| `kalpa_runtime` | `crates/kalpa_runtime` | Quarantined `unsafe` in `src/ffi/` only, 0 UI deps | Host `KalpaPlugin`, `ModLifecycleFlush`, `OncePre`/`OncePost`, `DynamicStates`, `TalcLock` `ModHeap`, `JITModule` loader, `write_schema_manifest`. |
+| `kalpa_avian3d` | `crates/kalpa_avian3d` | `#![forbid(unsafe_code)]`, 0 UI deps | Optional Avian3D `0.8.0` physics bridge (`KalpaAvianPlugin`, `BodyCollider`, `LinearVelocity`, opaque `SpatialWorld`, `avian::raycast` / `shapecast`). |
+| `kalpa` | `crates/kalpa` | `#![forbid(unsafe_code)]` | Lockstep umbrella crate (`KalpaDefaultPlugins`, Bevy `0.20.1` profiles/subcrates, `kratu-jit` off by default, `kalpa-dump-schemas` binary). |
+| `kratu` | `crates/kratu` | `#![forbid(unsafe_code)]`, 0 `bevy*` deps | Lexer, lossless `rowan` CST, sema, POD solver, 4 ECS MIR passes, `compile_jit`, `compile_wasm`, `transpile_rust`, `HostSchema` manifest JSON. |
+| `kratu_lsp` | `crates/kratu_lsp` | `#![forbid(unsafe_code)]`, 0 `bevy*`/`tokio`/`salsa` | Synchronous LSP (`<1 ms` `didChange`), `.kalpa/schema_manifest.json` mtime cache, `<module>.kratu.layout` sidecar, hover/completions/diagnostics. |
+| `kalpa_cli` | `crates/kalpa_cli` | `#![forbid(unsafe_code)]`, 0 `bevy*` deps | Standalone `kalpa` CLI for project scaffolding, formatting, linting, and Rust graduation workflows. |
+| `ved` | `crates/ved` | `#![forbid(unsafe_code)]`, UI isolated | Slim runtime overlay & POD ECS inspector (`bevy_feathers`), used strictly by app crates such as `examples/sandbox`. |
+| `sandbox` | `examples/sandbox` | `#![forbid(unsafe_code)]` | Living 2D/3D/Avian3D showcase app (`KalpaDefaultPlugins` + `VedPlugin` + game-owned `bevy_feathers` HUD, arcade cartridges, and JIT-vs-Rust parity suite). |
 
 ### Constraints & Order of Operations
 
-1. **Dependency acyclicity:** `kalpa_abi` has zero dependencies; `kalpa_sync` depends only on `kalpa_abi` + slim UI-free `bevy`; `kratu` depends only on `kalpa_abi` + `logos`/`rowan`/`cranelift-*`/`thiserror`; `kalpa_runtime` bridges `kalpa_abi`, `kalpa_sync`, `bevy`, and optionally `kratu` (`--features kratu-jit`).
-2. **UI isolation:** `kalpa_sync`, `kalpa_runtime`, `kratu`, and `kratu_lsp` carry **zero UI dependencies**. Native `bevy_feathers` belongs strictly in `examples/sandbox` (or a game's own crate), never in `kalpa_runtime`.
+1. **Dependency acyclicity:** `kalpa_abi` has zero dependencies; `kalpa_sync` depends only on `kalpa_abi` + feature-gated UI-free Bevy subcrates; `kratu` depends only on `kalpa_abi` + `logos`/`rowan`/`cranelift-*`/`serde`/`thiserror`; `kalpa_runtime` bridges `kalpa_abi`, `kalpa_sync`, `bevy`, and optionally `kratu` (`--features kratu-jit`); `kalpa_avian3d` bridges `kalpa_abi`, `kalpa_runtime`, and `avian3d`; `kalpa` re-exports Bevy + Kalpa crates in lockstep.
+2. **UI isolation:** `kalpa_sync`, `kalpa_runtime`, `kalpa_avian3d`, `kratu`, `kratu_lsp`, and `kalpa_cli` carry **zero UI dependencies**. Native `bevy_feathers` lives strictly in `ved` and `examples/sandbox` (or a game's own crate), never in `kalpa_runtime`.
 3. **`unsafe` quarantine:** Every crate and high-level `kalpa_runtime` module enforces `#![forbid(unsafe_code)]`; `unsafe` exists solely in `crates/kalpa_abi` and `crates/kalpa_runtime/src/ffi/`.
 
 ### Outcomes
@@ -255,21 +286,21 @@ Let scripts animate PBR colors, emissive values, and shader uniforms at high fra
 
 ### How It Delivers
 
-[`crates/kalpa_sync`](crates/kalpa_sync) splits GPU state into explicit hot and cold POD components synced exclusively in `PostUpdate` on `Changed<T>`:
+[`crates/kalpa_sync`](crates/kalpa_sync) splits GPU state into explicit hot and cold POD components synced exclusively in `PostUpdate` on `Changed<T>`, gated 1-to-1 with Bevy `0.20.1` subcrates via [`crates/kalpa`](crates/kalpa):
 
 | Component | Size / Align | Cache Role | Mapped Bevy `0.20.1` Target |
 |---|---:|---|---|
-| `SurfaceParams` | `48 B / 4 B` | **Hot** (fits 1 × 64 B cache line) | `StandardMaterial` PBR fields + `cull_mode` + `shader_defs` |
+| `SurfaceParams` | `64 B / 4 B` | **Hot** (fits 1 × 64 B cache line) | `StandardMaterial` PBR fields + `cull_mode` + `shader_defs` + `uv_scale`/`uv_offset` |
 | `ShaderUniforms` | `128 B / 4 B` | **Hot optional** (2 cache lines) | `@group(constants::MATERIAL_BIND_GROUP) @binding(100) kalpa_params` |
 | `SurfaceAssets` | `792 B / 4 B` | **Cold** (separate ECS column) | `vert_shader`, `frag_shader`, `tex_paths[4]` (`@binding(101..=108)`) |
-| `MeshSource` | `152 B / 4 B` | **Cold / On-change** | `Mesh3d` (Cuboid, Sphere, Plane3d, Cylinder, or asset path) |
-| `LightParams` | `28 B / 4 B` | **On-change** | `PointLight`, `DirectionalLight`, or `SpotLight` |
-| `CameraParams` | `32 B / 4 B` | **On-change** | `Camera3d`, `Camera`, `Projection::Perspective` |
+| `MeshSource` | `152 B / 4 B` | **Cold / On-change** | `Mesh3d` (Cuboid, Sphere, Plane3d, Cylinder, Capsule3d, Rectangle, or asset path) |
+| `LightParams` | `36 B / 4 B` | **On-change** | `PointLight`, `DirectionalLight`, or `SpotLight` (`inner_angle`/`outer_angle`) |
+| `CameraParams` | `48 B / 4 B` | **On-change** | `Camera3d`, `Camera2d`, `Camera`, `Hdr`, `Projection::Perspective`/`Orthographic` |
 
 ### Constraints & Order of Operations (`sync_surface_materials`)
 
-1. **Unattached → Shared:** Entities without `MeshMaterial3d<AbstractMaterial>` compute `SurfaceMaterialKey::from_components` (normalizing `-0.0` → `+0.0` before `f32::to_bits()`) and look up `SurfaceMaterialCache` (`HashMap<SurfaceMaterialKey, AssetId<AbstractMaterial>>` upgraded via `Assets::get_strong_handle`—since Bevy `0.20.1` has no `WeakHandle`, the cache never keeps dead materials alive). Static entities share one handle for GPU instancing.
-2. **Shared → Owned (COW fork once):** The first `Changed<SurfaceParams | ShaderUniforms | SurfaceAssets>` on a shared entity allocates a dedicated `AbstractMaterial` and attaches the `OwnedMaterialHandle` marker, leaving sibling static entities untouched.
+1. **Unattached → Shared:** Entities without `MeshMaterial3d<AbstractMaterial>` compute `SurfaceMaterialKey::from_components` (normalizing `-0.0` → `+0.0` and NaNs before `f32::to_bits()`) and look up `SurfaceMaterialCache` (`HashMap<SurfaceMaterialKey, AssetId<AbstractMaterial>>` upgraded via `Assets::get_strong_handle`—since Bevy `0.20.1` has no `WeakHandle`, the cache never keeps dead materials alive). Static entities share one handle for GPU instancing.
+2. **Shared → Owned (skip-fork on identical key, else COW fork once):** If `Changed<SurfaceParams | ShaderUniforms | SurfaceAssets>` yields the exact same canonical `SurfaceMaterialKey` (`cache.matches_handle`), `sync_surface_materials` skips COW forking completely; otherwise it allocates a dedicated `AbstractMaterial` once and attaches `OwnedMaterialHandle`, leaving sibling static entities untouched.
 3. **Owned (In-place mutation):** Every subsequent animated frame mutates `Assets<AbstractMaterial>` in place via `materials.get_mut(&handle_comp.0)`—zero new asset allocations and zero bind-group leaks.
 4. **Live `.wesl` specialization:** `KalpaShaderExt::specialize` overrides `descriptor.vertex.shader` / `descriptor.fragment.as_mut().shader` using weak-cached shader handles (`KalpaShaderKey`), and Bevy's `file_watcher` hot-reloads edited `.wesl` files automatically.
 

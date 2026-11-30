@@ -446,6 +446,25 @@ pub const TERM_FILTER_ADDED: u32 = 1 << 11;
 pub const QUERY_KIND_ECS: u32 = 0;
 /// Contiguous double-buffered message queue query ([`QueryDesc::flags`]; `terms[0]` is message [`HandleId`]).
 pub const QUERY_KIND_MESSAGE: u32 = 1 << 0;
+/// Target-side relationship traversal query ([`QueryDesc::flags`]; `terms[0]` is relation [`HandleId`],
+/// `user_data` points to [`RelationTargetQueryEnv`]).
+pub const QUERY_KIND_RELATION_TARGET: u32 = 1 << 1;
+
+/// User-data envelope passed into Slot 2 (`for_each_chunk`) for [`QUERY_KIND_RELATION_TARGET`] (`16 B`, align `8`).
+///
+/// Packs the target entity whose incoming edges (`Children` or `RelationEdges`) are streamed,
+/// alongside the guest's inner `user_data` pointer.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RelationTargetQueryEnv {
+    /// Target entity whose incoming relationship sources are iterated.
+    pub target_entity: EntityBits,
+    /// Inner guest callback `user_data` pointer forwarded to [`ChunkCallbackFn`].
+    pub inner_user_data: *mut c_void,
+    /// Explicit zero padding on 32-bit targets (`16 B`, align `8`).
+    #[cfg(target_pointer_width = "32")]
+    pub _wasm_pad: u32,
+}
 
 /// Sequential chunk push on the calling thread in deterministic archetype order (Slot 2 `for_each_chunk`).
 pub const FOR_EACH_SEQ: u32 = 0;
@@ -473,6 +492,12 @@ pub const COMP_FLAG_RELATION: u32 = 1 << 4;
 pub const COMP_FLAG_STATE: u32 = 1 << 5;
 /// Entity-targeted observer event ([`ComponentDesc::flags`]).
 pub const COMP_FLAG_ENTITY_EVENT: u32 = 1 << 6;
+/// Non-POD opaque host resource (`drop != None`, zero `default_bytes`) borrowed exclusively via
+/// Slot 4 `res_ptr` and passed as an opaque pointer to `extern fn` leaves ([`ComponentDesc::flags`]).
+///
+/// Note: Bits `0..=6` are already occupied (`SPARSE=1<<0`, `RESOURCE=1<<1`, `GLOBAL_EVENT=1<<2`,
+/// `MESSAGE=1<<3`, `RELATION=1<<4`, `STATE=1<<5`, `ENTITY_EVENT=1<<6`), so `OPAQUE_RES` uses `1<<7`.
+pub const COMP_FLAG_OPAQUE_RES: u32 = 1 << 7;
 
 /// Resolve a component handle (Slot 1 `resolve_handle`).
 pub const RESOLVE_KIND_COMP: u32 = 0;
@@ -1128,6 +1153,7 @@ assert_abi_layouts!(
     StateDesc          : (48,  8) [name = 0, parent_state = 16, parent_variant = 32, variant_count = 36, default_variant = 40, _pad = 44],
     QueryTermDesc      : (8,   4) [component = 0, flags = 4],
     QueryDesc          : (16,  8) [terms = 0, term_count = 8, flags = 12],
+    RelationTargetQueryEnv : (16, 8) [target_entity = 0, inner_user_data = 8],
     ResourceAccessDesc : (8,   4) [handle = 0, flags = 4],
     SystemDesc         : (128, 8) [name = 0, schedule_name = 16, set_name = 32, before_set = 48, after_set = 64, entry_fn = 80, queries = 88, resources = 96, schedule_state_handle = 104, schedule_state_variant = 108, when_state_handle = 112, when_state_variant = 116, query_count = 120, res_count = 122, flags = 124],
     ObserverDesc       : (64,  8) [name = 0, event_handle = 16, query_count = 20, target_entity = 24, entry_fn = 32, queries = 40, resources = 48, res_count = 56, flags = 60],
@@ -1153,6 +1179,7 @@ assert_abi_layouts!(
     StateDesc          : (32,  4) [name = 0, parent_state = 8, parent_variant = 16, variant_count = 20, default_variant = 24, _pad = 28],
     QueryTermDesc      : (8,   4) [component = 0, flags = 4],
     QueryDesc          : (12,  4) [terms = 0, term_count = 4, flags = 8],
+    RelationTargetQueryEnv : (16, 8) [target_entity = 0, inner_user_data = 8, _wasm_pad = 12],
     ResourceAccessDesc : (8,   4) [handle = 0, flags = 4],
     SystemDesc         : (76,  4) [name = 0, schedule_name = 8, set_name = 16, before_set = 24, after_set = 32, entry_fn = 40, queries = 44, resources = 48, schedule_state_handle = 52, schedule_state_variant = 56, when_state_handle = 60, when_state_variant = 64, query_count = 68, res_count = 70, flags = 72],
     ObserverDesc       : (48,  8) [name = 0, event_handle = 8, query_count = 12, target_entity = 16, entry_fn = 24, queries = 28, resources = 32, res_count = 36, flags = 40, _wasm_pad = 44],

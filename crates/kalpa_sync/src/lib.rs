@@ -1,113 +1,94 @@
-//! Shared UI-free Bevy `0.20.1` hot/cold rendering sync crate (`#![forbid(unsafe_code)]`).
+//! Shared UI-free Bevy `0.20.1` hot/cold rendering & scene sync crate (`#![forbid(unsafe_code)]`).
 //!
 //! # Intent
 //!
-//! `kalpa_sync` is the single compiled source of truth for Kalpa's POD rendering and scene
-//! components (`SurfaceParams`, `ShaderUniforms`, `SurfaceAssets`, `MeshSource`, `LightParams`,
-//! `CameraParams`) and the [`AbstractMaterial`] copy-on-write synchronization pipeline.
-//!
-//! # How It Delivers
-//!
-//! This crate depends **only** on `kalpa_abi` and headless `bevy` — carrying **zero** UI crates
-//! (`bevy_feathers`, `bevy_ui`, `bevy_scene`, `bevy_egui`) and **zero** runtime/JIT crates
-//! (`kalpa_runtime`, `kratu`, `cranelift-*`, `talc`, `libloading`). Two consumers share it:
-//!
-//! 1. **`kalpa_runtime`** re-exports `kalpa_sync::*` so live Kratu scripts and helper DLLs drive
-//!    PBR materials, `.wesl`/`.wgsl` shaders, meshes, lights, and cameras through plain POD
-//!    components with zero `&mut Assets<T>` locks in `Update` or `FixedUpdate`.
-//! 2. **Graduated standalone Kratu Rust plugins** (`kratu::transpile_rust`) import `kalpa_sync`
-//!    directly when rendering components are used, eliminating duplicated string-templated
-//!    `MaterialExtension` boilerplate.
-//!
-//! ```text
-//!  ECS Archetype Table Columns                    PostUpdate (`Changed<T>` Sync)
-//!  ┌───────────────────────────────┐
-//!  │ SurfaceParams          (48 B) │──┐ (fits inside ONE 64 B cache line!)
-//!  ├───────────────────────────────┤  │
-//!  │ ShaderUniforms        (128 B) │──┼──► sync_surface_materials
-//!  ├───────────────────────────────┤  │       │
-//!  │ SurfaceAssets         (792 B) │──┘       ├─ 1. Unattached (no MeshMaterial3d yet):
-//!  └───────────────────────────────┘          │      Look up SurfaceMaterialKey in
-//!                                             │      SurfaceMaterialCache (stores AssetId,
-//!                                             │      upgraded via Assets::get_strong_handle).
-//!                                             │      ──► Static entities share 1 Handle (GPU instancing!)
-//!                                             ├─ 2. First mutation on a shared handle:
-//!                                             │      Copy-on-write fork ONCE -> new Handle +
-//!                                             │      attach OwnedMaterialHandle marker.
-//!                                             └─ 3. Subsequent animated frames (has OwnedMaterialHandle):
-//!                                                    Mutate Assets<AbstractMaterial> IN-PLACE!
-//!                                                    (0 new allocations, 0 VRAM leak)
-//! ```
+//! `kalpa_sync` is the single compiled, granularly feature-gated source of truth for Kalpa's POD
+//! rendering, lighting, camera, post-processing, glTF, animation, 2D sprite, world text, audio,
+//! picking, and camera-controller sync components.
 //!
 //! # Constraints & Order of Operations
 //!
-//! - **Hot/cold column split:** Animated scalar/color state (`48 B` [`SurfaceParams`], `128 B`
-//!   [`ShaderUniforms`]) lives in separate ECS columns from cold asset path strings (`792 B`
-//!   [`SurfaceAssets`]) so hot loops never pollute L1 cache.
-//! - **No `#[derive(Reflect)]`:** Components embed `kalpa_abi::InlineStr` (from `#![no_std]`
-//!   `kalpa_abi`) and Kalpa prohibits runtime reflection ops on hot ECS paths.
-//! - **`PostUpdate` sync:** All `Changed<T>` material/mesh/light/camera synchronization runs in
-//!   `PostUpdate`, after `Update` and `FixedUpdate` complete.
-//!
-//! # Outcomes
-//!
-//! - Static entities with identical material fields share one GPU material handle automatically.
-//! - Animated entities fork once and mutate in-place with zero per-frame handle allocations.
-//! - Headless ECS tests run without `RenderPlugin` or `AssetServer` because asset resources are
-//!   injected as `Option<...>`.
-//!
-//! # Examples
-//!
-//! Computing a canonical material deduplication key directly from POD components:
-//!
-//! ```rust
-//! use kalpa_sync::{ShaderUniforms, SurfaceMaterialKey, SurfaceParams};
-//!
-//! let surface = SurfaceParams {
-//!     metallic: -0.0,
-//!     ..Default::default()
-//! };
-//! let uniforms = ShaderUniforms::default();
-//! let key = SurfaceMaterialKey::from_components(&surface, Some(&uniforms), None);
-//! assert_eq!(key.metallic, 0.0_f32.to_bits());
-//! ```
-//!
-//! Registering [`KalpaSyncPlugin`] in a standalone or graduated Bevy app:
-//!
-//! ```rust,ignore
-//! use bevy::prelude::*;
-//! use kalpa_sync::{KalpaSyncPlugin, SurfaceParams};
-//!
-//! App::new()
-//!     .add_plugins((DefaultPlugins, KalpaSyncPlugin))
-//!     .add_systems(Startup, |mut commands: Commands| {
-//!         commands.spawn(SurfaceParams {
-//!             base_color: [0.2, 0.7, 1.0, 1.0],
-//!             ..Default::default()
-//!         });
-//!     })
-//!     .run();
-//! ```
+//! - **Granular feature lockstep:** Core depends only on `kalpa_abi` and minimal `bevy_{app,ecs,math,transform,color,asset}`;
+//!   all rendering/audio/animation/picking/controller domains are strictly opt-in features with
+//!   **zero** UI crate dependencies (`bevy_ui`, `bevy_feathers`, `bevy_egui`).
+//! - **Hot/cold column split:** Animated scalar/color state lives in cache-compact POD structs
+//!   separate from cold `InlineStr<128>` asset path components.
+//! - **`PostUpdate` sync:** All `Changed<T>` synchronization runs in `PostUpdate`, after `Update`
+//!   and `FixedUpdate` complete.
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "bevy_pbr", feature = "bevy_sprite"))]
+mod cache;
+#[cfg(feature = "bevy_pbr")]
 pub mod material;
+pub mod schema;
+#[cfg(any(feature = "bevy_pbr", feature = "bevy_light", feature = "bevy_camera"))]
 mod sync;
+mod sync_util;
 
+#[cfg(feature = "bevy_animation")]
+pub mod animation;
+#[cfg(feature = "bevy_audio")]
+pub mod audio;
+#[cfg(feature = "bevy_camera_controller")]
+pub mod camera_controller;
+#[cfg(feature = "bevy_gltf")]
+pub mod gltf;
+#[cfg(feature = "bevy_picking")]
+pub mod picking;
+#[cfg(feature = "bevy_post_process")]
+pub mod post_process;
+#[cfg(feature = "bevy_sprite")]
+pub mod sprite;
+#[cfg(feature = "bevy_text")]
+pub mod text;
+
+#[cfg(feature = "bevy_animation")]
+pub use animation::AnimPlayback;
+#[cfg(feature = "bevy_audio")]
+pub use audio::{AudioAsset, AudioEmitter, PlaySound};
+#[cfg(feature = "bevy_camera_controller")]
+pub use camera_controller::{FlyCamParams, PanOrbitParams};
+#[cfg(feature = "bevy_gltf")]
+pub use gltf::SceneSource;
+#[cfg(feature = "bevy_pbr")]
 pub use material::{
     AbstractMaterial, KalpaShaderExt, KalpaShaderKey, MeshCache, MeshKey, OwnedMaterialHandle,
     SurfaceMaterialCache,
 };
+#[cfg(feature = "bevy_picking")]
+pub use picking::{
+    KalpaPickable, KalpaPointerEvent, PendingPointerEvents, PointerEventPayload,
+};
+#[cfg(feature = "bevy_post_process")]
+pub use post_process::PostProcessParams;
+#[cfg(feature = "bevy_sprite")]
+pub use sprite::{AtlasLayoutCache, AtlasLayoutKey, SpriteAssets, SpriteParams};
+#[cfg(feature = "bevy_text")]
+pub use text::{FontAsset, WorldText};
 
-use bevy::camera::{ClearColorConfig, PerspectiveProjection};
-use bevy::material::AlphaMode;
-use bevy::pbr::MaterialPlugin;
-use bevy::prelude::*;
-use bevy::render::render_resource::Face;
+#[allow(unused_imports)]
+use bevy_app::{App, Plugin, PostUpdate};
+#[cfg(feature = "bevy_pbr")]
+use bevy_asset::AssetServer;
+#[cfg(feature = "bevy_camera")]
+use bevy_camera::{ClearColorConfig, OrthographicProjection, PerspectiveProjection};
+use bevy_color::Color;
+#[cfg(feature = "bevy_pbr")]
+use bevy_color::LinearRgba;
+#[allow(unused_imports)]
+use bevy_ecs::prelude::*;
+#[cfg(feature = "bevy_pbr")]
+use bevy_material::AlphaMode;
+#[cfg(feature = "bevy_pbr")]
+use bevy_pbr::MaterialPlugin;
+#[cfg(feature = "bevy_pbr")]
+use bevy_render::render_resource::Face;
+#[cfg(feature = "bevy_pbr")]
 use kalpa_abi::InlineStr;
 
 /// Compile-time POD layout guard matching `CONTRACTS.md §2.2`.
-///
-/// Fails compilation immediately if any rendering POD component changes size or alignment.
+#[allow(unused_macros)]
 macro_rules! assert_pod_layout {
     ($($ty:ty => ($size:expr, $align:expr)),* $(,)?) => {
         const _: () = {
@@ -119,19 +100,103 @@ macro_rules! assert_pod_layout {
     };
 }
 
+/// Converts a linear `[r, g, b, a]` array into a Bevy [`Color`].
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn linear_rgba_color([r, g, b, a]: [f32; 4]) -> Color {
+    Color::linear_rgba(r, g, b, a)
+}
+
+/// Canonicalizes IEEE-754 floats before bit-casting:
+/// all NaN bit patterns collapse to `f32::NAN.to_bits()`, and `-0.0` normalizes to `+0.0`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn norm_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 // ============================================================================
-// 1. Hot / Cold Surface Material POD Components
+// 1. Hot / Cold Surface Material & Mesh POD Components (`bevy_pbr`)
 // ============================================================================
 
-/// HOT per-frame PBR surface state (`48 B`, align `4`, zero implicit padding).
-///
-/// # Intent
-/// Gives scripts and native systems a single-cache-line POD component for animating PBR color,
-/// emissive glow, metallic/roughness, and render flags at full frame rate.
-///
-/// # Constraints
-/// Fits within one 64-byte CPU cache line; keep asset paths in [`SurfaceAssets`] (`792 B`) so
-/// hot `SurfaceParams` queries never touch cold strings. Synced to [`AbstractMaterial`] in `PostUpdate`.
+/// Typed discriminant for [`MeshSource::kind`].
+#[cfg(feature = "bevy_pbr")]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MeshKind {
+    /// Box primitive (`dims = [x, y, z, _]`).
+    #[default]
+    Cuboid = 0,
+    /// Sphere primitive (`dims = [radius, _, _, _]`).
+    Sphere = 1,
+    /// Horizontal XZ plane primitive (`dims = [width_x, _, depth_z, _]`).
+    Plane3d = 2,
+    /// Cylinder primitive (`dims = [radius, height, _, _]`).
+    Cylinder = 3,
+    /// External mesh asset loaded from [`MeshSource::path`].
+    Asset = 4,
+    /// 3D capsule primitive (`dims = [radius, length, _, _]`).
+    Capsule3d = 5,
+    /// 2D rectangle primitive (`dims = [width, height, _, _]`).
+    Rectangle = 6,
+}
+
+#[cfg(feature = "bevy_pbr")]
+impl MeshKind {
+    /// Decodes a wire `u8` discriminant into [`MeshKind`], returning `None` for unknown codes.
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Cuboid),
+            1 => Some(Self::Sphere),
+            2 => Some(Self::Plane3d),
+            3 => Some(Self::Cylinder),
+            4 => Some(Self::Asset),
+            5 => Some(Self::Capsule3d),
+            6 => Some(Self::Rectangle),
+            _ => None,
+        }
+    }
+}
+
+/// Typed discriminant for [`SurfaceParams::alpha_mode`].
+#[cfg(feature = "bevy_pbr")]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AlphaModeKind {
+    /// Fully opaque (`AlphaMode::Opaque`).
+    #[default]
+    Opaque = 0,
+    /// Alpha cutoff mask (`AlphaMode::Mask(0.5)`).
+    Mask = 1,
+    /// Standard alpha blending (`AlphaMode::Blend`).
+    Blend = 2,
+    /// Additive blending (`AlphaMode::Add`).
+    Add = 3,
+}
+
+/// Typed discriminant for [`SurfaceParams::cull_mode`].
+#[cfg(feature = "bevy_pbr")]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CullModeKind {
+    /// Back-face culling (`Some(Face::Back)`).
+    #[default]
+    Back = 0,
+    /// Front-face culling (`Some(Face::Front)`).
+    Front = 1,
+    /// Double-sided / no culling (`None`).
+    None = 2,
+}
+
+/// HOT per-frame PBR surface state (`64 B` = 1 cache line, align `4`, zero implicit padding).
+#[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub struct SurfaceParams {
@@ -149,12 +214,17 @@ pub struct SurfaceParams {
     pub alpha_mode: u8,
     /// Face culling mode (`0 = Back`, `1 = Front`, `2 = None / double-sided`).
     pub cull_mode: u8,
-    /// Explicit zero padding so total size is `48 B`.
+    /// Explicit zero padding.
     pub _pad: u8,
     /// User-defined bitmask forwarded into [`KalpaShaderKey`] for pipeline specialization.
     pub shader_defs: u32,
+    /// Texture UV tiling scale `[u, v]` (default `[1.0, 1.0]`).
+    pub uv_scale: [f32; 2],
+    /// Texture UV translation offset `[u, v]` (default `[0.0, 0.0]`).
+    pub uv_offset: [f32; 2],
 }
 
+#[cfg(feature = "bevy_pbr")]
 impl Default for SurfaceParams {
     fn default() -> Self {
         Self {
@@ -163,20 +233,17 @@ impl Default for SurfaceParams {
             metallic: 0.0,
             roughness: 0.5,
             unlit: 0,
-            alpha_mode: 0,
-            cull_mode: 0,
+            alpha_mode: AlphaModeKind::Opaque as u8,
+            cull_mode: CullModeKind::Back as u8,
             _pad: 0,
             shader_defs: 0,
+            uv_scale: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
         }
     }
 }
 
-/// Converts a linear `[r, g, b, a]` array into a Bevy [`Color`].
-#[inline]
-pub(crate) fn linear_rgba_color([r, g, b, a]: [f32; 4]) -> Color {
-    Color::linear_rgba(r, g, b, a)
-}
-
+#[cfg(feature = "bevy_pbr")]
 impl SurfaceParams {
     /// Converts linear RGBA `base_color` into a Bevy [`Color`].
     #[inline]
@@ -210,14 +277,7 @@ impl SurfaceParams {
 }
 
 /// Optional HOT custom shader uniforms (`128 B` = 2 cache lines, align `4`, zero implicit padding).
-///
-/// # Intent
-/// Exposes eight `vec4<f32>` registers (`params`) to custom `.wesl` / `.wgsl` shaders without
-/// allocating per-material uniform structs.
-///
-/// # Constraints
-/// Attach only to entities whose custom shader binds `kalpa_params` at
-/// `@group(constants::MATERIAL_BIND_GROUP) @binding(100)`.
+#[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
 pub struct ShaderUniforms {
@@ -226,14 +286,7 @@ pub struct ShaderUniforms {
 }
 
 /// COLD shader and texture asset paths (`792 B`, align `4`, zero implicit padding).
-///
-/// # Intent
-/// Separates infrequent `AssetServer` path strings from hot [`SurfaceParams`] and
-/// [`ShaderUniforms`] so animated material queries stay cache-compact.
-///
-/// # Order of Operations
-/// `AssetServer::load` runs only when `Changed<SurfaceAssets>` fires, on initial material creation,
-/// or on copy-on-write fork from a shared material handle.
+#[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SurfaceAssets {
@@ -241,29 +294,12 @@ pub struct SurfaceAssets {
     pub vert_shader: InlineStr<128>,
     /// Optional custom fragment `.wesl` / `.wgsl` asset path (empty = default `StandardMaterial` fragment shader).
     pub frag_shader: InlineStr<128>,
-    /// Optional texture asset paths bound to `tex0..tex3` (`@binding(101..=108)`).
+    /// Optional texture asset paths (`tex0..tex3`; also mapped to `StandardMaterial` PBR slots when `frag_shader` is empty).
     pub tex_paths: [InlineStr<128>; 4],
 }
 
-/// Normalizes IEEE-754 `-0.0` to `+0.0` before bit-casting so visually identical floats hash equally.
-#[inline]
-pub(crate) fn norm_f32_bits(v: f32) -> u32 {
-    if v == 0.0 {
-        0.0_f32.to_bits()
-    } else {
-        v.to_bits()
-    }
-}
-
 /// Canonical hashable deduplication key for static/shared [`SurfaceMaterialCache`] entries.
-///
-/// # Intent
-/// Allows static entities with identical surface parameters, uniforms, and asset paths to share
-/// one `AbstractMaterial` handle for GPU instancing.
-///
-/// # How It Delivers
-/// Normalizes `-0.0` to `+0.0` and hashes exact IEEE-754 `u32` bit patterns (`f32::to_bits`),
-/// avoiding `Eq`/`Hash` issues on raw `f32` while preventing cache splits between `-0.0` and `+0.0`.
+#[cfg(feature = "bevy_pbr")]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SurfaceMaterialKey {
     /// Canonical bit representation of [`SurfaceParams::base_color`].
@@ -278,15 +314,20 @@ pub struct SurfaceMaterialKey {
     pub flags: [u8; 4],
     /// Shader specialization bitmask ([`SurfaceParams::shader_defs`]).
     pub shader_defs: u32,
+    /// Canonical bit representation of [`SurfaceParams::uv_scale`].
+    pub uv_scale: [u32; 2],
+    /// Canonical bit representation of [`SurfaceParams::uv_offset`].
+    pub uv_offset: [u32; 2],
     /// Optional canonical bit representation of [`ShaderUniforms::params`].
     pub params: Option<[[u32; 4]; 8]>,
     /// Optional cold shader and texture asset paths.
     pub assets: Option<SurfaceAssets>,
 }
 
+#[cfg(feature = "bevy_pbr")]
 impl SurfaceMaterialKey {
     /// Constructs a canonical key from optional surface, uniform, and asset components,
-    /// normalizing `-0.0 -> 0.0` before calling `f32::to_bits()`.
+    /// normalizing `-0.0 -> 0.0` and canonicalizing NaNs before calling `f32::to_bits()`.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn from_components(
         surface: &SurfaceParams,
@@ -300,32 +341,20 @@ impl SurfaceMaterialKey {
             roughness: norm_f32_bits(surface.roughness),
             flags: [surface.unlit, surface.alpha_mode, surface.cull_mode, 0],
             shader_defs: surface.shader_defs,
+            uv_scale: surface.uv_scale.map(norm_f32_bits),
+            uv_offset: surface.uv_offset.map(norm_f32_bits),
             params: uniforms.map(|u| u.params.map(|row| row.map(norm_f32_bits))),
             assets: assets.copied(),
         }
     }
 }
 
-// ============================================================================
-// 2. Scene Geometry, Light & Camera POD Components
-// ============================================================================
-
 /// Procedural primitive or asset-backed mesh source descriptor (`152 B`, align `4`, zero padding).
-///
-/// # Intent
-/// Lets scripts spawn or swap procedural 3D shapes or external mesh assets via plain POD bytes.
-///
-/// # How It Delivers
-/// Synced in `PostUpdate` into Bevy's `Mesh3d` component based on `kind`:
-/// - `0`: `Cuboid` (`dims = [x, y, z, _]`)
-/// - `1`: `Sphere` (`dims = [radius, _, _, _]`)
-/// - `2`: `Plane3d` (`dims = [width_x, _, depth_z, _]`)
-/// - `3`: `Cylinder` (`dims = [radius, height, _, _]`)
-/// - `4`: External mesh asset loaded from `path` via `AssetServer` (ignored if headless)
+#[cfg(feature = "bevy_pbr")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
 pub struct MeshSource {
-    /// Primitive or asset kind discriminant (`0..=4`).
+    /// Primitive or asset kind discriminant (`0..=6`, see [`MeshKind`]).
     pub kind: u8,
     /// Explicit zero padding.
     pub _pad: [u8; 3],
@@ -335,11 +364,40 @@ pub struct MeshSource {
     pub path: InlineStr<128>,
 }
 
-/// Dynamic light source parameters (`28 B`, align `4`, zero implicit padding).
-///
-/// # Outcomes
-/// Synced in `PostUpdate` to Bevy's [`PointLight`] (`kind == 0`), [`DirectionalLight`] (`kind == 1`),
-/// or [`SpotLight`] (`kind == 2`); unknown `kind` values are ignored cleanly.
+// ============================================================================
+// 2. Lighting POD Components & Resources (`bevy_light`)
+// ============================================================================
+
+/// Typed discriminant for [`LightParams::kind`].
+#[cfg(feature = "bevy_light")]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LightKind {
+    /// Omnidirectional point light (`PointLight`).
+    #[default]
+    Point = 0,
+    /// Infinite directional light (`DirectionalLight`).
+    Directional = 1,
+    /// Cone-attenuated spotlight (`SpotLight`).
+    Spot = 2,
+}
+
+#[cfg(feature = "bevy_light")]
+impl LightKind {
+    /// Decodes a wire `u8` discriminant into [`LightKind`], returning `None` for unknown codes.
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Point),
+            1 => Some(Self::Directional),
+            2 => Some(Self::Spot),
+            _ => None,
+        }
+    }
+}
+
+/// Dynamic light source parameters (`36 B`, align `4`, zero implicit padding).
+#[cfg(feature = "bevy_light")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub struct LightParams {
@@ -353,10 +411,15 @@ pub struct LightParams {
     pub shadows_enabled: u8,
     /// Light kind (`0 = Point`, `1 = Directional`, `2 = Spot`).
     pub kind: u8,
-    /// Explicit zero padding (`28 B`).
+    /// Explicit zero padding.
     pub _pad: [u8; 2],
+    /// Spotlight inner cone half-angle in radians (default `0.0`).
+    pub inner_angle: f32,
+    /// Spotlight outer cone half-angle in radians (default `FRAC_PI_4`).
+    pub outer_angle: f32,
 }
 
+#[cfg(feature = "bevy_light")]
 impl Default for LightParams {
     fn default() -> Self {
         Self {
@@ -364,12 +427,15 @@ impl Default for LightParams {
             intensity: 1000.0,
             range: 20.0,
             shadows_enabled: 1,
-            kind: 0,
+            kind: LightKind::Point as u8,
             _pad: [0; 2],
+            inner_angle: 0.0,
+            outer_angle: core::f32::consts::FRAC_PI_4,
         }
     }
 }
 
+#[cfg(feature = "bevy_light")]
 impl LightParams {
     /// Converts linear RGBA `color` into a Bevy [`Color`].
     #[inline]
@@ -378,16 +444,49 @@ impl LightParams {
     }
 }
 
-/// Dynamic perspective camera parameters (`32 B`, align `4`, zero implicit padding).
+/// Zero-sized POD tag disabling shadow casting on an entity (`bevy_light::NotShadowCaster`).
+#[cfg(feature = "bevy_light")]
+#[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KalpaNotShadowCaster;
+
+/// Global ambient light parameters (`20 B`, align `4`, zero implicit padding).
 ///
-/// # Outcomes
-/// Synced in `PostUpdate` to [`Camera3d`], [`Camera`], and [`Projection::Perspective`].
+/// Synced in `PostUpdate` to Bevy's [`GlobalAmbientLight`](bevy_light::GlobalAmbientLight) resource.
+#[cfg(feature = "bevy_light")]
+#[repr(C)]
+#[derive(Resource, Copy, Clone, Debug, PartialEq)]
+pub struct AmbientParams {
+    /// Linear RGBA ambient color (default `[1.0, 1.0, 1.0, 1.0]`).
+    pub color: [f32; 4],
+    /// Ambient light brightness multiplier (default `80.0`).
+    pub brightness: f32,
+}
+
+#[cfg(feature = "bevy_light")]
+impl Default for AmbientParams {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 1.0, 1.0, 1.0],
+            brightness: 80.0,
+        }
+    }
+}
+
+// ============================================================================
+// 3. Camera & Visibility POD Components (`bevy_camera`)
+// ============================================================================
+
+/// Dynamic camera parameters (`48 B`, align `4`, zero implicit padding).
+///
+/// Synced in `PostUpdate` to [`Camera3d`](bevy_camera::Camera3d) / [`Camera2d`](bevy_camera::Camera2d),
+/// [`Camera`](bevy_camera::Camera), [`Hdr`](bevy_camera::Hdr), and [`Projection`](bevy_camera::Projection).
+#[cfg(feature = "bevy_camera")]
 #[repr(C)]
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub struct CameraParams {
     /// Linear RGBA clear color (default dark slate `[0.05, 0.05, 0.07, 1.0]`).
     pub clear_color: [f32; 4],
-    /// Vertical field of view in degrees (default `45.0`).
+    /// Vertical field of view in degrees for perspective mode (default `45.0`).
     pub fov_deg: f32,
     /// Near clipping plane distance (default `0.1`).
     pub near: f32,
@@ -395,10 +494,19 @@ pub struct CameraParams {
     pub far: f32,
     /// Non-zero marks the camera active (`1` = active).
     pub active: u8,
-    /// Explicit zero padding (`32 B`).
-    pub _pad: [u8; 3],
+    /// Camera projection mode (`0 = Perspective3d`, `1 = Ortho3d`, `2 = Camera2d`).
+    pub projection_mode: u8,
+    /// Non-zero attaches [`Hdr`](bevy_camera::Hdr) (`0` = disabled).
+    pub hdr: u8,
+    /// Camera render order (`Camera::order`, default `0`).
+    pub order: i8,
+    /// Orthographic scale factor for `Ortho3d` / `Camera2d` modes (default `1.0`).
+    pub ortho_scale: f32,
+    /// Explicit zero padding (`48 B`).
+    pub _pad: [u32; 3],
 }
 
+#[cfg(feature = "bevy_camera")]
 impl Default for CameraParams {
     fn default() -> Self {
         Self {
@@ -407,11 +515,16 @@ impl Default for CameraParams {
             near: 0.1,
             far: 1000.0,
             active: 1,
+            projection_mode: 0,
+            hdr: 0,
+            order: 0,
+            ortho_scale: 1.0,
             _pad: [0; 3],
         }
     }
 }
 
+#[cfg(feature = "bevy_camera")]
 impl CameraParams {
     /// Builds a Bevy [`ClearColorConfig::Custom`] from `clear_color`.
     #[inline]
@@ -429,380 +542,513 @@ impl CameraParams {
             ..Default::default()
         }
     }
+
+    /// Builds a 3D [`OrthographicProjection`] using `ortho_scale`, `near`, and `far`.
+    #[inline]
+    pub(crate) fn orthographic_3d_projection(&self) -> OrthographicProjection {
+        OrthographicProjection {
+            scale: self.ortho_scale,
+            near: self.near,
+            far: self.far,
+            ..OrthographicProjection::default_3d()
+        }
+    }
+
+    /// Builds a 2D [`OrthographicProjection`] using `ortho_scale` and `far` (`near = -far`).
+    #[inline]
+    pub(crate) fn orthographic_2d_projection(&self) -> OrthographicProjection {
+        OrthographicProjection {
+            scale: self.ortho_scale,
+            near: -self.far.abs(),
+            far: self.far,
+            ..OrthographicProjection::default_2d()
+        }
+    }
 }
 
+/// Zero-sized POD tag hiding an entity (`Visibility::Hidden` while present, `Visibility::Inherited` on removal).
+#[cfg(feature = "bevy_camera")]
+#[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KalpaHidden;
+
 // ============================================================================
-// 3. Bevy Plugin Registration
+// 4. Bevy Plugin Registration
 // ============================================================================
 
-/// Bevy plugin registering [`AbstractMaterial`] and `PostUpdate` `Changed<T>` sync systems.
-///
-/// # Intent
-/// Installs the shared rendering sync pipeline once per Bevy [`App`] — whether via `KalpaPlugin`
-/// at runtime or directly inside a graduated Kratu Rust plugin.
-///
-/// # How It Delivers
-/// - Registers `MaterialPlugin::<AbstractMaterial>` when `AssetServer` is present (skipped cleanly
-///   in minimal headless ECS test worlds).
-/// - Initializes [`SurfaceMaterialCache`] and schedules `sync_surface_materials`, `sync_meshes`,
-///   `sync_lights`, and `sync_cameras` in `PostUpdate`.
+/// Bevy plugin registering enabled `kalpa_sync` resources, messages, observers, and `PostUpdate`
+/// `Changed<T>` sync systems.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct KalpaSyncPlugin;
 
 impl Plugin for KalpaSyncPlugin {
+    #[allow(unused_variables)]
     fn build(&self, app: &mut App) {
-        // Only register Bevy's GPU MaterialPlugin when AssetPlugin / AssetServer is present so
-        // headless ECS tests can exercise sync logic without a renderer or asset server.
-        if app.world().contains_resource::<AssetServer>() {
-            app.add_plugins(MaterialPlugin::<AbstractMaterial>::default());
+        #[cfg(feature = "bevy_pbr")]
+        {
+            if app.world().contains_resource::<AssetServer>() {
+                app.add_plugins(MaterialPlugin::<AbstractMaterial>::default());
+            }
+            app.init_resource::<SurfaceMaterialCache>()
+                .init_resource::<MeshCache>()
+                .add_systems(PostUpdate, (sync::sync_surface_materials, sync::sync_meshes));
         }
-        app.init_resource::<SurfaceMaterialCache>()
-            .init_resource::<MeshCache>()
-            .add_systems(
-                PostUpdate,
-                (
-                    sync::sync_surface_materials,
-                    sync::sync_meshes,
-                    sync::sync_lights,
-                    sync::sync_cameras,
-                ),
-            );
+
+        #[cfg(feature = "bevy_light")]
+        app.add_systems(
+            PostUpdate,
+            (
+                sync::sync_lights,
+                sync::sync_not_shadow_caster,
+                sync::sync_ambient_light,
+            ),
+        );
+
+        #[cfg(feature = "bevy_camera")]
+        app.add_systems(PostUpdate, (sync::sync_cameras, sync::sync_visibility));
+
+        #[cfg(feature = "bevy_post_process")]
+        app.add_systems(PostUpdate, post_process::sync_post_process);
+
+        #[cfg(feature = "bevy_gltf")]
+        app.add_systems(PostUpdate, gltf::sync_scenes);
+
+        #[cfg(feature = "bevy_animation")]
+        app.add_systems(PostUpdate, animation::sync_animations);
+
+        #[cfg(feature = "bevy_sprite")]
+        app.init_resource::<AtlasLayoutCache>()
+            .add_systems(PostUpdate, sprite::sync_sprites);
+
+        #[cfg(feature = "bevy_text")]
+        app.add_systems(
+            PostUpdate,
+            (text::sync_world_text, text::sync_text_billboards),
+        );
+
+        #[cfg(feature = "bevy_audio")]
+        app.add_message::<PlaySound>().add_systems(
+            PostUpdate,
+            (audio::sync_audio_emitters, audio::sync_play_sounds),
+        );
+
+        #[cfg(feature = "bevy_picking")]
+        app.init_resource::<PendingPointerEvents>()
+            .add_message::<KalpaPointerEvent>()
+            .add_observer(picking::on_pointer_press)
+            .add_observer(picking::on_pointer_release)
+            .add_observer(picking::on_pointer_click)
+            .add_observer(picking::on_pointer_over)
+            .add_observer(picking::on_pointer_out)
+            .add_systems(PostUpdate, picking::sync_pickables);
+
+        #[cfg(feature = "bevy_camera_controller")]
+        app.add_systems(
+            PostUpdate,
+            (
+                camera_controller::sync_fly_cam,
+                camera_controller::sync_pan_orbit_cam,
+            ),
+        );
     }
 }
 
+#[cfg(feature = "bevy_pbr")]
 assert_pod_layout!(
-    SurfaceParams  => (48,  4),
+    SurfaceParams  => (64,  4),
     ShaderUniforms => (128, 4),
     SurfaceAssets  => (792, 4),
     MeshSource     => (152, 4),
-    LightParams    => (28,  4),
-    CameraParams   => (32,  4),
+);
+
+#[cfg(feature = "bevy_light")]
+assert_pod_layout!(
+    LightParams   => (36, 4),
+    AmbientParams => (20, 4),
+);
+
+#[cfg(feature = "bevy_camera")]
+assert_pod_layout!(
+    CameraParams => (48, 4),
 );
 
 // ============================================================================
-// 4. Unit Tests
+// 5. Unit Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::camera::Projection;
 
-    /// Builds a minimal headless Bevy `App` with `KalpaSyncPlugin` and empty `Mesh`/`AbstractMaterial`
-    /// asset stores — no renderer, window, or `AssetServer` needed.
-    fn headless_sync_app() -> App {
-        let mut app = App::new();
-        app.insert_resource(Assets::<AbstractMaterial>::default());
-        app.insert_resource(Assets::<Mesh>::default());
-        app.add_plugins(KalpaSyncPlugin);
-        app
-    }
-
-    fn material_handle(app: &App, entity: Entity) -> Handle<AbstractMaterial> {
-        app.world()
-            .get::<MeshMaterial3d<AbstractMaterial>>(entity)
-            .expect("entity should have MeshMaterial3d<AbstractMaterial>")
-            .0
-            .clone()
-    }
-
-    /// Proves [`SurfaceMaterialKey::from_components`] normalizes IEEE-754 `-0.0` to `+0.0` across
-    /// both [`SurfaceParams`] and [`ShaderUniforms`].
-    ///
-    /// Catches cache fragmentation regressions where `-0.0_f32.to_bits() != 0.0_f32.to_bits()`
-    /// would allocate duplicate materials for visually identical entities.
     #[test]
-    fn surface_material_key_normalizes_neg_zero() {
-        let a = SurfaceParams {
-            emissive: [-0.0, 0.0, -0.0, 1.0],
-            metallic: -0.0,
-            ..Default::default()
-        };
-        let b = SurfaceParams {
-            emissive: [0.0, 0.0, 0.0, 1.0],
-            metallic: 0.0,
-            ..Default::default()
-        };
-
-        let u_a = ShaderUniforms {
-            params: [[-0.0; 4]; 8],
-        };
-        let u_b = ShaderUniforms::default();
-
-        assert_eq!(
-            SurfaceMaterialKey::from_components(&a, Some(&u_a), None),
-            SurfaceMaterialKey::from_components(&b, Some(&u_b), None)
-        );
+    fn norm_f32_bits_canonicalizes_neg_zero_and_all_nans() {
+        assert_eq!(norm_f32_bits(-0.0), 0.0_f32.to_bits());
+        let nan_a = f32::from_bits(0x7FC0_0001);
+        let nan_b = f32::from_bits(0xFFC0_1234);
+        assert!(nan_a.is_nan() && nan_b.is_nan());
+        assert_eq!(norm_f32_bits(nan_a), f32::NAN.to_bits());
+        assert_eq!(norm_f32_bits(nan_b), f32::NAN.to_bits());
+        assert_eq!(norm_f32_bits(nan_a), norm_f32_bits(nan_b));
     }
 
-    /// Proves the full 3-state [`SurfaceMaterialCache`] lifecycle:
-    /// 1. Static entities with identical [`SurfaceParams`] deduplicate onto one shared `Handle`.
-    /// 2. Mutating one entity triggers a single copy-on-write (COW) fork + [`OwnedMaterialHandle`]
-    ///    tag while leaving sibling entities completely untouched.
-    /// 3. Subsequent frame mutations on the forked entity update `Assets<AbstractMaterial>`
-    ///    in-place (same `AssetId`, zero new VRAM allocations).
-    /// 4. Dropped shared assets are detected and pruned cleanly via [`SurfaceMaterialCache::prune_stale`].
-    ///
-    /// Catches animated VRAM leaks, accidental cross-entity mutation through shared handles, and
-    /// stale `AssetId` retention.
     #[test]
-    fn static_dedup_cow_fork_and_stale_pruning() {
-        let mut app = headless_sync_app();
+    fn schema_table_matches_enabled_features() {
+        let enabled = schema::sync_type_schemas();
+        let disabled = schema::disabled_sync_feature_catalog();
+        for meta in &enabled {
+            assert_eq!(
+                meta.default_bytes.len(),
+                meta.size as usize,
+                "default_bytes mismatch for {}",
+                meta.name
+            );
+            assert!(meta.rust_import_path.starts_with("kalpa_sync::"));
+            assert_eq!(meta.rust_plugin_path, "kalpa_sync::KalpaSyncPlugin");
+            assert!(
+                !disabled.iter().any(|(n, _)| *n == meta.name),
+                "{} appeared in both enabled and disabled catalogs",
+                meta.name
+            );
+        }
+    }
 
-        // 1. Two static entities with identical defaults share one cached Handle<AbstractMaterial>.
-        let e1 = app.world_mut().spawn(SurfaceParams::default()).id();
-        let e2 = app.world_mut().spawn(SurfaceParams::default()).id();
-        app.update();
+    #[cfg(feature = "bevy_pbr")]
+    mod pbr_tests {
+        use super::*;
+        use bevy_asset::Assets;
+        use bevy_camera::{Camera, Camera3d, ClearColorConfig, Projection, visibility::Visibility};
+        use bevy_light::{DirectionalLight, GlobalAmbientLight, NotShadowCaster, PointLight, SpotLight};
+        use bevy_mesh::{Mesh, Mesh3d};
+        use bevy_pbr::MeshMaterial3d;
+        use bevy_render::render_resource::{FragmentState, RenderPipelineDescriptor, VertexState};
+        use bevy_shader::ShaderDefVal;
 
-        let h1 = material_handle(&app, e1);
-        let h2 = material_handle(&app, e2);
-        assert_eq!(
-            h1.id(),
-            h2.id(),
-            "static entities should share cached handle"
-        );
-        assert!(app.world().get::<OwnedMaterialHandle>(e1).is_none());
-        assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
-
-        // 2. Mutate e1 -> COW-fork ONCE and leave e2's shared material untouched.
-        app.world_mut()
-            .get_mut::<SurfaceParams>(e1)
-            .expect("e1 surface")
-            .metallic = 0.75;
-        app.update();
-
-        let h1_forked = material_handle(&app, e1);
-        assert_ne!(h1_forked.id(), h2.id());
-        assert!(app.world().get::<OwnedMaterialHandle>(e1).is_some());
-        {
-            let mats = app.world().resource::<Assets<AbstractMaterial>>();
-            assert!((mats.get(&h1_forked).expect("mat1").base.metallic - 0.75).abs() < 1e-6);
-            assert!((mats.get(&h2).expect("mat2").base.metallic - 0.0).abs() < 1e-6);
+        fn headless_sync_app() -> App {
+            let mut app = App::new();
+            app.insert_resource(Assets::<AbstractMaterial>::default());
+            app.insert_resource(Assets::<Mesh>::default());
+            app.insert_resource(GlobalAmbientLight::default());
+            app.add_plugins(KalpaSyncPlugin);
+            app
         }
 
-        // 3. Subsequent frame mutation on e1 updates IN-PLACE (identical AssetId, zero churn).
-        app.world_mut()
-            .get_mut::<SurfaceParams>(e1)
-            .expect("e1 surface")
-            .roughness = 0.2;
-        app.update();
-        let h1_after = material_handle(&app, e1);
-        assert_eq!(h1_after.id(), h1_forked.id());
-        let mats = app.world().resource::<Assets<AbstractMaterial>>();
-        assert!((mats.get(&h1_after).expect("mat1").base.perceptual_roughness - 0.2).abs() < 1e-6);
-
-        // 4. Removing underlying assets simulates GC drop -> prune_stale clears the weak cache,
-        //    and a freshly spawned entity cleanly re-populates it.
-        drop(h1);
-        drop(h2);
-        app.world_mut().despawn(e2);
-        app.world_mut()
-            .resource_mut::<Assets<AbstractMaterial>>()
-            .remove(h1_forked.id());
-        assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
-
-        let e3 = app.world_mut().spawn(SurfaceParams::default()).id();
-        app.world_mut()
-            .resource_scope::<Assets<AbstractMaterial>, _>(|world, mut mats| {
-                let ids: Vec<_> = mats.ids().collect();
-                for id in ids {
-                    mats.remove(id);
-                }
-                let mut cache = world.resource_mut::<SurfaceMaterialCache>();
-                assert_eq!(cache.prune_stale(&mats), 1);
-                assert!(cache.is_empty());
-            });
-        app.update();
-        assert!(
+        fn material_handle(app: &App, entity: Entity) -> bevy_asset::Handle<AbstractMaterial> {
             app.world()
-                .get::<MeshMaterial3d<AbstractMaterial>>(e3)
-                .is_some()
-        );
-        assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
-    }
-
-    /// Proves [`KalpaSyncPlugin`] translates [`MeshSource`], [`LightParams`], and [`CameraParams`]
-    /// into native Bevy `Mesh3d`, `PointLight`/`DirectionalLight`/`SpotLight`, and `Camera3d`/
-    /// `Camera`/`Projection` components in a headless world, including in-place updates on changes.
-    ///
-    /// Catches regressions in procedural primitive dispatch, degree-to-radian FOV conversion,
-    /// shadow flag decoding, and headless compatibility when `AssetServer` is absent.
-    #[test]
-    fn syncs_meshes_lights_and_cameras_headlessly() {
-        let mut app = headless_sync_app();
-
-        // Spawn all 4 procedural mesh primitives (Cuboid, Sphere, Plane3d, Cylinder).
-        let mesh_cuboid = app
-            .world_mut()
-            .spawn(MeshSource {
-                kind: 0,
-                dims: [2.0, 3.0, 4.0, 0.0],
-                ..Default::default()
-            })
-            .id();
-        let mesh_sphere = app
-            .world_mut()
-            .spawn(MeshSource {
-                kind: 1,
-                dims: [1.5, 0.0, 0.0, 0.0],
-                ..Default::default()
-            })
-            .id();
-        let mesh_plane = app
-            .world_mut()
-            .spawn(MeshSource {
-                kind: 2,
-                dims: [10.0, 0.0, 10.0, 0.0],
-                ..Default::default()
-            })
-            .id();
-        let mesh_cyl = app
-            .world_mut()
-            .spawn(MeshSource {
-                kind: 3,
-                dims: [0.5, 2.0, 0.0, 0.0],
-                ..Default::default()
-            })
-            .id();
-
-        let point_e = app.world_mut().spawn(LightParams::default()).id();
-        let dir_e = app
-            .world_mut()
-            .spawn(LightParams {
-                kind: 1,
-                intensity: 5000.0,
-                shadows_enabled: 0,
-                ..Default::default()
-            })
-            .id();
-        let spot_e = app
-            .world_mut()
-            .spawn(LightParams {
-                kind: 2,
-                intensity: 2500.0,
-                range: 15.0,
-                shadows_enabled: 1,
-                ..Default::default()
-            })
-            .id();
-        let cam_e = app
-            .world_mut()
-            .spawn(CameraParams {
-                fov_deg: 60.0,
-                active: 0,
-                ..Default::default()
-            })
-            .id();
-
-        app.update();
-
-        for mesh_e in [mesh_cuboid, mesh_sphere, mesh_plane, mesh_cyl] {
-            assert!(app.world().get::<Mesh3d>(mesh_e).is_some());
+                .get::<MeshMaterial3d<AbstractMaterial>>(entity)
+                .expect("entity should have MeshMaterial3d<AbstractMaterial>")
+                .0
+                .clone()
         }
 
-        let pl = app.world().get::<PointLight>(point_e).expect("point light");
-        assert!((pl.intensity - 1000.0).abs() < 1e-6);
-        assert!(pl.shadow_maps_enabled);
+        #[test]
+        fn surface_material_key_normalizes_neg_zero_and_nan() {
+            let nan_payload = f32::from_bits(0x7FC0_9999);
+            let a = SurfaceParams {
+                emissive: [-0.0, 0.0, -0.0, 1.0],
+                metallic: -0.0,
+                roughness: nan_payload,
+                uv_offset: [-0.0, 0.0],
+                ..Default::default()
+            };
+            let b = SurfaceParams {
+                emissive: [0.0, 0.0, 0.0, 1.0],
+                metallic: 0.0,
+                roughness: f32::NAN,
+                uv_offset: [0.0, 0.0],
+                ..Default::default()
+            };
 
-        let dl = app
-            .world()
-            .get::<DirectionalLight>(dir_e)
-            .expect("dir light");
-        assert!((dl.illuminance - 5000.0).abs() < 1e-6);
-        assert!(!dl.shadow_maps_enabled);
+            let u_a = ShaderUniforms {
+                params: [[-0.0; 4]; 8],
+            };
+            let u_b = ShaderUniforms::default();
 
-        let sl = app.world().get::<SpotLight>(spot_e).expect("spot light");
-        assert!((sl.intensity - 2500.0).abs() < 1e-6);
-        assert!((sl.range - 15.0).abs() < 1e-6);
-
-        let cam = app.world().get::<Camera>(cam_e).expect("camera");
-        assert!(!cam.is_active);
-        assert!(matches!(cam.clear_color, ClearColorConfig::Custom(_)));
-        assert!(app.world().get::<Camera3d>(cam_e).is_some());
-        let proj = app.world().get::<Projection>(cam_e).expect("proj");
-        match proj {
-            Projection::Perspective(p) => assert!((p.fov - 60.0_f32.to_radians()).abs() < 1e-5),
-            _ => panic!("expected perspective projection"),
+            assert_eq!(
+                SurfaceMaterialKey::from_components(&a, Some(&u_a), None),
+                SurfaceMaterialKey::from_components(&b, Some(&u_b), None)
+            );
         }
 
-        // Mutating LightParams & CameraParams on a later frame must update components in-place.
-        app.world_mut()
-            .get_mut::<LightParams>(dir_e)
-            .expect("dir params")
-            .intensity = 9000.0;
-        app.world_mut()
-            .get_mut::<CameraParams>(cam_e)
-            .expect("cam params")
-            .active = 1;
-        app.update();
+        #[test]
+        fn static_dedup_skip_identical_cow_fork_and_stale_pruning() {
+            let mut app = headless_sync_app();
 
-        assert!(
-            (app.world()
+            let e1 = app.world_mut().spawn(SurfaceParams::default()).id();
+            let e2 = app.world_mut().spawn(SurfaceParams::default()).id();
+            app.update();
+
+            let h1 = material_handle(&app, e1);
+            let h2 = material_handle(&app, e2);
+            assert_eq!(h1.id(), h2.id());
+            assert!(app.world().get::<OwnedMaterialHandle>(e1).is_none());
+            assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
+
+            // Touch SurfaceParams on e1 without changing its canonical key -> must NOT COW-fork!
+            {
+                let mut s = app.world_mut().get_mut::<SurfaceParams>(e1).expect("e1");
+                s.metallic = -0.0;
+            }
+            app.update();
+            assert_eq!(material_handle(&app, e1).id(), h2.id());
+            assert!(app.world().get::<OwnedMaterialHandle>(e1).is_none());
+
+            // Now actually mutate metallic -> COW-fork ONCE and leave e2 untouched.
+            app.world_mut()
+                .get_mut::<SurfaceParams>(e1)
+                .expect("e1 surface")
+                .metallic = 0.75;
+            app.update();
+
+            let h1_forked = material_handle(&app, e1);
+            assert_ne!(h1_forked.id(), h2.id());
+            assert!(app.world().get::<OwnedMaterialHandle>(e1).is_some());
+            {
+                let mats = app.world().resource::<Assets<AbstractMaterial>>();
+                assert!((mats.get(&h1_forked).expect("mat1").base.metallic - 0.75).abs() < 1e-6);
+                assert!((mats.get(&h2).expect("mat2").base.metallic - 0.0).abs() < 1e-6);
+            }
+
+            // Subsequent frame mutation updates IN-PLACE.
+            app.world_mut()
+                .get_mut::<SurfaceParams>(e1)
+                .expect("e1 surface")
+                .roughness = 0.2;
+            app.update();
+            let h1_after = material_handle(&app, e1);
+            assert_eq!(h1_after.id(), h1_forked.id());
+            let mats = app.world().resource::<Assets<AbstractMaterial>>();
+            assert!(
+                (mats.get(&h1_after).expect("mat1").base.perceptual_roughness - 0.2).abs() < 1e-6
+            );
+
+            // Stale pruning
+            drop(h1);
+            drop(h2);
+            app.world_mut().despawn(e2);
+            app.world_mut()
+                .resource_mut::<Assets<AbstractMaterial>>()
+                .remove(h1_forked.id());
+
+            let e3 = app.world_mut().spawn(SurfaceParams::default()).id();
+            app.world_mut()
+                .resource_scope::<Assets<AbstractMaterial>, _>(|world, mut mats| {
+                    let ids: Vec<_> = mats.ids().collect();
+                    for id in ids {
+                        mats.remove(id);
+                    }
+                    let mut cache = world.resource_mut::<SurfaceMaterialCache>();
+                    assert_eq!(cache.prune_stale(&mats), 1);
+                    assert!(cache.is_empty());
+                });
+            app.update();
+            assert!(
+                app.world()
+                    .get::<MeshMaterial3d<AbstractMaterial>>(e3)
+                    .is_some()
+            );
+            assert_eq!(app.world().resource::<SurfaceMaterialCache>().len(), 1);
+        }
+
+        #[test]
+        fn syncs_meshes_lights_ambient_visibility_and_cameras_headlessly() {
+            let mut app = headless_sync_app();
+
+            let mesh_cuboid = app
+                .world_mut()
+                .spawn(MeshSource {
+                    kind: 0,
+                    dims: [2.0, 3.0, 4.0, 0.0],
+                    ..Default::default()
+                })
+                .id();
+            let mesh_sphere = app
+                .world_mut()
+                .spawn(MeshSource {
+                    kind: 1,
+                    dims: [1.5, 0.0, 0.0, 0.0],
+                    ..Default::default()
+                })
+                .id();
+            let mesh_plane = app
+                .world_mut()
+                .spawn(MeshSource {
+                    kind: 2,
+                    dims: [10.0, 0.0, 10.0, 0.0],
+                    ..Default::default()
+                })
+                .id();
+            let mesh_cyl = app
+                .world_mut()
+                .spawn(MeshSource {
+                    kind: 3,
+                    dims: [0.5, 2.0, 0.0, 0.0],
+                    ..Default::default()
+                })
+                .id();
+            let mesh_cap = app
+                .world_mut()
+                .spawn(MeshSource {
+                    kind: 5,
+                    dims: [0.4, 1.2, 0.0, 0.0],
+                    ..Default::default()
+                })
+                .id();
+            let mesh_rect = app
+                .world_mut()
+                .spawn(MeshSource {
+                    kind: 6,
+                    dims: [3.0, 2.0, 0.0, 0.0],
+                    ..Default::default()
+                })
+                .id();
+
+            let point_e = app.world_mut().spawn(LightParams::default()).id();
+            let dir_e = app
+                .world_mut()
+                .spawn((
+                    LightParams {
+                        kind: 1,
+                        intensity: 5000.0,
+                        shadows_enabled: 0,
+                        ..Default::default()
+                    },
+                    KalpaNotShadowCaster,
+                ))
+                .id();
+            let spot_e = app
+                .world_mut()
+                .spawn(LightParams {
+                    kind: 2,
+                    intensity: 2500.0,
+                    range: 15.0,
+                    shadows_enabled: 1,
+                    inner_angle: 0.2,
+                    outer_angle: 0.6,
+                    ..Default::default()
+                })
+                .id();
+            let cam_e = app
+                .world_mut()
+                .spawn((
+                    CameraParams {
+                        fov_deg: 60.0,
+                        active: 0,
+                        order: 3,
+                        hdr: 1,
+                        ..Default::default()
+                    },
+                    KalpaHidden,
+                ))
+                .id();
+
+            app.insert_resource(AmbientParams {
+                color: [0.2, 0.4, 0.6, 1.0],
+                brightness: 250.0,
+            });
+
+            app.update();
+
+            for mesh_e in [
+                mesh_cuboid,
+                mesh_sphere,
+                mesh_plane,
+                mesh_cyl,
+                mesh_cap,
+                mesh_rect,
+            ] {
+                assert!(app.world().get::<Mesh3d>(mesh_e).is_some());
+            }
+
+            let pl = app.world().get::<PointLight>(point_e).expect("point light");
+            assert!((pl.intensity - 1000.0).abs() < 1e-6);
+            assert!(pl.shadow_maps_enabled);
+
+            let dl = app
+                .world()
                 .get::<DirectionalLight>(dir_e)
-                .expect("dir light")
-                .illuminance
-                - 9000.0)
-                .abs()
-                < 1e-6
-        );
-        assert!(app.world().get::<Camera>(cam_e).expect("camera").is_active);
-    }
+                .expect("dir light");
+            assert!((dl.illuminance - 5000.0).abs() < 1e-6);
+            assert!(!dl.shadow_maps_enabled);
+            assert!(app.world().get::<NotShadowCaster>(dir_e).is_some());
 
-    #[test]
-    fn active_camera_attaches_camera3d_and_updates_in_place() {
-        let mut app = headless_sync_app();
-        let cam_e = app.world_mut().spawn(CameraParams::default()).id();
-        app.update();
+            let sl = app.world().get::<SpotLight>(spot_e).expect("spot light");
+            assert!((sl.intensity - 2500.0).abs() < 1e-6);
+            assert!((sl.range - 15.0).abs() < 1e-6);
+            assert!((sl.inner_angle - 0.2).abs() < 1e-6);
+            assert!((sl.outer_angle - 0.6).abs() < 1e-6);
 
-        assert!(app.world().get::<Camera3d>(cam_e).is_some());
-        let cam = app.world().get::<Camera>(cam_e).expect("camera");
-        assert!(cam.is_active);
-        let proj = app.world().get::<Projection>(cam_e).expect("projection");
-        assert!(matches!(
-            proj,
-            Projection::Perspective(p) if (p.fov - 45.0_f32.to_radians()).abs() < 1e-5
-        ));
+            let amb = app.world().resource::<GlobalAmbientLight>();
+            assert!((amb.brightness - 250.0).abs() < 1e-6);
+            assert_eq!(amb.color, Color::linear_rgba(0.2, 0.4, 0.6, 1.0));
 
-        app.world_mut()
-            .get_mut::<CameraParams>(cam_e)
-            .expect("cam params")
-            .fov_deg = 72.0;
-        app.update();
+            let cam = app.world().get::<Camera>(cam_e).expect("camera");
+            assert!(!cam.is_active);
+            assert_eq!(cam.order, 3);
+            assert!(matches!(cam.clear_color, ClearColorConfig::Custom(_)));
+            assert!(app.world().get::<Camera3d>(cam_e).is_some());
+            assert!(app.world().get::<bevy_camera::Hdr>(cam_e).is_some());
+            assert_eq!(app.world().get::<Visibility>(cam_e), Some(&Visibility::Hidden));
+            let proj = app.world().get::<Projection>(cam_e).expect("proj");
+            assert!(matches!(
+                proj,
+                Projection::Perspective(p) if (p.fov - 60.0_f32.to_radians()).abs() < 1e-5
+            ));
 
-        let updated_proj = app.world().get::<Projection>(cam_e).expect("projection");
-        assert!(matches!(
-            updated_proj,
-            Projection::Perspective(p) if (p.fov - 72.0_f32.to_radians()).abs() < 1e-5
-        ));
-    }
+            // Switch camera to Camera2d + remove KalpaHidden + KalpaNotShadowCaster
+            app.world_mut()
+                .entity_mut(cam_e)
+                .remove::<KalpaHidden>();
+            app.world_mut()
+                .entity_mut(dir_e)
+                .remove::<KalpaNotShadowCaster>();
+            {
+                let mut cp = app.world_mut().get_mut::<CameraParams>(cam_e).expect("cp");
+                cp.active = 1;
+                cp.projection_mode = 2;
+                cp.ortho_scale = 2.5;
+                cp.hdr = 0;
+            }
+            app.update();
 
-    #[test]
-    fn prepass_pipeline_detection_guards_shadow_shaders() {
-        use bevy::render::render_resource::{FragmentState, RenderPipelineDescriptor, VertexState};
-        use bevy::shader::ShaderDefVal;
+            assert!(app.world().get::<NotShadowCaster>(dir_e).is_none());
+            assert_eq!(
+                app.world().get::<Visibility>(cam_e),
+                Some(&Visibility::Inherited)
+            );
+            assert!(app.world().get::<bevy_camera::Camera2d>(cam_e).is_some());
+            assert!(app.world().get::<Camera3d>(cam_e).is_none());
+            assert!(app.world().get::<bevy_camera::Hdr>(cam_e).is_none());
+            assert!(app.world().get::<Camera>(cam_e).expect("cam").is_active);
+            assert!(matches!(
+                app.world().get::<Projection>(cam_e),
+                Some(Projection::Orthographic(o)) if (o.scale - 2.5).abs() < 1e-6
+            ));
+        }
 
-        let forward_desc = RenderPipelineDescriptor {
-            label: Some("pbr_opaque_mesh_pipeline".into()),
-            vertex: VertexState::default(),
-            fragment: Some(FragmentState::default()),
-            ..Default::default()
-        };
-        assert!(!material::is_prepass_pipeline(&forward_desc));
-
-        let prepass_labeled = RenderPipelineDescriptor {
-            label: Some("prepass_pipeline".into()),
-            ..Default::default()
-        };
-        assert!(material::is_prepass_pipeline(&prepass_labeled));
-
-        let prepass_def = RenderPipelineDescriptor {
-            label: Some("custom_shadow".into()),
-            vertex: VertexState {
-                shader_defs: vec![ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true)],
+        #[test]
+        fn prepass_pipeline_detection_guards_shadow_shaders() {
+            let forward_desc = RenderPipelineDescriptor {
+                label: Some("pbr_opaque_mesh_pipeline".into()),
+                vertex: VertexState::default(),
+                fragment: Some(FragmentState::default()),
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(material::is_prepass_pipeline(&prepass_def));
+            };
+            assert!(!material::is_prepass_pipeline(&forward_desc));
+
+            let prepass_labeled = RenderPipelineDescriptor {
+                label: Some("prepass_pipeline".into()),
+                ..Default::default()
+            };
+            assert!(material::is_prepass_pipeline(&prepass_labeled));
+
+            let prepass_def = RenderPipelineDescriptor {
+                label: Some("custom_shadow".into()),
+                vertex: VertexState {
+                    shader_defs: vec![ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(material::is_prepass_pipeline(&prepass_def));
+        }
     }
 }

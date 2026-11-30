@@ -4,10 +4,31 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Shared UI-free Bevy 0.20 hot/cold PBR & WESL sync plugin (48B SurfaceParams, AbstractMaterial COW cache) used by kalpa_runtime and graduated Kratu plugins"
+description = "Shared UI-free Bevy 0.20.1 hot/cold rendering & scene sync plugin used by kalpa_runtime and graduated Kratu plugins"
 
 [features]
-default = []
+default = ["bevy_camera", "bevy_light", "bevy_pbr"]
+bevy_camera = ["dep:bevy_camera"]
+bevy_light = ["dep:bevy_light", "bevy_camera"]
+bevy_pbr = [
+    "dep:bevy_pbr",
+    "dep:bevy_mesh",
+    "dep:bevy_material",
+    "dep:bevy_shader",
+    "dep:bevy_image",
+    "dep:bevy_render",
+    "dep:bevy_reflect",
+    "bevy_camera",
+    "bevy_light",
+]
+bevy_post_process = ["dep:bevy_post_process", "dep:bevy_core_pipeline", "bevy_pbr"]
+bevy_gltf = ["dep:bevy_gltf", "dep:bevy_world_serialization", "bevy_camera"]
+bevy_animation = ["dep:bevy_animation"]
+bevy_sprite = ["dep:bevy_sprite", "dep:bevy_image", "bevy_camera"]
+bevy_text = ["dep:bevy_text", "bevy_sprite", "bevy_sprite/bevy_text"]
+bevy_audio = ["dep:bevy_audio"]
+bevy_picking = ["dep:bevy_picking"]
+bevy_camera_controller = ["dep:bevy_camera_controller", "bevy_camera"]
 # Opt-in hotpath profiling (ZERO compile cost in normal builds).
 profiling = ["dep:hotpath", "hotpath/hotpath"]
 profiling-alloc = ["profiling", "hotpath/hotpath-alloc"]
@@ -15,11 +36,37 @@ profiling-callgrind = ["profiling", "hotpath/hotpath-callgrind"]
 
 [dependencies]
 kalpa_abi.workspace = true
-bevy.workspace = true
+bevy_app = { workspace = true, features = ["std"] }
+bevy_ecs = { workspace = true, features = ["std", "async_executor"] }
+bevy_math = { workspace = true, features = ["std"] }
+bevy_transform = { workspace = true, features = ["std", "bevy-support"] }
+bevy_color = { workspace = true, features = ["std"] }
+bevy_asset.workspace = true
+
+bevy_camera = { workspace = true, optional = true }
+bevy_light = { workspace = true, optional = true }
+bevy_pbr = { workspace = true, optional = true }
+bevy_mesh = { workspace = true, optional = true }
+bevy_material = { workspace = true, optional = true }
+bevy_shader = { workspace = true, optional = true }
+bevy_image = { workspace = true, optional = true }
+bevy_render = { workspace = true, optional = true }
+bevy_reflect = { workspace = true, optional = true }
+bevy_post_process = { workspace = true, optional = true }
+bevy_core_pipeline = { workspace = true, optional = true }
+bevy_gltf = { workspace = true, optional = true }
+bevy_world_serialization = { workspace = true, optional = true }
+bevy_animation = { workspace = true, optional = true }
+bevy_sprite = { workspace = true, optional = true }
+bevy_text = { workspace = true, optional = true }
+bevy_audio = { workspace = true, optional = true }
+bevy_picking = { workspace = true, optional = true }
+bevy_camera_controller = { workspace = true, optional = true, features = ["free_camera", "pan_orbit_camera"] }
 hotpath = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-bevy = { workspace = true, features = ["multi_threaded", "file_watcher"] }
+bevy_ecs = { workspace = true, features = ["multi_threaded"] }
+bevy_asset = { workspace = true, features = ["multi_threaded", "file_watcher"] }
 
 [dev-dependencies]
 criterion.workspace = true

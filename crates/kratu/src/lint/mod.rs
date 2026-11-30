@@ -72,6 +72,12 @@ pub const ALL_LINTS: &[LintRule] = &[
         description: "dense component exceeds 64 bytes (1 cache line); consider `@sparse`",
     },
     LintRule {
+        code: "W0105",
+        name: "dense_churn",
+        default_level: LintLevel::Warn,
+        description: "`insert`/`remove` on dense component triggers archetype migration; consider `@sparse`",
+    },
+    LintRule {
         code: "W0201",
         name: "naming_convention",
         default_level: LintLevel::Warn,
@@ -319,7 +325,8 @@ fn lint_naming_convention(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             | SyntaxKind::EventDecl
             | SyntaxKind::MsgDecl
             | SyntaxKind::RelDecl
-            | SyntaxKind::FsmDecl => Some(("PascalCase", is_pascal_case as fn(&str) -> bool)),
+            | SyntaxKind::FsmDecl
+            | SyntaxKind::PrefabDecl => Some(("PascalCase", is_pascal_case as fn(&str) -> bool)),
             SyntaxKind::SysDecl | SyntaxKind::FnDecl => {
                 Some(("snake_case", is_snake_case as fn(&str) -> bool))
             }
@@ -342,6 +349,13 @@ fn lint_naming_convention(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 .skip_while(|t| t.kind() != SyntaxKind::KwEvent)
                 .skip(1)
                 .find(|t| t.kind() == SyntaxKind::Ident)
+        } else if kind == SyntaxKind::PrefabDecl {
+            // Skip contextual `prefab` keyword before `Name` in `prefab Name(...) { ... }`.
+            child
+                .children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .filter(|t| t.kind() == SyntaxKind::Ident)
+                .nth(1)
         } else {
             child
                 .children_with_tokens()
@@ -692,16 +706,24 @@ fn lint_blocks(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             if stmt.kind() != SyntaxKind::LetStmt || !has_token(stmt, SyntaxKind::KwMut) {
                 continue;
             }
-            let Some(ident) = tokens_non_trivia(stmt)
-                .into_iter()
-                .find(|t| t.kind() == SyntaxKind::Ident)
-            else {
+            let bound_names: Vec<String> = if let Some(pat) = first_child(stmt, SyntaxKind::Pattern)
+            {
+                collect_let_pattern_idents(&pat)
+            } else {
+                tokens_non_trivia(stmt)
+                    .into_iter()
+                    .find(|t| t.kind() == SyntaxKind::Ident)
+                    .map(|t| vec![t.text().to_owned()])
+                    .unwrap_or_default()
+            };
+            let Some(primary_name) = bound_names.first() else {
                 continue;
             };
-            let var_name = ident.text();
-            let mutated = stmts[idx + 1..]
-                .iter()
-                .any(|later| node_mutates_var(later, var_name));
+            let mutated = bound_names.iter().any(|var_name| {
+                stmts[idx + 1..]
+                    .iter()
+                    .any(|later| node_mutates_var(later, var_name))
+            });
             if !mutated {
                 let mut_span = tokens_non_trivia(stmt)
                     .into_iter()
@@ -713,18 +735,56 @@ fn lint_blocks(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                             usize::from(r.start())..usize::from(r.end())
                         },
                     );
+                let label_vars = if bound_names.len() == 1 {
+                    primary_name.clone()
+                } else {
+                    format!("({})", bound_names.join(", "))
+                };
                 out.push(Diagnostic {
                     code: "W0209",
                     severity: Severity::Warning,
                     span: mut_span,
-                    message: format!("variable `{var_name}` does not need to be mutable"),
+                    message: format!("variable `{label_vars}` does not need to be mutable"),
                     label: "never mutated".into(),
                     secondary: None,
-                    help: Some(format!("remove `mut` from `let mut {var_name}`")),
+                    help: Some(format!("remove `mut` from `let mut {label_vars}`")),
                 });
             }
         }
     }
+}
+
+/// Collects bound identifier names inside a `LetStmt`'s `Pattern` (skipping `_` and enum paths).
+fn collect_let_pattern_idents(pat: &SyntaxNode) -> Vec<String> {
+    let mut out = Vec::new();
+    for elem in pat.descendants_with_tokens() {
+        let rowan::NodeOrToken::Token(t) = elem else {
+            continue;
+        };
+        if t.kind() != SyntaxKind::Ident {
+            continue;
+        }
+        let text = t.text();
+        if matches!(text, "_" | "Some" | "None" | "true" | "false") {
+            continue;
+        }
+        if t.parent().is_some_and(|p| {
+            p.kind() == SyntaxKind::Path
+                && p.children_with_tokens()
+                    .any(|c| c.kind() == SyntaxKind::ColonColon)
+        }) {
+            continue;
+        }
+        if t.parent().is_some_and(|p| {
+            p.kind() == SyntaxKind::FieldPat
+                && p.children_with_tokens()
+                    .any(|c| c.kind() == SyntaxKind::Colon)
+        }) {
+            continue;
+        }
+        out.push(text.to_owned());
+    }
+    out
 }
 
 /// Returns `true` if `node` (or any descendant) assigns to `var_name` (including field/index targets).
@@ -805,6 +865,7 @@ schedule Update { tick }
             readonly: true,
             fields: Vec::new(),
             default_bytes: Vec::new(),
+            ..crate::mir::HostTypeSchema::default()
         });
         let src = "\
 module demo::ext_lint;
@@ -836,5 +897,26 @@ schedule Update { s }
             !w0205_msgs.iter().any(|m| m.contains("`Transform`")),
             "{w0205_msgs:?}"
         );
+    }
+
+    #[test]
+    fn exposes_w0105_and_extracts_field_pat_bindings_cleanly() {
+        let w0105 = find_lint_rule("W0105").expect("W0105 must be registered");
+        assert_eq!(w0105.name, "dense_churn");
+        assert!(
+            w0105.description.contains("@sparse"),
+            "{}",
+            w0105.description
+        );
+
+        let src = "module l;\nsys s { if let E::Hit { dist: d, keep } = v {} }\n";
+        let parsed = crate::parse(src);
+        let root = parsed.root().unwrap();
+        let pat = root
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::Pattern)
+            .expect("pattern node");
+        let idents = collect_let_pattern_idents(&pat);
+        assert_eq!(idents, vec!["d".to_owned(), "keep".to_owned()]);
     }
 }

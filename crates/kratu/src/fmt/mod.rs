@@ -89,6 +89,7 @@ struct PrevToken {
     kind: SyntaxKind,
     parent_kind: Option<SyntaxKind>,
     was_closing_closure_pipe: bool,
+    was_when_kw: bool,
 }
 
 /// Walks the lossless CST and emits canonically formatted Kratu source text.
@@ -187,10 +188,17 @@ fn format_tree(root: &SyntaxNode, config: &FormatConfig) -> String {
             _ => {}
         }
 
+        let was_when_kw = kind == SyntaxKind::Ident
+            && text == "when"
+            && matches!(
+                parent_kind,
+                Some(SyntaxKind::SchedMod | SyntaxKind::FsmTransition)
+            );
         prev_on_line = Some(PrevToken {
             kind,
             parent_kind,
             was_closing_closure_pipe,
+            was_when_kw,
         });
     }
 
@@ -221,7 +229,16 @@ fn line_continuation_indent(
         if (text == "when" || text == "do") && parent_kind == Some(SyntaxKind::FsmTransition) {
             return 1;
         }
-        if text == "query" && parent_kind == Some(SyntaxKind::QuerySrc) && brace_depth == 0 {
+        if text == "query"
+            && matches!(
+                parent_kind,
+                Some(SyntaxKind::QuerySrc | SyntaxKind::SingleSrc)
+            )
+            && brace_depth == 0
+        {
+            return 1;
+        }
+        if text == "single" && parent_kind == Some(SyntaxKind::SingleSrc) && brace_depth == 0 {
             return 1;
         }
     }
@@ -321,6 +338,17 @@ fn needs_space(
         return true;
     }
 
+    // Inside field patterns / spawn / prefab spreads, `..` followed by `}` keeps an inner space (`{ dist, .. }`).
+    if prev.kind == SyntaxKind::DotDot
+        && curr == SyntaxKind::RBrace
+        && matches!(
+            prev.parent_kind,
+            Some(SyntaxKind::FieldPatList | SyntaxKind::SpawnBody | SyntaxKind::PrefabSpread)
+        )
+    {
+        return true;
+    }
+
     // Never a space immediately after opening parens/brackets or tight prefix/path tokens.
     if matches!(
         prev.kind,
@@ -337,7 +365,23 @@ fn needs_space(
         return false;
     }
 
-    // Never a space immediately before closing parens/brackets or tight punctuation.
+    // Never a space immediately before closing parens/brackets or tight punctuation,
+    // except before `..` inside a sparse array initializer (`[0: expr, ..]`) or prefab spread (`{ ..Prefab() }`).
+    if prev.kind == SyntaxKind::Comma
+        && curr == SyntaxKind::DotDot
+        && curr_parent == Some(SyntaxKind::ArrayExpr)
+    {
+        return true;
+    }
+    if matches!(prev.kind, SyntaxKind::Comma | SyntaxKind::LBrace)
+        && curr == SyntaxKind::DotDot
+        && matches!(
+            curr_parent,
+            Some(SyntaxKind::SpawnBody | SyntaxKind::PrefabSpread | SyntaxKind::FieldPatList)
+        )
+    {
+        return true;
+    }
     if matches!(
         curr,
         SyntaxKind::RParen
@@ -420,6 +464,7 @@ fn needs_space(
     // keywords (`if`, `return`), operators (`+`, `=`), commas, colons, and arrows.
     if curr == SyntaxKind::LParen {
         return keyword_spaces_before_lparen(prev.kind)
+            || prev.was_when_kw
             || is_operator(prev.kind)
             || matches!(
                 prev.kind,
@@ -528,5 +573,19 @@ mod tests {
         assert!(formatted.contains("-1 => 0"), "{formatted}");
         assert!(formatted.contains("spawn_batch(0..4, |i| {"), "{formatted}");
         assert!(formatted.contains(".filter(|| true)"), "{formatted}");
+    }
+
+    #[test]
+    fn formats_opaque_resource_tagged_variants_fuel_traversal_and_field_pats() {
+        let src = "module demo::p2;\nextern opaque resource SpatialWorld;\nextern fn step(w:&mut SpatialWorld);\nenum E{Unit,Hit{dist:f32}}\n@fuel(2048)\nsys tick(w:&mut SpatialWorld){\nstep(&mut w);\nlet _m=match E::Unit{E::Unit=>0.0,E::Hit{dist,..}=>dist};\nlet _n=query(e:Entity)\n.children_of(e)\n.count();\n}\nschedule Update{tick}\n";
+        let formatted = format_kratu(src).expect("formats cleanly");
+        assert!(formatted.contains("extern opaque resource SpatialWorld;\n"), "{formatted}");
+        assert!(formatted.contains("extern fn step(w: &mut SpatialWorld);\n"), "{formatted}");
+        assert!(formatted.contains("@fuel(2048)\n"), "{formatted}");
+        assert!(formatted.contains("step(&mut w);\n"), "{formatted}");
+        assert!(formatted.contains("E::Hit { dist, .. } => dist"), "{formatted}");
+        assert!(formatted.contains(".children_of(e)\n"), "{formatted}");
+        let twice = format_kratu(&formatted).expect("re-format must succeed");
+        assert_eq!(formatted, twice);
     }
 }

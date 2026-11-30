@@ -11,7 +11,7 @@
 //! - **Host orchestration types:** [`KalpaPlugin`], [`ModLifecycleFlush`], [`OncePhase`],
 //!   [`KalpaDynamicSet`], [`SimTransport`], [`ScheduleControl`], [`LogRingBuffer`],
 //!   [`ExternalSetRegistry`], [`KalpaAppExt`], and [`KalpaWorldExt`].
-//! - **ABI-shared POD resources & components:** [`FrameTime`] (`24 B`), [`InputSnapshot`] (`96 B`),
+//! - **ABI-shared POD resources & components:** [`FrameTime`] (`24 B`), [`InputSnapshot`] (`128 B`),
 //!   [`TransformLayoutRes`] (`24 B`), [`EntityName`] (`64 B` inline UTF-8), and
 //!   [`KalpaDespawnOnExit`] (`8 B`).
 //!
@@ -288,7 +288,20 @@ pub struct FrameTime {
     pub frame: u64,
 }
 
-/// Read-only POD input snapshot resource (`96 B`, align `8`) refreshed once per frame in `PreUpdate`.
+impl FrameTime {
+    /// Returns `self.elapsed` wrapped modulo `period` in `f64` precision before narrowing to `f32`.
+    ///
+    /// Returns `0.0` when `period <= 0.0` or `!period.is_finite()`.
+    #[inline]
+    pub fn wrapped_secs(&self, period: f32) -> f32 {
+        if period <= 0.0 || !period.is_finite() {
+            return 0.0;
+        }
+        self.elapsed.rem_euclid(period as f64) as f32
+    }
+}
+
+/// Read-only POD input snapshot resource (`128 B`, align `8`) refreshed once per frame in `PreUpdate`.
 ///
 /// Keys are packed into two 256-bit bitsets (`[u64; 4]`) using the fixed ABI key-index table in
 /// [`crate::lifecycle`], allowing lock-free O(1) bit checks from JIT and `.cdylib` guest systems.
@@ -309,6 +322,18 @@ pub struct InputSnapshot {
     pub cursor_delta: [f32; 2],
     /// Accumulated per-frame mouse wheel scroll delta (`[x, y]`).
     pub scroll_delta: [f32; 2],
+    /// Primary gamepad left analog stick axes (`[x, y]` in `-1.0..=1.0`).
+    pub gamepad_left_stick: [f32; 2],
+    /// Primary gamepad right analog stick axes (`[x, y]` in `-1.0..=1.0`).
+    pub gamepad_right_stick: [f32; 2],
+    /// Primary gamepad left analog trigger (`LeftTrigger2`, `0.0..=1.0`).
+    pub gamepad_left_trigger: f32,
+    /// Primary gamepad right analog trigger (`RightTrigger2`, `0.0..=1.0`).
+    pub gamepad_right_trigger: f32,
+    /// Primary gamepad held-button bitmask (`0..=11`: South, East, West, North, L1, R1, DPadU/D/L/R, Start, Select).
+    pub gamepad_buttons: u32,
+    /// Primary gamepad just-pressed button bitmask (`0..=11`).
+    pub gamepad_just_pressed: u32,
 }
 
 /// Host resource wrapping [`TransformLayout`] computed via `offset_of!(Transform, ...)`.
@@ -451,6 +476,47 @@ pub trait KalpaWorldExt {
     /// Re-enqueues all `once` systems declared by currently loaded modules onto their respective
     /// `OncePre` / `OncePost` anchors, returning the number of systems enqueued.
     fn trigger_once_systems(&mut self) -> usize;
+
+    /// Triggers a Kratu `entity event` observer targeting `target` with POD `payload`,
+    /// replaying any observer-emitted commands synchronously via FIFO breadth-first `cmd_replay`.
+    fn trigger_kalpa_entity_event<T: Copy + Send + Sync + 'static>(
+        &mut self,
+        event_name: &str,
+        target: Entity,
+        payload: &T,
+    );
+
+    /// Serializes active host schemas and `disabled_catalog` to `path` in `kratu::HostSchema`
+    /// JSON format (`.kalpa/schema_manifest.json`).
+    fn write_schema_manifest(&self, path: &Path) -> std::io::Result<()>;
+}
+
+/// Safe field metadata input passed to [`KalpaAppExt`] registration builders (`#![forbid(unsafe_code)]`).
+#[derive(Clone, Debug)]
+pub struct KalpaSchemaFieldInput {
+    /// Field name.
+    pub name: &'static str,
+    /// Kratu canonical type name (e.g. `"f32"`, `"vec3"`, `"vec4"`, `"quat"`, `"u8"`, `"u32"`, `"u64"`, `"Entity"`, `"InlineStr<128>"`, `"[vec4;8]"`).
+    pub type_name: &'static str,
+    /// ABI field type tag (`kalpa_abi::FIELD_TYPE_*`).
+    pub type_tag: u32,
+    /// Byte offset within the owning struct (`offset_of!`).
+    pub offset: u32,
+    /// Field byte size.
+    pub size: u32,
+    /// Field byte alignment.
+    pub align: u32,
+    /// Whether mutation from Kratu scripts is disallowed.
+    pub readonly: bool,
+}
+
+/// Safe parameter descriptor for a direct-linked leaf function registered via [`KalpaAppExt::register_kalpa_leaf_fn`].
+#[derive(Clone, Debug)]
+pub struct KalpaLeafParam {
+    /// Kratu canonical type name (e.g. `"vec3"`, `"f32"`, `"SpatialWorld"`).
+    pub type_name: &'static str,
+    /// Passing convention mode (`0` = `Value`, `1` = `Ref`, `2` = `RefMut`).
+    pub mode: u8,
 }
 
 /// Registry mapping `(schedule_name, set_name)` pairs to host Bevy [`InternedSystemSet`]s.
@@ -477,10 +543,16 @@ impl ExternalSetRegistry {
     pub fn get(&self, schedule_name: &str, name: &str) -> Option<InternedSystemSet> {
         self.sets.get(&(schedule_name, name)).copied()
     }
+
+    /// Iterates over all registered external `SystemSet` names.
+    #[cfg_attr(not(feature = "kratu-jit"), allow(dead_code))]
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.sets.keys().map(|&(_, name)| name)
+    }
 }
 
-/// Host-side [`bevy::prelude::App`] extension trait for exposing host Bevy [`SystemSet`]s to
-/// dynamic guest modules.
+/// Host-side [`bevy::prelude::App`] extension trait for exposing host Bevy [`SystemSet`]s,
+/// components, resources, events, messages, and pure leaf functions to dynamic guest modules.
 pub trait KalpaAppExt {
     /// Registers an external [`SystemSet`] under `(schedule_name, name)` so guest systems can
     /// declare ordering constraints (`before` / `after`) against it.
@@ -489,6 +561,79 @@ pub trait KalpaAppExt {
         schedule_name: &'static str,
         name: &'static str,
         set: S,
+    ) -> &mut Self;
+
+    /// Registers a dense POD component `T` with its Kratu schema fields and Rust graduation path.
+    fn register_kalpa_pod_component<T: Component + Clone + Default + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Registers a read-only Bevy component `T` (does not require `Copy + Default`).
+    fn register_kalpa_readonly_component<T: Component + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Registers a sparse POD component `T`.
+    fn register_kalpa_sparse_component<T: Component + Copy + Default + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Registers a singleton POD resource `T`.
+    fn register_kalpa_pod_resource<T: Resource + Copy + Default + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Registers a non-POD opaque host resource `T` (`COMP_FLAG_OPAQUE_RES`), borrowed via Slot 4 `res_ptr`.
+    fn register_kalpa_opaque_resource<T: Resource + 'static>(
+        &mut self,
+        name: &'static str,
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Registers an entity-targeted POD event `T` (`COMP_FLAG_ENTITY_EVENT`).
+    fn register_kalpa_entity_event<T: Copy + Default + Send + Sync + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Registers a double-buffered POD message `T` (`COMP_FLAG_MESSAGE`).
+    fn register_kalpa_message<T: Copy + Default + Send + Sync + 'static>(
+        &mut self,
+        name: &'static str,
+        fields: &[KalpaSchemaFieldInput],
+        rust_import_path: &'static str,
+        rust_plugin_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Registers a direct-linked C-ABI leaf function symbol for Kratu JIT linking and `HostSchema`.
+    fn register_kalpa_leaf_fn(
+        &mut self,
+        path: &'static str,
+        symbol: &'static str,
+        ptr: *const u8,
+        params: &[KalpaLeafParam],
+        ret_type_name: &'static str,
+        rust_import_path: Option<&'static str>,
     ) -> &mut Self;
 }
 
@@ -650,5 +795,11 @@ pub trait KalpaInspectorExt {
 const _: () = {
     assert!(size_of::<KalpaDespawnOnExit>() == 8 && align_of::<KalpaDespawnOnExit>() == 4);
     assert!(size_of::<FrameTime>() == 24 && align_of::<FrameTime>() == 8);
-    assert!(size_of::<InputSnapshot>() == 96 && align_of::<InputSnapshot>() == 8);
+    assert!(size_of::<InputSnapshot>() == 128 && align_of::<InputSnapshot>() == 8);
+    assert!(offset_of!(InputSnapshot, gamepad_left_stick) == 96);
+    assert!(offset_of!(InputSnapshot, gamepad_right_stick) == 104);
+    assert!(offset_of!(InputSnapshot, gamepad_left_trigger) == 112);
+    assert!(offset_of!(InputSnapshot, gamepad_right_trigger) == 116);
+    assert!(offset_of!(InputSnapshot, gamepad_buttons) == 120);
+    assert!(offset_of!(InputSnapshot, gamepad_just_pressed) == 124);
 };

@@ -10,6 +10,20 @@ description = "Bevy 0.20 host runtime for Kalpa (hot/cold AbstractMaterial COW s
 default = []
 # Optional Cranelift JIT loader for live .kratu compilation.
 kratu-jit = ["dep:kratu", "dep:cranelift-jit", "dep:cranelift-module"]
+# Optional gamepad polling backend via Gilrs.
+bevy_gilrs = ["bevy/bevy_gilrs"]
+# Pass-through domain sync gates matching `kalpa_sync` and `kalpa`.
+bevy_camera = ["kalpa_sync/bevy_camera"]
+bevy_light = ["kalpa_sync/bevy_light"]
+bevy_pbr = ["kalpa_sync/bevy_pbr"]
+bevy_post_process = ["kalpa_sync/bevy_post_process"]
+bevy_gltf = ["kalpa_sync/bevy_gltf"]
+bevy_animation = ["kalpa_sync/bevy_animation"]
+bevy_sprite = ["kalpa_sync/bevy_sprite"]
+bevy_text = ["kalpa_sync/bevy_text"]
+bevy_audio = ["kalpa_sync/bevy_audio"]
+bevy_picking = ["kalpa_sync/bevy_picking"]
+bevy_camera_controller = ["kalpa_sync/bevy_camera_controller"]
 # Optional Ed25519 signature verification for TrustMode::Signed.
 signed-mods = ["dep:ed25519-dalek", "dep:sha2"]
 # Opt-in hotpath profiling (ZERO compile cost in normal builds).
@@ -20,12 +34,14 @@ profiling-callgrind = ["profiling", "hotpath/hotpath-callgrind"]
 [dependencies]
 kalpa_abi.workspace = true
 kalpa_sync.workspace = true
-bevy.workspace = true
+bevy = { workspace = true, features = ["bevy_curve"] }
 talc.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
 
 kratu = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }

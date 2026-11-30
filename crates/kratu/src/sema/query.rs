@@ -50,13 +50,174 @@ use std::ops::Range;
 
 use super::SemaCtx;
 use super::SemaTy;
-use super::check::{BodyChecker, check_sys_params};
-use super::cst::{expr_children, first_ident, token_span};
+use super::check::{BodyChecker, OptColInfo, check_sys_params};
+use super::cst::{expr_children, expr_children_after_lparen, first_ident, token_span};
 use crate::mir::types::{MirField, MirType};
 use crate::syntax::{
     SyntaxKind, SyntaxNode, children_of, first_child, has_token, path_text, span_of,
     tokens_non_trivia,
 };
+
+/// Parsed closure parameter mode for query chains and `fsm` transitions.
+#[derive(Clone, Debug)]
+pub(super) enum ClosureBinding {
+    Empty,
+    Cursor(String),
+    Tuple(Vec<Option<(String, Range<usize>)>>, Range<usize>),
+}
+
+enum ParsedClosureParam {
+    Ident(String),
+    Tuple(Vec<(String, Range<usize>)>, Range<usize>),
+}
+
+fn parse_tuple_param_elems(tp: &SyntaxNode) -> Vec<(String, Range<usize>)> {
+    tokens_non_trivia(tp)
+        .into_iter()
+        .filter(|t| t.kind() == SyntaxKind::Ident)
+        .map(|t| (t.text().to_owned(), token_span(&t)))
+        .collect()
+}
+
+fn parse_closure_params(cl: &SyntaxNode) -> Vec<ParsedClosureParam> {
+    let mut params = Vec::new();
+    let mut in_pipes = false;
+    for elem in cl.children_with_tokens() {
+        match elem {
+            rowan::NodeOrToken::Token(t) => {
+                if t.kind() == SyntaxKind::Pipe {
+                    if in_pipes {
+                        break;
+                    }
+                    in_pipes = true;
+                } else if in_pipes && t.kind() == SyntaxKind::Ident {
+                    params.push(ParsedClosureParam::Ident(t.text().to_owned()));
+                }
+            }
+            rowan::NodeOrToken::Node(n)
+                if in_pipes && n.kind() == SyntaxKind::ClosureTupleParam =>
+            {
+                params.push(ParsedClosureParam::Tuple(
+                    parse_tuple_param_elems(&n),
+                    span_of(&n),
+                ));
+            }
+            _ => {}
+        }
+    }
+    params
+}
+
+fn tuple_binding_from_elems(
+    elems: Vec<(String, Range<usize>)>,
+    sp: Range<usize>,
+) -> ClosureBinding {
+    let mapped = elems
+        .into_iter()
+        .map(|(n, s)| if n == "_" { None } else { Some((n, s)) })
+        .collect();
+    ClosureBinding::Tuple(mapped, sp)
+}
+
+fn extract_single_closure_binding(ctx: &mut SemaCtx<'_>, cl: &SyntaxNode) -> ClosureBinding {
+    if has_token(cl, SyntaxKind::OrOr) {
+        return ClosureBinding::Empty;
+    }
+    let params = parse_closure_params(cl);
+    if params.len() == 1 {
+        match params.into_iter().next() {
+            Some(ParsedClosureParam::Ident(name)) => ClosureBinding::Cursor(name),
+            Some(ParsedClosureParam::Tuple(elems, sp)) => tuple_binding_from_elems(elems, sp),
+            None => ClosureBinding::Empty,
+        }
+    } else {
+        ctx.err(
+            "E0102",
+            span_of(cl),
+            format!("expected 1 closure parameter, found {}", params.len()),
+            "invalid closure parameter count",
+        );
+        ClosureBinding::Empty
+    }
+}
+
+fn extract_reduce_closure_bindings(
+    ctx: &mut SemaCtx<'_>,
+    cl: &SyntaxNode,
+) -> (String, ClosureBinding) {
+    if has_token(cl, SyntaxKind::OrOr) {
+        ctx.err(
+            "E0102",
+            span_of(cl),
+            "`.reduce(...)` closure requires 2 parameters `|acc, item|`",
+            "expected 2 closure parameters",
+        );
+        return ("acc".into(), ClosureBinding::Empty);
+    }
+    let params = parse_closure_params(cl);
+    if params.len() != 2 {
+        ctx.err(
+            "E0102",
+            span_of(cl),
+            format!(
+                "`.reduce(...)` closure requires 2 parameters `|acc, item|`, found {}",
+                params.len()
+            ),
+            "expected 2 closure parameters",
+        );
+    }
+    let mut it = params.into_iter();
+    let acc = match it.next() {
+        Some(ParsedClosureParam::Ident(name)) => name,
+        Some(ParsedClosureParam::Tuple(_, sp)) => {
+            ctx.err(
+                "E0102",
+                sp,
+                "`.reduce(...)` accumulator parameter cannot be a tuple pattern",
+                "expected identifier",
+            );
+            "acc".into()
+        }
+        None => "acc".into(),
+    };
+    let elem = match it.next() {
+        Some(ParsedClosureParam::Ident(name)) => ClosureBinding::Cursor(name),
+        Some(ParsedClosureParam::Tuple(elems, sp)) => tuple_binding_from_elems(elems, sp),
+        None => ClosureBinding::Empty,
+    };
+    if acc != "_"
+        && let ClosureBinding::Tuple(ref elems, _) = elem
+    {
+        for (name, sp) in elems.iter().flatten() {
+            if name == &acc {
+                ctx.err(
+                    "E0102",
+                    sp.clone(),
+                    format!("duplicate binding `{name}` in `.reduce` closure parameters"),
+                    "duplicate closure parameter",
+                );
+            }
+        }
+    }
+    (acc, elem)
+}
+
+fn extract_fsm_when_binding(tr: &SyntaxNode) -> ClosureBinding {
+    if has_token(tr, SyntaxKind::OrOr) {
+        return ClosureBinding::Empty;
+    }
+    if let Some(tp) = first_child(tr, SyntaxKind::ClosureTupleParam) {
+        return tuple_binding_from_elems(parse_tuple_param_elems(&tp), span_of(&tp));
+    }
+    let tr_toks = tokens_non_trivia(tr);
+    let cursor = tr_toks
+        .iter()
+        .position(|t| t.kind() == SyntaxKind::Pipe)
+        .and_then(|pos| tr_toks.get(pos + 1))
+        .filter(|t| t.kind() == SyntaxKind::Ident)
+        .map_or_else(|| "c".to_owned(), |id| id.text().to_owned());
+    ClosureBinding::Cursor(cursor)
+}
 
 /// One typed column binding inside an active `query(...)` or `messages<M>()` chain.
 #[derive(Clone, Debug)]
@@ -82,6 +243,8 @@ pub(super) struct QueryScope {
     pub(super) is_message: bool,
     /// Closure parameter name (e.g. `"c"` in `.update(|c| ...)`).
     pub(super) cursor_name: String,
+    /// Lexical `vars` scope depth of the closure frame (`let` bindings deeper than this shadow `cursor_name`).
+    pub(super) var_scope_depth: usize,
     /// `true` inside `fsm` transitions where `c.entity` is implicitly bound by `for entity`.
     pub(super) allow_implicit_entity: bool,
     /// Typed column bindings accessible via `<cursor>.<binding>`.
@@ -90,12 +253,16 @@ pub(super) struct QueryScope {
     pub(super) msg_name: String,
     /// Message struct fields when `is_message == true`.
     pub(super) msg_fields: Vec<MirField>,
+    /// Positive archetype `.with<T>()` / required component filters on this query scope.
+    pub(super) with_filters: HashSet<String>,
+    /// Negative archetype `.without<T>()` filters on this query scope.
+    pub(super) without_filters: HashSet<String>,
 }
 
 /// Monotonic clause ordering enforced across a fluent query/message chain (`E0207`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ChainStep {
-    /// Archetype/entity filters: `.with`, `.without`, `.changed`, `.added`, `.entity`, `.named`.
+    /// Archetype/entity filters: `.with`, `.without`, `.changed`, `.added`, `.entity`, `.related_from`, `.children_of`, `.named`.
     Filter,
     /// Per-row taps: `.filter(|c| ...)`, `.probe("...")`.
     Tap,
@@ -109,6 +276,8 @@ struct ChainSource<'a> {
     terms: &'a [QueryTermInfo],
     msg_name: &'a str,
     msg_fields: &'a [MirField],
+    with_filters: HashSet<String>,
+    without_filters: HashSet<String>,
 }
 
 impl ChainSource<'_> {
@@ -117,10 +286,13 @@ impl ChainSource<'_> {
         QueryScope {
             is_message: self.is_message,
             cursor_name,
+            var_scope_depth: 0,
             allow_implicit_entity: false,
             terms: self.terms.to_vec(),
             msg_name: self.msg_name.to_owned(),
             msg_fields: self.msg_fields.to_vec(),
+            with_filters: self.with_filters.clone(),
+            without_filters: self.without_filters.clone(),
         }
     }
 }
@@ -136,6 +308,7 @@ pub(super) fn check_fsm(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
         return;
     };
     let valid_vars: HashSet<&str> = fsm_info.variants.iter().map(|(v, _)| v.as_str()).collect();
+    let fuel_limit = ctx.sys_fuel_limits.get(&fsm_name).copied().unwrap_or(65_536);
     let res_params = check_sys_params(
         ctx,
         first_child(node, SyntaxKind::SysParamList)
@@ -143,6 +316,7 @@ pub(super) fn check_fsm(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
             .or(Some(node)),
     );
     let mut bc = BodyChecker::new(ctx, false, false, res_params, MirType::Unit);
+    bc.fuel_limit = fuel_limit;
 
     let mut q_terms = vec![QueryTermInfo {
         binding: "__fsm_state".into(),
@@ -160,11 +334,64 @@ pub(super) fn check_fsm(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
     let make_scope = |cursor_name: String, terms: &[QueryTermInfo]| QueryScope {
         is_message: false,
         cursor_name,
+        var_scope_depth: 0,
         allow_implicit_entity: true,
         terms: terms.to_vec(),
         msg_name: String::new(),
         msg_fields: Vec::new(),
+        with_filters: HashSet::new(),
+        without_filters: HashSet::new(),
     };
+
+    for sv in children_of(node, SyntaxKind::StateVariant) {
+        let mut seen_hooks: HashMap<&'static str, Range<usize>> = HashMap::new();
+        for hook in children_of(&sv, SyntaxKind::FsmHook) {
+            let Some(hook_tok) = tokens_non_trivia(&hook)
+                .into_iter()
+                .find(|t| t.kind() == SyntaxKind::Ident)
+            else {
+                continue;
+            };
+            let hook_kind = match hook_tok.text() {
+                "on_enter" => "on_enter",
+                "tick" => "tick",
+                "on_exit" => "on_exit",
+                _ => continue,
+            };
+            let hsp = token_span(&hook_tok);
+            if let Some(prev_sp) = seen_hooks.get(hook_kind) {
+                bc.ctx.err_with_secondary(
+                    "E0303",
+                    hsp,
+                    format!("duplicate `{hook_kind}` hook in `fsm` state variant"),
+                    "duplicate hook",
+                    (prev_sp.clone(), "first defined here"),
+                    Some("merge both clauses into a single hook block"),
+                );
+            } else {
+                seen_hooks.insert(hook_kind, hsp);
+            }
+            if let Some(cl) = first_child(&hook, SyntaxKind::Closure) {
+                let hook_binding = if !has_token(&cl, SyntaxKind::Pipe) {
+                    ClosureBinding::Empty
+                } else {
+                    extract_single_closure_binding(bc.ctx, &cl)
+                };
+                let cl_cursor = match &hook_binding {
+                    ClosureBinding::Cursor(c) => c.clone(),
+                    _ => String::new(),
+                };
+                bc.with_bound_query_scope(
+                    make_scope(cl_cursor, &q_terms),
+                    1,
+                    &hook_binding,
+                    |bc| {
+                        bc.check_closure_body(&cl, Some(&MirType::Unit));
+                    },
+                );
+            }
+        }
+    }
 
     for tr in children_of(node, SyntaxKind::FsmTransition) {
         let tr_toks = tokens_non_trivia(&tr);
@@ -180,44 +407,141 @@ pub(super) fn check_fsm(ctx: &mut SemaCtx<'_>, node: &SyntaxNode) {
                 }
             }
         }
-        let cursor = tr_toks
-            .iter()
-            .position(|t| t.kind() == SyntaxKind::Pipe)
-            .and_then(|pos| tr_toks.get(pos + 1))
-            .map_or_else(|| "c".to_owned(), |id| id.text().to_owned());
+        let when_binding = extract_fsm_when_binding(&tr);
 
         if let Some(when_expr) = expr_children(&tr).into_iter().next() {
-            bc.with_query_scope(make_scope(cursor, &q_terms), |bc| {
-                bc.require_bool(&when_expr, "`fsm` `when` condition");
+            let cursor = match &when_binding {
+                ClosureBinding::Cursor(c) => c.clone(),
+                _ => String::new(),
+            };
+            bc.with_bound_query_scope(make_scope(cursor, &q_terms), 1, &when_binding, |bc| {
+                bc.with_closure_ctrl_flow(Some("`fsm` `when` guard"), |bc| {
+                    bc.require_bool(&when_expr, "`fsm` `when` condition");
+                });
             });
         }
         if let Some(cl) = first_child(&tr, SyntaxKind::Closure) {
-            let cl_cursor = closure_cursor_name(&cl);
-            bc.with_query_scope(make_scope(cl_cursor, &q_terms), |bc| {
+            let do_binding = extract_single_closure_binding(bc.ctx, &cl);
+            let cl_cursor = match &do_binding {
+                ClosureBinding::Cursor(c) => c.clone(),
+                _ => String::new(),
+            };
+            bc.with_bound_query_scope(make_scope(cl_cursor, &q_terms), 1, &do_binding, |bc| {
                 bc.check_closure_body(&cl, None);
             });
         }
     }
-}
-
-/// Returns the cursor parameter name of a `Closure` (empty string `""` for `||` 0-arg closures).
-fn closure_cursor_name(cl: &SyntaxNode) -> String {
-    if has_token(cl, SyntaxKind::OrOr) {
-        String::new()
-    } else {
-        first_ident(cl).map_or_else(|| "c".into(), |t| t.text().to_owned())
+    bc.finalize_int_vars();
+    for m in &bc.sent_msgs {
+        if bc.read_msgs.contains(m) {
+            let msg = format!("fsm `{fsm_name}` cannot both send and read `message {m}`");
+            let help = "split producer and consumer into separate systems in a `chain`";
+            bc.ctx.err_help(
+                "E0201",
+                span_of(node),
+                msg,
+                "send + read conflict on same message",
+                help,
+            );
+        }
     }
 }
 
 impl BodyChecker<'_, '_> {
-    /// Pushes `scope` and a fresh lexical frame, executes `f`, and pops both cleanly.
-    pub(super) fn with_query_scope<R>(
+    /// Pushes `scope` and binds destructured closure tuple parameters (if any) before running `f`.
+    pub(super) fn with_bound_query_scope<R>(
         &mut self,
-        scope: QueryScope,
+        mut scope: QueryScope,
+        term_offset: usize,
+        binding: &ClosureBinding,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.query_scopes.push(scope);
+        let scope_depth = self.query_scopes.len();
         self.push_scope();
+        scope.var_scope_depth = self.vars.len().saturating_sub(1);
+        self.query_scopes.push(scope);
+        if let ClosureBinding::Tuple(elems, sp) = binding {
+            let visible_terms = self.query_scopes[scope_depth].terms[term_offset..].to_vec();
+            let cursor_name = self.query_scopes[scope_depth].cursor_name.clone();
+            if elems.is_empty() {
+                self.ctx.err(
+                    "E0102",
+                    sp.clone(),
+                    format!(
+                        "empty tuple destructuring `|()|` is invalid; expected {} query term(s)",
+                        visible_terms.len()
+                    ),
+                    "empty tuple closure parameter",
+                );
+            } else if elems.len() != visible_terms.len() {
+                self.ctx.err(
+                    "E0102",
+                    sp.clone(),
+                    format!(
+                        "closure destructures {} element(s), but query has {} term(s)",
+                        elems.len(),
+                        visible_terms.len()
+                    ),
+                    "closure arity mismatch",
+                );
+            }
+            let mut seen = HashSet::new();
+            for (idx, opt_bind) in elems.iter().enumerate() {
+                let Some((name, bsp)) = opt_bind else {
+                    continue;
+                };
+                if !seen.insert(name.clone()) {
+                    self.ctx.err(
+                        "E0102",
+                        bsp.clone(),
+                        format!("duplicate binding `{name}` in destructured closure"),
+                        "duplicate closure parameter",
+                    );
+                    continue;
+                }
+                if let Some(term) = visible_terms.get(idx) {
+                    let term_idx = term_offset + idx;
+                    if term.is_entity {
+                        self.insert_var_query(
+                            name.clone(),
+                            MirType::Entity,
+                            false,
+                            bsp.clone(),
+                            true,
+                            None,
+                            Some((scope_depth, term_idx)),
+                        );
+                    } else if term.optional {
+                        let opt_info = OptColInfo {
+                            mutable: term.mutable,
+                            inner_ty: term.ty.clone(),
+                            scope_depth,
+                            cursor_name: cursor_name.clone(),
+                            binding_name: term.binding.clone(),
+                        };
+                        self.insert_var_query(
+                            name.clone(),
+                            MirType::Option(Box::new(term.ty.clone())),
+                            term.mutable,
+                            bsp.clone(),
+                            true,
+                            Some(opt_info),
+                            Some((scope_depth, term_idx)),
+                        );
+                    } else {
+                        self.insert_var_query(
+                            name.clone(),
+                            term.ty.clone(),
+                            term.mutable,
+                            bsp.clone(),
+                            true,
+                            None,
+                            Some((scope_depth, term_idx)),
+                        );
+                    }
+                }
+            }
+        }
         let res = f(self);
         self.pop_scope();
         self.query_scopes.pop();
@@ -296,7 +620,7 @@ impl BodyChecker<'_, '_> {
             let cname = path_text(&p);
             let (mutable, optional, sp) = (
                 has_token(&qt, SyntaxKind::KwMut),
-                has_token(&qt, SyntaxKind::Question),
+                has_token(&qt, SyntaxKind::Question) || has_token(&qt, SyntaxKind::Lt),
                 span_of(&qt),
             );
 
@@ -310,10 +634,18 @@ impl BodyChecker<'_, '_> {
                 continue;
             };
             self.ctx.used_items.insert(cname.clone());
-            if mutable && cinfo.readonly {
-                let msg = format!("cannot mutably query read-only component or relation `{cname}`");
-                let help =
-                    "change `&mut` to `&` (mutate relations via `add_relation`/`remove_relation`)";
+            if mutable && (cinfo.readonly || cinfo.immutable) {
+                let (msg, help) = if cinfo.immutable {
+                    (
+                        format!("cannot mutably query `@immutable` component `{cname}`"),
+                        "change `&mut` to `&` (`@immutable` components can only be replaced via `insert` or stripped via `remove`)",
+                    )
+                } else {
+                    (
+                        format!("cannot mutably query read-only component or relation `{cname}`"),
+                        "change `&mut` to `&` (mutate relations via `add_relation`/`remove_relation`)",
+                    )
+                };
                 self.ctx.err_help(
                     "E0302",
                     sp.clone(),
@@ -354,18 +686,42 @@ impl BodyChecker<'_, '_> {
         (bindings, terms)
     }
 
-    /// Type-checks a complete `query(...)` or `messages<M>()` fluent chain expression.
+    /// Type-checks a complete `query(...)`, `single(...)`, or `messages<M>()` fluent chain expression.
     pub(super) fn check_chain_expr(
         &mut self,
         node: &SyntaxNode,
         expected: Option<&MirType>,
     ) -> SemaTy {
-        self.forbid_in_pure_fn("query/messages chain", span_of(node));
+        let is_single = first_child(node, SyntaxKind::SingleSrc).is_some();
+        self.forbid_in_pure_fn(
+            if is_single {
+                "single(...)"
+            } else {
+                "query/messages chain"
+            },
+            span_of(node),
+        );
         let (mut is_message, mut msg_name, mut msg_fields, mut terms) =
             (false, String::new(), Vec::new(), Vec::new());
 
         if let Some(qs) = first_child(node, SyntaxKind::QuerySrc) {
             (_, terms) = self.build_query_terms(&qs, None);
+        } else if let Some(ss) = first_child(node, SyntaxKind::SingleSrc) {
+            (_, terms) = self.build_query_terms(&ss, None);
+            for t in &terms {
+                if t.mutable {
+                    self.ctx.err_help(
+                        "E0302",
+                        span_of(&ss),
+                        format!(
+                            "cannot use `&mut` on `{}` inside `single(...)`",
+                            t.comp_name
+                        ),
+                        "`single(...)` only supports read-only `&T`, `Option<&T>`, and `Entity`",
+                        "change `&mut` to `&` or use `query(...).update(...)` for mutation",
+                    );
+                }
+            }
         } else if let Some(ms) = first_child(node, SyntaxKind::MsgSrc) {
             is_message = true;
             if let Some(p) = first_child(&ms, SyntaxKind::Path) {
@@ -389,7 +745,7 @@ impl BodyChecker<'_, '_> {
         }
 
         let ops = children_of(node, SyntaxKind::ChainOp);
-        if ops.is_empty() {
+        if !is_single && ops.is_empty() {
             self.ctx.err(
                 "E0207",
                 span_of(node),
@@ -399,10 +755,35 @@ impl BodyChecker<'_, '_> {
             return SemaTy::Error;
         }
 
-        let (mut step, mut has_entity_target, mut has_named, mut sink_ret) =
-            (ChainStep::Filter, false, false, SemaTy::unit());
+        let (mut step, mut has_entity_target, mut has_rel_target, mut has_named, mut sink_ret) =
+            (ChainStep::Filter, false, false, false, SemaTy::unit());
         let mut extra_access_comps: Vec<String> = Vec::new();
-        let chain_will_par = self.has_par_attr
+        let mut with_filters: HashSet<String> = terms
+            .iter()
+            .filter(|t| !t.is_entity && !t.optional)
+            .map(|t| t.comp_name.clone())
+            .collect();
+        let mut without_filters: HashSet<String> = HashSet::new();
+        for op in &ops {
+            let op_toks = tokens_non_trivia(op);
+            let op_name = op_toks.first().map_or("", |t| t.text());
+            if let Some(p) = first_child(op, SyntaxKind::Path) {
+                let cname = path_text(&p);
+                match op_name {
+                    "with" | "changed" | "added" => {
+                        with_filters.insert(cname);
+                    }
+                    "without" => {
+                        without_filters.insert(cname);
+                    }
+                    _ => {}
+                }
+            } else if op_name == "named" {
+                with_filters.insert("EntityName".to_owned());
+            }
+        }
+        let chain_will_par = !is_single
+            && self.has_par_attr
             && !is_message
             && !ops.iter().any(|op| {
                 tokens_non_trivia(op)
@@ -414,21 +795,13 @@ impl BodyChecker<'_, '_> {
                     .first()
                     .is_some_and(|t| matches!(t.text(), "update" | "count" | "any"))
             });
-        let enclosing_muts: HashSet<String> = self
-            .query_scopes
-            .iter()
-            .flat_map(|q| {
-                q.terms
-                    .iter()
-                    .filter(|t| t.mutable)
-                    .map(|t| t.comp_name.clone())
-            })
-            .collect();
         let chain_src = ChainSource {
             is_message,
             terms: &terms,
             msg_name: &msg_name,
             msg_fields: &msg_fields,
+            with_filters: with_filters.clone(),
+            without_filters: without_filters.clone(),
         };
 
         for op in &ops {
@@ -436,6 +809,32 @@ impl BodyChecker<'_, '_> {
                 .first()
                 .map_or("", |t| t.text())
                 .to_owned();
+            if is_single
+                && matches!(
+                    op_name.as_str(),
+                    "entity"
+                        | "related_from"
+                        | "children_of"
+                        | "count"
+                        | "any"
+                        | "update"
+                        | "for_each"
+                        | "reduce"
+                        | "trigger"
+                        | "send"
+                        | "spawn"
+                        | "despawn"
+                )
+            {
+                self.ctx.err_help(
+                    "E0207",
+                    span_of(op),
+                    format!("cannot chain `.{op_name}(...)` onto `single(...)`"),
+                    "`single(...)` has no sink or `.entity(...)` stage",
+                    "`single(...)` returns `Option<...>` directly; chain only filters like `.with<T>()`, `.without<T>()`, `.named(...)`, `.filter(...)`",
+                );
+                continue;
+            }
             match op_name.as_str() {
                 "with" | "without" | "changed" | "added" => {
                     if step > ChainStep::Filter {
@@ -458,9 +857,98 @@ impl BodyChecker<'_, '_> {
                     }
                 }
                 "entity" => {
+                    if step > ChainStep::Filter {
+                        self.ctx.err(
+                            "E0207",
+                            span_of(op),
+                            "`.entity(...)` cannot appear after row taps or terminal sink",
+                            "out-of-order fluent chain stage",
+                        );
+                    }
+                    if has_rel_target {
+                        self.ctx.err(
+                            "E0207",
+                            span_of(op),
+                            "`.entity(...)` cannot be combined with `.related_from` or `.children_of`",
+                            "conflicting source-refinement filter",
+                        );
+                    }
                     has_entity_target = true;
                     if let Some(ex) = expr_children(op).first() {
                         self.require_entity(ex, "`.entity(...)` argument must be `Entity`");
+                    }
+                }
+                "related_from" | "children_of" => {
+                    if step > ChainStep::Filter {
+                        self.ctx.err(
+                            "E0207",
+                            span_of(op),
+                            format!(
+                                "filter `.{op_name}` cannot appear after row taps or terminal sink"
+                            ),
+                            "out-of-order fluent chain stage",
+                        );
+                    }
+                    if is_message {
+                        self.ctx.err(
+                            "E0207",
+                            span_of(op),
+                            format!("`.{op_name}(...)` is not valid on `messages<M>()`"),
+                            "relation filter not valid on messages",
+                        );
+                    }
+                    if has_entity_target || has_rel_target {
+                        self.ctx.err(
+                            "E0207",
+                            span_of(op),
+                            format!(
+                                "`.{op_name}(...)` cannot be combined with `.entity(...)` or another relation target filter"
+                            ),
+                            "conflicting source-refinement filter",
+                        );
+                    }
+                    has_rel_target = true;
+                    if op_name == "related_from" {
+                        if let Some(p) = first_child(op, SyntaxKind::Path) {
+                            let rname = path_text(&p);
+                            if self
+                                .ctx
+                                .components
+                                .get(&rname)
+                                .is_some_and(|c| c.is_relation || rname == "ChildOf")
+                            {
+                                self.ctx.used_items.insert(rname);
+                            } else {
+                                self.ctx.err(
+                                    "E0101",
+                                    span_of(&p),
+                                    format!("unknown relation `{rname}` in `.related_from<...>()`"),
+                                    "expected declared `relation` or `ChildOf`",
+                                );
+                            }
+                        } else {
+                            self.ctx.err(
+                                "E0102",
+                                span_of(op),
+                                "`.related_from<Rel>(entity)` requires a relation type parameter",
+                                "missing `<Rel>` type argument",
+                            );
+                        }
+                    } else {
+                        self.ctx.used_items.insert("ChildOf".to_owned());
+                    }
+                    if let Some(ex) = expr_children_after_lparen(op).first() {
+                        self.require_entity(
+                            ex,
+                            &format!("`.{op_name}(...)` target argument must be `Entity`"),
+                        );
+                    } else {
+                        self.ctx.err(
+                            "E0102",
+                            span_of(op),
+                            format!("`.{op_name}(...)` requires an `Entity` target argument"),
+                            "missing `Entity` argument",
+                        );
                     }
                 }
                 "named" => {
@@ -477,7 +965,8 @@ impl BodyChecker<'_, '_> {
                         );
                     }
                     if let Some(ex) = expr_children(op).first() {
-                        let nty = self.check_expr_ref(ex, Some(&MirType::InlineStr(64)));
+                        let raw = self.check_expr_ref(ex, Some(&MirType::InlineStr(64)));
+                        let nty = self.resolve_if_int_var(raw);
                         if let Some(k) = nty.as_known()
                             && !matches!(k, MirType::InlineStr(_))
                         {
@@ -510,7 +999,13 @@ impl BodyChecker<'_, '_> {
                         if chain_will_par {
                             self.in_par_chain = true;
                         }
-                        self.check_chain_closure(&cl, &chain_src, Some(&MirType::Bool), true);
+                        self.check_chain_closure(
+                            &cl,
+                            &chain_src,
+                            Some(&MirType::Bool),
+                            true,
+                            Some("`.filter(...)` closure"),
+                        );
                         self.in_par_chain = prev_par;
                     }
                 }
@@ -529,7 +1024,7 @@ impl BodyChecker<'_, '_> {
             }
         }
 
-        if step < ChainStep::Sink {
+        if !is_single && step < ChainStep::Sink {
             self.ctx.err(
                 "E0207",
                 span_of(node),
@@ -538,9 +1033,41 @@ impl BodyChecker<'_, '_> {
             );
         }
 
+        if is_single {
+            if !self.query_scopes.is_empty() {
+                self.ctx.err_help(
+                    "E0201",
+                    span_of(node),
+                    "`single(...)` cannot be nested inside an enclosing `query` or `fsm` closure",
+                    "nested `single(...)` conflicts with outer query iteration",
+                    "hoist `let Some(...) = single(...) else { ... };` before the outer `query(...)`",
+                );
+            }
+            if terms.is_empty() {
+                return SemaTy::Error;
+            }
+            let term_tys: Vec<MirType> = terms
+                .iter()
+                .map(|t| {
+                    if t.optional {
+                        MirType::Option(Box::new(t.ty.clone()))
+                    } else {
+                        t.ty.clone()
+                    }
+                })
+                .collect();
+            let inner_ty = if term_tys.len() == 1 {
+                term_tys.into_iter().next().unwrap_or(MirType::Unit)
+            } else {
+                MirType::Tuple(term_tys)
+            };
+            sink_ret = SemaTy::Known(MirType::Option(Box::new(inner_ty)));
+        }
+
         // Disjoint nested `.entity(id)` check: inner queries must target one entity read-only
-        // and never overlap any outer `&mut` column (`E0201`).
-        if !self.query_scopes.is_empty() {
+        // and either avoid outer `&mut` columns OR prove static archetype disjointness via
+        // complementary `With<X>` / `Without<X>` filters (`E0201`).
+        if !is_single && !self.query_scopes.is_empty() {
             if !has_entity_target {
                 self.ctx.err(
                     "E0201",
@@ -549,23 +1076,50 @@ impl BodyChecker<'_, '_> {
                     "missing `.entity(...)` on nested query",
                 );
             }
+            let conflicts_with_outer = |cname: &str| {
+                self.query_scopes.iter().any(|outer| {
+                    let outer_mutates = outer
+                        .terms
+                        .iter()
+                        .any(|ot| ot.mutable && ot.comp_name == cname);
+                    if !outer_mutates {
+                        return false;
+                    }
+                    let disjoint = outer
+                        .with_filters
+                        .iter()
+                        .any(|x| without_filters.contains(x))
+                        || with_filters
+                            .iter()
+                            .any(|x| outer.without_filters.contains(x));
+                    !disjoint
+                })
+            };
             for t in &terms {
-                if !t.is_entity && (t.mutable || enclosing_muts.contains(&t.comp_name)) {
+                if !t.is_entity && t.mutable {
+                    let msg = format!(
+                        "nested `.entity(id)` query cannot mutably borrow `&mut {}`",
+                        t.comp_name
+                    );
+                    let help = "keep nested `.entity(id)` read-only and disjoint from outer `&mut` columns";
+                    self.ctx
+                        .err_help("E0201", span_of(node), msg, "nested mutable borrow", help);
+                } else if !t.is_entity && conflicts_with_outer(&t.comp_name) {
                     let msg = format!(
                         "nested `.entity(id)` query conflicts with enclosing `&mut {}`",
                         t.comp_name
                     );
-                    let help = "keep nested `.entity(id)` read-only and disjoint from outer `&mut` columns";
+                    let help = "keep nested `.entity(id)` read-only and prove disjointness via complementary `.with<X>()` / `.without<X>()` filters";
                     self.ctx
                         .err_help("E0201", span_of(node), msg, "nested borrow conflict", help);
                 }
             }
             for cname in &extra_access_comps {
-                if enclosing_muts.contains(cname) {
+                if conflicts_with_outer(cname) {
                     let msg = format!(
                         "nested `.entity(id)` query conflicts with enclosing `&mut {cname}`"
                     );
-                    let help = "keep nested `.entity(id)` read-only and disjoint from outer `&mut` columns";
+                    let help = "keep nested `.entity(id)` read-only and prove disjointness via complementary `.with<X>()` / `.without<X>()` filters";
                     self.ctx
                         .err_help("E0201", span_of(node), msg, "nested borrow conflict", help);
                 }
@@ -622,14 +1176,21 @@ impl BodyChecker<'_, '_> {
         let ret = match op_name {
             "update" | "for_each" => {
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    self.check_chain_closure(&cl, src, Some(&MirType::Unit), false);
+                    self.check_chain_closure(&cl, src, Some(&MirType::Unit), false, None);
                 }
                 SemaTy::Known(MirType::Usize)
             }
             "trigger" => {
                 self.has_entity_cmds = true;
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    let ev_ty = self.check_chain_closure(&cl, src, None, false);
+                    let raw = self.check_chain_closure(
+                        &cl,
+                        src,
+                        None,
+                        false,
+                        Some("`.trigger(...)` closure"),
+                    );
+                    let ev_ty = self.resolve_if_int_var(raw);
                     if let Some(MirType::Struct { name, .. }) = ev_ty.as_known() {
                         if !self.ctx.events.contains_key(name) {
                             self.ctx.err(
@@ -657,14 +1218,27 @@ impl BodyChecker<'_, '_> {
             }
             "spawn" => {
                 self.has_entity_cmds = true;
-                let cursor = tokens_non_trivia(op)
-                    .into_iter()
-                    .find(|t| t.kind() == SyntaxKind::Ident && t.text() != "spawn")
-                    .map_or_else(|| "c".into(), |t| t.text().to_owned());
-                self.with_query_scope(src.to_scope(cursor), |bc| {
-                    if let Some(sb) = first_child(op, SyntaxKind::SpawnBody) {
-                        bc.check_spawn_body(&sb);
-                    }
+                let binding = if has_token(op, SyntaxKind::OrOr) {
+                    ClosureBinding::Empty
+                } else if let Some(tp) = first_child(op, SyntaxKind::ClosureTupleParam) {
+                    tuple_binding_from_elems(parse_tuple_param_elems(&tp), span_of(&tp))
+                } else {
+                    let cursor = tokens_non_trivia(op)
+                        .into_iter()
+                        .find(|t| t.kind() == SyntaxKind::Ident && t.text() != "spawn")
+                        .map_or_else(|| "c".into(), |t| t.text().to_owned());
+                    ClosureBinding::Cursor(cursor)
+                };
+                let cursor_name = match &binding {
+                    ClosureBinding::Cursor(c) => c.clone(),
+                    _ => String::new(),
+                };
+                self.with_bound_query_scope(src.to_scope(cursor_name), 0, &binding, |bc| {
+                    bc.with_closure_ctrl_flow(Some("`.spawn(...)` closure"), |bc| {
+                        if let Some(sb) = first_child(op, SyntaxKind::SpawnBody) {
+                            bc.check_spawn_body(&sb);
+                        }
+                    });
                 });
                 SemaTy::Known(MirType::Usize)
             }
@@ -679,7 +1253,14 @@ impl BodyChecker<'_, '_> {
                     "buffered message emission conflicts with `@par`",
                 );
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    let msg_ty = self.check_chain_closure(&cl, src, None, false);
+                    let raw = self.check_chain_closure(
+                        &cl,
+                        src,
+                        None,
+                        false,
+                        Some("`.send(...)` closure"),
+                    );
+                    let msg_ty = self.resolve_if_int_var(raw);
                     if let Some(MirType::Struct { name, .. }) = msg_ty.as_known()
                         && self.ctx.messages.contains_key(name)
                     {
@@ -707,46 +1288,51 @@ impl BodyChecker<'_, '_> {
                 let init_sema = expr_children(op)
                     .first()
                     .map_or(SemaTy::Error, |e| self.check_expr_ref(e, expected));
-                let init_mir = init_sema.as_known().cloned();
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    let params: Vec<String> = if has_token(&cl, SyntaxKind::OrOr) {
-                        Vec::new()
-                    } else {
-                        tokens_non_trivia(&cl)
-                            .into_iter()
-                            .skip(1)
-                            .take_while(|t| t.kind() != SyntaxKind::Pipe)
-                            .filter(|t| t.kind() == SyntaxKind::Ident)
-                            .map(|t| t.text().to_owned())
-                            .collect()
+                    let (acc, elem_binding) = extract_reduce_closure_bindings(self.ctx, &cl);
+                    let item_cursor = match &elem_binding {
+                        ClosureBinding::Cursor(c) => c.clone(),
+                        _ => String::new(),
                     };
-                    let acc = params.first().cloned().unwrap_or_else(|| "acc".into());
-                    let item = params.get(1).cloned().unwrap_or_else(|| "c".into());
-                    self.with_query_scope(src.to_scope(item), |bc| {
-                        bc.insert_var(
-                            acc,
-                            init_mir.clone().unwrap_or(MirType::Unit),
-                            false,
-                            span_of(&cl),
-                            true,
-                            None,
-                        );
-                        let step_ty = bc.check_closure_body(&cl, init_mir.as_ref());
-                        bc.expect_ty(
-                            &step_ty,
-                            &init_sema,
-                            span_of(&cl),
-                            "`.reduce` step type does not match accumulator",
-                            "type mismatch",
-                        );
-                    });
+                    self.with_bound_query_scope(
+                        src.to_scope(item_cursor),
+                        0,
+                        &elem_binding,
+                        |bc| {
+                            bc.with_closure_ctrl_flow(Some("`.reduce(...)` closure"), |bc| {
+                                bc.insert_var_sema(
+                                    acc,
+                                    init_sema.clone(),
+                                    false,
+                                    span_of(&cl),
+                                    true,
+                                    None,
+                                );
+                                let step_hint = bc.refresh_known(&init_sema);
+                                let step_ty = bc.check_closure_body(&cl, step_hint.as_ref());
+                                bc.expect_ty(
+                                    &step_ty,
+                                    &init_sema,
+                                    span_of(&cl),
+                                    "`.reduce` step type does not match accumulator",
+                                    "type mismatch",
+                                );
+                            });
+                        },
+                    );
                 }
-                init_sema
+                self.refresh_sema_ty(&init_sema)
             }
             "count" => SemaTy::Known(MirType::Usize),
             "any" => {
                 if let Some(cl) = first_child(op, SyntaxKind::Closure) {
-                    self.check_chain_closure(&cl, src, Some(&MirType::Bool), true);
+                    self.check_chain_closure(
+                        &cl,
+                        src,
+                        Some(&MirType::Bool),
+                        true,
+                        Some("`.any(...)` closure"),
+                    );
                 }
                 SemaTy::Known(MirType::Bool)
             }
@@ -757,28 +1343,39 @@ impl BodyChecker<'_, '_> {
         ret
     }
 
-    /// Binds the closure's cursor parameter and type-checks its body (enforcing `bool` when `require_bool`).
+    /// Binds the closure's cursor or destructured parameters and type-checks its body (enforcing `bool` when `require_bool`).
     fn check_chain_closure(
         &mut self,
         cl: &SyntaxNode,
         src: &ChainSource<'_>,
         expected: Option<&MirType>,
         require_bool: bool,
+        return_forbid_ctx: Option<&'static str>,
     ) -> SemaTy {
-        let cursor = closure_cursor_name(cl);
-        self.with_query_scope(src.to_scope(cursor), |bc| {
-            let ret = bc.check_closure_body(cl, expected);
-            if require_bool
-                && let Some(k) = ret.as_known()
-                && *k != MirType::Bool
-            {
-                let msg = format!(
-                    "predicate closure must return `bool`, found `{}`",
-                    k.canonical_name()
-                );
-                bc.ctx.err("E0102", span_of(cl), msg, "expected `bool`");
-            }
-            ret
+        let binding = extract_single_closure_binding(self.ctx, cl);
+        let cursor = match &binding {
+            ClosureBinding::Cursor(c) => c.clone(),
+            _ => String::new(),
+        };
+        self.with_bound_query_scope(src.to_scope(cursor), 0, &binding, |bc| {
+            bc.with_closure_ctrl_flow(return_forbid_ctx, |bc| {
+                let ret = bc.check_closure_body(cl, expected);
+                if require_bool {
+                    let checked = bc.resolve_if_int_var(ret);
+                    if let Some(k) = checked.as_known()
+                        && *k != MirType::Bool
+                    {
+                        let msg = format!(
+                            "predicate closure must return `bool`, found `{}`",
+                            k.canonical_name()
+                        );
+                        bc.ctx.err("E0102", span_of(cl), msg, "expected `bool`");
+                    }
+                    checked
+                } else {
+                    ret
+                }
+            })
         })
     }
 }

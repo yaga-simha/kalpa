@@ -42,7 +42,9 @@
 
 /// Rich hover cards and idiomatic `.kratu` examples for language constructs and host types.
 mod docs;
-/// Static built-in Kalpa [`HostSchema`] mirror (zero Bevy/runtime dependencies).
+/// Optional `<module>.kratu.layout` JSON sidecar read/write helpers for visual canvas coordinates.
+pub mod layout_sidecar;
+/// Static built-in Kalpa [`HostSchema`] mirror and `.kalpa/schema_manifest.json` mtime cache.
 pub mod schema;
 #[cfg(test)]
 mod tests;
@@ -51,15 +53,16 @@ use docs::{
     attr_doc, builtin_symbol_doc, contextual_keyword_doc, fmt_card, hard_keyword_doc,
     host_type_extra, macro_doc, method_doc,
 };
-use kratu::{Severity, mir::*};
+use kratu::{DisabledFeatureSymbol, HostItemKind, Severity, mir::*};
 use lsp_server::{Connection, Message, Notification, Response};
 use lsp_types::{CompletionItemKind as K, Position};
-use schema::cached_host_schema;
+use schema::{ManifestSchemaCache, uri_to_path};
 use serde_json::{Value, json};
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     ops::Range,
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -86,8 +89,9 @@ pub fn run_server(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
         "documentSymbolProvider": true,
         "completionProvider": {"triggerCharacters": [".", ":"]}
     });
-    let _ = conn.initialize(caps)?;
+    let init_params = conn.initialize(caps)?;
     let mut state = LspState::new();
+    state.apply_initialize_params(&init_params);
     for msg in &conn.receiver {
         let out = match msg {
             Message::Request(r) if conn.handle_shutdown(&r)? => break,
@@ -140,12 +144,120 @@ struct DocumentState {
     line_starts: Vec<usize>,
     mir: Option<MirModule>,
     decls: Vec<Decl>,
+    destructured_scopes: Vec<kratu::syntax::DestructuredClosureScope>,
+    cst_fallback: kratu::syntax::CstLspFallback,
     symbols_json: OnceCell<Value>,
 }
 impl DocumentState {
     /// Returns the top-level declarations cached during [`LspState::upsert`].
     fn decls(&self) -> &[Decl] {
         &self.decls
+    }
+    /// Looks up a destructured closure parameter binding (`|(my_pos, my_sh)|`) enclosing `byte`.
+    fn destructured_binding_at(&self, byte: usize, name: &str) -> Option<(&str, &'static str)> {
+        self.destructured_binding_span_at(byte, name)
+            .map(|(_, ty, acc)| (ty, acc))
+    }
+    /// Looks up a destructured closure parameter binding enclosing `byte`, with closure span length.
+    fn destructured_binding_span_at(
+        &self,
+        byte: usize,
+        name: &str,
+    ) -> Option<(usize, &str, &'static str)> {
+        self.destructured_scopes
+            .iter()
+            .filter(|s| s.span.start <= byte && byte <= s.span.end)
+            .filter_map(|s| {
+                s.bindings
+                    .iter()
+                    .find(|(b, _, _)| b == name)
+                    .map(|(_, ty, acc)| (s.span.len(), ty.as_str(), *acc))
+            })
+            .min_by_key(|(len, _, _)| *len)
+    }
+    /// Looks up a local/parameter binding extracted from the CST enclosing `byte`.
+    fn cst_local_at(&self, byte: usize, name: &str) -> Option<&kratu::syntax::CstLocalBinding> {
+        self.cst_fallback
+            .local_bindings
+            .iter()
+            .rev()
+            .filter(|b| b.scope_span.start <= byte && byte <= b.scope_span.end && b.name == name)
+            .min_by_key(|b| b.scope_span.len())
+    }
+    /// Looks up the innermost CST lexical binding scope for `name` enclosing `byte`.
+    fn innermost_binding_scope(
+        &self,
+        byte: usize,
+        name: &str,
+    ) -> Option<&kratu::syntax::CstBindingScope> {
+        self.cst_fallback
+            .binding_scopes
+            .iter()
+            .rev()
+            .filter(|b| b.scope_span.start <= byte && byte <= b.scope_span.end && b.name == name)
+            .min_by_key(|b| b.scope_span.len())
+    }
+    /// Returns `true` when `byte` falls on an `on_enter`/`tick`/`on_exit` `FsmHook` keyword.
+    fn is_fsm_hook_kw_at(&self, byte: usize) -> bool {
+        self.cst_fallback
+            .fsm_hook_kw_spans
+            .iter()
+            .any(|sp| sp.start <= byte && byte < sp.end)
+    }
+    /// Looks up a non-destructured query cursor scope (`|c|`) enclosing `byte`.
+    fn cst_cursor_scope_at(
+        &self,
+        byte: usize,
+        cursor: &str,
+    ) -> Option<&kratu::syntax::CstCursorScope> {
+        self.cst_fallback
+            .cursor_scopes
+            .iter()
+            .filter(|s| s.span.start <= byte && byte <= s.span.end && s.cursor_name == cursor)
+            .min_by_key(|s| s.span.len())
+    }
+    /// Returns the enclosing cursor scope when `name` is an active query cursor (not shadowed by an inner `let`).
+    fn is_cursor_at(&self, byte: usize, name: &str) -> Option<&kratu::syntax::CstCursorScope> {
+        let cs = self.cst_cursor_scope_at(byte, name)?;
+        if let Some(lb) = self.cst_local_at(byte, name)
+            && lb.scope_span.len() < cs.span.len()
+        {
+            return None;
+        }
+        if let Some(s) = self.innermost_binding_scope(byte, name)
+            && s.scope_span.len() < cs.span.len()
+        {
+            return None;
+        }
+        Some(cs)
+    }
+    /// Looks up a query term type by binding name in any cursor scope enclosing `byte`.
+    fn cst_query_term_at(
+        &self,
+        byte: usize,
+        binding: &str,
+    ) -> Option<&(String, String, &'static str)> {
+        self.cst_fallback
+            .cursor_scopes
+            .iter()
+            .filter(|s| s.span.start <= byte && byte <= s.span.end)
+            .min_by_key(|s| s.span.len())
+            .and_then(|s| s.terms.iter().find(|(b, _, _)| b == binding))
+    }
+    /// Looks up CST-extracted field `(name, type)` pairs for `type_name`.
+    fn cst_type_fields(&self, type_name: &str) -> Option<&[(String, String)]> {
+        self.cst_fallback
+            .type_fields
+            .iter()
+            .find(|(n, _)| n == type_name)
+            .map(|(_, fs)| fs.as_slice())
+    }
+    /// Looks up a field declaration or struct-literal initializer `(span, owner_ty, field_name)` enclosing `byte`.
+    fn cst_field_decl_at(&self, byte: usize, name: &str) -> Option<&(ByteSpan, String, String)> {
+        self.cst_fallback
+            .field_decls
+            .iter()
+            .find(|(sp, _, fnm)| sp.start <= byte && byte <= sp.end && fnm == name)
     }
     /// Returns the cached LSP `documentSymbol` JSON array, building it once from [`Self::decls`].
     fn symbols_value(&self) -> &Value {
@@ -218,9 +330,9 @@ fn position_to_byte(line_starts: &[usize], text: &str, pos: Position) -> usize {
     line_starts[ln] + sl.len()
 }
 
-/// Mutable server state holding the shared [`HostSchema`] and open per-URI [`DocumentState`] entries.
+/// Mutable server state holding the mtime-cached [`HostSchema`] and open per-URI [`DocumentState`] entries.
 pub struct LspState {
-    schema: &'static HostSchema,
+    schema_cache: ManifestSchemaCache,
     docs: HashMap<String, DocumentState>,
 }
 
@@ -231,13 +343,54 @@ impl Default for LspState {
 }
 
 impl LspState {
-    /// Initializes server state with [`cached_host_schema`] and an empty open-document map.
+    /// Initializes server state with [`ManifestSchemaCache`] (defaulting to [`schema::cached_host_schema`])
+    /// and an empty open-document map.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn new() -> Self {
         Self {
-            schema: cached_host_schema(),
+            schema_cache: ManifestSchemaCache::new(),
             docs: HashMap::new(),
         }
+    }
+
+    /// Extracts `workspaceFolders` / `rootUri` / `rootPath` from LSP `initialize` parameters
+    /// so `.kalpa/schema_manifest.json` can be discovered from the workspace root.
+    pub fn apply_initialize_params(&mut self, params: &Value) {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(folders) = params["workspaceFolders"].as_array() {
+            for f in folders {
+                if let Some(uri) = f["uri"].as_str()
+                    && let Some(p) = uri_to_path(uri)
+                {
+                    roots.push(p);
+                }
+            }
+        }
+        if let Some(uri) = params["rootUri"].as_str()
+            && let Some(p) = uri_to_path(uri)
+            && !roots.contains(&p)
+        {
+            roots.push(p);
+        }
+        if let Some(raw) = params["rootPath"].as_str() {
+            let p = PathBuf::from(raw);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+        if !roots.is_empty() {
+            self.schema_cache.set_workspace_roots(roots);
+        }
+    }
+
+    /// Returns a reference to the currently active [`HostSchema`].
+    pub fn active_schema(&self) -> &HostSchema {
+        self.schema_cache.active_schema()
+    }
+
+    /// Returns the number of times `.kalpa/schema_manifest.json` has been parsed from disk.
+    pub fn manifest_load_count(&self) -> u64 {
+        self.schema_cache.manifest_load_count()
     }
 
     /// Returns the number of currently tracked open documents.
@@ -256,13 +409,14 @@ impl LspState {
     }
 
     /// Re-parses and semantically analyzes `text` for `uri`, returning LSP diagnostics JSON.
-    ///
-    /// # How It Delivers
-    /// Builds a line-start offset index, runs `kratu::parse` + `kratu::sema::analyze_with_warnings`,
-    /// scans and caches declaration spans via [`scan_decls`], preserves the prior `MirModule` if
-    /// semantic analysis returns `Err`, and stores the updated [`DocumentState`].
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     pub fn upsert(&mut self, uri: String, text: String) -> Vec<Value> {
+        self.upsert_with_probe(uri, text, true)
+    }
+
+    /// Re-parses and analyzes `text` for `uri`, optionally re-probing missing `.kalpa/schema_manifest.json`.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    fn upsert_with_probe(&mut self, uri: String, text: String, reprobe_if_missing: bool) -> Vec<Value> {
         let mut line_starts = Vec::with_capacity(text.len() / 32 + 8);
         line_starts.push(0);
         for (i, b) in text.as_bytes().iter().enumerate() {
@@ -270,9 +424,12 @@ impl LspState {
                 line_starts.push(i + 1);
             }
         }
+        let schema = Arc::clone(self.schema_cache.resolve_for_uri(&uri, reprobe_if_missing));
         let parsed = kratu::parse(&text);
+        let destructured_scopes = kratu::syntax::collect_destructured_closure_scopes(&parsed);
+        let cst_fallback = kratu::syntax::collect_cst_lsp_fallback(&parsed);
         let prev = self.docs.get_mut(&uri).and_then(|d| d.mir.take());
-        let (mir, raw) = match kratu::sema::analyze_with_warnings(&parsed, self.schema) {
+        let (mir, raw) = match kratu::sema::analyze_with_warnings(&parsed, &schema) {
             Ok((m, w)) => {
                 let mut diags = parsed.diagnostics;
                 if !w.is_empty() {
@@ -286,7 +443,7 @@ impl LspState {
             Vec::new()
         } else {
             raw.iter()
-                .map(|d| diagnostic_to_json(&uri, &line_starts, &text, d))
+                .map(|d| diagnostic_to_json(&uri, &line_starts, &text, d, &schema))
                 .collect()
         };
         let decls = scan_decls(&text);
@@ -297,6 +454,8 @@ impl LspState {
                 line_starts,
                 mir,
                 decls,
+                destructured_scopes,
+                cst_fallback,
                 symbols_json: OnceCell::new(),
             },
         );
@@ -310,23 +469,24 @@ impl LspState {
     /// diagnostics on `didClose`), or `None` for unhandled notifications or malformed params.
     pub fn handle_notification(&mut self, method: &str, params: &Value) -> Option<Value> {
         let uri = params["textDocument"]["uri"].as_str()?;
-        let text = match method.strip_prefix("textDocument/")? {
+        let (text, reprobe) = match method.strip_prefix("textDocument/")? {
             "didClose" => {
                 self.docs.remove(uri);
                 return Some(json!({"uri": uri, "diagnostics": []}));
             }
-            "didOpen" => params["textDocument"]["text"].as_str()?.into(),
+            "didOpen" => (params["textDocument"]["text"].as_str()?.into(), true),
             "didChange" => {
                 let changes = params["contentChanges"].as_array()?;
-                changes.last()?["text"].as_str()?.into()
+                (changes.last()?["text"].as_str()?.into(), false)
             }
             "didSave" => {
                 let cached = self.docs.get(uri).map(|d| d.text.clone());
-                params["text"].as_str().map(str::to_owned).or(cached)?
+                let txt = params["text"].as_str().map(str::to_owned).or(cached)?;
+                (txt, true)
             }
             _ => return None,
         };
-        Some(json!({"uri": uri, "diagnostics": self.upsert(uri.into(), text)}))
+        Some(json!({"uri": uri, "diagnostics": self.upsert_with_probe(uri.into(), text, reprobe)}))
     }
 
     /// Handles `textDocument/{documentSymbol, completion, hover, definition}` requests.
@@ -352,7 +512,7 @@ impl LspState {
         }
         let tok = hover_token(&doc.text, byte)?;
         if method == "hover" {
-            let v = hover_md(self.schema, doc, &tok, byte)?;
+            let v = hover_md(self.active_schema(), doc, &tok, byte)?;
             return Some(json!({"contents": {"kind": "markdown", "value": v}}));
         }
         if method == "definition" {
@@ -376,16 +536,26 @@ impl LspState {
         let before_cursor = doc.text.get(..byte)?;
         let before_ident = before_cursor.trim_end_matches(is_ident_char);
         let mut out = Vec::new();
-        if let Some(rest) = before_ident.strip_suffix('.') {
+        if let Some(rest) = before_ident.strip_suffix('.').filter(|r| !r.ends_with('.')) {
             let receiver = tail_id(rest);
-            if !receiver.is_empty() {
+            if !receiver.is_empty() || rest.trim_end().ends_with(']') {
                 self.push_dot_member_completions(&mut out, doc, byte, rest, receiver);
             }
             if out.is_empty() {
                 out.extend(cached_fluent_completions().iter().cloned());
             }
+        } else if before_ident.ends_with("..") {
+            for d in doc.decls().iter().filter(|d| d.kind == "prefab") {
+                let sig = prefab_sig_header(&doc.text, d);
+                out.push(completion_item(&d.name, K::STRUCT, &sig));
+            }
         } else if let Some(rest) = before_ident.strip_suffix("::") {
             match tail_id(rest) {
+                "kalpa" => out.push(completion_item(
+                    "prelude",
+                    K::MODULE,
+                    "standard Kalpa host prelude",
+                )),
                 "Key" => out.extend(cached_key_completions().iter().cloned()),
                 "MouseButton" => out.extend(cached_mouse_button_completions().iter().cloned()),
                 "debug" => out.extend(cached_debug_gizmo_completions().iter().cloned()),
@@ -418,17 +588,49 @@ impl LspState {
                 }
             }
         } else {
-            let base = cached_general_static_completions(self.schema);
+            let schema = self.active_schema();
+            let base = cached_general_static_completions(schema);
             out.reserve(base.len() + doc.decls().len() + 8);
             out.extend(base.iter().cloned());
             let decls = doc.decls().iter().filter(|d| d.kind != "module");
             out.extend(decls.map(|d| completion_item(&d.name, K::VARIABLE, d.kind)));
             push_local_bindings(&mut out, doc, byte, before_cursor);
+            if let Some(d) = enclosing_callable(doc, byte)
+                && d.kind == "fsm"
+                && let Some(slice) = doc.text.get(d.full_span.start..byte)
+            {
+                let mut br = 0i32;
+                let mut in_transition = false;
+                let mut cur = TokenCursor::new(slice);
+                while let Some((tok, _)) = cur.next_tok() {
+                    if br == 1 && tok == "transition" {
+                        in_transition = true;
+                    } else if br == 1 && tok == ";" {
+                        in_transition = false;
+                    }
+                    br += i32::from(tok == "{") - i32::from(tok == "}");
+                }
+                if br == 1 {
+                    out.push(completion_item(
+                        "transition",
+                        K::KEYWORD,
+                        "fsm transition rule",
+                    ));
+                } else if br == 2 && !in_transition {
+                    for kw in ["on_enter", "tick", "on_exit"] {
+                        out.push(completion_item(
+                            kw,
+                            K::KEYWORD,
+                            "fsm variant lifecycle hook",
+                        ));
+                    }
+                }
+            }
         }
         Some(out)
     }
 
-    /// Appends fields/methods for a known dot-access `receiver` (`c.tf.`, `input.`, `c.`).
+    /// Appends fields/methods for a known dot-access `receiver` (`c.tf.`, `c.p.sub.`, `input.`, `c.`).
     fn push_dot_member_completions(
         &self,
         out: &mut Vec<Value>,
@@ -438,16 +640,45 @@ impl LspState {
         receiver: &str,
     ) {
         let enclosing_name = enclosing_callable(doc, byte).map(|d| d.name.as_str());
-        let mut owner_ty = doc
-            .mir
-            .as_ref()
-            .and_then(|m| resolve_receiver_type(m, enclosing_name, receiver));
+        let (chain, has_non_id_prefix) = extract_dot_chain_with_prefix(rest);
+        let is_chained_member = chain.len() >= 2
+            || has_non_id_prefix
+            || chain.first().is_some_and(|s| s.index_depth > 0);
+        let schema = self.active_schema();
+        let owner_ty: Option<String> =
+            if chain.len() >= 2 || chain.first().is_some_and(|s| s.index_depth > 0) {
+                resolve_chain_owner_type(
+                    doc,
+                    schema,
+                    enclosing_name,
+                    byte,
+                    &chain,
+                    has_non_id_prefix,
+                )
+            } else if has_non_id_prefix {
+                doc.mir
+                    .as_ref()
+                    .and_then(|m| {
+                        resolve_receiver_type(
+                            m,
+                            enclosing_name,
+                            receiver,
+                            doc.innermost_binding_scope(byte, receiver)
+                                .and_then(|s| s.mir_decl_ordinal),
+                            false,
+                        )
+                    })
+                    .or_else(|| {
+                        doc.cst_query_term_at(byte, receiver)
+                            .map(|(_, ty, _)| ty.clone())
+                    })
+            } else if doc.is_cursor_at(byte, receiver).is_some() {
+                None
+            } else {
+                resolve_non_term_root(doc, enclosing_name, byte, receiver)
+            };
 
-        if owner_ty.is_none() && receiver == "input" {
-            owner_ty = Some("InputSnapshot");
-        }
-
-        if let Some(tn) = owner_ty {
+        if let Some(ref tn) = owner_ty {
             if tn == "InputSnapshot" {
                 push_csv_completions(
                     out,
@@ -463,25 +694,28 @@ impl LspState {
                     "GlobalTransform method",
                 );
             }
-            push_type_field_completions(out, doc.mir.as_ref(), self.schema, tn);
+            push_type_field_completions(out, doc, schema, tn);
             return;
         }
 
         // Row binding `c.` inside `query(...)` closures (not chained after `).` / `>.`).
-        let before_rec = rest.strip_suffix(receiver).unwrap_or("").trim_end();
-        if !before_rec.ends_with(['.', ')', '>', ']'])
-            && let Some(m) = &doc.mir
-        {
-            let mut seen = HashSet::new();
-            visit_enclosing_queries(m, enclosing_name, |q| {
-                for term in &q.terms {
-                    if let Some(binding) = &term.binding
-                        && seen.insert(binding.as_str())
-                    {
-                        out.push(completion_item(binding, K::FIELD, &term.comp_name));
+        if !is_chained_member {
+            if let Some(m) = &doc.mir {
+                let mut seen = HashSet::new();
+                visit_enclosing_queries(m, enclosing_name, |q| {
+                    for term in &q.terms {
+                        if let Some(binding) = &term.binding
+                            && seen.insert(binding.as_str())
+                        {
+                            out.push(completion_item(binding, K::FIELD, &term.comp_name));
+                        }
                     }
+                });
+            } else if let Some(cs) = doc.is_cursor_at(byte, receiver) {
+                for (binding, comp_name, _) in &cs.terms {
+                    out.push(completion_item(binding, K::FIELD, comp_name));
                 }
-            });
+            }
         }
     }
 }
@@ -503,11 +737,13 @@ fn definition_value(uri: &str, doc: &DocumentState, tok: &HoverToken<'_>) -> Opt
     Some(json!({"uri": uri, "range": span_to_range(&doc.line_starts, &doc.text, &d.name_span)}))
 }
 
-/// Returns the nearest enclosing `sys`, `on`, or `fn` declaration starting before `byte`.
+/// Returns the nearest enclosing `sys`, `on`, `fn`, `fsm`, or `prefab` declaration starting before `byte`.
 fn enclosing_callable(doc: &DocumentState, byte: usize) -> Option<&Decl> {
     doc.decls()
         .iter()
-        .filter(|d| matches!(d.kind, "sys" | "on" | "fn") && d.full_span.start <= byte)
+        .filter(|d| {
+            matches!(d.kind, "sys" | "on" | "fn" | "fsm" | "prefab") && d.full_span.start <= byte
+        })
         .max_by_key(|d| d.full_span.start)
 }
 
@@ -609,6 +845,10 @@ fn schema_cache_key(s: &HostSchema) -> u64 {
         feed(f.path.as_bytes());
         feed(&(f.params.len() as u64).to_le_bytes());
     }
+    for d in &s.disabled_catalog {
+        feed(d.canonical_name.as_bytes());
+        feed(d.required_feature.as_bytes());
+    }
     h
 }
 
@@ -639,16 +879,121 @@ fn cached_general_static_completions(s: &HostSchema) -> Arc<Vec<Value>> {
     arc
 }
 
-/// Resolves a variable/binding identifier `receiver` to its type name inside `MirModule`.
-fn resolve_receiver_type<'a>(
-    m: &'a MirModule,
+fn mir_struct_or_array_name(ty: &MirType) -> Option<String> {
+    match ty {
+        MirType::Struct { name, .. }
+        | MirType::TaggedEnum { name, .. }
+        | MirType::OpaqueResource(name) => Some(name.clone()),
+        MirType::Option(inner) => match inner.as_ref() {
+            MirType::Struct { name, .. } | MirType::TaggedEnum { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+        MirType::Array(..) => Some(ty.canonical_name()),
+        _ => None,
+    }
+}
+
+fn mir_struct_name(ty: &MirType) -> Option<String> {
+    match ty {
+        MirType::Struct { name, .. }
+        | MirType::TaggedEnum { name, .. }
+        | MirType::OpaqueResource(name) => Some(name.clone()),
+        MirType::Option(inner) => match inner.as_ref() {
+            MirType::Struct { name, .. } | MirType::TaggedEnum { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Resolves a non-query-term variable/binding identifier `receiver` to its type name inside `MirModule`.
+fn resolve_non_term_receiver_type(
+    m: &MirModule,
     enclosing_name: Option<&str>,
     receiver: &str,
-) -> Option<&'a str> {
+    target_ordinal: Option<usize>,
+    prefer_local_over_params: bool,
+) -> Option<String> {
     if let Some(name) = enclosing_name {
         if let Some(s) = m.systems.iter().find(|s| s.name == name) {
+            if prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&s.body, receiver, target_ordinal)
+            {
+                return mir_struct_or_array_name(&ty);
+            }
             if let Some(p) = s.params.iter().find(|p| p.name == receiver) {
-                return Some(&p.res_name);
+                return Some(p.res_name.clone());
+            }
+            if !prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&s.body, receiver, target_ordinal)
+            {
+                return mir_struct_or_array_name(&ty);
+            }
+        }
+        if let Some(o) = m
+            .observers
+            .iter()
+            .find(|o| o.name == name || o.target_name == name)
+        {
+            if prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&o.body, receiver, target_ordinal)
+            {
+                return mir_struct_or_array_name(&ty);
+            }
+            if let Some(p) = o.params.iter().find(|p| p.name == receiver) {
+                return Some(p.res_name.clone());
+            }
+            if !prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&o.body, receiver, target_ordinal)
+            {
+                return mir_struct_or_array_name(&ty);
+            }
+        }
+        if let Some(f) = m.helper_fns.iter().find(|f| f.name == name) {
+            if prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&f.body, receiver, target_ordinal)
+            {
+                return mir_struct_or_array_name(&ty);
+            }
+            if let Some(ty) = f
+                .params
+                .iter()
+                .find(|(pn, _)| pn == receiver)
+                .map(|(_, ty)| ty)
+            {
+                match ty {
+                    MirType::Struct { name: tn, .. } => return Some(tn.clone()),
+                    MirType::Array(..) => return Some(ty.canonical_name()),
+                    _ => {}
+                }
+            }
+            if !prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&f.body, receiver, target_ordinal)
+            {
+                return mir_struct_or_array_name(&ty);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a variable/binding identifier `receiver` to its type name inside `MirModule`.
+fn resolve_receiver_type(
+    m: &MirModule,
+    enclosing_name: Option<&str>,
+    receiver: &str,
+    target_ordinal: Option<usize>,
+    prefer_local_over_params: bool,
+) -> Option<String> {
+    if let Some(name) = enclosing_name {
+        if let Some(s) = m.systems.iter().find(|s| s.name == name) {
+            if prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&s.body, receiver, target_ordinal)
+            {
+                return mir_struct_name(&ty);
+            }
+            if let Some(p) = s.params.iter().find(|p| p.name == receiver) {
+                return Some(p.res_name.clone());
             }
             if let Some(t) = s
                 .queries
@@ -656,12 +1001,26 @@ fn resolve_receiver_type<'a>(
                 .flat_map(|q| &q.terms)
                 .find(|t| t.binding.as_deref() == Some(receiver))
             {
-                return Some(&t.comp_name);
+                return Some(t.comp_name.clone());
+            }
+            if !prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&s.body, receiver, target_ordinal)
+            {
+                return mir_struct_name(&ty);
             }
         }
-        if let Some(o) = m.observers.iter().find(|o| o.name == name) {
+        if let Some(o) = m
+            .observers
+            .iter()
+            .find(|o| o.name == name || o.target_name == name)
+        {
+            if prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&o.body, receiver, target_ordinal)
+            {
+                return mir_struct_name(&ty);
+            }
             if let Some(p) = o.params.iter().find(|p| p.name == receiver) {
-                return Some(&p.res_name);
+                return Some(p.res_name.clone());
             }
             if let Some(t) = o
                 .queries
@@ -669,7 +1028,32 @@ fn resolve_receiver_type<'a>(
                 .flat_map(|q| &q.terms)
                 .find(|t| t.binding.as_deref() == Some(receiver))
             {
-                return Some(&t.comp_name);
+                return Some(t.comp_name.clone());
+            }
+            if !prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&o.body, receiver, target_ordinal)
+            {
+                return mir_struct_name(&ty);
+            }
+        }
+        if let Some(f) = m.helper_fns.iter().find(|f| f.name == name) {
+            if prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&f.body, receiver, target_ordinal)
+            {
+                return mir_struct_name(&ty);
+            }
+            if let Some(MirType::Struct { name: tn, .. }) = f
+                .params
+                .iter()
+                .find(|(pn, _)| pn == receiver)
+                .map(|(_, ty)| ty)
+            {
+                return Some(tn.clone());
+            }
+            if !prefer_local_over_params
+                && let Some(ty) = find_var_type_in_stmts_ordinal(&f.body, receiver, target_ordinal)
+            {
+                return mir_struct_name(&ty);
             }
         }
     }
@@ -680,7 +1064,7 @@ fn resolve_receiver_type<'a>(
         .chain(m.observers.iter().flat_map(|o| &o.params))
     {
         if p.name == receiver {
-            return Some(&p.res_name);
+            return Some(p.res_name.clone());
         }
     }
     for t in m
@@ -691,20 +1075,20 @@ fn resolve_receiver_type<'a>(
         .flat_map(|qu| &qu.terms)
     {
         if t.binding.as_deref() == Some(receiver) {
-            return Some(&t.comp_name);
+            return Some(t.comp_name.clone());
         }
     }
     None
 }
 
-/// Appends field completion items for `type_name` from `MirModule` and `HostSchema`.
+/// Appends field completion items for `type_name` from `MirModule`, `HostSchema`, and CST fallback.
 fn push_type_field_completions(
     out: &mut Vec<Value>,
-    mir: Option<&MirModule>,
+    doc: &DocumentState,
     schema: &HostSchema,
     type_name: &str,
 ) {
-    if let Some(m) = mir {
+    if let Some(m) = &doc.mir {
         if m.relations.iter().any(|r| r == type_name) {
             out.push(completion_item("target", K::FIELD, "Entity"));
             return;
@@ -756,6 +1140,11 @@ fn push_type_field_completions(
             return;
         }
     }
+    if let Some(fs) = doc.cst_type_fields(type_name) {
+        for (fname, fty) in fs {
+            out.push(completion_item(fname, K::FIELD, fty));
+        }
+    }
 }
 
 /// Appends enclosing `sys`/`on`/`fn` parameter bindings, query term bindings, and `let` locals.
@@ -767,6 +1156,18 @@ fn push_local_bindings(
 ) {
     let enclosing = enclosing_callable(doc, byte);
     let mut seen = HashSet::<String>::new();
+
+    for scope in doc
+        .destructured_scopes
+        .iter()
+        .filter(|s| s.span.start <= byte && byte <= s.span.end)
+    {
+        for (bname, ty, _) in &scope.bindings {
+            if seen.insert(bname.clone()) {
+                out.push(completion_item(bname, K::VARIABLE, ty));
+            }
+        }
+    }
 
     if let Some(m) = &doc.mir
         && let Some(decl) = enclosing
@@ -806,6 +1207,35 @@ fn push_local_bindings(
         }
     }
 
+    let min_scope_start = enclosing.map_or(0, |d| d.full_span.start);
+    for b in doc.cst_fallback.local_bindings.iter().filter(|b| {
+        b.scope_span.start >= min_scope_start
+            && b.scope_span.start <= byte
+            && byte <= b.scope_span.end
+    }) {
+        if seen.insert(b.name.clone()) {
+            let detail = if b.is_opt {
+                format!("Option<{}>", b.ty_name)
+            } else if b.is_res_param {
+                if b.is_mut {
+                    format!("&mut {}", b.ty_name)
+                } else {
+                    format!("&{}", b.ty_name)
+                }
+            } else {
+                b.ty_name.clone()
+            };
+            out.push(completion_item(&b.name, K::VARIABLE, &detail));
+        }
+    }
+
+    if let Some(decl) = enclosing
+        && decl.kind == "prefab"
+        && byte >= decl.name_span.end
+    {
+        push_prefab_header_param_completions(out, &doc.text, decl, &mut seen);
+    }
+
     let scope_start = enclosing.map_or(0, |d| d.full_span.start.min(before_cursor.len()));
     let scope_slice = &before_cursor[scope_start..];
     for line in scope_slice.lines() {
@@ -818,15 +1248,405 @@ fn push_local_bindings(
                 .strip_prefix("mut")
                 .filter(|r| r.starts_with(char::is_whitespace))
                 .map_or(rest, str::trim_start);
-            let name_len = rest.bytes().take_while(|&b| is_ident_byte(b)).count();
-            if name_len > 0 {
-                let name = &rest[..name_len];
-                if name != "_" && seen.insert(name.to_owned()) {
-                    out.push(completion_item(name, K::VARIABLE, "local"));
+            let pat_head = rest.split('=').next().unwrap_or(rest);
+            let pat_head = pat_head.split(':').next().unwrap_or(pat_head);
+            push_pat_binding_completions(out, pat_head, &mut seen);
+        }
+    }
+}
+
+fn push_pat_binding_completions(out: &mut Vec<Value>, head: &str, seen: &mut HashSet<String>) {
+    let bytes = head.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let s = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let name = &head[s..i];
+            if !matches!(name, "_" | "Some" | "None" | "true" | "false")
+                && seen.insert(name.to_owned())
+            {
+                out.push(completion_item(name, K::VARIABLE, "local"));
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+struct MirOrdSearch<'a> {
+    target: &'a str,
+    target_ordinal: Option<usize>,
+    seen: usize,
+}
+
+impl<'a> MirOrdSearch<'a> {
+    fn new(target: &'a str, target_ordinal: Option<usize>) -> Self {
+        Self {
+            target,
+            target_ordinal,
+            seen: 0,
+        }
+    }
+
+    fn hit(&mut self, name: &str, ty: MirType) -> Option<MirType> {
+        if name == self.target {
+            let ord = self.seen;
+            self.seen += 1;
+            if self.target_ordinal.is_none_or(|k| ord == k) {
+                return Some(ty);
+            }
+        }
+        None
+    }
+
+    fn visit_pat(&mut self, pat: &MirPattern, ty: &MirType) -> Option<MirType> {
+        match pat {
+            MirPattern::Binding(b) => self.hit(b, ty.clone()),
+            MirPattern::Some { binding, inner } => {
+                let MirType::Option(inner_ty) = ty else {
+                    return None;
+                };
+                if let Some(b) = binding
+                    && let Some(found) = self.hit(b, inner_ty.as_ref().clone())
+                {
+                    return Some(found);
                 }
+                self.visit_pat(inner, inner_ty)
+            }
+            MirPattern::Tuple(pats) => match ty {
+                MirType::Tuple(elem_tys) => pats
+                    .iter()
+                    .zip(elem_tys)
+                    .find_map(|(p, et)| self.visit_pat(p, et)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn visit_lvalue(&mut self, lv: &MirLValue) -> Option<MirType> {
+        match lv {
+            MirLValue::Field { base, .. } => self.visit_lvalue(base),
+            MirLValue::Index { base, index, .. } => {
+                self.visit_lvalue(base).or_else(|| self.visit_expr(index))
+            }
+            MirLValue::Local { .. } | MirLValue::QueryCol { .. } | MirLValue::Res { .. } => None,
+        }
+    }
+
+    fn visit_spawn(&mut self, sp: &MirSpawn) -> Option<MirType> {
+        sp.comps
+            .iter()
+            .flat_map(|c| c.field_writes.iter())
+            .find_map(|(_, fw)| self.visit_expr(fw))
+            .or_else(|| sp.children.iter().find_map(|ch| self.visit_spawn(ch)))
+    }
+
+    fn visit_query(&mut self, q: &MirQueryChain) -> Option<MirType> {
+        q.named_target
+            .as_ref()
+            .and_then(|e| self.visit_expr(e))
+            .or_else(|| q.entity_target.as_ref().and_then(|e| self.visit_expr(e)))
+            .or_else(|| q.filter.as_ref().and_then(|f| self.visit_expr(f)))
+            .or_else(|| match &q.sink {
+                MirSink::Update { body, .. } | MirSink::ForEach { body } => self.visit_stmts(body),
+                MirSink::SpawnBatch { item, .. } => self.visit_spawn(item),
+                MirSink::Trigger {
+                    target, payload, ..
+                } => target
+                    .as_ref()
+                    .and_then(|t| self.visit_expr(t))
+                    .or_else(|| self.visit_expr(payload)),
+                MirSink::SendMsg { payload, .. } => self.visit_expr(payload),
+                MirSink::Reduce {
+                    init,
+                    acc_name,
+                    expr,
+                } => self
+                    .visit_expr(init)
+                    .or_else(|| self.hit(acc_name, init.ty()))
+                    .or_else(|| self.visit_expr(expr)),
+                MirSink::Any { expr } => self.visit_expr(expr),
+                MirSink::Despawn | MirSink::Count | MirSink::Single { .. } => None,
+            })
+    }
+
+    fn visit_expr(&mut self, expr: &MirExpr) -> Option<MirType> {
+        match expr {
+            MirExpr::QueryExpr(q) => self.visit_query(q),
+            MirExpr::IfExpr {
+                cond,
+                then_body,
+                then_val,
+                else_body,
+                else_val,
+                ..
+            } => self
+                .visit_expr(cond)
+                .or_else(|| self.visit_stmts(then_body))
+                .or_else(|| then_val.as_deref().and_then(|v| self.visit_expr(v)))
+                .or_else(|| self.visit_stmts(else_body))
+                .or_else(|| else_val.as_deref().and_then(|v| self.visit_expr(v))),
+            MirExpr::MatchExpr {
+                scrutinee,
+                scrutinee_ty,
+                arms,
+                ..
+            } => self.visit_expr(scrutinee).or_else(|| {
+                arms.iter().find_map(|(pat, b, v)| {
+                    self.visit_pat(pat, scrutinee_ty)
+                        .or_else(|| self.visit_stmts(b))
+                        .or_else(|| v.as_deref().and_then(|x| self.visit_expr(x)))
+                })
+            }),
+            MirExpr::Field { base, .. }
+            | MirExpr::Swizzle { base, .. }
+            | MirExpr::Unary { expr: base, .. }
+            | MirExpr::Cast { expr: base, .. }
+            | MirExpr::OptionSome { expr: base, .. }
+            | MirExpr::InlineStrMethod { expr: base, .. }
+            | MirExpr::GlobalTransformMethod { expr: base, .. } => self.visit_expr(base),
+            MirExpr::OptionMethod { expr, default, .. } => self
+                .visit_expr(expr)
+                .or_else(|| default.as_deref().and_then(|d| self.visit_expr(d))),
+            MirExpr::Binary { lhs, rhs, .. }
+            | MirExpr::Index {
+                base: lhs,
+                index: rhs,
+                ..
+            } => self.visit_expr(lhs).or_else(|| self.visit_expr(rhs)),
+            MirExpr::ConstructStruct { field_writes, .. }
+            | MirExpr::TaggedEnumLit { field_writes, .. } => {
+                field_writes.iter().find_map(|(_, fw)| self.visit_expr(fw))
+            }
+            MirExpr::FrameTimeWrappedSecs { period, .. } => self.visit_expr(period),
+            MirExpr::ConstructVec { elems, .. }
+            | MirExpr::ConstructMat { elems }
+            | MirExpr::ConstructArray { elems, .. }
+            | MirExpr::ConstructTuple { elems, .. }
+            | MirExpr::MathIntrinsic { args: elems, .. }
+            | MirExpr::ExternFnCall { args: elems, .. }
+            | MirExpr::HelperFnCall { args: elems, .. } => {
+                elems.iter().find_map(|e| self.visit_expr(e))
+            }
+            MirExpr::Literal(_)
+            | MirExpr::Local { .. }
+            | MirExpr::StateHandle(_)
+            | MirExpr::QueryEntity(_)
+            | MirExpr::QueryColRead { .. }
+            | MirExpr::QueryOptIsSome { .. }
+            | MirExpr::ResRead { .. }
+            | MirExpr::EventPayload(_)
+            | MirExpr::EventTarget
+            | MirExpr::InState { .. }
+            | MirExpr::OptionNone { .. }
+            | MirExpr::InputMethod { .. } => None,
+        }
+    }
+
+    fn visit_stmt(&mut self, s: &MirStmt) -> Option<MirType> {
+        match s {
+            MirStmt::Let { name, ty, expr, .. } => {
+                self.hit(name, ty.clone()).or_else(|| self.visit_expr(expr))
+            }
+            MirStmt::LetPat {
+                pat,
+                ty,
+                expr,
+                else_body,
+                ..
+            } => self
+                .visit_pat(pat, ty)
+                .or_else(|| self.visit_expr(expr))
+                .or_else(|| else_body.as_deref().and_then(|eb| self.visit_stmts(eb))),
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => self
+                .visit_expr(cond)
+                .or_else(|| self.visit_stmts(then_body))
+                .or_else(|| self.visit_stmts(else_body)),
+            MirStmt::Match {
+                scrutinee,
+                scrutinee_ty,
+                arms,
+            } => self.visit_expr(scrutinee).or_else(|| {
+                arms.iter().find_map(|(pat, b)| {
+                    self.visit_pat(pat, scrutinee_ty)
+                        .or_else(|| self.visit_stmts(b))
+                })
+            }),
+            MirStmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => self
+                .hit(var, start.ty())
+                .or_else(|| self.visit_expr(start))
+                .or_else(|| self.visit_expr(end))
+                .or_else(|| self.visit_stmts(body)),
+            MirStmt::SpawnBatch {
+                var,
+                start,
+                end,
+                item,
+                ..
+            } => self
+                .hit(var, start.ty())
+                .or_else(|| self.visit_expr(start))
+                .or_else(|| self.visit_expr(end))
+                .or_else(|| self.visit_spawn(item)),
+            MirStmt::QueryChain(q) => self.visit_query(q),
+            MirStmt::Assign { target, expr, .. } => {
+                self.visit_lvalue(target).or_else(|| self.visit_expr(expr))
+            }
+            MirStmt::Spawn(sp) => self.visit_spawn(sp),
+            MirStmt::Insert { entity, comps } => self.visit_expr(entity).or_else(|| {
+                comps
+                    .iter()
+                    .flat_map(|c| c.field_writes.iter())
+                    .find_map(|(_, fw)| self.visit_expr(fw))
+            }),
+            MirStmt::Remove { entity, .. } | MirStmt::Despawn { entity } => self.visit_expr(entity),
+            MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+                self.visit_expr(src).or_else(|| self.visit_expr(dst))
+            }
+            MirStmt::Trigger {
+                target, payload, ..
+            } => target
+                .as_ref()
+                .and_then(|t| self.visit_expr(t))
+                .or_else(|| self.visit_expr(payload)),
+            MirStmt::SendMsg { payload, .. } => self.visit_expr(payload),
+            MirStmt::Return(Some(expr)) | MirStmt::Assert { cond: expr, .. } => {
+                self.visit_expr(expr)
+            }
+            MirStmt::Log { args, .. } | MirStmt::DebugGizmo { args, .. } => {
+                args.iter().find_map(|a| self.visit_expr(a))
+            }
+            MirStmt::SetState { .. }
+            | MirStmt::Break
+            | MirStmt::Continue
+            | MirStmt::Return(None) => None,
+        }
+    }
+
+    fn visit_stmts(&mut self, stmts: &[MirStmt]) -> Option<MirType> {
+        stmts.iter().find_map(|s| self.visit_stmt(s))
+    }
+}
+
+fn find_var_type_in_stmts_ordinal(
+    stmts: &[MirStmt],
+    target: &str,
+    target_ordinal: Option<usize>,
+) -> Option<MirType> {
+    MirOrdSearch::new(target, target_ordinal).visit_stmts(stmts)
+}
+
+fn find_scoped_local_var_type(
+    m: &MirModule,
+    enclosing_name: Option<&str>,
+    target: &str,
+    target_ordinal: Option<usize>,
+    prefer_local_over_params: bool,
+) -> Option<MirType> {
+    if let Some(en) = enclosing_name {
+        if let Some(s) = m.systems.iter().find(|s| s.name == en) {
+            return find_var_type_in_stmts_ordinal(&s.body, target, target_ordinal);
+        }
+        if let Some(o) = m
+            .observers
+            .iter()
+            .find(|o| o.name == en || o.target_name == en)
+        {
+            return find_var_type_in_stmts_ordinal(&o.body, target, target_ordinal);
+        }
+        if let Some(f) = m.helper_fns.iter().find(|f| f.name == en) {
+            if prefer_local_over_params
+                && let Some(t) = find_var_type_in_stmts_ordinal(&f.body, target, target_ordinal)
+            {
+                return Some(t);
+            }
+            if let Some((_, pty)) = f.params.iter().find(|(pn, _)| pn == target) {
+                return Some(pty.clone());
+            }
+            if !prefer_local_over_params {
+                return find_var_type_in_stmts_ordinal(&f.body, target, target_ordinal);
             }
         }
     }
+    None
+}
+
+fn disabled_symbol_hint(schema: &HostSchema, d: &kratu::Diagnostic) -> Option<String> {
+    if d.code != "E0101" || schema.disabled_catalog.is_empty() {
+        return None;
+    }
+    if d.help.as_deref().is_some_and(|h| h.contains("feature")) {
+        return None;
+    }
+    let mut rest = d.message.as_str();
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        let token = &after[..close];
+        let sym_name = token
+            .strip_prefix("extern fn ")
+            .or_else(|| token.strip_prefix("extern opaque resource "))
+            .or_else(|| token.strip_prefix("extern resource "))
+            .or_else(|| token.strip_prefix("extern component "))
+            .or_else(|| token.strip_prefix("extern message "))
+            .or_else(|| token.strip_prefix("extern entity event "))
+            .or_else(|| token.strip_prefix("extern event "))
+            .or_else(|| token.strip_prefix("extern set "))
+            .unwrap_or(token)
+            .trim();
+        if let Some(entry) = find_disabled_symbol(schema, sym_name, None) {
+            return Some(format!(
+                "`{}` ({}) is gated behind Cargo feature `{}` — enable `{}` on `kalpa` and regenerate `.kalpa/schema_manifest.json`",
+                entry.canonical_name,
+                host_item_kind_label(entry.kind),
+                entry.required_feature,
+                entry.required_feature,
+            ));
+        }
+        rest = &after[close + 1..];
+    }
+    None
+}
+
+fn host_item_kind_label(kind: HostItemKind) -> &'static str {
+    match kind {
+        HostItemKind::Component => "component",
+        HostItemKind::Resource => "resource",
+        HostItemKind::OpaqueResource => "opaque resource",
+        HostItemKind::Event => "event",
+        HostItemKind::EntityEvent => "entity event",
+        HostItemKind::Message => "message",
+        HostItemKind::Set => "set",
+        HostItemKind::ExternFn => "extern fn",
+    }
+}
+
+fn find_disabled_symbol<'a>(
+    schema: &'a HostSchema,
+    w: &str,
+    q_ns: Option<&str>,
+) -> Option<&'a DisabledFeatureSymbol> {
+    let full = q_ns.map(|q| format!("{q}::{w}"));
+    schema.disabled_catalog.iter().find(|entry| {
+        entry.canonical_name == w
+            || full.as_deref() == Some(entry.canonical_name.as_str())
+    })
 }
 
 /// Translates a `kratu::Diagnostic` (message, label, help hint, secondary span) into LSP JSON.
@@ -836,9 +1656,15 @@ fn diagnostic_to_json(
     line_starts: &[usize],
     text: &str,
     d: &kratu::Diagnostic,
+    schema: &HostSchema,
 ) -> Value {
     let lbl = (!d.label.is_empty()).then_some(d.label.as_str());
-    let hlp = d.help.as_deref().map(|h| format!("help: {h}"));
+    let disabled_hint = disabled_symbol_hint(schema, d);
+    let hlp = d
+        .help
+        .as_deref()
+        .map(|h| format!("help: {h}"))
+        .or_else(|| disabled_hint.map(|h| format!("help: {h}")));
     let it = [&d.message[..]].into_iter().chain(lbl);
     let ps: Vec<_> = it.chain(hlp.as_deref()).collect();
     let sev = [2, 1][usize::from(d.severity == Severity::Error)];
@@ -853,6 +1679,208 @@ fn diagnostic_to_json(
     })
 }
 
+/// A single identifier segment in a dotted member chain, optionally followed by `[...]` indexing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ChainSeg<'a> {
+    name: &'a str,
+    index_depth: usize,
+}
+
+/// Strips zero or more balanced trailing `[...]` index expressions from `s`, returning `(prefix, count)`.
+fn strip_trailing_brackets(mut s: &str) -> (&str, usize) {
+    let mut depth_count = 0usize;
+    while let Some(before_rb) = s.trim_end().strip_suffix(']') {
+        let bytes = before_rb.as_bytes();
+        let mut i = bytes.len();
+        let mut bdepth = 1usize;
+        while i > 0 && bdepth > 0 {
+            i -= 1;
+            match bytes[i] {
+                b']' => bdepth += 1,
+                b'[' => bdepth -= 1,
+                _ => {}
+            }
+        }
+        if bdepth != 0 {
+            break;
+        }
+        depth_count += 1;
+        s = before_rb[..i].trim_end();
+    }
+    (s, depth_count)
+}
+
+/// Unwraps `index_depth` layers of fixed-size array syntax (`[T; N]` or `[T;N]`).
+fn unwrap_array_type(mut ty_name: String, index_depth: usize) -> Option<String> {
+    for _ in 0..index_depth {
+        let inner = ty_name.trim().strip_prefix('[')?.strip_suffix(']')?;
+        let mut depth = 0usize;
+        let mut split_idx = None;
+        for (i, b) in inner.bytes().enumerate() {
+            match b {
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => split_idx = Some(i),
+                _ => {}
+            }
+        }
+        let idx = split_idx?;
+        ty_name = inner[..idx].trim().to_owned();
+    }
+    Some(ty_name)
+}
+
+/// Extracts the dot-separated identifier chain at the end of `s` (e.g. `arr[0].sub` -> `[("arr", 1), ("sub", 0)]`),
+/// returning `(chain, has_non_id_prefix)` where `has_non_id_prefix` is true if the chain follows `).`, `].`, or `>.`.
+fn extract_dot_chain_with_prefix(s: &str) -> (Vec<ChainSeg<'_>>, bool) {
+    let valid_ident = |id: &str| !id.is_empty() && !id.as_bytes()[0].is_ascii_digit();
+    let mut rev_parts = Vec::new();
+    let mut cur = s.trim_end();
+    let mut has_non_id_prefix = false;
+    loop {
+        let (base, index_depth) = strip_trailing_brackets(cur);
+        let id = tail_id(base);
+        if !valid_ident(id) {
+            if index_depth > 0 || !rev_parts.is_empty() {
+                has_non_id_prefix = true;
+            }
+            break;
+        }
+        rev_parts.push(ChainSeg {
+            name: id,
+            index_depth,
+        });
+        let before_id = base[..base.len() - id.len()].trim_end();
+        let Some(before_dot) = before_id.strip_suffix('.') else {
+            break;
+        };
+        if before_dot.ends_with('.') {
+            has_non_id_prefix = false;
+            break;
+        }
+        cur = before_dot.trim_end();
+    }
+    rev_parts.reverse();
+    (rev_parts, has_non_id_prefix)
+}
+
+/// Resolves a non-query-term root identifier (`let` local, destructured binding, resource param, or `input`),
+/// preferring inner block `let` bindings over shadowed `sys` resource parameters.
+fn resolve_non_term_root(
+    doc: &DocumentState,
+    enclosing_name: Option<&str>,
+    byte: usize,
+    name: &str,
+) -> Option<String> {
+    let inner_scope = doc.innermost_binding_scope(byte, name);
+    let raw_non_res_local = doc
+        .cst_local_at(byte, name)
+        .filter(|lb| !lb.is_res_param && !lb.is_opt);
+    let shadowed_non_res = raw_non_res_local
+        .is_some_and(|lb| inner_scope.is_some_and(|s| s.scope_span.len() < lb.scope_span.len()));
+    let non_res_local = raw_non_res_local.filter(|_| !shadowed_non_res);
+    let destructured = doc
+        .destructured_binding_span_at(byte, name)
+        .filter(|(dlen, _, _)| inner_scope.is_none_or(|s| *dlen <= s.scope_span.len()));
+    if let Some(lb) = non_res_local
+        && destructured.is_none_or(|(dlen, _, _)| lb.scope_span.len() <= dlen)
+    {
+        return Some(lb.ty_name.clone());
+    }
+    if let Some((_, ty, _)) = destructured {
+        return Some(ty.to_owned());
+    }
+    if let Some(m) = &doc.mir
+        && inner_scope.is_none_or(|s| s.mir_decl_ordinal.is_some())
+        && let Some(tn) = resolve_non_term_receiver_type(
+            m,
+            enclosing_name,
+            name,
+            inner_scope.and_then(|s| s.mir_decl_ordinal),
+            inner_scope.is_some(),
+        )
+    {
+        return Some(tn);
+    }
+    if let Some(lb) = doc.cst_local_at(byte, name).filter(|lb| {
+        !lb.is_opt && inner_scope.is_none_or(|s| lb.scope_span.len() <= s.scope_span.len())
+    }) {
+        return Some(lb.ty_name.clone());
+    }
+    (name == "input").then(|| "InputSnapshot".to_owned())
+}
+
+/// Walks a dot-separated identifier chain (`["c", "p", "sub"]`, `["arr[0]", "sub"]`, `["q", "ac", "arr[0]", "sub"]`)
+/// step-by-step from its root binding to the resulting owner type name.
+fn resolve_chain_owner_type(
+    doc: &DocumentState,
+    schema: &HostSchema,
+    enclosing_name: Option<&str>,
+    byte: usize,
+    chain: &[ChainSeg<'_>],
+    has_non_id_prefix: bool,
+) -> Option<String> {
+    if chain.is_empty() {
+        return None;
+    }
+    if chain.len() == 1 {
+        let seg = chain[0];
+        if has_non_id_prefix {
+            return doc
+                .mir
+                .as_ref()
+                .and_then(|m| {
+                    resolve_receiver_type(
+                        m,
+                        enclosing_name,
+                        seg.name,
+                        doc.innermost_binding_scope(byte, seg.name)
+                            .and_then(|s| s.mir_decl_ordinal),
+                        false,
+                    )
+                })
+                .or_else(|| {
+                    doc.cst_query_term_at(byte, seg.name)
+                        .map(|(_, ty, _)| ty.clone())
+                })
+                .and_then(|t| unwrap_array_type(t, seg.index_depth));
+        }
+        return resolve_non_term_root(doc, enclosing_name, byte, seg.name)
+            .and_then(|t| unwrap_array_type(t, seg.index_depth));
+    }
+    if has_non_id_prefix {
+        return None;
+    }
+    let root = chain[0];
+    let (mut cur_ty, next_idx) = if root.index_depth == 0
+        && let Some(cs) = doc.is_cursor_at(byte, root.name)
+    {
+        let term_ty = cs
+            .terms
+            .iter()
+            .find(|(b, _, _)| b == chain[1].name)
+            .map(|(_, ty, _)| ty.clone())
+            .or_else(|| {
+                doc.mir
+                    .as_ref()
+                    .and_then(|m| find_scoped_query_term(m, enclosing_name, chain[1].name))
+                    .map(|t| t.comp_name.clone())
+            })
+            .and_then(|t| unwrap_array_type(t, chain[1].index_depth));
+        (term_ty, 2)
+    } else {
+        let root_ty = resolve_non_term_root(doc, enclosing_name, byte, root.name)
+            .and_then(|t| unwrap_array_type(t, root.index_depth));
+        (root_ty, 1)
+    };
+    for seg in &chain[next_idx..] {
+        let ty = cur_ty?;
+        let field_ty = lookup_field_type_name(doc, schema, &ty, seg.name)?;
+        cur_ty = unwrap_array_type(field_ty, seg.index_depth);
+    }
+    cur_ty
+}
+
 /// Token and immediate syntactic context surrounding a cursor offset for hover/definition lookup.
 struct HoverToken<'a> {
     /// Identifier or keyword under the cursor.
@@ -861,6 +1889,12 @@ struct HoverToken<'a> {
     is_dot: bool,
     /// Optional qualifier preceding `.` (`is_dot = true`) or `::` (`is_dot = false`).
     qual: Option<(&'a str, bool)>, // (qualifier, is_dot)
+    /// `true` when the `.` qualifier itself is preceded by `.` or `[...]` (e.g. `c.p.x` or `arr[0].sub`).
+    qual_after_dot: bool,
+    /// Full dot-separated qualifier chain preceding `.` (e.g. `["arr[0]", "sub"]` in `arr[0].sub.sub_a`).
+    qual_chain: Vec<ChainSeg<'a>>,
+    /// `true` when `qual_chain` itself immediately follows `).`, `].`, or `>.`.
+    qual_has_non_id_prefix: bool,
     /// `true` when immediately preceded by `@` (attribute annotation).
     is_attr: bool,
     /// `true` when immediately followed by `!` (built-in macro call).
@@ -871,6 +1905,8 @@ struct HoverToken<'a> {
     next_word: Option<&'a str>,
     /// First non-whitespace non-identifier delimiter byte following `word` (e.g., `(`, `<`, `[`).
     next_delim: Option<u8>,
+    /// `true` when immediately preceded by `once(` (for `once(pre)` / `once(post)`).
+    in_once_parens: bool,
 }
 
 /// Extracts the [`HoverToken`] under `byte` if the cursor rests on code (outside comments/strings).
@@ -899,15 +1935,24 @@ fn hover_token(t: &str, byte: usize) -> Option<HoverToken<'_>> {
     let is_macro = b.get(en) == Some(&b'!');
     let bef = t[ctx_start..st].trim_end();
     let is_dot = bef.ends_with('.') && !bef.ends_with("..");
-    let qual = if let Some(r) = bef.strip_suffix('.').filter(|_| is_dot) {
-        let q = tail_id(r.trim_end());
-        (!q.is_empty()).then_some((q, true))
-    } else if let Some(r) = bef.strip_suffix("::") {
-        let q = tail_id(r.trim_end());
-        (!q.is_empty()).then_some((q, false))
-    } else {
-        None
-    };
+    let (qual, qual_after_dot, qual_chain, qual_has_non_id_prefix) =
+        if let Some(r) = bef.strip_suffix('.').filter(|_| is_dot) {
+            let (chain, has_non_id) = extract_dot_chain_with_prefix(r);
+            let q = chain.last().map(|s| s.name);
+            let after_dot =
+                chain.len() >= 2 || (chain.len() == 1 && (has_non_id || chain[0].index_depth > 0));
+            (q.map(|s| (s, true)), after_dot, chain, has_non_id)
+        } else if let Some(r) = bef.strip_suffix("::") {
+            let q = tail_id(r.trim_end());
+            (
+                (!q.is_empty()).then_some((q, false)),
+                false,
+                Vec::new(),
+                false,
+            )
+        } else {
+            (None, false, Vec::new(), false)
+        };
     let prev_word = {
         let pb = bef.as_bytes();
         if pb.last().is_some_and(|&c| is_ident_byte(c)) {
@@ -923,15 +1968,22 @@ fn hover_token(t: &str, byte: usize) -> Option<HoverToken<'_>> {
         let n_end = aft.bytes().take_while(|&c| is_ident_byte(c)).count();
         (n_end > 0).then_some(&aft[..n_end])
     };
+    let in_once_parens = bef
+        .strip_suffix('(')
+        .is_some_and(|r| tail_id(r.trim_end()) == "once");
     Some(HoverToken {
         word: &t[st..en],
         is_dot,
         qual,
+        qual_after_dot,
+        qual_chain,
+        qual_has_non_id_prefix,
         is_attr,
         is_macro,
         prev_word,
         next_word,
         next_delim,
+        in_once_parens,
     })
 }
 
@@ -1064,6 +2116,33 @@ fn find_scoped_query_term<'a>(
         .find(|t| t.binding.as_deref() == Some(binding))
 }
 
+fn find_scoped_query_term_comp<'a>(
+    m: &'a MirModule,
+    enclosing_name: Option<&str>,
+    binding: &str,
+    comp_name: &str,
+) -> Option<&'a MirQueryTerm> {
+    if let Some(en) = enclosing_name {
+        if let Some(s) = m.systems.iter().find(|s| s.name == en) {
+            return s
+                .queries
+                .iter()
+                .flat_map(|qu| &qu.terms)
+                .find(|t| t.binding.as_deref() == Some(binding) && t.comp_name == comp_name)
+                .or_else(|| find_scoped_query_term(m, enclosing_name, binding));
+        }
+        if let Some(o) = m.observers.iter().find(|o| o.name == en) {
+            return o
+                .queries
+                .iter()
+                .flat_map(|qu| &qu.terms)
+                .find(|t| t.binding.as_deref() == Some(binding) && t.comp_name == comp_name)
+                .or_else(|| find_scoped_query_term(m, enclosing_name, binding));
+        }
+    }
+    find_scoped_query_term(m, enclosing_name, binding)
+}
+
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn hover_md(
     schema: &HostSchema,
@@ -1090,39 +2169,108 @@ fn hover_md(
     {
         return Some(kd);
     }
-    // Contextual keywords in syntactic keyword position (`query(...)`, `insert(...)`, `on add<...>`, etc.).
+    // Field declarations (`component Comp { tick: u32 = 1 }`) and struct-literal field initializers (`Comp { tick: 1 }`).
     if !tok.is_dot
         && qual.is_none()
-        && is_contextual_kw_position(w, prev, tok.next_delim, next)
+        && let Some((_, owner_ty, field_name)) = doc.cst_field_decl_at(byte, w)
+    {
+        return lookup_field_in_type(doc, schema, owner_ty, field_name)
+            .map(|(f_hdr, parent)| format!("{f_hdr}\n\n{parent}"));
+    }
+    // Contextual keywords in syntactic keyword position (`query(...)`, `insert(...)`, `on add<...>`, etc.).
+    let in_fsm_hook_kw = doc.is_fsm_hook_kw_at(byte);
+    if !tok.is_dot
+        && qual.is_none()
+        && is_contextual_kw_position(
+            w,
+            prev,
+            tok.next_delim,
+            next,
+            tok.in_once_parens,
+            in_fsm_hook_kw,
+        )
         && let Some(ck) = contextual_keyword_doc(w)
     {
         return Some(ck);
     }
     // Dot-qualified access: query row binding (`c.tf`), fluent/type method (`.with` / `.update`), or POD field (`surf.base_color`).
     if tok.is_dot {
-        if let Some(m) = &doc.mir
-            && qual.is_some()
-            && let Some(t) = find_scoped_query_term(m, enclosing_name, w)
-        {
-            let p = type_hover_md(doc, schema, &t.comp_name)?;
-            let h = md!(
-                "c.{w}: {:?} {} (col {:?}, term {:?})",
-                t.access,
-                t.comp_name,
-                t.col_idx,
-                t.term_idx
-            );
-            return Some(format!("{h}\n\n{p}"));
-        }
         if tok.next_delim.is_some_and(|d| d == b'(' || d == b'<')
             && let Some(md) = method_doc(w)
         {
             return Some(md);
         }
-        if let Some((q, true)) = qual
-            && let Some(fmd) = field_hover_md(doc, schema, q, w, enclosing_name)
-        {
-            return Some(fmd);
+        if let Some((q, true)) = qual {
+            let cursor_scope = (!tok.qual_after_dot)
+                .then(|| doc.is_cursor_at(byte, q))
+                .flatten();
+            let q_scope = doc.innermost_binding_scope(byte, q);
+            let is_known_receiver = tok.qual_after_dot
+                || (cursor_scope.is_none()
+                    && (q == "input"
+                        || doc.destructured_binding_at(byte, q).is_some()
+                        || doc.cst_local_at(byte, q).is_some()
+                        || doc.mir.as_ref().is_some_and(|m| {
+                            find_scoped_res_param(m, enclosing_name, q).is_some()
+                                || (q_scope.is_none_or(|s| s.mir_decl_ordinal.is_some())
+                                    && find_scoped_local_var_type(
+                                        m,
+                                        enclosing_name,
+                                        q,
+                                        q_scope.and_then(|s| s.mir_decl_ordinal),
+                                        q_scope.is_some(),
+                                    )
+                                    .is_some())
+                        })));
+            if !is_known_receiver {
+                if let Some(cs) = cursor_scope
+                    && let Some((_, comp, acc)) = cs.terms.iter().find(|(b, _, _)| b == w)
+                {
+                    if let Some(m) = &doc.mir
+                        && let Some(t) = find_scoped_query_term_comp(m, enclosing_name, w, comp)
+                    {
+                        let p = type_hover_md(doc, schema, &t.comp_name)?;
+                        let h = md!(
+                            "c.{w}: {:?} {} (col {:?}, term {:?})",
+                            t.access,
+                            t.comp_name,
+                            t.col_idx,
+                            t.term_idx
+                        );
+                        return Some(format!("{h}\n\n{p}"));
+                    }
+                    let h = md!("{q}.{w}: {acc} {comp}");
+                    let p = type_hover_md(doc, schema, comp)
+                        .or_else(|| {
+                            doc.decls()
+                                .iter()
+                                .find(|d| d.name == *comp)
+                                .and_then(|d| fallback_decl_hover(d, &doc.text))
+                        })
+                        .unwrap_or_default();
+                    return Some(if p.is_empty() {
+                        h
+                    } else {
+                        format!("{h}\n\n{p}")
+                    });
+                }
+                if let Some(m) = &doc.mir
+                    && let Some(t) = find_scoped_query_term(m, enclosing_name, w)
+                {
+                    let p = type_hover_md(doc, schema, &t.comp_name)?;
+                    let h = md!(
+                        "c.{w}: {:?} {} (col {:?}, term {:?})",
+                        t.access,
+                        t.comp_name,
+                        t.col_idx,
+                        t.term_idx
+                    );
+                    return Some(format!("{h}\n\n{p}"));
+                }
+            }
+            if let Some(fmd) = field_hover_md(doc, schema, q, tok, enclosing_name, byte) {
+                return Some(fmd);
+            }
         }
         if let Some(md) = method_doc(w) {
             return Some(md);
@@ -1131,12 +2279,33 @@ fn hover_md(
 
     let q_ns = qual.filter(|&(_, dot)| !dot).map(|(q, _)| q);
 
+    if (q_ns == Some("kalpa") && w == "prelude") || (w == "kalpa" && prev == Some("use")) {
+        return Some(fmt_card(
+            "```kratu\nuse kalpa::prelude;\n```\n**Standard Kalpa Host Prelude**",
+            "Virtual import registering all standard Kalpa host types (`Transform`, `GlobalTransform`, `SurfaceParams`, `ShaderUniforms`, `SurfaceAssets`, `MeshSource`, `LightParams`, `CameraParams`, `EntityName`, `DespawnOnExit`, `ChildOf`, `FrameTime`, `InputSnapshot`, `TransformLayout`, `AppExit`) and `extern fn math::quat_from_euler` idempotently.",
+            "module game::demo;\nuse kalpa::prelude;\n\nsys spin(time: &FrameTime) {\n    query(tf: &mut Transform).update(|c| {\n        c.tf.rotation = math::quat_from_euler(vec3(0.0, time.elapsed as f32, 0.0));\n    });\n}",
+        ));
+    }
+
     // Built-in namespaces (`Key::*`, `MouseButton::*`, `debug::*`) & `math::*` extern fns.
     if matches!(q_ns, Some("Key" | "MouseButton" | "debug")) {
         return builtin_symbol_doc(w, q_ns);
     }
     if let Some(ef) = find_extern_fn(doc.mir.as_ref(), schema, w, q_ns) {
-        let ps: Vec<_> = ef.params.iter().map(MirType::canonical_name).collect();
+        let ps: Vec<_> = ef
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                let mode = ef.param_modes.get(i).copied().unwrap_or_default();
+                let prefix = match mode {
+                    kratu::ExternParamMode::Value => "",
+                    kratu::ExternParamMode::Ref => "&",
+                    kratu::ExternParamMode::RefMut => "&mut ",
+                };
+                format!("{prefix}{}", ty.canonical_name())
+            })
+            .collect();
         let hdr = format!(
             "{}\n**Extern Function** `{}`",
             md!(
@@ -1168,9 +2337,77 @@ fn hover_md(
         return Some(tmd);
     }
 
-    // System resource parameters, query row bindings, helper fns, systems, constants, and fallback decls.
+    // System resource parameters, destructured/query row bindings, local `let` bindings, helper fns, systems.
+    let inner_scope = doc.innermost_binding_scope(byte, w);
+    let raw_non_res_local = doc.cst_local_at(byte, w).filter(|lb| !lb.is_res_param);
+    let shadowed_non_res = raw_non_res_local
+        .is_some_and(|lb| inner_scope.is_some_and(|s| s.scope_span.len() < lb.scope_span.len()));
+    let non_res_local = raw_non_res_local.filter(|_| !shadowed_non_res);
+    let destructured = doc
+        .destructured_binding_span_at(byte, w)
+        .filter(|(dlen, _, _)| inner_scope.is_none_or(|s| *dlen <= s.scope_span.len()));
+    let cursor_hover = (!tok.is_dot && qual.is_none())
+        .then(|| doc.is_cursor_at(byte, w))
+        .flatten()
+        .filter(|cs| {
+            non_res_local.is_none_or(|lb| lb.scope_span.len() > cs.span.len())
+                && inner_scope.is_none_or(|s| s.scope_span.len() > cs.span.len())
+        });
+    if let Some((dlen, comp_name, acc)) = destructured
+        && non_res_local.is_none_or(|lb| lb.scope_span.len() > dlen)
+        && cursor_hover.is_none_or(|cs| dlen <= cs.span.len())
+    {
+        let p = type_hover_md(doc, schema, comp_name).unwrap_or_default();
+        let h = if comp_name == "Entity" {
+            md!("{w}: Entity")
+        } else {
+            md!("{w}: {acc} {comp_name}")
+        };
+        return Some(if p.is_empty() {
+            h
+        } else {
+            format!("{h}\n\n{p}")
+        });
+    }
+    if let Some(cs) = cursor_hover {
+        let fields: Vec<String> = cs
+            .terms
+            .iter()
+            .map(|(b, comp, acc)| format!("    {b}: {acc} {comp},"))
+            .collect();
+        let hdr = md!("{w}: QueryRow {{\n{}\n}}", fields.join("\n"));
+        return Some(fmt_card(
+            &hdr,
+            "Query row cursor binding. Access query terms via `.` (e.g. `c.field`) or destructure terms positionally via `|(a, b)|`.",
+            "query(p: &Pos, v: &Vel).update(|c| { c.p.x += c.v.dx; });",
+        ));
+    }
+    if let Some(lb) = non_res_local
+        && (!lb.is_inferred_default || doc.mir.is_none())
+        && destructured.is_some_and(|(dlen, _, _)| lb.scope_span.len() <= dlen)
+    {
+        let h = if lb.is_opt {
+            md!("{w}: Option<{}>", lb.ty_name)
+        } else {
+            md!("{w}: {}", lb.ty_name)
+        };
+        let p = type_hover_md(doc, schema, &lb.ty_name)
+            .or_else(|| {
+                doc.decls()
+                    .iter()
+                    .find(|d| d.name == lb.ty_name)
+                    .and_then(|d| fallback_decl_hover(d, &doc.text))
+            })
+            .unwrap_or_default();
+        return Some(if p.is_empty() {
+            h
+        } else {
+            format!("{h}\n\n{p}")
+        });
+    }
     if let Some(m) = &doc.mir {
-        if let Some(p) = find_scoped_res_param(m, enclosing_name, w) {
+        let shadowed_by_local = non_res_local.is_some() || inner_scope.is_some();
+        if !shadowed_by_local && let Some(p) = find_scoped_res_param(m, enclosing_name, w) {
             let rf = ["&", "&mut "][usize::from(p.mutable)];
             let base = type_hover_md(doc, schema, &p.res_name).unwrap_or_default();
             return Some(format!(
@@ -1178,7 +2415,7 @@ fn hover_md(
                 md!("{}: {rf}{}", p.name, p.res_name)
             ));
         }
-        if let Some(t) = find_scoped_query_term(m, enclosing_name, w) {
+        if !shadowed_by_local && let Some(t) = find_scoped_query_term(m, enclosing_name, w) {
             let p = type_hover_md(doc, schema, &t.comp_name)?;
             let h = md!(
                 "{w}: {:?} {} (col {:?}, term {:?})",
@@ -1188,6 +2425,53 @@ fn hover_md(
                 t.term_idx
             );
             return Some(format!("{h}\n\n{p}"));
+        }
+        if let Some(lb) = non_res_local
+            && !lb.is_inferred_default
+        {
+            let h = if lb.is_opt {
+                md!("{w}: Option<{}>", lb.ty_name)
+            } else {
+                md!("{w}: {}", lb.ty_name)
+            };
+            let p = type_hover_md(doc, schema, &lb.ty_name)
+                .or_else(|| {
+                    doc.decls()
+                        .iter()
+                        .find(|d| d.name == lb.ty_name)
+                        .and_then(|d| fallback_decl_hover(d, &doc.text))
+                })
+                .unwrap_or_default();
+            return Some(if p.is_empty() {
+                h
+            } else {
+                format!("{h}\n\n{p}")
+            });
+        }
+        if inner_scope.is_none_or(|s| s.mir_decl_ordinal.is_some())
+            && let Some(lty) = find_scoped_local_var_type(
+                m,
+                enclosing_name,
+                w,
+                inner_scope.and_then(|s| s.mir_decl_ordinal),
+                inner_scope.is_some(),
+            )
+        {
+            let h = md!("{w}: {}", lty.canonical_name());
+            let inner_struct = match &lty {
+                MirType::Struct { name, .. } => Some(name.as_str()),
+                MirType::Option(inner) => match inner.as_ref() {
+                    MirType::Struct { name, .. } => Some(name.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(sname) = inner_struct
+                && let Some(p) = type_hover_md(doc, schema, sname)
+            {
+                return Some(format!("{h}\n\n{p}"));
+            }
+            return Some(h);
         }
         if let Some(f) = m.helper_fns.iter().find(|f| f.name == w) {
             let ps: Vec<_> = f
@@ -1239,12 +2523,38 @@ fn hover_md(
         }
     }
 
-    // Fallback to live buffer scan for unanalyzed declarations (`const`, broken-file `enum`/`state`/`struct`, etc.).
+    // Fallback to live buffer scan for unanalyzed locals & declarations (`const`, broken-file `enum`/`state`/`struct`, etc.).
+    if let Some(lb) = doc
+        .cst_local_at(byte, w)
+        .filter(|lb| inner_scope.is_none_or(|s| lb.scope_span.len() <= s.scope_span.len()))
+    {
+        let h = if lb.is_res_param {
+            let rf = ["&", "&mut "][usize::from(lb.is_mut)];
+            md!("{w}: {rf}{}", lb.ty_name)
+        } else if lb.is_opt {
+            md!("{w}: Option<{}>", lb.ty_name)
+        } else {
+            md!("{w}: {}", lb.ty_name)
+        };
+        let p = type_hover_md(doc, schema, &lb.ty_name)
+            .or_else(|| {
+                doc.decls()
+                    .iter()
+                    .find(|d| d.name == lb.ty_name)
+                    .and_then(|d| fallback_decl_hover(d, &doc.text))
+            })
+            .unwrap_or_default();
+        return Some(if p.is_empty() {
+            h
+        } else {
+            format!("{h}\n\n{p}")
+        });
+    }
     if let Some(d) = doc
         .decls()
         .iter()
         .find(|d| d.name == w || q_ns == Some(d.name.as_str()))
-        && let Some(fb) = fallback_decl_hover(d)
+        && let Some(fb) = fallback_decl_hover(d, &doc.text)
     {
         return Some(attach_user_doc(fb, d.doc.as_deref()));
     }
@@ -1252,7 +2562,37 @@ fn hover_md(
     if let Some(bi) = builtin_symbol_doc(w, q_ns) {
         return Some(bi);
     }
-    contextual_keyword_doc(w)
+    if let Some(disabled) = find_disabled_symbol(schema, w, q_ns) {
+        let kind_lbl = host_item_kind_label(disabled.kind);
+        let hdr = format!(
+            "{}\n**Disabled Feature Host Symbol** (`{}`)",
+            md!("// Requires Cargo feature `{}`\nextern {kind_lbl} {};", disabled.required_feature, disabled.canonical_name),
+            disabled.required_feature
+        );
+        let sum = format!(
+            "`{}` is a feature-gated Kalpa host `{kind_lbl}` not enabled in the current build (`E0101`). Enable `{}` on `kalpa` and regenerate `.kalpa/schema_manifest.json`.",
+            disabled.canonical_name, disabled.required_feature
+        );
+        return Some(fmt_card(
+            &hdr,
+            &sum,
+            &format!("# Cargo.toml\nkalpa = {{ features = [\"{}\"] }}", disabled.required_feature),
+        ));
+    }
+    if !tok.is_dot
+        && qual.is_none()
+        && is_contextual_kw_position(
+            w,
+            prev,
+            tok.next_delim,
+            next,
+            tok.in_once_parens,
+            in_fsm_hook_kw,
+        )
+    {
+        return contextual_keyword_doc(w);
+    }
+    None
 }
 
 /// Returns `true` when `w` sits in a syntactic position where it acts as a Kratu contextual keyword.
@@ -1261,17 +2601,23 @@ fn is_contextual_kw_position(
     prev: Option<&str>,
     next_delim: Option<u8>,
     next_word: Option<&str>,
+    in_once_parens: bool,
+    in_fsm_hook_kw: bool,
 ) -> bool {
     match w {
-        "query" | "insert" | "despawn" | "trigger" | "send" | "in_state" | "Some" | "require"
-        | "before" | "after" => next_delim == Some(b'('),
+        "query" | "single" | "insert" | "despawn" | "trigger" | "send" | "in_state" | "Some"
+        | "require" | "before" | "after" => next_delim == Some(b'('),
         "messages" | "remove" | "add_relation" | "remove_relation" => next_delim == Some(b'<'),
         "add" => prev == Some("on") && next_delim == Some(b'<'),
+        "opaque" => prev == Some("extern") && next_word == Some("resource"),
         "children" => next_delim == Some(b'['),
         "None" => true,
-        "transition" | "when" | "do" | "of" => next_word.is_some() || next_delim == Some(b'|'),
+        "transition" | "when" | "do" | "of" => {
+            next_word.is_some() || matches!(next_delim, Some(b'|' | b'!' | b'('))
+        }
+        "on_enter" | "on_exit" | "tick" => in_fsm_hook_kw,
         "set" | "chain" => next_word.is_some(),
-        "pre" | "post" => prev == Some("once"),
+        "pre" | "post" => prev == Some("once") || in_once_parens,
         _ => false,
     }
 }
@@ -1305,15 +2651,82 @@ fn field_hover_md(
     doc: &DocumentState,
     schema: &HostSchema,
     receiver: &str,
-    field: &str,
+    tok: &HoverToken<'_>,
     enclosing_name: Option<&str>,
+    byte: usize,
 ) -> Option<String> {
-    let mut owner_ty: Option<String> = None;
-    if let Some(m) = &doc.mir {
-        if let Some(p) = find_scoped_res_param(m, enclosing_name, receiver) {
+    let field = tok.word;
+    let is_multi_hop = tok.qual_chain.len() >= 2
+        || tok.qual_has_non_id_prefix
+        || tok.qual_chain.first().is_some_and(|s| s.index_depth > 0);
+    let mut owner_ty: Option<String> = if !tok.qual_chain.is_empty() {
+        resolve_chain_owner_type(
+            doc,
+            schema,
+            enclosing_name,
+            byte,
+            &tok.qual_chain,
+            tok.qual_has_non_id_prefix,
+        )
+    } else {
+        None
+    };
+    let inner_scope = (!is_multi_hop)
+        .then(|| doc.innermost_binding_scope(byte, receiver))
+        .flatten();
+    if !is_multi_hop {
+        let raw_non_res_local = doc
+            .cst_local_at(byte, receiver)
+            .filter(|lb| !lb.is_res_param);
+        let shadowed_non_res = raw_non_res_local.is_some_and(|lb| {
+            inner_scope.is_some_and(|s| s.scope_span.len() < lb.scope_span.len())
+        });
+        let non_res_local = raw_non_res_local.filter(|_| !shadowed_non_res);
+        let destructured = doc
+            .destructured_binding_span_at(byte, receiver)
+            .filter(|(dlen, _, _)| inner_scope.is_none_or(|s| *dlen <= s.scope_span.len()));
+        if owner_ty.is_none()
+            && let Some(lb) = non_res_local
+            && destructured.is_none_or(|(dlen, _, _)| lb.scope_span.len() <= dlen)
+        {
+            owner_ty = Some(lb.ty_name.clone());
+        }
+        if owner_ty.is_none()
+            && let Some((_, ty, _)) = destructured
+        {
+            owner_ty = Some(ty.to_owned());
+        }
+        if owner_ty.is_none()
+            && inner_scope.is_none()
+            && let Some(m) = &doc.mir
+            && let Some(p) = find_scoped_res_param(m, enclosing_name, receiver)
+        {
             owner_ty = Some(p.res_name.clone());
-        } else if let Some(t) = find_scoped_query_term(m, enclosing_name, receiver) {
-            owner_ty = Some(t.comp_name.clone());
+        }
+        if owner_ty.is_none()
+            && inner_scope.is_none()
+            && let Some(lb) = doc.cst_local_at(byte, receiver)
+        {
+            owner_ty = Some(lb.ty_name.clone());
+        }
+    }
+    if let Some(m) = &doc.mir {
+        if owner_ty.is_none() && !is_multi_hop {
+            if inner_scope.is_none()
+                && let Some(t) = find_scoped_query_term(m, enclosing_name, receiver)
+            {
+                owner_ty = Some(t.comp_name.clone());
+            } else if inner_scope.is_none_or(|s| s.mir_decl_ordinal.is_some())
+                && let Some(tn) = resolve_receiver_type(
+                    m,
+                    enclosing_name,
+                    receiver,
+                    inner_scope.and_then(|s| s.mir_decl_ordinal),
+                    inner_scope.is_some(),
+                )
+            {
+                owner_ty = Some(tn);
+            }
         }
         if let Some(ref tn) = owner_ty
             && m.relations.iter().any(|r| r == tn)
@@ -1326,10 +2739,15 @@ fn field_hover_md(
             ));
         }
     }
-    if let Some(ref tn) = owner_ty
-        && let Some((f_hdr, parent)) = lookup_field_in_type(doc, schema, tn, field)
+    if owner_ty.is_none()
+        && !is_multi_hop
+        && let Some((_, ty, _)) = doc.cst_query_term_at(byte, receiver)
     {
-        return Some(format!("{f_hdr}\n\n{parent}"));
+        owner_ty = Some(ty.clone());
+    }
+    if let Some(ref tn) = owner_ty {
+        return lookup_field_in_type(doc, schema, tn, field)
+            .map(|(f_hdr, parent)| format!("{f_hdr}\n\n{parent}"));
     }
     // Fallback: unambiguous field lookup across MirModule + HostSchema.
     if let Some(m) = &doc.mir {
@@ -1363,7 +2781,7 @@ fn field_hover_md(
     None
 }
 
-/// Looks up `field` inside `type_name` across user MIR declarations and [`HostSchema`].
+/// Looks up `field` inside `type_name` across user MIR declarations, [`HostSchema`], and CST fallback.
 ///
 /// # Outcomes
 /// Returns `(field_header_markdown, parent_type_card_markdown)` when found.
@@ -1435,6 +2853,89 @@ fn lookup_field_in_type(
             return Some((hdr, type_hover_md(doc, schema, type_name)?));
         }
     }
+    if let Some(fs) = doc.cst_type_fields(type_name)
+        && let Some((fname, fty)) = fs.iter().find(|(fnm, _)| fnm == field)
+    {
+        let hdr = md!("{type_name}.{fname}: {fty}");
+        let parent = type_hover_md(doc, schema, type_name)
+            .or_else(|| {
+                doc.decls()
+                    .iter()
+                    .find(|d| d.name == type_name)
+                    .and_then(|d| fallback_decl_hover(d, &doc.text))
+            })
+            .unwrap_or_default();
+        return Some((hdr, parent));
+    }
+    None
+}
+
+/// Resolves the struct/component type name of `field` inside `type_name` for chained member lookup (`res.sub.x`).
+fn lookup_field_type_name(
+    doc: &DocumentState,
+    schema: &HostSchema,
+    type_name: &str,
+    field: &str,
+) -> Option<String> {
+    if let Some(m) = &doc.mir {
+        let mir_fields = m
+            .components
+            .iter()
+            .filter(|c| !c.is_extern)
+            .chain(m.messages.iter().filter(|c| !c.is_extern))
+            .find(|c| c.name == type_name)
+            .map(|c| &c.fields)
+            .or_else(|| {
+                m.resources
+                    .iter()
+                    .filter(|r| !r.is_extern)
+                    .find(|r| r.name == type_name)
+                    .map(|r| &r.fields)
+            })
+            .or_else(|| {
+                m.events
+                    .iter()
+                    .filter(|e| !e.is_extern)
+                    .find(|e| e.name == type_name)
+                    .map(|e| &e.fields)
+            })
+            .or_else(|| {
+                m.structs.iter().find_map(|s| match s {
+                    MirType::Struct { name, fields, .. } if name == type_name => Some(fields),
+                    _ => None,
+                })
+            });
+        if let Some(fs) = mir_fields
+            && let Some(f) = fs.iter().find(|f| !f.is_padding && f.name == field)
+        {
+            match &f.ty {
+                MirType::Struct { name, .. } => return Some(name.clone()),
+                MirType::Array(..) => return Some(f.ty.canonical_name()),
+                _ => {}
+            }
+        }
+    }
+    for h in schema
+        .components
+        .iter()
+        .chain(&schema.resources)
+        .chain(&schema.messages)
+    {
+        if h.name == type_name
+            && let Some(f) = h.fields.iter().find(|f| f.name == field)
+        {
+            match &f.ty {
+                MirType::Struct { name, .. } => return Some(name.clone()),
+                MirType::Array(..) => return Some(f.ty.canonical_name()),
+                _ => {}
+            }
+        }
+    }
+    if let Some(fs) = doc.cst_type_fields(type_name)
+        && let Some((_, fty)) = fs.iter().find(|(fnm, _)| fnm == field)
+    {
+        return Some(fty.clone());
+    }
     None
 }
 
@@ -1457,6 +2958,33 @@ fn fmt_mir_fields(fields: &[MirField]) -> String {
     lines.join("\n")
 }
 
+/// Formats `#[repr(C, u8)]` tagged-union enum variants with discriminant, payload offset, and field byte offsets.
+fn fmt_tagged_variants(variants: &[MirEnumVariant]) -> String {
+    let mut lines = Vec::with_capacity(variants.len());
+    for v in variants {
+        let non_pad: Vec<_> = v.fields.iter().filter(|f| !f.is_padding).collect();
+        if non_pad.is_empty() {
+            lines.push(format!("- `{} = {}` — unit variant (tag at offset `0`)", v.name, v.discriminant));
+        } else {
+            lines.push(format!(
+                "- `{} = {}` (payload offset `{} B`):",
+                v.name, v.discriminant, v.payload_offset
+            ));
+            for f in non_pad {
+                lines.push(format!(
+                    "  - `{}: {}` — offset `{}`, size `{} B`, align `{} B`",
+                    f.name,
+                    f.ty.canonical_name(),
+                    f.offset,
+                    f.size,
+                    f.align
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 /// Produces a representative Kratu literal snippet for `ty` in synthesized hover examples.
 fn sample_val(ty: &MirType) -> String {
     match ty {
@@ -1472,6 +3000,16 @@ fn sample_val(ty: &MirType) -> String {
         MirType::Enum { name, variants } => variants
             .first()
             .map_or_else(|| "0".into(), |(v, _)| format!("{name}::{v}")),
+        MirType::TaggedEnum { name, variants, .. } => variants.first().map_or_else(
+            || "0".into(),
+            |v| {
+                let first_field = v.fields.iter().find(|f| !f.is_padding).map_or_else(
+                    String::new,
+                    |f| format!(" {{ {}: {} }}", f.name, sample_val(&f.ty)),
+                );
+                format!("{name}::{}{first_field}", v.name)
+            },
+        ),
         MirType::Struct { name, .. } => format!("{name} {{}}"),
         _ => "0".into(),
     }
@@ -1551,26 +3089,81 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
             }
         }
 
-        // 3. User `enum` (`MirModule::enums`)
+        // 3. User `enum` (`MirModule::enums` — unit `#[repr(u8)]` or tagged-union `#[repr(C, u8)]`)
         for en in &m.enums {
-            if let MirType::Enum { name, variants } = en
-                && name == n
-            {
-                let vs: Vec<_> = variants.iter().map(|(v, d)| format!("{v} = {d}")).collect();
-                let v0 = variants.first().map_or("Variant", |(v, _)| v.as_str());
-                let hdr = format!(
-                    "{}\n**User POD Enum** `{name}` (`1 B / align 1 B`)",
-                    md!("#[repr(u8)] enum {name} {{ {} }}", vs.join(", "))
-                );
-                let ex = format!(
-                    "let mode: {name} = {name}::{v0};\nmatch mode {{\n    {name}::{v0} => {{}}\n    _ => {{}}\n}}"
-                );
-                let card = fmt_card(
-                    &hdr,
-                    "User-defined 1-byte `#[repr(u8)]` unit enum (`Option<Enum>` uses discriminant `255` for `None`).",
-                    &ex,
-                );
-                return Some(attach_user_doc(card, udoc));
+            match en {
+                MirType::Enum { name, variants } if name == n => {
+                    let vs: Vec<_> = variants.iter().map(|(v, d)| format!("{v} = {d}")).collect();
+                    let v0 = variants.first().map_or("Variant", |(v, _)| v.as_str());
+                    let hdr = format!(
+                        "{}\n**User POD Enum** `{name}` (`1 B / align 1 B`)",
+                        md!("#[repr(u8)] enum {name} {{ {} }}", vs.join(", "))
+                    );
+                    let ex = format!(
+                        "let mode: {name} = {name}::{v0};\nmatch mode {{\n    {name}::{v0} => {{}}\n    _ => {{}}\n}}"
+                    );
+                    let card = fmt_card(
+                        &hdr,
+                        "User-defined 1-byte `#[repr(u8)]` unit enum (`Option<Enum>` uses discriminant `255` for `None`).",
+                        &ex,
+                    );
+                    return Some(attach_user_doc(card, udoc));
+                }
+                MirType::TaggedEnum {
+                    name,
+                    size,
+                    align,
+                    variants,
+                } if name == n => {
+                    let v0 = variants.first().map_or("Variant", |v| v.name.as_str());
+                    let pat_ex = variants.first().map_or_else(
+                        || format!("{name}::{v0}"),
+                        |v| {
+                            let fs: Vec<_> = v
+                                .fields
+                                .iter()
+                                .filter(|f| !f.is_padding)
+                                .map(|f| f.name.as_str())
+                                .collect();
+                            if fs.is_empty() {
+                                format!("{name}::{v0}")
+                            } else {
+                                format!("{name}::{v0} {{ {} }}", fs.join(", "))
+                            }
+                        },
+                    );
+                    let ctor_ex = variants.first().map_or_else(
+                        || format!("{name}::{v0}"),
+                        |v| {
+                            let fs: Vec<_> = v
+                                .fields
+                                .iter()
+                                .filter(|f| !f.is_padding)
+                                .map(|f| format!("{}: {}", f.name, sample_val(&f.ty)))
+                                .collect();
+                            if fs.is_empty() {
+                                format!("{name}::{v0}")
+                            } else {
+                                format!("{name}::{v0} {{ {} }}", fs.join(", "))
+                            }
+                        },
+                    );
+                    let hdr = format!(
+                        "{}\n**User POD Tagged Enum** `{name}` (`{size} B / align {align} B`)\n{}",
+                        md!("#[repr(C, u8)] enum {name} // size: {size} B, align: {align} B"),
+                        fmt_tagged_variants(variants)
+                    );
+                    let ex = format!(
+                        "let v: {name} = {ctor_ex};\nmatch v {{\n    {pat_ex} => {{}}\n    _ => {{}}\n}}"
+                    );
+                    let card = fmt_card(
+                        &hdr,
+                        "User-defined `#[repr(C, u8)]` tagged-union enum with deterministic POD variant payloads (`u8` tag at offset `0`; `255` reserved for `Option<Enum>::None`).",
+                        &ex,
+                    );
+                    return Some(attach_user_doc(card, udoc));
+                }
+                _ => {}
             }
         }
 
@@ -1598,6 +3191,33 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
             } else {
                 format!(" require({})", c.required_comps.join(", "))
             };
+            if let Some(tvars) = &c.tagged_variants {
+                let v0 = tvars.first().map_or("Idle", |v| v.name.as_str());
+                let hdr = format!(
+                    "{}\n**User Entity Tagged-Payload FSM Component** `{}` (`{} B / align {} B`, hash `0x{:016x}`)\n{}",
+                    md!(
+                        "#[repr(C, u8)] fsm {}{req} // size: {} B, align: {} B",
+                        c.name,
+                        c.size,
+                        c.align
+                    ),
+                    c.name,
+                    c.size,
+                    c.align,
+                    c.schema_hash,
+                    fmt_tagged_variants(tvars)
+                );
+                let ex = format!(
+                    "spawn {{ {}::{v0}, Transform {{}} }};\nschedule FixedUpdate {{ {} }}",
+                    c.name, c.name
+                );
+                let card = fmt_card(
+                    &hdr,
+                    "Per-entity tagged-payload finite state machine lowered to a `#[repr(C, u8)]` ECS `Component` plus a scheduled transition/hook system.",
+                    &ex,
+                );
+                return Some(attach_user_doc(card, udoc));
+            }
             if let Some(vars) = &c.enum_variants {
                 let vs: Vec<_> = vars.iter().map(|(v, d)| format!("{v} = {d}")).collect();
                 let v0 = vars.first().map_or("Idle", |(v, _)| v.as_str());
@@ -1613,12 +3233,17 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
                 );
                 let card = fmt_card(
                     &hdr,
-                    "Per-entity finite state machine desugared into a `#[repr(u8)]` ECS `Component` plus a scheduled transition system.",
+                    "Per-entity finite state machine with optional `on_enter`/`tick`/`on_exit` variant hooks and `transition` rules, desugared into a `#[repr(u8)]` ECS `Component` plus a scheduled system.",
                     &ex,
                 );
                 return Some(attach_user_doc(card, udoc));
             }
-            if c.size == 0 && c.fields.is_empty() {
+            if c.size == 0
+                && c.fields.is_empty()
+                && !c.immutable
+                && (c.flags & 1) == 0
+                && c.required_comps.is_empty()
+            {
                 let hdr = format!(
                     "{}\n**User Marker Tag** `{}` (`0 B / align 1 B`)",
                     md!(
@@ -1640,7 +3265,15 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
                 return Some(attach_user_doc(card, udoc));
             }
             let sparse = (c.flags & 1) != 0;
-            let kw = ["component", "@sparse component"][usize::from(sparse)];
+            let mut kw_parts = Vec::with_capacity(3);
+            if c.immutable {
+                kw_parts.push("@immutable");
+            }
+            if sparse {
+                kw_parts.push("@sparse");
+            }
+            kw_parts.push("component");
+            let kw = kw_parts.join(" ");
             let init = c
                 .fields
                 .iter()
@@ -1660,15 +3293,31 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
                 c.name,
                 fmt_mir_fields(&c.fields)
             );
-            let storage_desc = if sparse {
-                "User-defined `@sparse` POD ECS component (`SparseSet` storage — fast dynamic `insert` / `remove` without archetype table moves)."
-            } else {
-                "User-defined dense POD ECS component stored in contiguous Bevy archetype columns with selective `Changed<T>` summary ticks."
+            let storage_desc = match (c.immutable, sparse) {
+                (true, true) => {
+                    "User-defined `@immutable @sparse` POD ECS component (`#[component(immutable)]`, `SparseSet` storage — `&mut` queries rejected with `E0302`; replace via `insert` or strip via `remove`)."
+                }
+                (true, false) => {
+                    "User-defined `@immutable` dense POD ECS component (`#[component(immutable)]` — `&mut` queries rejected with `E0302`; replace via `insert` or strip via `remove`)."
+                }
+                (false, true) => {
+                    "User-defined `@sparse` POD ECS component (`SparseSet` storage — fast dynamic `insert` / `remove` without archetype table moves)."
+                }
+                (false, false) => {
+                    "User-defined dense POD ECS component stored in contiguous Bevy archetype columns with selective `Changed<T>` summary ticks."
+                }
             };
-            let ex = format!(
-                "spawn {{ {} {{{init}}} }};\n\nquery(x: &mut {}).update(|c| {{\n    // inspect or mutate `c.x`\n}});",
-                c.name, c.name
-            );
+            let ex = if c.immutable {
+                format!(
+                    "spawn {{ {} {{{init}}} }};\n\nquery(x: &{}).for_each(|c| {{\n    // read `c.x` (`@immutable`: replace via `insert`)\n}});",
+                    c.name, c.name
+                )
+            } else {
+                format!(
+                    "spawn {{ {} {{{init}}} }};\n\nquery(x: &mut {}).update(|c| {{\n    // inspect or mutate `c.x`\n}});",
+                    c.name, c.name
+                )
+            };
             return Some(attach_user_doc(fmt_card(&hdr, storage_desc, &ex), udoc));
         }
 
@@ -1706,7 +3355,24 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
         }
 
         // 7. User `resource` (`MirModule::resources`)
-        if let Some(r) = m.resources.iter().find(|r| !r.is_extern && r.name == n) {
+        if let Some(r) = m.resources.iter().find(|r| r.name == n && (!r.is_extern || r.is_opaque)) {
+            if r.is_opaque {
+                let hdr = format!(
+                    "{}\n**Host Opaque Resource** `{}` (`Slot 4 res_ptr`)",
+                    md!("extern opaque resource {}; // non-POD borrow (&R / &mut R)", r.name),
+                    r.name
+                );
+                let ex = format!(
+                    "extern opaque resource {};\n\nsys use_res(res: &{}) {{\n    // pass `res` by reference to direct-linked `extern fn` helpers\n}}",
+                    r.name, r.name
+                );
+                let card = fmt_card(
+                    &hdr,
+                    "Non-POD host Bevy resource borrowed exclusively via `&R` / `&mut R` across `KalpaHostApi` Slot 4 (`res_ptr`). Cannot be stored in POD fields or copied by value.",
+                    &ex,
+                );
+                return Some(attach_user_doc(card, udoc));
+            }
             let f_ex = r.fields.iter().find(|f| !f.is_padding).map_or_else(
                 || "// read or update fields".into(),
                 |f| format!("let v = res.{};", f.name),
@@ -1775,14 +3441,45 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
         }
     }
 
-    // 9. Kalpa Host / Custom ECS Types (`HostSchema`: `Transform`, `SurfaceParams`, `FrameTime`, etc.)
+    // 9. Kalpa Host / Custom ECS Types (`HostSchema`: `Transform`, `SurfaceParams`, `SpatialWorld`, etc.)
     let groups = [
         ("component", &s.components),
         ("resource", &s.resources),
         ("message", &s.messages),
+        ("event", &s.events),
     ];
     for (k, list) in groups {
         if let Some(h) = list.iter().find(|h| h.name == n) {
+            if h.is_opaque() {
+                let feat_note = h
+                    .required_feature
+                    .as_deref()
+                    .map_or_else(String::new, |f| format!(" (feature `{f}`)") );
+                let rust_note = if h.rust_import_path.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n- Rust type: `{}`", h.rust_import_path)
+                };
+                let layout_hdr = format!(
+                    "{}\n**Host Opaque Resource** `{}`{feat_note}{rust_note}",
+                    md!("extern opaque resource {}; // non-POD borrow via Slot 4 res_ptr", h.name),
+                    h.name
+                );
+                let card = if let Some((sum, ex)) = host_type_extra(&h.name) {
+                    fmt_card(&layout_hdr, sum, ex)
+                } else {
+                    fmt_card(
+                        &layout_hdr,
+                        "Non-POD opaque host Bevy resource borrowed via `&R` / `&mut R` (`Slot 4 res_ptr`) and forwarded to direct-linked `extern fn` helpers.",
+                        &format!("extern opaque resource {};\n\nsys step(w: &{}) {{\n    // borrow `w` for extern leaf calls\n}}", h.name, h.name),
+                    )
+                };
+                return Some(card);
+            }
+            let kw = match h.kind {
+                HostItemKind::EntityEvent => "entity event",
+                _ => k,
+            };
             let ro = ["", " [readonly]"][usize::from(h.readonly)];
             let fs: Vec<_> = h
                 .fields
@@ -1801,7 +3498,7 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
             let layout_hdr = format!(
                 "{}\n{}",
                 md!(
-                    "#[repr(C)] extern {k} {}{ro} // size: {} B, align: {} B, hash: 0x{:016x}",
+                    "#[repr(C)] extern {kw} {}{ro} // size: {} B, align: {} B, hash: 0x{:016x}",
                     h.name,
                     h.size,
                     h.align,
@@ -1818,9 +3515,91 @@ fn type_hover_md(doc: &DocumentState, s: &HostSchema, n: &str) -> Option<String>
     None
 }
 
+/// Extracts `prefab Name(params...)` header from source text for completion details & hover,
+/// resilient to syntax-broken buffers where `{` is missing or unclosed.
+fn prefab_sig_header(text: &str, d: &Decl) -> String {
+    let tail = text.get(d.name_span.start..).unwrap_or("");
+    let after_name_off = d.name_span.len().min(tail.len());
+    let after_name = &tail[after_name_off..];
+    let ws_len = after_name.len() - after_name.trim_start().len();
+    if after_name[ws_len..].starts_with('(') {
+        let mut depth = 0i32;
+        let mut sig_end = None;
+        for (i, ch) in after_name[ws_len..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        sig_end = Some(after_name_off + ws_len + i + ch.len_utf8());
+                        break;
+                    }
+                }
+                '{' | '}' | ';' if depth <= 1 => {
+                    sig_end = Some(after_name_off + ws_len + i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let end = sig_end.unwrap_or_else(|| {
+            after_name
+                .find('\n')
+                .map_or(tail.len(), |nl| after_name_off + nl)
+        });
+        let raw = tail[..end].trim();
+        if !raw.is_empty() {
+            return format!("prefab {raw}");
+        }
+    }
+    format!("prefab {}", d.name)
+}
+
+/// Parses `param: Type` bindings from a `prefab` header so completions survive early CST recovery breaks.
+fn push_prefab_header_param_completions(
+    out: &mut Vec<Value>,
+    text: &str,
+    d: &Decl,
+    seen: &mut HashSet<String>,
+) {
+    let sig = prefab_sig_header(text, d);
+    let Some(open) = sig.find('(') else {
+        return;
+    };
+    let inner = sig[open + 1..].trim_end();
+    let inner = inner.strip_suffix(')').unwrap_or(inner);
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let push_part = |part: &str, out: &mut Vec<Value>, seen: &mut HashSet<String>| {
+        if let Some((pname, pty)) = part.split_once(':') {
+            let pname = pname.trim();
+            let pty = pty.trim();
+            if !pname.is_empty()
+                && pname.bytes().all(is_ident_byte)
+                && seen.insert(pname.to_owned())
+            {
+                let detail = if pty.is_empty() { "param" } else { pty };
+                out.push(completion_item(pname, K::VARIABLE, detail));
+            }
+        }
+    };
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                push_part(&inner[start..i], out, seen);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    push_part(&inner[start..], out, seen);
+}
+
 /// Builds a lightweight hover card from [`Decl`] alone when `MirModule` lacks the item (e.g.
-/// `const` declarations or buffers with semantic errors).
-fn fallback_decl_hover(d: &Decl) -> Option<String> {
+/// `const` / `prefab` declarations or buffers with semantic errors).
+fn fallback_decl_hover(d: &Decl, text: &str) -> Option<String> {
     if !d.variants.is_empty() {
         let vs: Vec<_> = d
             .variants
@@ -1850,6 +3629,14 @@ fn fallback_decl_hover(d: &Decl) -> Option<String> {
             "Compile-time module constant.",
             &format!("let x = {};", d.name),
         )),
+        "prefab" => {
+            let sig = prefab_sig_header(text, d);
+            Some(fmt_card(
+                &format!("{}\n**User `prefab` Template** `{}`", md!("{sig}"), d.name),
+                "Compile-time parameterized entity bundle template. Expands inline inside `spawn { ..Name(...) }`, `spawn_batch`, `.spawn(...)`, and `children [...]`.",
+                &format!("spawn {{\n    ..{}(/* args */),\n}};", d.name),
+            ))
+        }
         "struct" | "component" | "resource" | "event" | "entity event" | "message" | "tag"
         | "relation" => Some(fmt_card(
             &format!(
@@ -2137,14 +3924,14 @@ const MOUSE_BUTTON_VARIANTS: &str = "Left,Right,Middle,Back,Forward";
 /// Comma-separated `debug::*` gizmo helpers offered after `debug::`.
 const DEBUG_GIZMO_FNS: &str = "gizmo_line,gizmo_sphere,gizmo_aabb";
 /// Indexed table of Kratu declaration keywords (`"<SymbolKindIdx><keyword>"`) for [`decl_kind`].
-const DECL_KINDS: &str = "0module,1component,2tag,3resource,4state,4substate,4fsm,5relation,6event,1message,1struct,4enum,7const,8sys,6on,9schedule,8fn";
+const DECL_KINDS: &str = "0module,1component,2tag,3resource,4state,4substate,4fsm,5relation,6event,1message,1struct,4enum,7const,8sys,6on,9schedule,8fn,1prefab";
 /// Semicolon-delimited `"<label>\t<detail>"` fluent query methods offered after `.`.
-const FLUENT_METHODS: &str = "with<T>()\tPresence filter;without<T>()\tExclusion filter;changed<T>()\tChange-tick filter;added<T>()\tAdded-tick filter;entity(e)\tSingle-entity Slot 5 lookup;named(\"name\")\tEntityName filter;filter(|c| )\tRow predicate filter;probe(\"label\")\tDev telemetry probe;update(|c| { })\tMutable chunk sink;for_each(|c| { })\tRead-only command sink;spawn(|c| { })\tBatch spawn sink;despawn()\tDespawn entities;trigger(|c| )\tTrigger event sink;send(|c| )\tSend message sink;reduce(init, |acc, c| )\tFold over rows;count()\tCount matched rows;any(|c| )\tShort-circuit predicate";
+const FLUENT_METHODS: &str = "with<T>()\tPresence filter;without<T>()\tExclusion filter;changed<T>()\tChange-tick filter;added<T>()\tAdded-tick filter;related_from<Rel>(target)\tTarget-side relation filter;children_of(parent)\tDirect ChildOf filter;entity(e)\tSingle-entity Slot 5 lookup;named(\"name\")\tEntityName filter;filter(|c| )\tRow predicate filter;probe(\"label\")\tDev telemetry probe;update(|c| { })\tMutable chunk sink;for_each(|c| { })\tRead-only command sink;spawn(|c| { })\tBatch spawn sink;despawn()\tDespawn entities;trigger(|c| )\tTrigger event sink;send(|c| )\tSend message sink;reduce(init, |acc, c| )\tFold over rows;count()\tCount matched rows;any(|c| )\tShort-circuit predicate";
 /// Comma-separated built-in math intrinsics offered in general expression completion.
 const MATH_INTRINSICS: &str = "abs,min,max,clamp,mix,sqrt,sin,cos,dot,cross,length,normalize";
 /// Comma-separated qualified built-in enum/debug shortcuts offered in general completion.
 const BUILTIN_SNIPPETS: &str = "Key::Space,Key::Enter,Key::Escape,MouseButton::Left,MouseButton::Right,debug::gizmo_line,debug::gizmo_sphere,debug::gizmo_aabb";
 /// Comma-separated Kratu ECS keywords and built-in macros offered in general completion.
-const KEYWORD_ITEMS: &str = "query,messages,spawn,spawn_batch,insert,remove,despawn,set_state,in_state,add_relation,remove_relation,trigger,send,info!,warn!,error!,debug!,trace!,assert!";
+const KEYWORD_ITEMS: &str = "prefab,query,single,messages,spawn,spawn_batch,insert,remove,despawn,set_state,in_state,add_relation,remove_relation,trigger,send,info!,warn!,error!,debug!,trace!,assert!";
 /// Comma-separated `Key::*` variants offered after `Key::`.
 const KEY_VARIANTS: &str = "A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,Digit0,Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Up,Down,Left,Right,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,Space,Enter,Escape,Backspace,Tab,ShiftLeft,ShiftRight,ControlLeft,ControlRight,AltLeft,AltRight,SuperLeft,SuperRight,F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12,Minus,Equal,BracketLeft,BracketRight,Backslash,Semicolon,Quote,Backquote,Comma,Period,Slash,Delete,Home,End,PageUp,PageDown,CapsLock";

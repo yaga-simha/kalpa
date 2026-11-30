@@ -230,12 +230,35 @@ pub(super) fn lookup_gizmo_args(name: &str) -> Option<&'static [MirType]> {
     }
 }
 
+/// Resolves built-in easing curve leaf functions (`ease::*`) to `(linker_symbol, params, ret)`.
+pub(super) fn lookup_ease_leaf(path: &str) -> Option<(&'static str, &'static [MirType], MirType)> {
+    static ONE_F32: &[MirType] = &[MirType::F32];
+    let sym = match path {
+        "ease::cubic_in_out" => "host_ease_cubic_in_out",
+        "ease::quad_in_out" => "host_ease_quad_in_out",
+        "ease::smoothstep" => "host_ease_smoothstep",
+        "ease::elastic_out" => "host_ease_elastic_out",
+        "ease::bounce_out" => "host_ease_bounce_out",
+        "ease::back_out" => "host_ease_back_out",
+        "ease::sine_in_out" => "host_ease_sine_in_out",
+        "ease::expo_out" => "host_ease_expo_out",
+        _ => return None,
+    };
+    Some((sym, ONE_F32, MirType::F32))
+}
+
 /// Resolves built-in read-only query methods on the host `InputSnapshot` resource.
 pub(super) fn lookup_input_method(name: &str) -> Option<InputMethodKind> {
     Some(match name {
         "is_pressed" => InputMethodKind::IsPressed,
         "just_pressed" => InputMethodKind::JustPressed,
         "mouse_pressed" => InputMethodKind::MousePressed,
+        "gamepad_left_stick" => InputMethodKind::GamepadLeftStick,
+        "gamepad_right_stick" => InputMethodKind::GamepadRightStick,
+        "gamepad_left_trigger" => InputMethodKind::GamepadLeftTrigger,
+        "gamepad_right_trigger" => InputMethodKind::GamepadRightTrigger,
+        "gamepad_pressed" => InputMethodKind::GamepadPressed,
+        "gamepad_just_pressed" => InputMethodKind::GamepadJustPressed,
         _ => return None,
     })
 }

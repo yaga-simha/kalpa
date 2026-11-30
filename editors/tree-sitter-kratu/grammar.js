@@ -32,6 +32,9 @@ const CONTEXTUAL_KEYWORDS = [
   'transition',
   'when',
   'do',
+  'on_enter',
+  'tick',
+  'on_exit',
   'set',
   'chain',
   'before',
@@ -41,6 +44,8 @@ const CONTEXTUAL_KEYWORDS = [
   'children',
   'in_state',
   'query',
+  'single',
+  'prefab',
   'messages',
   'insert',
   'remove',
@@ -48,6 +53,9 @@ const CONTEXTUAL_KEYWORDS = [
   'add',
   'add_relation',
   'remove_relation',
+  'related_from',
+  'children_of',
+  'opaque',
   'trigger',
   'send',
   'Entity',
@@ -132,6 +140,7 @@ function makePrimaryExprRules($, allowStruct) {
     $.boolean_literal,
     $.unit_literal,
     $.parenthesized_expression,
+    $.tuple_expression,
     $.array_expression,
     $.if_expression,
     $.match_expression,
@@ -219,7 +228,7 @@ module.exports = grammar({
     attribute: $ => seq(
       '@',
       field('name', $._ident_or_ctx),
-      optional(seq('(', optional($.meta_kv_list), ')')),
+      optional(seq('(', optional(choice($.meta_kv_list, $.int_literal)), ')')),
     ),
 
     meta_kv_list: $ => commaSep1($.meta_kv),
@@ -265,10 +274,13 @@ module.exports = grammar({
       $.option_type,
       $.inline_str_type,
       $.unit_type,
+      $.tuple_type,
       $.path,
     ),
 
     unit_type: _ => seq('(', ')'),
+
+    tuple_type: $ => seq('(', $.type, ',', optional(commaSep1($.type)), ')'),
 
     array_type: $ => seq(
       '[',
@@ -314,6 +326,7 @@ module.exports = grammar({
         $.sys_declaration,
         $.observer_declaration,
         $.fn_declaration,
+        $.prefab_declaration,
       ),
     ),
 
@@ -328,7 +341,7 @@ module.exports = grammar({
         'extern',
         field('kind', choice(
           'component',
-          'resource',
+          seq(optional('opaque'), 'resource'),
           seq(optional('entity'), 'event'),
           'message',
           'sys',
@@ -341,10 +354,23 @@ module.exports = grammar({
         'extern',
         'fn',
         field('name', $.path),
-        field('parameters', $.parameter_list),
+        field('parameters', alias($.extern_parameter_list, $.parameter_list)),
         optional(seq('->', field('return_type', $.type))),
         ';',
       ),
+    ),
+
+    extern_parameter_list: $ => seq(
+      '(',
+      optional(commaSep1(alias($.extern_parameter, $.parameter))),
+      ')',
+    ),
+
+    extern_parameter: $ => seq(
+      field('name', $._ident_or_ctx),
+      ':',
+      optional(seq('&', optional('mut'))),
+      field('type', $.type),
     ),
 
     const_declaration: $ => seq(
@@ -374,6 +400,7 @@ module.exports = grammar({
     enum_variant: $ => seq(
       repeat($.attribute),
       field('name', $._ident_or_ctx),
+      optional(field('body', $.field_block)),
       optional(seq('=', field('value', $.int_literal))),
     ),
 
@@ -457,11 +484,25 @@ module.exports = grammar({
     state_variant: $ => seq(
       repeat($.attribute),
       field('name', $._ident_or_ctx),
+      optional(field('body', $.field_block)),
     ),
 
     _fsm_state_variant: $ => seq(
       repeat($.attribute),
       field('name', $._ident_no_transition),
+      optional(field('fields', $.field_block)),
+      optional(field('body', $.fsm_variant_body)),
+    ),
+
+    fsm_variant_body: $ => seq(
+      '{',
+      repeat1(seq($.fsm_hook, optional(','))),
+      '}',
+    ),
+
+    fsm_hook: $ => seq(
+      field('kind', choice('on_enter', 'tick', 'on_exit')),
+      field('closure', choice($.closure, $.block)),
     ),
 
     fsm_declaration: $ => seq(
@@ -473,7 +514,7 @@ module.exports = grammar({
       optional($.require_clause),
       optional($.query_source),
       '{',
-      optional(commaSep1(alias($._fsm_state_variant, $.state_variant))),
+      repeat(seq(alias($._fsm_state_variant, $.state_variant), optional(','))),
       repeat($.fsm_transition),
       '}',
     ),
@@ -485,7 +526,8 @@ module.exports = grammar({
       field('to', $._ident_or_ctx),
       'when',
       field('condition', choice(
-        seq('|', field('param', $._ident_or_ctx), '|', $._expr_no_struct),
+        seq('|', field('param', $._closure_param), '|', $._expr_no_struct),
+        seq('||', $._expr_no_struct),
         $._expr_no_struct,
       )),
       optional(seq('do', field('action', $.closure))),
@@ -651,12 +693,42 @@ module.exports = grammar({
 
     let_statement: $ => seq(
       'let',
-      optional('mut'),
-      field('name', $._ident_or_ctx),
+      choice(
+        seq(optional('mut'), field('name', $._ident_or_ctx)),
+        field('pattern', alias($._let_pattern, $.pattern)),
+      ),
       optional(seq(':', field('type', $.type))),
       '=',
       field('value', $._expr),
+      optional(seq('else', field('else_block', $.block))),
       ';',
+    ),
+
+    _let_pattern: $ => choice(
+      seq(optional('-'), $.int_literal),
+      $.boolean_literal,
+      $.none_pattern,
+      $.some_pattern,
+      $.tuple_pattern,
+      alias(
+        seq(
+          field('name', alias($._ident_or_ctx, $.path)),
+          '{',
+          optional(commaSep1($.field_pattern)),
+          '}',
+        ),
+        $.struct_pattern,
+      ),
+      alias(
+        seq(
+          field('name', alias(seq($._ident_or_ctx, '::', sep1('::', $._ident_or_ctx)), $.path)),
+          '{',
+          optional(commaSep1($.field_pattern)),
+          '}',
+        ),
+        $.struct_pattern,
+      ),
+      seq($._ident_or_ctx, '::', sep1('::', $._ident_or_ctx)),
     ),
 
     spawn_statement: $ => seq(
@@ -667,9 +739,24 @@ module.exports = grammar({
 
     spawn_body: $ => seq(
       '{',
-      optional(commaSep1($.component_init_entry)),
+      optional(commaSep1(choice($.prefab_spread_entry, $.component_init_entry))),
       optional($.children_block),
       '}',
+    ),
+
+    prefab_declaration: $ => seq(
+      'prefab',
+      field('name', $._ident_or_ctx),
+      field('parameters', $.parameter_list),
+      field('body', $.spawn_body),
+    ),
+
+    prefab_spread_entry: $ => seq(
+      '..',
+      field('prefab', alias($._spawn_path, $.path)),
+      '(',
+      optional($.argument_list),
+      ')',
     ),
 
     component_init_entry: $ => choice(
@@ -835,13 +922,26 @@ module.exports = grammar({
     ),
 
     // --- Fluent Query & Message Chains ---
-    chain_expression: $ => seq(
-      choice($.query_source, $.messages_source),
-      repeat1(prec.dynamic(1, seq('.', $.chain_op))),
+    chain_expression: $ => choice(
+      seq(
+        choice($.query_source, $.messages_source),
+        repeat1(prec.dynamic(1, seq('.', $.chain_op))),
+      ),
+      seq(
+        $.single_source,
+        repeat(prec.dynamic(1, seq('.', $.chain_op))),
+      ),
     ),
 
     query_source: $ => prec(2, seq(
       'query',
+      '(',
+      commaSep1($.query_term),
+      ')',
+    )),
+
+    single_source: $ => prec(2, seq(
+      'single',
       '(',
       commaSep1($.query_term),
       ')',
@@ -853,6 +953,7 @@ module.exports = grammar({
       choice(
         'Entity',
         seq(optional('?'), '&', optional('mut'), field('component', $.path)),
+        seq('Option', '<', '&', optional('mut'), field('component', $.path), '>'),
       ),
     ),
 
@@ -875,7 +976,16 @@ module.exports = grammar({
         ')',
       ),
       seq(
-        field('op', choice('entity', 'named', 'probe')),
+        field('op', 'related_from'),
+        '<',
+        field('relation', $.path),
+        '>',
+        '(',
+        field('argument', $._expr),
+        ')',
+      ),
+      seq(
+        field('op', choice('entity', 'named', 'probe', 'children_of')),
         '(',
         field('argument', $._expr),
         ')',
@@ -890,7 +1000,7 @@ module.exports = grammar({
         field('op', 'spawn'),
         '(',
         '|',
-        field('param', $._ident_or_ctx),
+        field('param', $._closure_param),
         '|',
         field('body', $.spawn_body),
         ')',
@@ -910,11 +1020,22 @@ module.exports = grammar({
       ),
     ),
 
+    _closure_param: $ => choice(
+      $._ident_or_ctx,
+      $.closure_tuple_param,
+    ),
+
+    closure_tuple_param: $ => seq(
+      '(',
+      optional(commaSep1($._ident_or_ctx)),
+      ')',
+    ),
+
     closure: $ => choice(
       seq('||', field('body', $._expr)),
       seq(
         '|',
-        optional(commaSep1(field('param', $._ident_or_ctx))),
+        optional(commaSep1(field('param', $._closure_param))),
         '|',
         field('body', $._expr),
       ),
@@ -969,11 +1090,21 @@ module.exports = grammar({
 
     parenthesized_expression: $ => seq('(', $._expr, ')'),
 
+    tuple_expression: $ => seq('(', $._expr, ',', optional(commaSep1($._expr)), ')'),
+
     unit_literal: _ => seq('(', ')'),
+
+    sparse_array_entry: $ => seq(
+      field('index', $._expr),
+      ':',
+      field('value', $._expr),
+    ),
 
     array_expression: $ => seq(
       '[',
       optional(choice(
+        '..',
+        seq(commaSep1($.sparse_array_entry), ',', '..', optional(',')),
         seq(field('element', $._expr), ';', field('count', $._expr)),
         commaSep1($._expr),
       )),
@@ -996,7 +1127,7 @@ module.exports = grammar({
 
     none_expression: _ => prec(2, 'None'),
 
-    if_expression: $ => seq(
+    if_expression: $ => prec.right(seq(
       'if',
       choice(
         seq('let', field('pattern', $.pattern), '=', field('value', $._expr_no_struct)),
@@ -1004,7 +1135,7 @@ module.exports = grammar({
       ),
       field('consequence', $.block),
       optional(seq('else', field('alternative', choice($.if_expression, $.block)))),
-    ),
+    )),
 
     match_expression: $ => seq(
       'match',
@@ -1026,8 +1157,27 @@ module.exports = grammar({
       $.boolean_literal,
       $.none_pattern,
       $.some_pattern,
+      $.tuple_pattern,
+      $.struct_pattern,
       $.path,
     ),
+
+    struct_pattern: $ => seq(
+      field('name', $.path),
+      '{',
+      optional(commaSep1($.field_pattern)),
+      '}',
+    ),
+
+    field_pattern: $ => choice(
+      '..',
+      seq(
+        field('field', $._ident_or_ctx),
+        optional(seq(':', field('pattern', $.pattern))),
+      ),
+    ),
+
+    tuple_pattern: $ => seq('(', optional(commaSep1($.pattern)), ')'),
 
     none_pattern: _ => prec(2, 'None'),
 
@@ -1043,13 +1193,13 @@ module.exports = grammar({
 
     int_literal: _ => token(
       choice(
-        /(?:0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0b[01](?:_?[01])*|0o[0-7](?:_?[0-7])*)(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64))?/,
-        /[0-9](?:_?[0-9])*(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64|f32|f64))?/,
+        /(?:0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0b[01](?:_?[01])*|0o[0-7](?:_?[0-7])*)(?:_?(?:u8|u16|u32|u64|i8|i16|i32|i64))?/,
+        /[0-9](?:_?[0-9])*(?:_?(?:u8|u16|u32|u64|i8|i16|i32|i64|f32|f64))?/,
       ),
     ),
 
     float_literal: _ => token(
-      /[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)(?:_(?:f32|f64))?/,
+      /[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)(?:_?(?:f32|f64))?/,
     ),
 
     string_literal: $ => seq(

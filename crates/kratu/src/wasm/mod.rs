@@ -124,6 +124,23 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
         sys_func_indices.push(fidx);
     }
 
+    let sched_entries: Vec<_> = mir.schedules.iter().filter(|s| !s.is_extern_sys).collect();
+    let mut when_table_indices = Vec::with_capacity(sched_entries.len());
+    let mut when_func_indices = Vec::with_capacity(sched_entries.len());
+    for se in &sched_entries {
+        if se.when_cond.is_some() {
+            let fidx = NUM_IMPORT_FUNCS + builder.func_type_indices.len() as u32;
+            builder.func_type_indices.push(types.ty_sys);
+            builder.codes.push(Vec::new());
+            when_table_indices.push(Some(builder.elem_func_indices.len() as u32));
+            builder.elem_func_indices.push(fidx);
+            when_func_indices.push(Some(fidx));
+        } else {
+            when_table_indices.push(None);
+            when_func_indices.push(None);
+        }
+    }
+
     let mut obs_table_indices = Vec::with_capacity(mir.observers.len());
     let mut obs_func_indices = Vec::with_capacity(mir.observers.len());
     for _ in &mir.observers {
@@ -135,7 +152,12 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
         obs_func_indices.push(fidx);
     }
 
-    let mut data = WasmModuleData::build(mir, &sys_table_indices, &obs_table_indices)?;
+    let mut data = WasmModuleData::build(
+        mir,
+        &sys_table_indices,
+        &when_table_indices,
+        &obs_table_indices,
+    )?;
 
     for (hi, h) in mir.helper_fns.iter().enumerate() {
         let uses_out_ptr = h.ret != MirType::Unit && wasm_scalar_type(&h.ret).is_none();
@@ -224,6 +246,34 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
         );
         let _ = fe.emit_stmts(&sys.body)?;
         let code_idx = (sys_func_indices[si] - NUM_IMPORT_FUNCS) as usize;
+        builder.codes[code_idx] = fe.finalize_body();
+    }
+
+    let when_wrappers = std::mem::take(&mut data.when_wrappers);
+    for w in when_wrappers {
+        let fidx = when_func_indices[w.sched_idx].ok_or_else(|| {
+            KratuError::Codegen("missing wasm when wrapper function index".into())
+        })?;
+        let cond_expr = w.cond.to_mir_expr();
+        let mut fe = FuncEmit::new_owned_fuel(
+            &mut builder,
+            &mut data,
+            mir,
+            &types,
+            &helper_func_indices,
+            1,
+            w.sched_idx as i32,
+            Some(0),
+            w.in_state_res_idx,
+            None,
+            None,
+        );
+        fe.eval_expr(&cond_expr)?;
+        fe.push_if_void();
+        fe.fb.local_get(0);
+        fe.fb.call(sys_func_indices[w.target_sys_idx]);
+        fe.pop_end();
+        let code_idx = (fidx - NUM_IMPORT_FUNCS) as usize;
         builder.codes[code_idx] = fe.finalize_body();
     }
 
@@ -520,7 +570,7 @@ function runSys(name) {{
 
             fn burn() -> u32 {
                 let mut acc: u32 = 0;
-                for i in 0..65536 {
+                for i in 0..(acc + 65536) {
                     acc += 1;
                 }
                 return acc;
@@ -529,7 +579,7 @@ function runSys(name) {{
             sys test_helper_fuel {
                 let mut outer_runs: u32 = 0;
                 let mut total_inner: u32 = 0;
-                for j in 0..65536 {
+                for j in 0..(outer_runs + 65536) {
                     outer_runs += 1;
                     total_inner += burn();
                 }
@@ -548,11 +598,11 @@ function runSys(name) {{
 
             sys test_seq_chunk_fuel_sharing {
                 let mut outer_runs: u32 = 0;
-                for j in 0..65536 {
+                for j in 0..(outer_runs + 65536) {
                     outer_runs += 1;
                     query(hp: &mut Health).for_each(|c| {
                         let mut acc: u32 = 0;
-                        for k in 0..65536 {
+                        for k in 0..(acc + 65536) {
                             acc += 1;
                         }
                         c.hp.val = acc as f32;
@@ -562,10 +612,11 @@ function runSys(name) {{
             }
 
             @par sys test_par_fuel_cap {
-                for j in 0..65530 {}
+                let mut pre: u32 = 0;
+                for j in 0..(pre + 65530) {}
                 query(hp: &mut Health).for_each(|c| {
                     let mut inner: u32 = 0;
-                    for k in 0..65536 {
+                    for k in 0..(inner + 65536) {
                         inner += 1;
                     }
                     c.hp.val = inner as f32;
@@ -783,6 +834,7 @@ console.log('P1_OK');
             systems: vec![MirSystem {
                 name: "edges".into(),
                 is_par: false,
+                fuel_limit: None,
                 params: vec![],
                 queries: vec![],
                 body: vec![
@@ -854,6 +906,7 @@ console.log('P1_OK');
                 after_set: None,
                 schedule_state: None,
                 when_state: None,
+                when_cond: None,
                 once_phase: None,
                 is_extern_sys: false,
             }],
@@ -873,5 +926,316 @@ console.log('P1_EDGE_OK');
         if !edge_out.is_empty() {
             assert!(edge_out.contains("P1_EDGE_OK"), "stdout: {edge_out}");
         }
+    }
+
+    #[test]
+    fn wasm_exec_m1_match_opt_col_and_equality() {
+        let src = r#"
+            module m1_wasm_opt;
+            component OptC { x: f32 = 0.0 }
+            fsm Mode for entity { @default Idle, Active }
+
+            sys check_opt() {
+                query(ro: Option<&OptC>, mc: Option<&Mode>).for_each(|c| {
+                    let mut match_some: i32 = 0;
+                    let mut match_none: i32 = 0;
+                    let mut sum: f32 = 0.0;
+                    let mut paren_iflet: f32 = 0.0;
+                    let mut enum_some: i32 = 0;
+                    let mut enum_none: i32 = 0;
+                    let mut eq_none: i32 = 0;
+                    let mut ne_none: i32 = 0;
+                    let mut eq_copy: i32 = 0;
+                    let mut eq_some0: i32 = 0;
+                    let mut enum_eq_none: i32 = 0;
+
+                    match c.ro {
+                        Some(v) => {
+                            match_some += 1;
+                            sum += v.x + 10.0;
+                        }
+                        None => {
+                            match_none += 1;
+                        }
+                    }
+                    let m_val = match c.ro {
+                        Some(v) => v.x + 2.0,
+                        None => 5.0,
+                    };
+                    if let Some(v) = (c.ro) {
+                        paren_iflet += v.x + 1.0;
+                    }
+                    match c.mc {
+                        Some(m) => {
+                            enum_some += 1;
+                            match m {
+                                Mode::Idle => {}
+                                Mode::Active => { enum_some += 10; }
+                            }
+                        }
+                        None => {
+                            enum_none += 1;
+                        }
+                    }
+                    let copy_c = c.ro;
+                    if c.ro == None { eq_none += 1; }
+                    if c.ro != None { ne_none += 1; }
+                    if c.ro == copy_c { eq_copy += 1; }
+                    if let Some(v) = c.ro {
+                        if c.ro == Some(v) { eq_some0 += 1; }
+                    }
+                    if c.mc == None { enum_eq_none += 1; }
+
+                    info!(
+                        "row={} {} {} {} {} {} {} {} {} {} {} {}",
+                        match_some, match_none, sum, m_val, paren_iflet,
+                        enum_some, enum_none, eq_none, ne_none, eq_copy, eq_some0, enum_eq_none
+                    );
+                });
+            }
+
+            schedule Update { check_opt }
+        "#;
+
+        let stdout = run_wasm_in_node(
+            "m1_opt_match_eq",
+            src,
+            r#"
+// Chunk 0: OptC { x: 0.0 } present (col0 != null), Mode absent (col1 == null)
+const roValPtr = alloc(4, 4);
+dv.setFloat32(roValPtr + 0, 0.0, true);
+const cols0 = alloc(40, 4);
+dv.setUint32(cols0 + 0, roValPtr, true); // col 0 ptr
+dv.setUint32(cols0 + 12, 4, true); // stride 4
+dv.setUint32(cols0 + 20, 0, true); // col 1 ptr = null (absent Mode)
+const chunk0 = alloc(32, 4);
+dv.setUint32(chunk0 + 0, 1, true);
+dv.setUint32(chunk0 + 8, cols0, true);
+dv.setUint32(chunk0 + 16, 1, true); // len = 1
+dv.setUint32(chunk0 + 20, 2, true); // col_count = 2
+
+// Chunk 1: OptC absent (col0 == null), Mode::Active (1_u8) present (col1 != null)
+const mcValPtr = alloc(4, 1);
+dv.setUint8(mcValPtr + 0, 1); // Mode::Active
+const cols1 = alloc(40, 4);
+dv.setUint32(cols1 + 0, 0, true); // col 0 ptr = null (absent OptC)
+dv.setUint32(cols1 + 20, mcValPtr, true); // col 1 ptr
+dv.setUint32(cols1 + 32, 1, true); // stride 1
+const chunk1 = alloc(32, 4);
+dv.setUint32(chunk1 + 0, 1, true);
+dv.setUint32(chunk1 + 8, cols1, true);
+dv.setUint32(chunk1 + 16, 1, true); // len = 1
+dv.setUint32(chunk1 + 20, 2, true); // col_count = 2
+
+chunkRunner = (qIdx, flags, cbIdx, udPtr) => {
+  const fn = table.get(cbIdx);
+  fn(chunk0, udPtr);
+  fn(chunk1, udPtr);
+};
+logs.length = 0;
+runSys('check_opt');
+const exp0 = 'row=1 0 10.000 2.000 1.000 0 1 0 1 1 1 1';
+const exp1 = 'row=0 1 0.000 5.000 0.000 11 0 1 0 1 0 0';
+if (!logs.some(l => l.msg === exp0) || !logs.some(l => l.msg === exp1)) {
+  throw new Error('expected rows [' + exp0 + ', ' + exp1 + '], got: ' + JSON.stringify(logs));
+}
+console.log('M1_OPT_WASM_OK');
+"#,
+        );
+        if !stdout.is_empty() {
+            assert!(stdout.contains("M1_OPT_WASM_OK"), "stdout: {stdout}");
+        }
+    }
+
+    #[test]
+    fn wasm_compiles_static_loop_elision_tagged_enum_wrapped_secs_and_gamepad() {
+        use crate::mir::{
+            InputMethodKind, MirConst, MirEnumVariant, MirExpr, MirField, MirPattern, MirResParam,
+            MirResource, MirScheduleEntry, MirStmt, MirSystem,
+        };
+        let tagged_ty = MirType::TaggedEnum {
+            name: "Mode".into(),
+            size: 8,
+            align: 4,
+            variants: vec![
+                MirEnumVariant {
+                    name: "Off".into(),
+                    discriminant: 0,
+                    payload_offset: 0,
+                    fields: vec![],
+                },
+                MirEnumVariant {
+                    name: "Gain".into(),
+                    discriminant: 1,
+                    payload_offset: 4,
+                    fields: vec![MirField {
+                        name: "v".into(),
+                        ty: MirType::F32,
+                        offset: 4,
+                        size: 4,
+                        align: 4,
+                        type_hash: 0,
+                        type_tag: 0,
+                        is_padding: false,
+                    }],
+                },
+            ],
+        };
+        let mir = MirModule {
+            name: "test::wasm_p2".into(),
+            enums: vec![tagged_ty.clone()],
+            resources: vec![
+                MirResource {
+                    name: "FrameTime".into(),
+                    size: 24,
+                    align: 8,
+                    schema_hash: 0,
+                    is_extern: true,
+                    is_opaque: false,
+                    readonly: true,
+                    fields: vec![],
+                    default_bytes: vec![0; 24],
+                },
+                MirResource {
+                    name: "InputSnapshot".into(),
+                    size: 128,
+                    align: 8,
+                    schema_hash: 0,
+                    is_extern: true,
+                    is_opaque: false,
+                    readonly: true,
+                    fields: vec![],
+                    default_bytes: vec![0; 128],
+                },
+            ],
+            systems: vec![MirSystem {
+                name: "tick".into(),
+                is_par: false,
+                fuel_limit: None,
+                params: vec![
+                    MirResParam {
+                        name: "t".into(),
+                        res_name: "FrameTime".into(),
+                        mutable: false,
+                        is_extern: true,
+                        is_opaque: false,
+                        size: 24,
+                        align: 8,
+                        fields: vec![],
+                    },
+                    MirResParam {
+                        name: "inp".into(),
+                        res_name: "InputSnapshot".into(),
+                        mutable: false,
+                        is_extern: true,
+                        is_opaque: false,
+                        size: 128,
+                        align: 8,
+                        fields: vec![],
+                    },
+                ],
+                queries: vec![],
+                body: vec![
+                    MirStmt::ForRange {
+                        var: "i".into(),
+                        start: MirExpr::Literal(MirConst::I32(0)),
+                        end: MirExpr::Literal(MirConst::I32(4)),
+                        inclusive: false,
+                        static_trip_count: Some(4),
+                        body: vec![],
+                    },
+                    MirStmt::Let {
+                        name: "w".into(),
+                        ty: MirType::F32,
+                        mutable: false,
+                        expr: MirExpr::FrameTimeWrappedSecs {
+                            res_idx: 0,
+                            period: Box::new(MirExpr::Literal(MirConst::F32(2.0))),
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "st".into(),
+                        ty: MirType::Vec2,
+                        mutable: false,
+                        expr: MirExpr::InputMethod {
+                            res_idx: 1,
+                            kind: InputMethodKind::GamepadLeftStick,
+                            code: 0,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "tr".into(),
+                        ty: MirType::F32,
+                        mutable: false,
+                        expr: MirExpr::InputMethod {
+                            res_idx: 1,
+                            kind: InputMethodKind::GamepadRightTrigger,
+                            code: 0,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "bp".into(),
+                        ty: MirType::Bool,
+                        mutable: false,
+                        expr: MirExpr::InputMethod {
+                            res_idx: 1,
+                            kind: InputMethodKind::GamepadPressed,
+                            code: 0,
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "m".into(),
+                        ty: tagged_ty.clone(),
+                        mutable: false,
+                        expr: MirExpr::TaggedEnumLit {
+                            ty: tagged_ty.clone(),
+                            variant: "Gain".into(),
+                            discriminant: 1,
+                            size: 8,
+                            field_writes: vec![(4, MirExpr::Literal(MirConst::F32(0.5)))],
+                        },
+                    },
+                    MirStmt::Match {
+                        scrutinee: MirExpr::Local {
+                            name: "m".into(),
+                            ty: tagged_ty.clone(),
+                        },
+                        scrutinee_ty: tagged_ty,
+                        arms: vec![
+                            (
+                                MirPattern::VariantStruct {
+                                    discriminant: 1,
+                                    bindings: vec![("v".into(), "v".into(), 4, MirType::F32)],
+                                },
+                                vec![MirStmt::Log {
+                                    level: 2,
+                                    fmt: "v={}".into(),
+                                    args: vec![MirExpr::Local {
+                                        name: "v".into(),
+                                        ty: MirType::F32,
+                                    }],
+                                }],
+                            ),
+                            (MirPattern::Wildcard, vec![]),
+                        ],
+                    },
+                ],
+            }],
+            schedules: vec![MirScheduleEntry {
+                system: "tick".into(),
+                schedule: "Update".into(),
+                set_name: None,
+                before_set: None,
+                after_set: None,
+                schedule_state: None,
+                when_state: None,
+                when_cond: None,
+                once_phase: None,
+                is_extern_sys: false,
+            }],
+            ..Default::default()
+        };
+        let compiled = compile_wasm(&mir).expect("compile_wasm p2");
+        assert!(compiled.wasm_bytes.starts_with(b"\0asm"));
     }
 }

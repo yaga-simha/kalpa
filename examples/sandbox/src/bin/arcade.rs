@@ -34,13 +34,14 @@ use bevy::input_focus::InputFocus;
 use bevy::log::{BoxedLayer, LogPlugin};
 use bevy::prelude::*;
 use bevy::ui_widgets::Activate;
-use kalpa_abi::{LOG_LEVEL_ERROR, LOG_LEVEL_WARN};
-use kalpa_runtime::{
-    CameraParams, EntityName, KalpaDespawnOnExit, KalpaLogLayer, KalpaPlugin, LightParams,
+use kalpa::KalpaDefaultPlugins;
+use kalpa::abi::{LOG_LEVEL_ERROR, LOG_LEVEL_WARN};
+use kalpa::runtime::{
+    CameraParams, EntityName, KalpaDespawnOnExit, KalpaLogLayer, LightParams,
     LogRingBuffer, MeshSource, SimTransport, SurfaceParams,
 };
 #[cfg(feature = "kratu-jit")]
-use kalpa_runtime::{KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry};
+use kalpa::runtime::{KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry};
 use ved::{VedEditorCamera, VedInputFocus, VedPlugin, VedState};
 
 /// Default cartridge on startup (`F8`: Flagship 3D Aether Coliseum).
@@ -529,7 +530,7 @@ fn main() {
 
     let mut app = App::new();
     app.add_plugins((
-        DefaultPlugins
+        KalpaDefaultPlugins
             .set(LogPlugin {
                 filter: format!("{}cranelift_jit=warn", bevy::log::DEFAULT_FILTER),
                 custom_layer: attach_kalpa_log_layer,
@@ -546,7 +547,6 @@ fn main() {
                 ..default()
             })
             .set(asset_plugin),
-        KalpaPlugin::default(),
         VedPlugin {
             assets_root: assets_dir.clone(),
             ..Default::default()
@@ -623,7 +623,7 @@ fn load_default_cartridge(
             spec.hotkey_label, spec.title
         );
         bevy::log::warn!(target: "kalpa::arcade", "{msg}");
-        ring.push(kalpa_runtime::LogEntry {
+        ring.push(kalpa::runtime::LogEntry {
             level: LOG_LEVEL_WARN,
             target: "kalpa::arcade".to_owned(),
             message: msg,
@@ -1348,7 +1348,7 @@ fn switch_cartridge(world: &mut World, index: usize) {
             .get_resource_mut::<ActiveCartridge>()
             .and_then(|mut active| active.handle.take());
 
-        kalpa_runtime::unload_kratu_assets(world);
+        kalpa::runtime::unload_kratu_assets(world);
 
         if let Some(root_handle) = prev_handle {
             let asset_ids = world
@@ -1424,7 +1424,7 @@ fn reset_active_cartridge(world: &mut World) {
     }
     #[cfg(feature = "kratu-jit")]
     {
-        kalpa_runtime::reload_kratu_assets(world);
+        kalpa::runtime::reload_kratu_assets(world);
     }
     let spec = &CARTRIDGES[active_idx.min(CARTRIDGES.len() - 1)];
     bevy::log::info!(
@@ -1734,8 +1734,8 @@ mod profiling_tests {
         app.world_mut().spawn((Text::new(""), StatusTextRole::Log));
         app.world_mut()
             .resource_mut::<LogRingBuffer>()
-            .push(kalpa_runtime::LogEntry {
-                level: kalpa_abi::LOG_LEVEL_INFO,
+            .push(kalpa::runtime::LogEntry {
+                level: kalpa::abi::LOG_LEVEL_INFO,
                 target: "kalpa::arcade".to_owned(),
                 message: "Loaded default arcade cartridge\nReady".to_owned(),
             });
