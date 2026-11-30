@@ -393,6 +393,11 @@ impl LspState {
         self.schema_cache.manifest_load_count()
     }
 
+    /// Returns the total number of times `.kalpa/schema_manifest.json` disk loads were attempted.
+    pub fn manifest_read_attempts(&self) -> u64 {
+        self.schema_cache.manifest_read_attempts()
+    }
+
     /// Returns the number of currently tracked open documents.
     pub fn open_doc_count(&self) -> usize {
         self.docs.len()
@@ -2564,6 +2569,10 @@ fn hover_md(
     }
     if let Some(disabled) = find_disabled_symbol(schema, w, q_ns) {
         let kind_lbl = host_item_kind_label(disabled.kind);
+        let feature_flag = disabled
+            .required_feature
+            .strip_prefix("kalpa/")
+            .unwrap_or(&disabled.required_feature);
         let hdr = format!(
             "{}\n**Disabled Feature Host Symbol** (`{}`)",
             md!("// Requires Cargo feature `{}`\nextern {kind_lbl} {};", disabled.required_feature, disabled.canonical_name),
@@ -2576,7 +2585,7 @@ fn hover_md(
         return Some(fmt_card(
             &hdr,
             &sum,
-            &format!("# Cargo.toml\nkalpa = {{ features = [\"{}\"] }}", disabled.required_feature),
+            &format!("# Cargo.toml\nkalpa = {{ features = [\"{feature_flag}\"] }}"),
         ));
     }
     if !tok.is_dot

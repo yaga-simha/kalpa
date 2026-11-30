@@ -104,6 +104,22 @@ impl Default for PlaySound {
     }
 }
 
+/// Returns `true` when existing audio sinks must be stopped and removed so Bevy's
+/// `play_queued_audio_system` restarts playback (either the asset changed or the active sink
+/// type no longer matches `spatial`).
+#[inline]
+pub(crate) fn should_reset_audio_sink(
+    asset_changed: bool,
+    spatial: u8,
+    has_sink: bool,
+    has_spatial_sink: bool,
+) -> bool {
+    if !has_sink && !has_spatial_sink {
+        return false;
+    }
+    asset_changed || (spatial != 0 && has_sink) || (spatial == 0 && has_spatial_sink)
+}
+
 fn update_live_sink<S: AudioSinkPlayback>(sink: &mut S, emitter: &AudioEmitter) {
     sink.set_volume(Volume::Linear(emitter.volume));
     sink.set_speed(emitter.speed);
@@ -155,24 +171,47 @@ pub(crate) fn sync_audio_emitters(
         if let Some(mut existing_settings) = settings_opt {
             *existing_settings = settings;
         }
-        if let Some(mut sink) = sink_opt {
-            update_live_sink(&mut *sink, emitter);
-        }
-        if let Some(mut sink) = spatial_sink_opt {
-            update_live_sink(&mut *sink, emitter);
+
+        let asset_changed = asset_ref.as_ref().is_some_and(Ref::is_changed);
+        if should_reset_audio_sink(
+            asset_changed,
+            emitter.spatial,
+            sink_opt.is_some(),
+            spatial_sink_opt.is_some(),
+        ) {
+            if let Some(sink) = sink_opt {
+                sink.stop();
+            }
+            if let Some(sink) = spatial_sink_opt {
+                sink.stop();
+            }
+            commands
+                .entity(entity)
+                .try_remove::<AudioSink>()
+                .try_remove::<SpatialAudioSink>();
+        } else {
+            if let Some(mut sink) = sink_opt {
+                update_live_sink(&mut *sink, emitter);
+            }
+            if let Some(mut sink) = spatial_sink_opt {
+                update_live_sink(&mut *sink, emitter);
+            }
         }
 
-        let reload_asset = player_opt.is_none() || asset_ref.as_ref().is_some_and(Ref::is_changed);
-        if reload_asset
-            && let Some(asset) = asset_ref.as_deref()
-            && let Some(handle) = load_opt_asset::<AudioSource>(server, &asset.path)
-        {
-            if let Some(mut player) = player_opt {
-                player.0 = handle;
-            } else {
-                commands
-                    .entity(entity)
-                    .insert((AudioPlayer::new(handle), settings));
+        let reload_asset = player_opt.is_none() || asset_changed;
+        if reload_asset && let Some(asset) = asset_ref.as_deref() {
+            if asset.path.as_str().is_empty() {
+                if player_opt.is_some() {
+                    commands.entity(entity).try_remove::<AudioPlayer>();
+                }
+            } else if let Some(handle) = load_opt_asset::<AudioSource>(server, &asset.path) {
+                if let Some(mut player) = player_opt {
+                    player.0 = handle;
+                } else {
+                    commands
+                        .entity(entity)
+                        .insert((AudioPlayer::new(handle), settings));
+                }
             }
         }
     }
@@ -213,3 +252,27 @@ const _: () = {
     assert!(core::mem::size_of::<PlaySound>() == 144);
     assert!(core::mem::align_of::<PlaySound>() == 4);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::should_reset_audio_sink;
+
+    #[test]
+    fn reset_sink_predicate_covers_asset_change_and_spatial_mismatch() {
+        // No sinks attached -> never needs sink removal.
+        assert!(!should_reset_audio_sink(true, 0, false, false));
+        assert!(!should_reset_audio_sink(false, 1, false, false));
+
+        // Matching sink with unchanged asset -> update live sink in place.
+        assert!(!should_reset_audio_sink(false, 0, true, false));
+        assert!(!should_reset_audio_sink(false, 1, false, true));
+
+        // Asset changed -> must stop and remove any active sink so new clip starts.
+        assert!(should_reset_audio_sink(true, 0, true, false));
+        assert!(should_reset_audio_sink(true, 1, false, true));
+
+        // Spatial flag mismatches active sink component -> must stop and remove sink.
+        assert!(should_reset_audio_sink(false, 1, true, false));
+        assert!(should_reset_audio_sink(false, 0, false, true));
+    }
+}

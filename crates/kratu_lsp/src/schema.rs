@@ -179,8 +179,10 @@ pub struct ManifestSchemaCache {
     workspace_roots: Vec<PathBuf>,
     manifest_path: Option<PathBuf>,
     manifest_mtime: Option<SystemTime>,
+    last_failed: Option<(PathBuf, SystemTime)>,
     dir_probe_cache: HashMap<PathBuf, Option<PathBuf>>,
     load_count: u64,
+    read_attempts: u64,
 }
 
 impl Default for ManifestSchemaCache {
@@ -199,8 +201,10 @@ impl ManifestSchemaCache {
             workspace_roots: Vec::new(),
             manifest_path: None,
             manifest_mtime: None,
+            last_failed: None,
             dir_probe_cache: HashMap::new(),
             load_count: 0,
+            read_attempts: 0,
         }
     }
 
@@ -220,9 +224,14 @@ impl ManifestSchemaCache {
         self.manifest_path.as_deref()
     }
 
-    /// Returns the number of times a manifest JSON file was parsed from disk (for cache diagnostics/tests).
+    /// Returns the number of times a manifest JSON file was successfully parsed from disk.
     pub fn manifest_load_count(&self) -> u64 {
         self.load_count
+    }
+
+    /// Returns the total number of times disk reads/parses of a manifest file were attempted.
+    pub fn manifest_read_attempts(&self) -> u64 {
+        self.read_attempts
     }
 
     /// Resolves the [`HostSchema`] for `uri`, checking cached `mtime` and falling back to default when absent.
@@ -260,31 +269,50 @@ impl ManifestSchemaCache {
 
         if let Some(path) = discovered {
             let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            if self.manifest_path.as_ref() == Some(&path)
-                && self.manifest_mtime.is_some()
-                && self.manifest_mtime == mtime
-            {
-                return &self.active_schema;
+            if let Some(ts) = mtime {
+                if self.manifest_path.as_ref() == Some(&path) && self.manifest_mtime == Some(ts) {
+                    return &self.active_schema;
+                }
+                if self.last_failed.as_ref() == Some(&(path.clone(), ts)) {
+                    return &self.active_schema;
+                }
             }
+            self.read_attempts += 1;
             match HostSchema::load_manifest(&path) {
                 Ok(loaded) => {
                     self.active_schema = Arc::new(loaded);
                     self.manifest_path = Some(path);
                     self.manifest_mtime = mtime;
+                    self.last_failed = None;
                     self.load_count += 1;
                 }
                 Err(_) => {
-                    if self.manifest_path.as_ref() != Some(&path) {
+                    if let Some(ts) = mtime {
+                        if self.manifest_path.as_ref() == Some(&path) {
+                            // Corrupt manifest after a valid load: retain last-known-good schema
+                            // and advance mtime so subsequent `didChange` calls hit the fast path.
+                            self.manifest_mtime = Some(ts);
+                        } else {
+                            self.active_schema = Arc::clone(&self.default_schema);
+                            self.manifest_path = None;
+                            self.manifest_mtime = None;
+                            self.last_failed = Some((path, ts));
+                        }
+                    } else {
+                        // Manifest deleted or unreadable: clear probe cache and reset to default.
+                        self.dir_probe_cache.clear();
                         self.active_schema = Arc::clone(&self.default_schema);
                         self.manifest_path = None;
                         self.manifest_mtime = None;
+                        self.last_failed = None;
                     }
                 }
             }
-        } else if self.manifest_path.is_some() {
+        } else if self.manifest_path.is_some() || self.last_failed.is_some() {
             self.active_schema = Arc::clone(&self.default_schema);
             self.manifest_path = None;
             self.manifest_mtime = None;
+            self.last_failed = None;
         }
 
         &self.active_schema

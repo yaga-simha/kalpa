@@ -327,22 +327,62 @@ pub extern "C" fn avian_shapecast(
         .unwrap_or_default();
 }
 
+/// Extracts world-space `(position, rotation)` from a [`GlobalTransform`], guarding against
+/// zero-scale, singular, or non-finite linear matrices.
+#[inline]
+fn safe_global_pose(gt: &GlobalTransform) -> (Vec3, Quat) {
+    let m = gt.affine().matrix3;
+    let det = m.determinant();
+    let axes_ok = m.x_axis.is_finite()
+        && m.y_axis.is_finite()
+        && m.z_axis.is_finite()
+        && m.x_axis.length_squared() > 1e-12
+        && m.y_axis.length_squared() > 1e-12
+        && m.z_axis.length_squared() > 1e-12;
+    if det.is_finite() && det.abs() > 1e-12 && axes_ok {
+        let (_, rot, pos) = gt.to_scale_rotation_translation();
+        if pos.is_finite() && rot.is_finite() {
+            return (pos, rot);
+        }
+    }
+    let pos = gt.translation();
+    (
+        if pos.is_finite() { pos } else { Vec3::ZERO },
+        Quat::IDENTITY,
+    )
+}
+
 /// Extracts world-space `(position, rotation)` preferring Avian physics `Position`/`Rotation` over
 /// `GlobalTransform` and `Transform`.
 #[inline]
-fn resolve_world_pose(
+pub(crate) fn resolve_world_pose(
     position: Option<&Position>,
     rotation: Option<&Rotation>,
     global_transform: Option<&GlobalTransform>,
     transform: Option<&Transform>,
 ) -> (Vec3, Quat) {
     if let (Some(p), Some(r)) = (position, rotation) {
-        (p.0, r.0)
-    } else if let Some(gt) = global_transform {
-        let (_, rot, pos) = gt.to_scale_rotation_translation();
+        let pos = if p.0.is_finite() { p.0 } else { Vec3::ZERO };
+        let rot = if r.0.is_finite() && r.0.length_squared() > 0.0 {
+            r.0
+        } else {
+            Quat::IDENTITY
+        };
         (pos, rot)
+    } else if let Some(gt) = global_transform {
+        safe_global_pose(gt)
     } else if let Some(t) = transform {
-        (t.translation, t.rotation)
+        let pos = if t.translation.is_finite() {
+            t.translation
+        } else {
+            Vec3::ZERO
+        };
+        let rot = if t.rotation.is_finite() && t.rotation.length_squared() > 0.0 {
+            t.rotation
+        } else {
+            Quat::IDENTITY
+        };
+        (pos, rot)
     } else {
         (Vec3::ZERO, Quat::IDENTITY)
     }

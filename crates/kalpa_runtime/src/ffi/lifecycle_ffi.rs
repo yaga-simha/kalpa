@@ -80,9 +80,10 @@ use bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell;
 use bevy::prelude::{ChildOf, Children, Resource, World};
 use bevy::utils::prelude::DebugName;
 use kalpa_abi::{
-    COL_FLAG_WRITE, EntityBits, HandleId, KalpaResult, OBS_FLAG_ON_ADD, OBS_FLAG_ON_REMOVE,
-    QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, SYS_FLAG_ONCE_POST, SYS_FLAG_ONCE_PRE,
-    SystemEntryFn, TERM_FILTER_WITH, TERM_FILTER_WITHOUT,
+    COL_FLAG_OPTIONAL, COL_FLAG_WRITE, EntityBits, HandleId, KalpaResult, OBS_FLAG_ON_ADD,
+    OBS_FLAG_ON_REMOVE, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, SYS_FLAG_ONCE_POST,
+    SYS_FLAG_ONCE_PRE, SystemEntryFn, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH,
+    TERM_FILTER_WITHOUT,
 };
 use parking_lot::Mutex;
 
@@ -195,6 +196,9 @@ struct KalpaNamedSet(String);
 #[derive(Clone)]
 pub(crate) struct CompiledObserver {
     pub(crate) mod_id: ModId,
+    /// Original 0-based index in the owning module's `ModuleDesc.observers` (`None` for cloned
+    /// per-entity bindings created by `CmdOpcode::Observe`).
+    pub(crate) module_observer_idx: Option<u32>,
     pub(crate) mod_name: Arc<str>,
     pub(crate) name: Arc<str>,
     pub(crate) event_handle: HandleId,
@@ -210,12 +214,14 @@ pub(crate) struct CompiledObserver {
 /// Converts a staged [`StagedObserver`] into a live [`CompiledObserver`] bound to `mod_id`.
 fn compile_observer(
     mod_id: ModId,
+    module_observer_idx: u32,
     mod_name: &str,
     obs: StagedObserver,
     faulted: &Arc<AtomicBool>,
 ) -> CompiledObserver {
     CompiledObserver {
         mod_id,
+        module_observer_idx: Some(module_observer_idx),
         mod_name: Arc::from(mod_name),
         name: Arc::from(obs.name),
         event_handle: obs.event_handle,
@@ -290,6 +296,7 @@ impl ModuleBackend {
 /// Stored one-shot system record with full query, resource, and fault state.
 #[derive(Clone)]
 pub(crate) struct OnceEntry {
+    pub(crate) mod_id: Option<ModId>,
     pub(crate) mod_name: String,
     pub(crate) sys_name: String,
     pub(crate) schedule_name: String,
@@ -302,6 +309,7 @@ pub(crate) struct OnceEntry {
 
 /// Builds an [`OnceEntry`] for a `once(pre)`/`once(post)` or deferred `Startup` invocation.
 fn build_once_entry(
+    mod_id: Option<ModId>,
     mod_name: &str,
     sys: &StagedSystem,
     schedule_name: String,
@@ -309,6 +317,7 @@ fn build_once_entry(
     faulted: &Arc<AtomicBool>,
 ) -> OnceEntry {
     OnceEntry {
+        mod_id,
         mod_name: mod_name.to_owned(),
         sys_name: sys.name.clone(),
         schedule_name,
@@ -434,17 +443,66 @@ impl KalpaRuntimeState {
         }
     }
 
-    /// Binds an entity-scoped observer slot (`CmdOpcode::Observe`) to `target` and activates it.
-    pub(crate) fn attach_observer_index(&mut self, observer_idx: u32, target: EntityBits) {
-        if let Some(obs) = self.observers.get_mut(observer_idx as usize) {
-            obs.target_entity = target;
+    /// Binds a module-local observer template (`CmdOpcode::Observe`) to `target` without
+    /// corrupting other modules' indices or detaching previously observed entities.
+    pub(crate) fn attach_observer_index(
+        &mut self,
+        mod_id: Option<ModId>,
+        observer_idx: u32,
+        target: EntityBits,
+    ) {
+        let template_pos = match mod_id {
+            Some(mid) => self
+                .observers
+                .iter()
+                .position(|o| o.mod_id == mid && o.module_observer_idx == Some(observer_idx)),
+            None => self
+                .observers
+                .iter()
+                .position(|o| o.module_observer_idx == Some(observer_idx))
+                .or_else(|| {
+                    ((observer_idx as usize) < self.observers.len())
+                        .then_some(observer_idx as usize)
+                }),
+        };
+        let Some(pos) = template_pos else {
+            return;
+        };
+        if target == EntityBits::INVALID {
+            let obs = &mut self.observers[pos];
+            obs.target_entity = EntityBits::INVALID;
             obs.active = true;
-            if (obs.flags & OBS_FLAG_ON_ADD) != 0 {
-                self.has_on_add_observers = true;
+        } else {
+            let template = self.observers[pos].clone();
+            let already_bound = self.observers.iter().any(|o| {
+                o.active
+                    && o.mod_id == template.mod_id
+                    && o.target_entity == target
+                    && o.event_handle == template.event_handle
+                    && o.flags == template.flags
+                    && o.name == template.name
+            });
+            if !already_bound {
+                let mut bound = template;
+                bound.module_observer_idx = None;
+                bound.target_entity = target;
+                bound.active = true;
+                self.observers.push(bound);
             }
-            if (obs.flags & OBS_FLAG_ON_REMOVE) != 0 {
-                self.has_on_remove_observers = true;
-            }
+        }
+        self.recompute_observer_flags();
+    }
+
+    /// Removes active entity-targeted observer bindings targeting `target` when `target` is despawned.
+    pub(crate) fn prune_entity_observers(&mut self, target: EntityBits) {
+        if target == EntityBits::INVALID {
+            return;
+        }
+        let before = self.observers.len();
+        self.observers
+            .retain(|o| !(o.active && o.target_entity == target));
+        if self.observers.len() != before {
+            self.recompute_observer_flags();
         }
     }
 
@@ -509,6 +567,7 @@ impl OnceQueues {
 
 /// Custom Bevy [`System`] executing a Kratu / native `.cdylib` entry point and replaying `CmdBuf`s.
 pub(crate) struct KalpaDynamicSystem {
+    mod_id: ModId,
     mod_name: String,
     sys_name: String,
     entry_ptr: Arc<AtomicPtr<()>>,
@@ -630,10 +689,24 @@ impl System for KalpaDynamicSystem {
                 let Some(cid) = t.comp_id else {
                     continue;
                 };
-                if (t.flags & TERM_FILTER_WITH) != 0 {
-                    fa.and_with(cid);
-                } else if (t.flags & TERM_FILTER_WITHOUT) != 0 {
+                if (t.flags & TERM_FILTER_WITHOUT) != 0 {
                     fa.and_without(cid);
+                } else if (t.flags & TERM_FILTER_WITH) != 0 {
+                    if (t.flags & (TERM_FILTER_CHANGED | TERM_FILTER_ADDED)) != 0 {
+                        // Reading change ticks for `With<T> + Changed/Added` requires read access.
+                        fa.add_read(cid);
+                    } else {
+                        fa.and_with(cid);
+                    }
+                } else if (t.flags & COL_FLAG_OPTIONAL) != 0 {
+                    // Optional terms (`Option<&T>` / `Option<&mut T>`) MUST NOT call `and_with`,
+                    // otherwise Bevy schedules this system concurrently with `Without<T>` systems
+                    // even though we still visit entities lacking `T`.
+                    if (t.flags & COL_FLAG_WRITE) != 0 {
+                        fa.access_mut().add_write(cid);
+                    } else {
+                        fa.access_mut().add_read(cid);
+                    }
                 } else if (t.flags & COL_FLAG_WRITE) != 0 {
                     fa.add_write(cid);
                 } else {
@@ -686,6 +759,7 @@ impl KalpaDynamicSystem {
     #[cfg(test)]
     pub(crate) fn new_for_test(mod_name: &str, sys: &StagedSystem) -> Self {
         Self {
+            mod_id: ModId(0),
             mod_name: mod_name.to_owned(),
             sys_name: sys.name.clone(),
             entry_ptr: Arc::new(AtomicPtr::new(entry_fn_to_ptr(sys.entry_fn))),
@@ -735,6 +809,7 @@ impl KalpaDynamicSystem {
         let this_run = world.change_tick();
         let shared = SharedSysData {
             world_cell: world,
+            issuer_mod_id: Some(self.mod_id),
             mod_name: &self.mod_name,
             sys_name: &self.sys_name,
             last_run: self.last_run,
@@ -878,6 +953,7 @@ where
         let _reg_guard = InitRegistryGuard(&host_ctx.registry_during_init);
         let mut load_ctx = LoadCtxData {
             world,
+            registry_during_init: &host_ctx.registry_during_init,
             staged: None,
             last_error: None,
         };
@@ -1058,9 +1134,10 @@ fn hot_swap_same_topology(
     mut host_ctx: Box<HostCtxData>,
     backend: ModuleBackend,
 ) -> ModId {
-    let existing_faulted = world.resource::<KalpaRuntimeState>().modules[idx]
-        .faulted
-        .clone();
+    let (existing_mod_id, existing_faulted) = {
+        let m = &world.resource::<KalpaRuntimeState>().modules[idx];
+        (m.id, m.faulted.clone())
+    };
     existing_faulted.store(faulted.load(Ordering::Acquire), Ordering::Release);
     host_ctx.faulted = Arc::clone(&existing_faulted);
 
@@ -1074,6 +1151,7 @@ fn hot_swap_same_topology(
     for s in &staged.systems {
         if let Some(phase) = once_phase_of(s.flags) {
             let entry = build_once_entry(
+                Some(existing_mod_id),
                 &staged.name,
                 s,
                 s.schedule_name.clone(),
@@ -1107,9 +1185,10 @@ fn hot_swap_same_topology(
         let old_backend = m.backend.replace(backend);
 
         rt.observers.retain(|o| o.mod_id != mod_id);
-        for obs in staged.observers {
+        for (obs_idx, obs) in staged.observers.into_iter().enumerate() {
             rt.observers.push(compile_observer(
                 mod_id,
+                obs_idx as u32,
                 &staged.name,
                 obs,
                 &existing_faulted,
@@ -1127,6 +1206,10 @@ fn hot_swap_same_topology(
     };
 
     clear_stale_exports(world, &stale_exports);
+    if let Some(mut sc) = world.get_resource_mut::<ScheduleControl>() {
+        sc.entries
+            .retain(|e| !(e.mod_id == mod_id && is_state_transition(&e.schedule_name)));
+    }
     push_state_systems_into(world, mod_id, &staged.systems, &existing_faulted);
 
     // Mandatory eviction order for replaced module: ModHeap -> HostCtx -> Library / JITModule.
@@ -1135,6 +1218,7 @@ fn hot_swap_same_topology(
     if let Some(b) = old_backend {
         b.free();
     }
+    bump_registry_revision(world);
     mod_id
 }
 
@@ -1172,6 +1256,7 @@ fn install_fresh_module(
     for sys in &staged.systems {
         if let Some(phase) = once_phase_of(sys.flags) {
             let entry = build_once_entry(
+                Some(mod_id),
                 &staged.name,
                 sys,
                 sys.schedule_name.clone(),
@@ -1194,6 +1279,7 @@ fn install_fresh_module(
             // never on topology-changing hot-swaps of an already-started module.
             if prior_id.is_none() {
                 deferred_startup_runs.push(build_once_entry(
+                    Some(mod_id),
                     &staged.name,
                     sys,
                     "PreUpdate".to_owned(),
@@ -1219,6 +1305,7 @@ fn install_fresh_module(
         }
 
         let dyn_sys = KalpaDynamicSystem {
+            mod_id,
             mod_name: staged.name.clone(),
             sys_name: sys.name.clone(),
             entry_ptr,
@@ -1240,9 +1327,14 @@ fn install_fresh_module(
     }
 
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
-        for obs in staged.observers {
-            rt.observers
-                .push(compile_observer(mod_id, &staged.name, obs, &faulted));
+        for (obs_idx, obs) in staged.observers.into_iter().enumerate() {
+            rt.observers.push(compile_observer(
+                mod_id,
+                obs_idx as u32,
+                &staged.name,
+                obs,
+                &faulted,
+            ));
         }
         rt.recompute_observer_flags();
         rt.modules.push(LoadedModule {
@@ -1558,6 +1650,7 @@ pub(crate) fn enqueue_once_fn_impl(
     enqueue_once_entry_impl(
         world,
         OnceEntry {
+            mod_id: None,
             mod_name: "once".to_owned(),
             sys_name: schedule.to_owned(),
             schedule_name: schedule.to_owned(),
@@ -1652,6 +1745,7 @@ pub(crate) fn dispatch_state_transition_systems_impl(
             }) {
                 run_one_shot_entry(
                     world,
+                    Some(sys.mod_id),
                     "state",
                     &sys.name,
                     sys.entry_fn,
@@ -1670,6 +1764,7 @@ fn run_once_entries(world: &mut World, entries: Vec<OnceEntry>) {
         if !entry.faulted.load(Ordering::Relaxed) {
             run_one_shot_entry(
                 world,
+                entry.mod_id,
                 &entry.mod_name,
                 &entry.sys_name,
                 entry.entry_fn,
@@ -1683,8 +1778,10 @@ fn run_once_entries(world: &mut World, entries: Vec<OnceEntry>) {
 
 /// Runs a single one-shot (`Once` / `OnEnter` / `OnExit`) function pointer against `&mut World`
 /// and immediately replays any emitted `CmdBuf` slabs.
+#[allow(clippy::too_many_arguments)]
 fn run_one_shot_entry(
     world: &mut World,
+    issuer_mod_id: Option<ModId>,
     mod_name: &str,
     sys_name: &str,
     entry_fn: SystemEntryFn,
@@ -1700,6 +1797,7 @@ fn run_one_shot_entry(
     let last_run = world.last_change_tick();
     let shared = SharedSysData {
         world_cell: world.as_unsafe_world_cell(),
+        issuer_mod_id,
         mod_name,
         sys_name,
         last_run,

@@ -138,8 +138,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::types::{
-    BinOp, BuildProfile, MirConst, MirExpr, MirLValue, MirModule, MirPattern, MirQueryAccess,
-    MirQueryChain, MirResParam, MirSink, MirSpawn, MirStmt, MirType,
+    BinOp, BuildProfile, ExternParamMode, MirConst, MirExpr, MirLValue, MirModule, MirPattern,
+    MirQueryAccess, MirQueryChain, MirResParam, MirSink, MirSpawn, MirStmt, MirType,
 };
 use crate::diagnostic::{Diagnostic, Severity};
 
@@ -1089,7 +1089,38 @@ impl MirVisit for ParBlockerFinder {
                     });
                 }
             }
+            MirExpr::ExternFnCall {
+                args, param_modes, ..
+            } => {
+                for (idx, arg) in args.iter().enumerate() {
+                    if param_modes.get(idx).copied() == Some(ExternParamMode::RefMut) {
+                        match expr_place_root(arg) {
+                            MirExpr::ResRead { .. } => {
+                                self.blocked = true;
+                                return;
+                            }
+                            MirExpr::Local { name, .. } if !self.is_inner_local(name) => {
+                                self.blocked = true;
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.visit_expr(arg);
+                }
+            }
             _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// Peels nested `Field`, `Index`, and 1-lane `Swizzle` projections from `expr` to expose its root place expression.
+fn expr_place_root(mut expr: &MirExpr) -> &MirExpr {
+    loop {
+        match expr {
+            MirExpr::Field { base, .. } | MirExpr::Index { base, .. } => expr = base,
+            MirExpr::Swizzle { base, indices, .. } if indices.len() == 1 => expr = base,
+            _ => return expr,
         }
     }
 }
@@ -1174,6 +1205,25 @@ impl MirVisit for WrittenColsCollector {
             self.written.insert(*col_idx);
         }
         walk_lvalue(self, lv);
+    }
+
+    fn visit_expr(&mut self, expr: &MirExpr) {
+        if let MirExpr::ExternFnCall {
+            args, param_modes, ..
+        } = expr
+        {
+            for (idx, arg) in args.iter().enumerate() {
+                if param_modes.get(idx).copied() == Some(ExternParamMode::RefMut)
+                    && let MirExpr::QueryColRead {
+                        query_idx, col_idx, ..
+                    } = expr_place_root(arg)
+                    && *query_idx == self.qidx
+                {
+                    self.written.insert(*col_idx);
+                }
+            }
+        }
+        walk_expr(self, expr);
     }
 }
 

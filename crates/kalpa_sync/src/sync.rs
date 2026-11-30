@@ -360,25 +360,49 @@ pub(crate) fn sync_lights(mut commands: Commands, mut query: LightSyncQuery) {
         let color = lp.color_bevy();
         let shadows = lp.shadows_enabled != 0;
         match kind {
-            LightKind::Point => apply_or_insert(&mut commands, entity, point, |pl| {
-                pl.color = color;
-                pl.intensity = lp.intensity;
-                pl.range = lp.range;
-                pl.shadow_maps_enabled = shadows;
-            }),
-            LightKind::Directional => apply_or_insert(&mut commands, entity, dir, |dl| {
-                dl.color = color;
-                dl.illuminance = lp.intensity;
-                dl.shadow_maps_enabled = shadows;
-            }),
-            LightKind::Spot => apply_or_insert(&mut commands, entity, spot, |sl| {
-                sl.color = color;
-                sl.intensity = lp.intensity;
-                sl.range = lp.range;
-                sl.inner_angle = lp.inner_angle;
-                sl.outer_angle = lp.outer_angle;
-                sl.shadow_maps_enabled = shadows;
-            }),
+            LightKind::Point => {
+                if dir.is_some() {
+                    commands.entity(entity).try_remove::<DirectionalLight>();
+                }
+                if spot.is_some() {
+                    commands.entity(entity).try_remove::<SpotLight>();
+                }
+                apply_or_insert(&mut commands, entity, point, |pl| {
+                    pl.color = color;
+                    pl.intensity = lp.intensity;
+                    pl.range = lp.range;
+                    pl.shadow_maps_enabled = shadows;
+                });
+            }
+            LightKind::Directional => {
+                if point.is_some() {
+                    commands.entity(entity).try_remove::<PointLight>();
+                }
+                if spot.is_some() {
+                    commands.entity(entity).try_remove::<SpotLight>();
+                }
+                apply_or_insert(&mut commands, entity, dir, |dl| {
+                    dl.color = color;
+                    dl.illuminance = lp.intensity;
+                    dl.shadow_maps_enabled = shadows;
+                });
+            }
+            LightKind::Spot => {
+                if point.is_some() {
+                    commands.entity(entity).try_remove::<PointLight>();
+                }
+                if dir.is_some() {
+                    commands.entity(entity).try_remove::<DirectionalLight>();
+                }
+                apply_or_insert(&mut commands, entity, spot, |sl| {
+                    sl.color = color;
+                    sl.intensity = lp.intensity;
+                    sl.range = lp.range;
+                    sl.inner_angle = lp.inner_angle;
+                    sl.outer_angle = lp.outer_angle;
+                    sl.shadow_maps_enabled = shadows;
+                });
+            }
         }
     }
 }

@@ -568,6 +568,44 @@ mod pbr_coverage {
     }
 
     #[test]
+    fn sync_lights_removes_inactive_light_components_on_kind_switch() {
+        let mut app = headless_sync_app();
+
+        let e = app
+            .world_mut()
+            .spawn(LightParams {
+                kind: 0, // Point
+                ..Default::default()
+            })
+            .id();
+        app.update();
+        assert!(app.world().get::<PointLight>(e).is_some());
+        assert!(app.world().get::<DirectionalLight>(e).is_none());
+        assert!(app.world().get::<SpotLight>(e).is_none());
+
+        // Switch Point -> Directional: PointLight must be removed.
+        app.world_mut().get_mut::<LightParams>(e).expect("lp").kind = 1;
+        app.update();
+        assert!(app.world().get::<PointLight>(e).is_none());
+        assert!(app.world().get::<DirectionalLight>(e).is_some());
+        assert!(app.world().get::<SpotLight>(e).is_none());
+
+        // Switch Directional -> Spot: DirectionalLight must be removed.
+        app.world_mut().get_mut::<LightParams>(e).expect("lp").kind = 2;
+        app.update();
+        assert!(app.world().get::<PointLight>(e).is_none());
+        assert!(app.world().get::<DirectionalLight>(e).is_none());
+        assert!(app.world().get::<SpotLight>(e).is_some());
+
+        // Switch Spot -> Point: SpotLight must be removed.
+        app.world_mut().get_mut::<LightParams>(e).expect("lp").kind = 0;
+        app.update();
+        assert!(app.world().get::<PointLight>(e).is_some());
+        assert!(app.world().get::<DirectionalLight>(e).is_none());
+        assert!(app.world().get::<SpotLight>(e).is_none());
+    }
+
+    #[test]
     fn sync_cameras_handles_order_ortho_and_inplace_updates() {
         let mut app = headless_sync_app();
 
@@ -618,6 +656,7 @@ mod pbr_coverage {
 fn sync_post_process_bloom_tonemapping_and_fog() {
     use bevy_app::prelude::*;
     use bevy_core_pipeline::tonemapping::Tonemapping;
+    #[cfg(feature = "bevy_pbr")]
     use bevy_pbr::{DistanceFog, FogFalloff};
     use bevy_post_process::bloom::Bloom;
     use kalpa_sync::{KalpaSyncPlugin, PostProcessParams};
@@ -644,11 +683,14 @@ fn sync_post_process_bloom_tonemapping_and_fog() {
     assert!((bloom.intensity - 0.42).abs() < 1e-6);
     assert!((bloom.prefilter.threshold - 1.5).abs() < 1e-6);
     assert_eq!(app.world().get::<Tonemapping>(e), Some(&Tonemapping::AgX));
-    let fog = app.world().get::<DistanceFog>(e).expect("fog");
-    assert!(matches!(
-        fog.falloff,
-        FogFalloff::Linear { start, end } if (start - 12.0).abs() < 1e-6 && (end - 80.0).abs() < 1e-6
-    ));
+    #[cfg(feature = "bevy_pbr")]
+    {
+        let fog = app.world().get::<DistanceFog>(e).expect("fog");
+        assert!(matches!(
+            fog.falloff,
+            FogFalloff::Linear { start, end } if (start - 12.0).abs() < 1e-6 && (end - 80.0).abs() < 1e-6
+        ));
+    }
 
     // Disable bloom and fog
     {
@@ -658,6 +700,7 @@ fn sync_post_process_bloom_tonemapping_and_fog() {
     }
     app.update();
     assert!(app.world().get::<Bloom>(e).is_none());
+    #[cfg(feature = "bevy_pbr")]
     assert!(app.world().get::<DistanceFog>(e).is_none());
 }
 
@@ -713,6 +756,38 @@ fn sync_animations_attaches_player_and_transitions() {
 
     assert!(app.world().get::<AnimationPlayer>(e).is_some());
     assert!(app.world().get::<AnimationTransitions>(e).is_some());
+}
+
+#[cfg(feature = "bevy_animation")]
+#[test]
+fn sync_animations_handles_non_finite_and_huge_transition_secs() {
+    use bevy_animation::{AnimationPlayer, graph::AnimationGraph, transition::AnimationTransitions};
+    use bevy_app::prelude::*;
+    use bevy_asset::Assets;
+    use kalpa_sync::{AnimPlayback, KalpaSyncPlugin};
+
+    let mut app = App::new();
+    app.insert_resource(Assets::<AnimationGraph>::default());
+    app.add_plugins(KalpaSyncPlugin);
+
+    let cases = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e25, -3.5];
+    let entities: Vec<_> = cases
+        .iter()
+        .map(|&secs| {
+            app.world_mut()
+                .spawn(AnimPlayback {
+                    transition_secs: secs,
+                    ..Default::default()
+                })
+                .id()
+        })
+        .collect();
+    app.update();
+
+    for e in entities {
+        assert!(app.world().get::<AnimationPlayer>(e).is_some());
+        assert!(app.world().get::<AnimationTransitions>(e).is_some());
+    }
 }
 
 #[cfg(feature = "bevy_sprite")]
@@ -775,6 +850,85 @@ fn sync_sprites_and_atlas_layout_cache() {
     assert_eq!(s1.texture_atlas.as_ref().expect("atlas1").index, 2);
 }
 
+#[cfg(feature = "bevy_sprite")]
+#[test]
+fn sprite_atlas_key_rejects_overflow_and_oversized_grids() {
+    use bevy_app::prelude::*;
+    use bevy_asset::Assets;
+    use bevy_image::TextureAtlasLayout;
+    use bevy_sprite::Sprite;
+    use kalpa_abi::InlineStr;
+    use kalpa_sync::{AtlasLayoutKey, KalpaSyncPlugin, SpriteAssets, SpriteParams};
+
+    // Overflowing pixel extents (would panic in TextureAtlasLayout::from_grid).
+    let overflow_x = SpriteAssets {
+        path: InlineStr::default(),
+        atlas_cols: 2,
+        atlas_rows: 1,
+        tile_size: [u32::MAX, 1],
+    };
+    let overflow_y = SpriteAssets {
+        path: InlineStr::default(),
+        atlas_cols: 1,
+        atlas_rows: 2,
+        tile_size: [1, u32::MAX],
+    };
+    // Oversized grid (> 65_536 tiles; u16::MAX * u16::MAX would OOM).
+    let huge_oom = SpriteAssets {
+        path: InlineStr::default(),
+        atlas_cols: u16::MAX,
+        atlas_rows: u16::MAX,
+        tile_size: [16, 16],
+    };
+    let just_over_cap = SpriteAssets {
+        path: InlineStr::default(),
+        atlas_cols: 256,
+        atlas_rows: 257,
+        tile_size: [16, 16],
+    };
+    let at_cap = SpriteAssets {
+        path: InlineStr::default(),
+        atlas_cols: 256,
+        atlas_rows: 256,
+        tile_size: [16, 16],
+    };
+
+    assert!(AtlasLayoutKey::from_sprite_assets(&overflow_x).is_none());
+    assert!(AtlasLayoutKey::from_sprite_assets(&overflow_y).is_none());
+    assert!(AtlasLayoutKey::from_sprite_assets(&huge_oom).is_none());
+    assert!(AtlasLayoutKey::from_sprite_assets(&just_over_cap).is_none());
+    assert!(AtlasLayoutKey::from_sprite_assets(&at_cap).is_some());
+
+    let mut app = App::new();
+    app.insert_resource(Assets::<TextureAtlasLayout>::default());
+    app.add_plugins(KalpaSyncPlugin);
+
+    let e_overflow = app
+        .world_mut()
+        .spawn((SpriteParams::default(), overflow_x))
+        .id();
+    let e_huge = app
+        .world_mut()
+        .spawn((SpriteParams::default(), huge_oom))
+        .id();
+    app.update();
+
+    assert!(
+        app.world()
+            .get::<Sprite>(e_overflow)
+            .expect("overflow sprite")
+            .texture_atlas
+            .is_none()
+    );
+    assert!(
+        app.world()
+            .get::<Sprite>(e_huge)
+            .expect("huge sprite")
+            .texture_atlas
+            .is_none()
+    );
+}
+
 #[cfg(feature = "bevy_text")]
 #[test]
 fn sync_world_text_attaches_text2d_and_billboard() {
@@ -831,6 +985,96 @@ fn sync_world_text_attaches_text2d_and_billboard() {
         xform.rotation,
         cam_rot
     );
+}
+
+#[cfg(feature = "bevy_text")]
+#[test]
+fn sync_text_billboards_handles_zero_scale_camera_and_avoids_redundant_mutations() {
+    use bevy_app::prelude::*;
+    use bevy_camera::Camera;
+    use bevy_ecs::prelude::*;
+    use bevy_math::{Quat, Vec3};
+    use bevy_transform::TransformPlugin;
+    use bevy_transform::components::{GlobalTransform, Transform};
+    use kalpa_sync::{KalpaSyncPlugin, WorldText};
+
+    // 1. Zero-scale / singular camera GlobalTransform must not panic and falls back to IDENTITY.
+    let mut singular_app = App::new();
+    singular_app.add_plugins(KalpaSyncPlugin);
+    singular_app.world_mut().spawn((
+        Camera::default(),
+        GlobalTransform::from(Transform::from_scale(Vec3::ZERO)),
+    ));
+    let singular_text = singular_app
+        .world_mut()
+        .spawn((
+            WorldText {
+                billboard: 1,
+                ..Default::default()
+            },
+            Transform::from_rotation(Quat::from_rotation_x(0.5)),
+        ))
+        .id();
+    singular_app.update();
+    assert_eq!(
+        singular_app
+            .world()
+            .get::<Transform>(singular_text)
+            .expect("singular text tf")
+            .rotation,
+        Quat::IDENTITY
+    );
+
+    // 2. Ordered before TransformSystems::Propagate so GlobalTransform reflects billboard rotation
+    //    on the same frame, and subsequent frames with unchanged camera rotation do not dirty Transform.
+    let mut app = App::new();
+    app.add_plugins((TransformPlugin, KalpaSyncPlugin));
+
+    // Register the change-tracking system before stepping so its `last_run` tick advances cleanly.
+    #[derive(Resource, Default)]
+    struct ChangedCount(usize);
+    app.init_resource::<ChangedCount>();
+    app.add_systems(
+        Last,
+        |mut count: ResMut<ChangedCount>, q: Query<Ref<Transform>, With<WorldText>>| {
+            for tf in &q {
+                if tf.is_changed() {
+                    count.0 += 1;
+                }
+            }
+        },
+    );
+
+    let cam_rot = Quat::from_rotation_y(0.9);
+    app.world_mut()
+        .spawn((Camera::default(), Transform::from_rotation(cam_rot)));
+    let text_e = app
+        .world_mut()
+        .spawn((
+            WorldText {
+                billboard: 1,
+                ..Default::default()
+            },
+            Transform::default(),
+        ))
+        .id();
+
+    // First update propagates camera Transform -> GlobalTransform; second aligns billboard before Propagate.
+    app.update();
+    app.update();
+
+    let propagated_rot = app
+        .world()
+        .get::<GlobalTransform>(text_e)
+        .expect("billboard global")
+        .to_scale_rotation_translation()
+        .1;
+    assert!(propagated_rot.abs_diff_eq(cam_rot, 1e-4));
+
+    // Third update with unchanged camera rotation must NOT mark billboard Transform changed.
+    app.world_mut().resource_mut::<ChangedCount>().0 = 0;
+    app.update();
+    assert_eq!(app.world().resource::<ChangedCount>().0, 0);
 }
 
 #[cfg(feature = "bevy_audio")]
@@ -891,6 +1135,33 @@ fn sync_audio_emitter_and_play_sound_message() {
         .filter(|(_, s)| matches!(s.mode, PlaybackMode::Despawn))
         .collect();
     assert_eq!(spawned.len(), 1);
+
+    // Changing AudioAsset path updates AudioPlayer handle; clearing path removes AudioPlayer.
+    let first_handle = app
+        .world()
+        .get::<AudioPlayer>(emitter_e)
+        .expect("initial player")
+        .0
+        .id();
+    app.world_mut()
+        .get_mut::<AudioAsset>(emitter_e)
+        .expect("asset")
+        .path = InlineStr::from_str_trunc("audio/battle.ogg");
+    app.update();
+    let second_handle = app
+        .world()
+        .get::<AudioPlayer>(emitter_e)
+        .expect("updated player")
+        .0
+        .id();
+    assert_ne!(first_handle, second_handle);
+
+    app.world_mut()
+        .get_mut::<AudioAsset>(emitter_e)
+        .expect("asset")
+        .path = InlineStr::default();
+    app.update();
+    assert!(app.world().get::<AudioPlayer>(emitter_e).is_none());
 }
 
 #[cfg(feature = "bevy_picking")]
@@ -963,6 +1234,15 @@ fn sync_picking_tags_and_forwards_pointer_events() {
         .world()
         .resource::<bevy_ecs::message::Messages<KalpaPointerEvent>>();
     assert_eq!(msgs.len(), 3);
+
+    // Standalone KalpaSyncPlugin clears PendingPointerEvents in `Last` so it never leaks unboundedly.
+    app.update();
+    assert!(
+        app.world()
+            .resource::<PendingPointerEvents>()
+            .events
+            .is_empty()
+    );
 }
 
 #[cfg(feature = "bevy_camera_controller")]
@@ -1013,4 +1293,74 @@ fn sync_camera_controllers_flycam_and_pan_orbit() {
         .enabled = 0;
     app.update();
     assert!(app.world().get::<FreeCamera>(fly_e).is_none());
+}
+
+#[cfg(feature = "bevy_camera_controller")]
+#[test]
+fn sync_pan_orbit_clamps_non_finite_zoom_and_huge_smoothing() {
+    use core::time::Duration;
+
+    use bevy_app::prelude::*;
+    use bevy_camera_controller::pan_orbit_camera::prelude::PanOrbitCamera;
+    use kalpa_sync::{KalpaSyncPlugin, PanOrbitParams};
+
+    let mut app = App::new();
+    app.add_plugins(KalpaSyncPlugin);
+
+    let e_zero_inf = app
+        .world_mut()
+        .spawn(PanOrbitParams {
+            min_zoom: 0.0,
+            max_zoom: 0.0,
+            smoothing_ms: f32::INFINITY,
+            ..Default::default()
+        })
+        .id();
+    let e_neg_nan_huge = app
+        .world_mut()
+        .spawn(PanOrbitParams {
+            min_zoom: -5.0,
+            max_zoom: f32::NAN,
+            smoothing_ms: 1e25,
+            ..Default::default()
+        })
+        .id();
+    let e_nan_all = app
+        .world_mut()
+        .spawn(PanOrbitParams {
+            min_zoom: f32::NAN,
+            max_zoom: -1.0,
+            smoothing_ms: f32::NAN,
+            ..Default::default()
+        })
+        .id();
+
+    app.update();
+
+    let poc0 = app.world().get::<PanOrbitCamera>(e_zero_inf).expect("poc0");
+    assert!(poc0.zoom_limits.min_size_per_pixel.is_finite());
+    assert!(poc0.zoom_limits.max_size_per_pixel.is_finite());
+    assert!(poc0.zoom_limits.min_size_per_pixel >= 1e-9 - 1e-15);
+    assert!(poc0.zoom_limits.min_size_per_pixel <= poc0.zoom_limits.max_size_per_pixel);
+    assert_eq!(poc0.smoothing.orbit, Duration::ZERO);
+    assert_eq!(poc0.smoothing.pan, Duration::ZERO);
+    assert_eq!(poc0.smoothing.zoom, Duration::ZERO);
+
+    let poc1 = app
+        .world()
+        .get::<PanOrbitCamera>(e_neg_nan_huge)
+        .expect("poc1");
+    assert!(poc1.zoom_limits.min_size_per_pixel.is_finite());
+    assert!(poc1.zoom_limits.max_size_per_pixel.is_finite());
+    assert!(poc1.zoom_limits.min_size_per_pixel <= poc1.zoom_limits.max_size_per_pixel);
+    assert!(poc1.smoothing.orbit <= Duration::from_secs(60));
+    assert!(poc1.smoothing.zoom <= Duration::from_secs(120));
+
+    let poc2 = app.world().get::<PanOrbitCamera>(e_nan_all).expect("poc2");
+    assert!(poc2.zoom_limits.min_size_per_pixel.is_finite());
+    assert!(poc2.zoom_limits.max_size_per_pixel.is_finite());
+    assert!(poc2.zoom_limits.min_size_per_pixel <= poc2.zoom_limits.max_size_per_pixel);
+    assert_eq!(poc2.smoothing.orbit, Duration::ZERO);
+    assert_eq!(poc2.smoothing.pan, Duration::ZERO);
+    assert_eq!(poc2.smoothing.zoom, Duration::ZERO);
 }

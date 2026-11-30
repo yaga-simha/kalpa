@@ -836,9 +836,9 @@ schedule Update { run_fuel_limited }
         let mut q = w.query::<&ShaderUniforms>();
         q.iter(w).map(|u| u.params[0][0]).sum()
     };
-    assert!(
-        total <= 27.0 && total > 0.0,
-        "expected fuel-bounded sum in (0, 27], got {total}"
+    assert_eq!(
+        total, 24.0,
+        "expected exact 8-iteration @fuel(8) budget across 3 parallel entities (3 * 8 = 24), got {total}"
     );
     if let Some(ring) = app.world().get_resource::<LogRingBuffer>()
         && !ring.is_empty()

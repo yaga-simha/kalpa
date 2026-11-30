@@ -113,6 +113,13 @@ pub(crate) fn sync_fly_cam(
     }
 }
 
+/// Minimum finite world-units-per-pixel zoom limit.
+const MIN_ZOOM_FLOOR: f32 = 1e-9;
+/// Default upper zoom limit when script supplies a non-finite `max_zoom`.
+const DEFAULT_MAX_ZOOM: f32 = 1e6;
+/// Maximum finite camera smoothing window in milliseconds (`60 s`).
+const MAX_SMOOTHING_MS: f32 = 60_000.0;
+
 /// Synchronizes changed [`PanOrbitParams`] into [`PanOrbitCamera`].
 pub(crate) fn sync_pan_orbit_cam(
     mut commands: Commands,
@@ -132,12 +139,29 @@ pub(crate) fn sync_pan_orbit_cam(
         apply_or_insert(&mut commands, entity, existing, |poc| {
             poc.sensitivity.orbit = Vec2::from_array(pp.orbit_sensitivity);
             poc.sensitivity.zoom = pp.zoom_sensitivity;
-            poc.zoom_limits.min_size_per_pixel = pp.min_zoom.max(1e-9) as f64;
-            poc.zoom_limits.max_size_per_pixel = pp.max_zoom.max(pp.min_zoom) as f64;
-            let ms = pp.smoothing_ms.max(0.0);
-            poc.smoothing.orbit = Duration::from_secs_f32(ms / 1000.0);
-            poc.smoothing.pan = Duration::from_secs_f32(ms / 3000.0);
-            poc.smoothing.zoom = Duration::from_secs_f32(ms * 2.0 / 1000.0);
+            let min_zoom = if pp.min_zoom.is_finite() {
+                pp.min_zoom.max(MIN_ZOOM_FLOOR)
+            } else {
+                MIN_ZOOM_FLOOR
+            };
+            let max_zoom = if pp.max_zoom.is_finite() {
+                pp.max_zoom.max(min_zoom)
+            } else {
+                DEFAULT_MAX_ZOOM.max(min_zoom)
+            };
+            poc.zoom_limits.min_size_per_pixel = min_zoom as f64;
+            poc.zoom_limits.max_size_per_pixel = max_zoom as f64;
+            let ms = if pp.smoothing_ms.is_finite() {
+                pp.smoothing_ms.clamp(0.0, MAX_SMOOTHING_MS)
+            } else {
+                0.0
+            };
+            poc.smoothing.orbit =
+                Duration::try_from_secs_f32(ms / 1000.0).unwrap_or(Duration::ZERO);
+            poc.smoothing.pan =
+                Duration::try_from_secs_f32(ms / 3000.0).unwrap_or(Duration::ZERO);
+            poc.smoothing.zoom =
+                Duration::try_from_secs_f32(ms / 500.0).unwrap_or(Duration::ZERO);
             poc.enabled_motion.pan = active && pp.allow_pan != 0;
             poc.enabled_motion.orbit = active && pp.allow_orbit != 0;
             poc.enabled_motion.zoom = active && pp.allow_zoom != 0;

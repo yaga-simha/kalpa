@@ -68,7 +68,7 @@ pub use sprite::{AtlasLayoutCache, AtlasLayoutKey, SpriteAssets, SpriteParams};
 pub use text::{FontAsset, WorldText};
 
 #[allow(unused_imports)]
-use bevy_app::{App, Plugin, PostUpdate};
+use bevy_app::{App, Last, Plugin, PostUpdate};
 #[cfg(feature = "bevy_pbr")]
 use bevy_asset::AssetServer;
 #[cfg(feature = "bevy_camera")]
@@ -622,7 +622,10 @@ impl Plugin for KalpaSyncPlugin {
         #[cfg(feature = "bevy_text")]
         app.add_systems(
             PostUpdate,
-            (text::sync_world_text, text::sync_text_billboards),
+            (
+                text::sync_world_text,
+                text::sync_text_billboards.before(bevy_transform::TransformSystems::Propagate),
+            ),
         );
 
         #[cfg(feature = "bevy_audio")]
@@ -639,7 +642,8 @@ impl Plugin for KalpaSyncPlugin {
             .add_observer(picking::on_pointer_click)
             .add_observer(picking::on_pointer_over)
             .add_observer(picking::on_pointer_out)
-            .add_systems(PostUpdate, picking::sync_pickables);
+            .add_systems(PostUpdate, picking::sync_pickables)
+            .add_systems(Last, picking::clear_pending_pointer_events);
 
         #[cfg(feature = "bevy_camera_controller")]
         app.add_systems(

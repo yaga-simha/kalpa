@@ -7,12 +7,13 @@ use core::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use bevy::ecs::change_detection::Tick;
-use bevy::prelude::{App, Entity, Transform, Vec3};
+use bevy::prelude::{App, Component, Entity, Transform, Vec3};
 use kalpa_abi::{
-    ABI_VERSION, CHUNK_STOP, COL_FLAG_READ, COL_FLAG_WRITE, ChunkView, CmdBatchComp, CmdComp,
-    CmdWriter, ComponentDesc, EntityBits, EntityTarget, FOR_EACH_SEQ, HandleId, KalpaCmd,
-    KalpaResult, ModuleDesc, QUERY_KIND_MESSAGE, RESOLVE_KIND_COMP, RESOLVE_KIND_RES, StrView,
-    SysCtx, SystemDesc, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TransformLayout,
+    ABI_VERSION, CHUNK_STOP, COL_FLAG_READ, COL_FLAG_SPARSE, COL_FLAG_WRITE, ChunkView,
+    CmdBatchComp, CmdComp, CmdWriter, ComponentDesc, EntityBits, EntityTarget, FOR_EACH_PAR,
+    FOR_EACH_SEQ, HandleId, KalpaCmd, KalpaResult, ModuleDesc, QUERY_KIND_MESSAGE,
+    QUERY_KIND_RELATION_TARGET, RESOLVE_KIND_COMP, RESOLVE_KIND_RES, StrView, SysCtx, SystemDesc,
+    TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH, TERM_FILTER_WITHOUT, TransformLayout,
 };
 use parking_lot::Mutex;
 
@@ -22,6 +23,7 @@ use super::chunk_push::{
 };
 use super::cmd_replay::replay_cmd_slabs;
 use super::host_api::{HOST_API, HostCtxData, LoadCtxData, ModCtxData};
+use super::lifecycle_ffi::{ModuleBackend, run_module_init_with_and_commit};
 use super::mod_heap::ModHeap;
 use super::registry::{DynamicMessageQueues, HandleKind, KalpaHostRegistry, MessageCursorKey};
 use crate::types::TransformLayoutRes;
@@ -194,8 +196,14 @@ fn miri_cmd_buf_16b_replay_and_malformed_slabs() {
         _pad: 0,
     };
 
+    let reg_during_init = core::sync::atomic::AtomicPtr::new(
+        world
+            .get_resource::<KalpaHostRegistry>()
+            .map_or(ptr::null_mut(), |r| ptr::from_ref(r).cast_mut()),
+    );
     let mut load_data = LoadCtxData {
         world,
+        registry_during_init: &reg_during_init,
         staged: None,
         last_error: None,
     };
@@ -409,6 +417,7 @@ fn miri_chunk_view_col_view_tick_casting_and_entity_get() {
     {
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
             mod_name: "formal",
             sys_name: "tick_test",
             last_run,
@@ -444,6 +453,7 @@ fn miri_chunk_view_col_view_tick_casting_and_entity_get() {
     {
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
             mod_name: "formal",
             sys_name: "tick_test",
             last_run: this_run,
@@ -474,6 +484,7 @@ fn miri_chunk_view_col_view_tick_casting_and_entity_get() {
     {
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
             mod_name: "formal",
             sys_name: "entity_get_test",
             last_run: this_run2,
@@ -506,6 +517,7 @@ fn miri_chunk_view_col_view_tick_casting_and_entity_get() {
     {
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
             mod_name: "formal",
             sys_name: "stop_test",
             last_run: Tick::new(0),
@@ -605,6 +617,7 @@ fn miri_dynamic_message_queue_double_buffer_cursors() {
     {
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
             mod_name: "formal",
             sys_name: "msg_reader",
             last_run: Tick::new(0),
@@ -642,6 +655,7 @@ fn miri_dynamic_message_queue_double_buffer_cursors() {
     {
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
             mod_name: "formal",
             sys_name: "msg_reader",
             last_run: this_run,
@@ -744,6 +758,7 @@ fn miri_and_randomize_layout_transform_layout_slot4() {
     {
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
             mod_name: "formal",
             sys_name: "transform_layout_check",
             last_run: Tick::new(0),
@@ -786,6 +801,1032 @@ fn miri_and_randomize_layout_transform_layout_slot4() {
         world.get::<Transform>(e).map(|t| t.translation),
         Some(Vec3::new(10.0, 2.0, 3.0))
     );
+}
+
+// ============================================================================
+// 5b. Regression Harnesses for Runtime Soundness Fixes (Bugs #1, #2, #3, #5, #6)
+// ============================================================================
+
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[repr(C)]
+struct DensePos(f32);
+
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
+#[component(storage = "SparseSet")]
+#[repr(C)]
+struct SparseFlag(u32);
+
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
+struct FilterInclude;
+
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
+struct FilterExclude;
+
+/// Bug #1 regression: Slot 6 `cmd_flush_or_grow(chunk.sys_ctx, chunk.cmd_buf, min_bytes)` where
+/// `chunk.cmd_buf` points directly at `(*worker).cmd_buf` MUST NOT trigger Stacked/Tree Borrows
+/// `&mut` aliasing UB under Miri, including across reallocation.
+#[test]
+fn miri_slot6_cmd_flush_or_grow_chunk_view_no_aliasing() {
+    unsafe extern "C" fn grow_from_chunk_cb(chunk: *const ChunkView, user_data: *mut c_void) -> u64 {
+        // SAFETY: `chunk` is a valid host `ChunkView` and `user_data` points to `HandleId`.
+        unsafe {
+            let c = &*chunk;
+            let comp_h = *user_data.cast::<HandleId>();
+            let grow_fn = HOST_API.cmd_flush_or_grow.expect("slot 6");
+            // Initial grow directly through `c.cmd_buf` (aliases `worker.cmd_buf`).
+            assert_eq!(grow_fn(c.sys_ctx, c.cmd_buf, 128), KalpaResult::OK);
+            {
+                let mut writer = CmdWriter::from_cmd_buf(&mut *c.cmd_buf).expect("writer 1");
+                writer
+                    .write(KalpaCmd::Spawn {
+                        parent: EntityTarget::Root,
+                        temp_slot: 0,
+                        comps: &[CmdComp {
+                            comp: comp_h,
+                            align: 4,
+                            bytes: &42.0f32.to_ne_bytes(),
+                        }],
+                    })
+                    .expect("spawn 1");
+            }
+            // Second grow forces slab reallocation (> 4096 B) through the same aliased `c.cmd_buf`.
+            assert_eq!(grow_fn(c.sys_ctx, c.cmd_buf, 8192), KalpaResult::OK);
+            {
+                let mut writer = CmdWriter::from_cmd_buf(&mut *c.cmd_buf).expect("writer 2");
+                writer
+                    .write(KalpaCmd::Spawn {
+                        parent: EntityTarget::Root,
+                        temp_slot: 0,
+                        comps: &[CmdComp {
+                            comp: comp_h,
+                            align: 4,
+                            bytes: &99.0f32.to_ne_bytes(),
+                        }],
+                    })
+                    .expect("spawn 2");
+            }
+        }
+        0
+    }
+
+    let mut app = init_test_world();
+    let world = app.world_mut();
+    let pos_cid = world.register_component::<DensePos>();
+    let _seed = world.spawn(DensePos(1.0)).id();
+
+    // Register a dynamic POD component for spawned entities so replay inserts it cleanly.
+    let comp_name = "AliasSpawned";
+    let comp_desc = ComponentDesc {
+        name: StrView {
+            ptr: comp_name.as_ptr(),
+            len: comp_name.len(),
+        },
+        schema_hash: 0xAA11_5501,
+        size: 4,
+        align: 4,
+        flags: 0,
+        field_count: 0,
+        fields: ptr::null(),
+        default_bytes: ptr::null(),
+        required_comps: ptr::null(),
+        required_count: 0,
+    };
+    let mod_name = "slot6_alias_mod";
+    let md = ModuleDesc {
+        struct_size: size_of::<ModuleDesc>() as u32,
+        abi_version: ABI_VERSION,
+        name: StrView {
+            ptr: mod_name.as_ptr(),
+            len: mod_name.len(),
+        },
+        components: &comp_desc,
+        component_count: 1,
+        states: ptr::null(),
+        state_count: 0,
+        systems: ptr::null(),
+        system_count: 0,
+        observers: ptr::null(),
+        observer_count: 0,
+        exports: ptr::null(),
+        export_count: 0,
+        _pad: 0,
+    };
+    let reg_ptr = core::sync::atomic::AtomicPtr::new(
+        world
+            .get_resource::<KalpaHostRegistry>()
+            .map_or(ptr::null_mut(), |r| ptr::from_ref(r).cast_mut()),
+    );
+    let mut load_data = LoadCtxData {
+        world,
+        registry_during_init: &reg_ptr,
+        staged: None,
+        last_error: None,
+    };
+    // SAFETY: `load_data` and `&md` are valid aligned stack structs.
+    let reg_rc = unsafe {
+        (HOST_API.register_module.expect("slot 0"))(ptr::from_mut(&mut load_data).cast(), &md)
+    };
+    assert_eq!(reg_rc, KalpaResult::OK);
+    let mut spawned_h = world
+        .resource::<KalpaHostRegistry>()
+        .resolve(HandleKind::Component, comp_name, 0)
+        .expect("AliasSpawned handle");
+    let spawned_cid = world
+        .resource::<KalpaHostRegistry>()
+        .get(spawned_h)
+        .and_then(|e| e.comp_id)
+        .expect("cid");
+
+    let queries = [CompiledQuery {
+        kind: 0,
+        schema_hash: 0,
+        terms: vec![CompiledQueryTerm {
+            handle: HandleId(1),
+            comp_id: Some(pos_cid),
+            stride: 4,
+            is_sparse: false,
+            flags: COL_FLAG_READ,
+        }],
+        data_term_indices: vec![0],
+    }];
+
+    let faulted = AtomicBool::new(false);
+    let this_run = world.increment_change_tick();
+    let slabs = {
+        let shared = SharedSysData {
+            world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
+            mod_name: "formal",
+            sys_name: "slot6_alias",
+            last_run: Tick::new(0),
+            this_run,
+            queries: &queries,
+            resources: &[],
+            exported_fns: &[],
+            faulted: &faulted,
+            worker_cmds: Mutex::new(Vec::new()),
+        };
+        shared.exec_with_worker(|sys_ctx| {
+            // SAFETY: `sys_ctx` is a live stack `WorkerSysCtx` and `spawned_h` outlives the call.
+            let rc = unsafe {
+                (HOST_API.for_each_chunk.expect("slot 2"))(
+                    sys_ctx,
+                    0,
+                    FOR_EACH_SEQ,
+                    grow_from_chunk_cb,
+                    ptr::from_mut(&mut spawned_h).cast(),
+                )
+            };
+            assert_eq!(rc, KalpaResult::OK);
+        })
+    };
+    replay_cmd_slabs(world, slabs, 0);
+
+    let count: usize = world
+        .archetypes()
+        .iter()
+        .filter(|a| a.contains(spawned_cid))
+        .map(|a| a.len() as usize)
+        .sum();
+    assert_eq!(count, 2);
+}
+
+/// Bug #2 regression: Slot 1 `resolve_handle` called AFTER Slot 0 `register_module` (which
+/// temporarily takes `KalpaHostRegistry` via `try_resource_scope`) MUST see a freshly refreshed
+/// pointer with valid Miri provenance; and missing `KalpaHostRegistry` returns `ERR_NOT_FOUND`
+/// without panicking.
+#[test]
+fn miri_slot1_resolve_handle_after_slot0_register_module() {
+    let mut app = init_test_world();
+    let world = app.world_mut();
+
+    let res = run_module_init_with_and_commit(
+        world,
+        64 * 1024,
+        ModuleBackend::Dummy,
+        |api, load_ctx, host_ctx, _mod_ctx| {
+            // SAFETY: Host passes valid `api`, `load_ctx`, and `host_ctx` during init.
+            unsafe {
+                let resolve = (*api).resolve_handle.expect("slot 1");
+                let register = (*api).register_module.expect("slot 0");
+
+                // 1. Resolve built-in BEFORE Slot 0.
+                let tf_name = "Transform";
+                let mut tf_h = HandleId::INVALID;
+                assert_eq!(
+                    resolve(
+                        host_ctx,
+                        RESOLVE_KIND_COMP,
+                        StrView {
+                            ptr: tf_name.as_ptr(),
+                            len: tf_name.len(),
+                        },
+                        0,
+                        &mut tf_h,
+                    ),
+                    KalpaResult::OK
+                );
+                assert_ne!(tf_h, HandleId::INVALID);
+
+                // 2. Register a new component via Slot 0 (invokes `try_resource_scope`).
+                let comp_name = "FreshPostRegComp";
+                let comp_desc = ComponentDesc {
+                    name: StrView {
+                        ptr: comp_name.as_ptr(),
+                        len: comp_name.len(),
+                    },
+                    schema_hash: 0x1234_5678,
+                    size: 4,
+                    align: 4,
+                    flags: 0,
+                    field_count: 0,
+                    fields: ptr::null(),
+                    default_bytes: ptr::null(),
+                    required_comps: ptr::null(),
+                    required_count: 0,
+                };
+                let mod_name = "slot1_prov_mod";
+                let md = ModuleDesc {
+                    struct_size: size_of::<ModuleDesc>() as u32,
+                    abi_version: ABI_VERSION,
+                    name: StrView {
+                        ptr: mod_name.as_ptr(),
+                        len: mod_name.len(),
+                    },
+                    components: &comp_desc,
+                    component_count: 1,
+                    states: ptr::null(),
+                    state_count: 0,
+                    systems: ptr::null(),
+                    system_count: 0,
+                    observers: ptr::null(),
+                    observer_count: 0,
+                    exports: ptr::null(),
+                    export_count: 0,
+                    _pad: 0,
+                };
+                assert_eq!(register(load_ctx, &md), KalpaResult::OK);
+
+                // 3. Resolve BOTH the newly registered component and `Transform` AFTER Slot 0.
+                let mut new_h = HandleId::INVALID;
+                assert_eq!(
+                    resolve(
+                        host_ctx,
+                        RESOLVE_KIND_COMP,
+                        StrView {
+                            ptr: comp_name.as_ptr(),
+                            len: comp_name.len(),
+                        },
+                        0x1234_5678,
+                        &mut new_h,
+                    ),
+                    KalpaResult::OK
+                );
+                assert_ne!(new_h, HandleId::INVALID);
+
+                let mut tf_h2 = HandleId::INVALID;
+                assert_eq!(
+                    resolve(
+                        host_ctx,
+                        RESOLVE_KIND_COMP,
+                        StrView {
+                            ptr: tf_name.as_ptr(),
+                            len: tf_name.len(),
+                        },
+                        0,
+                        &mut tf_h2,
+                    ),
+                    KalpaResult::OK
+                );
+                assert_eq!(tf_h2, tf_h);
+            }
+            KalpaResult::OK
+        },
+    );
+    assert!(res.is_ok());
+
+    // Missing `KalpaHostRegistry` must return `ERR_NOT_FOUND` cleanly (no `resource_scope` panic).
+    let mut bare_world = bevy::prelude::World::new();
+    let null_reg = core::sync::atomic::AtomicPtr::new(ptr::null_mut());
+    let mut load_data = LoadCtxData {
+        world: &mut bare_world,
+        registry_during_init: &null_reg,
+        staged: None,
+        last_error: None,
+    };
+    let mod_name = "bare_mod";
+    let md = ModuleDesc {
+        struct_size: size_of::<ModuleDesc>() as u32,
+        abi_version: ABI_VERSION,
+        name: StrView {
+            ptr: mod_name.as_ptr(),
+            len: mod_name.len(),
+        },
+        components: ptr::null(),
+        component_count: 0,
+        states: ptr::null(),
+        state_count: 0,
+        systems: ptr::null(),
+        system_count: 0,
+        observers: ptr::null(),
+        observer_count: 0,
+        exports: ptr::null(),
+        export_count: 0,
+        _pad: 0,
+    };
+    // SAFETY: `load_data` and `&md` are valid aligned stack structs.
+    let rc = unsafe { (HOST_API.register_module.expect("slot 0"))(ptr::from_mut(&mut load_data).cast(), &md) };
+    assert_eq!(rc, KalpaResult::ERR_NOT_FOUND);
+}
+
+/// Bug #3 regression: Interleaved archetypes sharing the same Bevy `TableId` (`(DensePos, SparseFlag)`
+/// vs `(DensePos)`) MUST respect archetype boundaries, never pass null sparse pointers for non-optional
+/// `@sparse` queries, and propagate `@sparse` `changed_ticks` back into `ComponentSparseSet`.
+#[test]
+fn miri_sparse_archetype_boundaries_and_ticks() {
+    unsafe extern "C" fn visit_pos_and_sparse(
+        chunk: *const ChunkView,
+        user_data: *mut c_void,
+    ) -> u64 {
+        // SAFETY: Host passes valid `ChunkView` and `&mut Vec<(EntityBits, f32, u32)>`.
+        unsafe {
+            let c = &*chunk;
+            let out = &mut *user_data.cast::<Vec<(EntityBits, f32, u32)>>();
+            let cols = core::slice::from_raw_parts(c.cols, c.col_count as usize);
+            assert_eq!(cols[0].flags & COL_FLAG_SPARSE, 0);
+            assert_ne!(cols[1].flags & COL_FLAG_SPARSE, 0);
+            assert!(!cols[1].changed_ticks.is_null());
+            let mut dirty = 0u64;
+            for i in 0..c.len {
+                let ent = *c.entities.add(i);
+                let pos = ptr::read_unaligned(cols[0].ptr.add(i * 4).cast::<f32>());
+                let sp_ptr =
+                    ptr::read_unaligned(cols[1].ptr.add(i * size_of::<*mut u8>()).cast::<*mut u8>());
+                assert!(
+                    !sp_ptr.is_null(),
+                    "non-optional @sparse column must never contain null pointers"
+                );
+                let val = ptr::read_unaligned(sp_ptr.cast::<u32>());
+                out.push((ent, pos, val));
+                if val == 100 {
+                    ptr::write_unaligned(sp_ptr.cast::<u32>(), 101);
+                    *cols[1].changed_ticks.add(i) = c.this_run_tick;
+                    dirty |= 1u64 << 1;
+                }
+            }
+            dirty
+        }
+    }
+
+    unsafe extern "C" fn collect_entities_cb(
+        chunk: *const ChunkView,
+        user_data: *mut c_void,
+    ) -> u64 {
+        // SAFETY: Host passes valid `ChunkView` and `&mut Vec<EntityBits>`.
+        unsafe {
+            let c = &*chunk;
+            let out = &mut *user_data.cast::<Vec<EntityBits>>();
+            for i in 0..c.len {
+                out.push(*c.entities.add(i));
+            }
+        }
+        0
+    }
+
+    let mut app = init_test_world();
+    let world = app.world_mut();
+    let pos_cid = world.register_component::<DensePos>();
+    let sparse_cid = world.register_component::<SparseFlag>();
+
+    // Interleave rows in the SAME Bevy Table: [e0: +Sparse, e1: -Sparse, e2: +Sparse].
+    let e0 = world.spawn((DensePos(1.0), SparseFlag(100))).id();
+    let e1 = world.spawn(DensePos(2.0)).id();
+    let e2 = world.spawn((DensePos(3.0), SparseFlag(200))).id();
+    assert_eq!(
+        world.get_entity(e0).unwrap().archetype().table_id(),
+        world.get_entity(e1).unwrap().archetype().table_id(),
+        "e0 and e1 must share the same TableId to exercise archetype splitting"
+    );
+
+    let q_both = CompiledQuery {
+        kind: 0,
+        schema_hash: 0,
+        terms: vec![
+            CompiledQueryTerm {
+                handle: HandleId(1),
+                comp_id: Some(pos_cid),
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ,
+            },
+            CompiledQueryTerm {
+                handle: HandleId(2),
+                comp_id: Some(sparse_cid),
+                stride: 4,
+                is_sparse: true,
+                flags: COL_FLAG_READ | COL_FLAG_WRITE,
+            },
+        ],
+        data_term_indices: vec![0, 1],
+    };
+    let q_without_sparse = CompiledQuery {
+        kind: 0,
+        schema_hash: 0,
+        terms: vec![
+            CompiledQueryTerm {
+                handle: HandleId(1),
+                comp_id: Some(pos_cid),
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ,
+            },
+            CompiledQueryTerm {
+                handle: HandleId(2),
+                comp_id: Some(sparse_cid),
+                stride: 4,
+                is_sparse: true,
+                flags: TERM_FILTER_WITHOUT,
+            },
+        ],
+        data_term_indices: vec![0],
+    };
+
+    let queries = [q_both, q_without_sparse];
+    let faulted = AtomicBool::new(false);
+    let last_run = world.increment_change_tick();
+    let this_run = world.increment_change_tick();
+    let mut visited = Vec::<(EntityBits, f32, u32)>::new();
+    let mut without_ents = Vec::<EntityBits>::new();
+    {
+        let shared = SharedSysData {
+            world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
+            mod_name: "formal",
+            sys_name: "sparse_arch",
+            last_run,
+            this_run,
+            queries: &queries,
+            resources: &[],
+            exported_fns: &[],
+            faulted: &faulted,
+            worker_cmds: Mutex::new(Vec::new()),
+        };
+        let _ = shared.exec_with_worker(|sys_ctx| {
+            // SAFETY: `sys_ctx` is a live `WorkerSysCtx`.
+            let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+            assert_eq!(
+                for_each_chunk_impl(
+                    worker,
+                    0,
+                    FOR_EACH_SEQ,
+                    visit_pos_and_sparse,
+                    ptr::from_mut(&mut visited).cast(),
+                ),
+                KalpaResult::OK
+            );
+            assert_eq!(
+                for_each_chunk_impl(
+                    worker,
+                    1,
+                    FOR_EACH_SEQ,
+                    collect_entities_cb,
+                    ptr::from_mut(&mut without_ents).cast(),
+                ),
+                KalpaResult::OK
+            );
+        });
+    }
+
+    // Only e0 and e2 were visited by (&DensePos, &mut SparseFlag); only e1 by (&DensePos, Without<SparseFlag>).
+    assert_eq!(
+        visited,
+        vec![
+            (EntityBits(e0.to_bits()), 1.0, 100),
+            (EntityBits(e2.to_bits()), 3.0, 200),
+        ]
+    );
+    assert_eq!(without_ents, vec![EntityBits(e1.to_bits())]);
+
+    // Sparse change tick propagation: ONLY e0 (which wrote `changed_ticks[i] = this_run`) is newer than `last_run`.
+    let t0 = world
+        .get_entity(e0)
+        .unwrap()
+        .get_change_ticks::<SparseFlag>()
+        .unwrap();
+    let t2 = world
+        .get_entity(e2)
+        .unwrap()
+        .get_change_ticks::<SparseFlag>()
+        .unwrap();
+    assert!(t0.changed.is_newer_than(last_run, this_run));
+    assert!(!t2.changed.is_newer_than(last_run, this_run));
+}
+
+/// Bug #5 regression: Nested `for_each_chunk` called from inside an outer `@sparse` callback MUST
+/// NOT reallocate or clobber the outer callback's `sparse_gather` / tick scratch buffers.
+#[test]
+fn miri_nested_for_each_chunk_preserves_outer_scratch() {
+    unsafe extern "C" fn inner_cb(chunk: *const ChunkView, user_data: *mut c_void) -> u64 {
+        // SAFETY: Host passes valid `ChunkView` and `&mut usize`.
+        unsafe {
+            let c = &*chunk;
+            *user_data.cast::<usize>() += c.len;
+        }
+        0
+    }
+
+    unsafe extern "C" fn outer_cb(chunk: *const ChunkView, user_data: *mut c_void) -> u64 {
+        // SAFETY: Host passes valid `ChunkView` and `&mut (usize, Vec<u32>)`.
+        unsafe {
+            let c = &*chunk;
+            let state = &mut *user_data.cast::<(usize, Vec<u32>)>();
+            let cols = core::slice::from_raw_parts(c.cols, c.col_count as usize);
+            // Trigger nested `for_each_chunk` on the same `@sparse` query (which touches `worker.sparse_gather`).
+            let rc = (HOST_API.for_each_chunk.expect("slot 2"))(
+                c.sys_ctx,
+                0,
+                FOR_EACH_SEQ,
+                inner_cb,
+                ptr::from_mut(&mut state.0).cast(),
+            );
+            assert_eq!(rc, KalpaResult::OK);
+            // Outer `cols[0].ptr` (sparse gather) and `changed_ticks` MUST still be live and uncorrupted!
+            for i in 0..c.len {
+                let p =
+                    ptr::read_unaligned(cols[0].ptr.add(i * size_of::<*mut u8>()).cast::<*mut u8>());
+                state.1.push(ptr::read_unaligned(p.cast::<u32>()));
+                *cols[0].changed_ticks.add(i) = c.this_run_tick;
+            }
+        }
+        1u64 << 0
+    }
+
+    let mut app = init_test_world();
+    let world = app.world_mut();
+    let sparse_cid = world.register_component::<SparseFlag>();
+    let _e0 = world.spawn((DensePos(1.0), SparseFlag(7))).id();
+    let _e1 = world.spawn((DensePos(2.0), SparseFlag(8))).id();
+
+    let queries = [CompiledQuery {
+        kind: 0,
+        schema_hash: 0,
+        terms: vec![CompiledQueryTerm {
+            handle: HandleId(1),
+            comp_id: Some(sparse_cid),
+            stride: 4,
+            is_sparse: true,
+            flags: COL_FLAG_READ | COL_FLAG_WRITE,
+        }],
+        data_term_indices: vec![0],
+    }];
+
+    let faulted = AtomicBool::new(false);
+    let this_run = world.increment_change_tick();
+    let mut state = (0usize, Vec::<u32>::new());
+    {
+        let shared = SharedSysData {
+            world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
+            mod_name: "formal",
+            sys_name: "nested_sparse",
+            last_run: Tick::new(0),
+            this_run,
+            queries: &queries,
+            resources: &[],
+            exported_fns: &[],
+            faulted: &faulted,
+            worker_cmds: Mutex::new(Vec::new()),
+        };
+        let _ = shared.exec_with_worker(|sys_ctx| {
+            // SAFETY: `sys_ctx` is a live `WorkerSysCtx`.
+            let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+            assert_eq!(
+                for_each_chunk_impl(
+                    worker,
+                    0,
+                    FOR_EACH_SEQ,
+                    outer_cb,
+                    ptr::from_mut(&mut state).cast(),
+                ),
+                KalpaResult::OK
+            );
+        });
+    }
+    assert_eq!(state.0, 2);
+    assert_eq!(state.1, vec![7, 8]);
+}
+
+/// Bug #6 regression: Slot 5 `entity_get` MUST enforce `With`/`Without` filters and reject
+/// non-data filter terms, `QUERY_KIND_MESSAGE`, and `QUERY_KIND_RELATION_TARGET` header `term_idx == 0`.
+#[test]
+fn miri_slot5_entity_get_enforces_filters_and_rejects_non_data_terms() {
+    let mut app = init_test_world();
+    let world = app.world_mut();
+    let pos_cid = world.register_component::<DensePos>();
+    let inc_cid = world.register_component::<FilterInclude>();
+    let exc_cid = world.register_component::<FilterExclude>();
+
+    let e_match = world.spawn((DensePos(1.0), FilterInclude)).id();
+    let e_missing_with = world.spawn(DensePos(2.0)).id();
+    let e_has_without = world
+        .spawn((DensePos(3.0), FilterInclude, FilterExclude))
+        .id();
+
+    let queries = [
+        CompiledQuery {
+            kind: 0,
+            schema_hash: 0,
+            terms: vec![
+                CompiledQueryTerm {
+                    handle: HandleId(1),
+                    comp_id: Some(pos_cid),
+                    stride: 4,
+                    is_sparse: false,
+                    flags: COL_FLAG_READ | COL_FLAG_WRITE,
+                },
+                CompiledQueryTerm {
+                    handle: HandleId(2),
+                    comp_id: Some(inc_cid),
+                    stride: 0,
+                    is_sparse: false,
+                    flags: TERM_FILTER_WITH,
+                },
+                CompiledQueryTerm {
+                    handle: HandleId(3),
+                    comp_id: Some(exc_cid),
+                    stride: 0,
+                    is_sparse: false,
+                    flags: TERM_FILTER_WITHOUT,
+                },
+            ],
+            data_term_indices: vec![0],
+        },
+        CompiledQuery {
+            kind: QUERY_KIND_MESSAGE,
+            schema_hash: 0,
+            terms: vec![CompiledQueryTerm {
+                handle: HandleId(1),
+                comp_id: Some(pos_cid),
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ,
+            }],
+            data_term_indices: vec![0],
+        },
+        CompiledQuery {
+            kind: QUERY_KIND_RELATION_TARGET,
+            schema_hash: 0,
+            terms: vec![
+                CompiledQueryTerm {
+                    handle: HandleId(2),
+                    comp_id: Some(inc_cid),
+                    stride: 0,
+                    is_sparse: false,
+                    flags: COL_FLAG_READ,
+                },
+                CompiledQueryTerm {
+                    handle: HandleId(1),
+                    comp_id: Some(pos_cid),
+                    stride: 4,
+                    is_sparse: false,
+                    flags: COL_FLAG_READ,
+                },
+            ],
+            data_term_indices: vec![1],
+        },
+    ];
+
+    let faulted = AtomicBool::new(false);
+    let this_run = world.increment_change_tick();
+    let shared = SharedSysData {
+        world_cell: world.as_unsafe_world_cell(),
+        issuer_mod_id: None,
+        mod_name: "formal",
+        sys_name: "entity_get_filters",
+        last_run: Tick::new(0),
+        this_run,
+        queries: &queries,
+        resources: &[],
+        exported_fns: &[],
+        faulted: &faulted,
+        worker_cmds: Mutex::new(Vec::new()),
+    };
+    let _ = shared.exec_with_worker(|sys_ctx| {
+        // SAFETY: `sys_ctx` is a live `WorkerSysCtx`.
+        let worker = unsafe { &*sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+        // Matching entity succeeds.
+        assert!(!entity_get_impl(worker, 0, EntityBits(e_match.to_bits()), 0, 1).is_null());
+        // Missing `With<FilterInclude>` or having `Without<FilterExclude>` MUST return null.
+        assert!(entity_get_impl(worker, 0, EntityBits(e_missing_with.to_bits()), 0, 1).is_null());
+        assert!(entity_get_impl(worker, 0, EntityBits(e_has_without.to_bits()), 0, 1).is_null());
+        // Non-data filter terms (`With`, `Without`) MUST return null.
+        assert!(entity_get_impl(worker, 0, EntityBits(e_match.to_bits()), 1, 0).is_null());
+        assert!(entity_get_impl(worker, 0, EntityBits(e_has_without.to_bits()), 2, 0).is_null());
+        // `QUERY_KIND_MESSAGE` and `QUERY_KIND_RELATION_TARGET` header `term_idx == 0` MUST return null.
+        assert!(entity_get_impl(worker, 1, EntityBits(e_match.to_bits()), 0, 0).is_null());
+        assert!(entity_get_impl(worker, 2, EntityBits(e_match.to_bits()), 0, 0).is_null());
+        // `QUERY_KIND_RELATION_TARGET` data term `term_idx == 1` on matching entity succeeds.
+        assert!(!entity_get_impl(worker, 2, EntityBits(e_match.to_bits()), 1, 0).is_null());
+    });
+}
+
+/// Round 2 Bug #2 regression: Re-entrant `QUERY_KIND_MESSAGE` `for_each_chunk` MUST return
+/// `ERR_INVALID_ARG` instead of creating a second live `&mut DynamicMessageQueues` aliasing the
+/// outer borrow, and MUST reset `in_message_push` cleanly when the outer call returns.
+#[test]
+fn miri_reentrant_message_for_each_chunk_rejected_without_aliasing() {
+    unsafe extern "C" fn inner_msg_cb(_chunk: *const ChunkView, user_data: *mut c_void) -> u64 {
+        // SAFETY: `user_data` points to `usize` counter.
+        unsafe { *user_data.cast::<usize>() += 1 };
+        0
+    }
+
+    unsafe extern "C" fn outer_msg_cb(chunk: *const ChunkView, user_data: *mut c_void) -> u64 {
+        // SAFETY: Host passes a valid `QUERY_KIND_MESSAGE` `ChunkView` and `&mut (Vec<u32>, usize)`.
+        unsafe {
+            let c = &*chunk;
+            let state = &mut *user_data.cast::<(Vec<u32>, usize)>();
+            let for_each = HOST_API.for_each_chunk.expect("slot 2");
+            // Re-entrant call on same message query (0) and sibling message query (1) MUST both be rejected.
+            assert_eq!(
+                for_each(
+                    c.sys_ctx,
+                    0,
+                    FOR_EACH_SEQ,
+                    inner_msg_cb,
+                    ptr::from_mut(&mut state.1).cast(),
+                ),
+                KalpaResult::ERR_INVALID_ARG
+            );
+            assert_eq!(
+                for_each(
+                    c.sys_ctx,
+                    1,
+                    FOR_EACH_SEQ,
+                    inner_msg_cb,
+                    ptr::from_mut(&mut state.1).cast(),
+                ),
+                KalpaResult::ERR_INVALID_ARG
+            );
+            // Outer message slice MUST remain valid after rejected re-entrant calls.
+            let col0 = &*c.cols;
+            for i in 0..c.len {
+                let v = ptr::read_unaligned(col0.ptr.add(i * col0.stride as usize).cast::<u32>());
+                state.0.push(v);
+            }
+        }
+        0
+    }
+
+    let mut app = init_test_world();
+    let world = app.world_mut();
+    let h1 = HandleId(201);
+    let h2 = HandleId(202);
+    {
+        let mut queues = world.resource_mut::<DynamicMessageQueues>();
+        queues.ensure_channel(h1, 4, 0x1111);
+        queues.push(h1, 4, 0x1111, &10u32.to_ne_bytes()).expect("push h1 10");
+        queues.push(h1, 4, 0x1111, &20u32.to_ne_bytes()).expect("push h1 20");
+        queues.ensure_channel(h2, 4, 0x2222);
+        queues.push(h2, 4, 0x2222, &99u32.to_ne_bytes()).expect("push h2 99");
+    }
+
+    let queries = [
+        CompiledQuery {
+            kind: QUERY_KIND_MESSAGE,
+            schema_hash: 0x1111,
+            terms: vec![CompiledQueryTerm {
+                handle: h1,
+                comp_id: None,
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ,
+            }],
+            data_term_indices: vec![0],
+        },
+        CompiledQuery {
+            kind: QUERY_KIND_MESSAGE,
+            schema_hash: 0x2222,
+            terms: vec![CompiledQueryTerm {
+                handle: h2,
+                comp_id: None,
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ,
+            }],
+            data_term_indices: vec![0],
+        },
+    ];
+
+    let faulted = AtomicBool::new(false);
+    let this_run = world.increment_change_tick();
+    let mut state = (Vec::<u32>::new(), 0usize);
+    let mut second_msgs = Vec::<u32>::new();
+    {
+        let shared = SharedSysData {
+            world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
+            mod_name: "formal",
+            sys_name: "reentrant_msg",
+            last_run: Tick::new(0),
+            this_run,
+            queries: &queries,
+            resources: &[],
+            exported_fns: &[],
+            faulted: &faulted,
+            worker_cmds: Mutex::new(Vec::new()),
+        };
+        let _ = shared.exec_with_worker(|sys_ctx| {
+            // SAFETY: `sys_ctx` is a live `WorkerSysCtx`.
+            let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+            assert_eq!(
+                for_each_chunk_impl(
+                    worker,
+                    0,
+                    FOR_EACH_SEQ,
+                    outer_msg_cb,
+                    ptr::from_mut(&mut state).cast(),
+                ),
+                KalpaResult::OK
+            );
+            assert!(!worker.in_message_push);
+            // After outer message push completes, a sequential message push on query 1 MUST succeed.
+            assert_eq!(
+                for_each_chunk_impl(
+                    worker,
+                    1,
+                    FOR_EACH_SEQ,
+                    collect_u32_msgs,
+                    ptr::from_mut(&mut second_msgs).cast(),
+                ),
+                KalpaResult::OK
+            );
+        });
+    }
+    assert_eq!(state.0, vec![10, 20]);
+    assert_eq!(state.1, 0);
+    assert_eq!(second_msgs, vec![99]);
+}
+
+/// Round 2 Bug #1 regression: Inside a `FOR_EACH_PAR` worker (`worker.in_parallel_worker == true`),
+/// `for_each_chunk_impl` MUST reject `QUERY_KIND_MESSAGE` and any query containing `COL_FLAG_WRITE`
+/// (dense, `@sparse`, or `QUERY_KIND_RELATION_TARGET`) with `ERR_INVALID_ARG`, while executing
+/// read-only nested queries sequentially (`run_par = false`) even if `FOR_EACH_PAR` is passed.
+#[test]
+fn miri_parallel_worker_rejects_nested_message_and_writable_for_each_chunk() {
+    unsafe extern "C" fn count_ro_rows(chunk: *const ChunkView, user_data: *mut c_void) -> u64 {
+        // SAFETY: Host passes valid `ChunkView` and `&mut usize`.
+        unsafe {
+            let c = &*chunk;
+            *user_data.cast::<usize>() += c.len;
+        }
+        0
+    }
+
+    let mut app = init_test_world();
+    let world = app.world_mut();
+    let pos_cid = world.register_component::<DensePos>();
+    let sparse_cid = world.register_component::<SparseFlag>();
+    let inc_cid = world.register_component::<FilterInclude>();
+    // Spawn 2 distinct tables (>= 64 rows would normally fan out under FOR_EACH_PAR, proving `run_par` is clamped).
+    for i in 0..32u32 {
+        world.spawn((DensePos(i as f32), SparseFlag(i)));
+        world.spawn((DensePos((i + 100) as f32), FilterInclude));
+    }
+
+    let msg_h = HandleId(203);
+    {
+        let mut queues = world.resource_mut::<DynamicMessageQueues>();
+        queues.ensure_channel(msg_h, 4, 0x3333);
+        queues.push(msg_h, 4, 0x3333, &7u32.to_ne_bytes()).expect("push msg");
+    }
+
+    let queries = [
+        // 0: Message query (must be rejected inside parallel worker)
+        CompiledQuery {
+            kind: QUERY_KIND_MESSAGE,
+            schema_hash: 0x3333,
+            terms: vec![CompiledQueryTerm {
+                handle: msg_h,
+                comp_id: None,
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ,
+            }],
+            data_term_indices: vec![0],
+        },
+        // 1: Dense writable query (must be rejected inside parallel worker)
+        CompiledQuery {
+            kind: 0,
+            schema_hash: 0,
+            terms: vec![CompiledQueryTerm {
+                handle: HandleId(1),
+                comp_id: Some(pos_cid),
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ | COL_FLAG_WRITE,
+            }],
+            data_term_indices: vec![0],
+        },
+        // 2: Sparse writable query (must be rejected inside parallel worker)
+        CompiledQuery {
+            kind: 0,
+            schema_hash: 0,
+            terms: vec![CompiledQueryTerm {
+                handle: HandleId(2),
+                comp_id: Some(sparse_cid),
+                stride: 4,
+                is_sparse: true,
+                flags: COL_FLAG_READ | COL_FLAG_WRITE,
+            }],
+            data_term_indices: vec![0],
+        },
+        // 3: Relation-target writable query (must be rejected inside parallel worker)
+        CompiledQuery {
+            kind: QUERY_KIND_RELATION_TARGET,
+            schema_hash: 0,
+            terms: vec![
+                CompiledQueryTerm {
+                    handle: HandleId(3),
+                    comp_id: Some(inc_cid),
+                    stride: 0,
+                    is_sparse: false,
+                    flags: COL_FLAG_READ,
+                },
+                CompiledQueryTerm {
+                    handle: HandleId(1),
+                    comp_id: Some(pos_cid),
+                    stride: 4,
+                    is_sparse: false,
+                    flags: COL_FLAG_READ | COL_FLAG_WRITE,
+                },
+            ],
+            data_term_indices: vec![1],
+        },
+        // 4: Read-only dense query (must succeed sequentially even with FOR_EACH_PAR)
+        CompiledQuery {
+            kind: 0,
+            schema_hash: 0,
+            terms: vec![CompiledQueryTerm {
+                handle: HandleId(1),
+                comp_id: Some(pos_cid),
+                stride: 4,
+                is_sparse: false,
+                flags: COL_FLAG_READ,
+            }],
+            data_term_indices: vec![0],
+        },
+    ];
+
+    let faulted = AtomicBool::new(false);
+    let this_run = world.increment_change_tick();
+    let mut ro_rows = 0usize;
+    {
+        let shared = SharedSysData {
+            world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: None,
+            mod_name: "formal",
+            sys_name: "par_nested_guard",
+            last_run: Tick::new(0),
+            this_run,
+            queries: &queries,
+            resources: &[],
+            exported_fns: &[],
+            faulted: &faulted,
+            worker_cmds: Mutex::new(Vec::new()),
+        };
+        let _ = shared.exec_with_worker(|sys_ctx| {
+            // SAFETY: `sys_ctx` is a live `WorkerSysCtx`.
+            let worker = unsafe { &mut *sys_ctx.cast::<WorkerSysCtx<'_, '_>>() };
+            worker.in_parallel_worker = true;
+
+            for blocked_q in 0..4u32 {
+                assert_eq!(
+                    for_each_chunk_impl(
+                        worker,
+                        blocked_q,
+                        FOR_EACH_SEQ,
+                        count_ro_rows,
+                        ptr::from_mut(&mut ro_rows).cast(),
+                    ),
+                    KalpaResult::ERR_INVALID_ARG
+                );
+            }
+            // Read-only nested query succeeds sequentially without spawning ComputeTaskPool tasks
+            // (passing FOR_EACH_PAR would panic on uninitialized ComputeTaskPool / fail Miri if not clamped).
+            assert_eq!(
+                for_each_chunk_impl(
+                    worker,
+                    4,
+                    FOR_EACH_PAR,
+                    count_ro_rows,
+                    ptr::from_mut(&mut ro_rows).cast(),
+                ),
+                KalpaResult::OK
+            );
+        });
+    }
+    assert_eq!(ro_rows, 64);
 }
 
 // ============================================================================

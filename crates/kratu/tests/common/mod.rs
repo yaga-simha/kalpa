@@ -1558,6 +1558,7 @@ impl ObserverBuilder {
             event_ty: MirType::Unit,
             params: Vec::new(),
             queries: Vec::new(),
+            fuel_limit: None,
             body: Vec::new(),
         })
     }

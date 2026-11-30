@@ -65,17 +65,18 @@ use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bevy::prelude::World;
 use kalpa_abi::{
-    ABI_VERSION, COL_FLAG_WRITE, ChunkCallbackFn, ChunkView, CmdBuf, ComponentDesc, EntityBits,
-    ExportedFnDesc, HandleId, HostCtx, KalpaHostApi, KalpaResult, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR,
-    LOG_LEVEL_FAULT, LOG_LEVEL_INFO, LOG_LEVEL_TRACE, LOG_LEVEL_WARN, LoadCtx, ModCtx, ModuleDesc,
-    ObserverDesc, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, QueryDesc, QueryTermDesc,
-    ResourceAccessDesc, StateDesc, StrView, SysCtx, SystemDesc, SystemEntryFn, TERM_FILTER_WITH,
-    TERM_FILTER_WITHOUT, TaskFn,
+    ABI_VERSION, COL_FLAG_WRITE, COMP_FLAG_STATE, ChunkCallbackFn, ChunkView, CmdBuf,
+    ComponentDesc, EntityBits, ExportedFnDesc, HandleId, HostCtx, KalpaHostApi, KalpaResult,
+    LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_FAULT, LOG_LEVEL_INFO, LOG_LEVEL_TRACE,
+    LOG_LEVEL_WARN, LoadCtx, ModCtx, ModuleDesc, ObserverDesc, QUERY_KIND_MESSAGE,
+    QUERY_KIND_RELATION_TARGET, QueryDesc, QueryTermDesc, ResourceAccessDesc, StateDesc, StrView,
+    SysCtx, SystemDesc, SystemEntryFn, TERM_FILTER_WITH, TERM_FILTER_WITHOUT, TaskFn,
 };
 
 use super::chunk_push::{
@@ -112,8 +113,9 @@ pub(crate) struct HostCtxData {
 }
 
 /// Host-side registration context active exclusively during `kalpa_module_init` (Slot 0).
-pub(crate) struct LoadCtxData<'w> {
+pub(crate) struct LoadCtxData<'w, 'h> {
     pub(crate) world: &'w mut World,
+    pub(crate) registry_during_init: &'h AtomicPtr<KalpaHostRegistry>,
     pub(crate) staged: Option<StagedModule>,
     pub(crate) last_error: Option<(KalpaResult, String)>,
 }
@@ -275,6 +277,9 @@ fn compile_queries(
                 return Err(KalpaResult::ERR_INVALID_ARG);
             }
             let is_rel_header = is_rel_target && idx == 0;
+            if !is_rel_header && (t.flags & COL_FLAG_WRITE) != 0 && entry.readonly {
+                return Err(KalpaResult::ERR_INVALID_ARG);
+            }
             if !is_rel_header && (t.flags & (TERM_FILTER_WITH | TERM_FILTER_WITHOUT)) == 0 {
                 data_term_indices.push(idx);
             }
@@ -311,13 +316,18 @@ fn compile_resources(
         let entry = registry.get(r.handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
         let writable = (r.flags & COL_FLAG_WRITE) != 0;
         match entry.kind {
-            HandleKind::Resource => out.push(CompiledResAccess {
-                handle: r.handle,
-                comp_id: entry.comp_id,
-                is_state: false,
-                state_slot_ptr: None,
-                writable,
-            }),
+            HandleKind::Resource => {
+                if writable && entry.readonly {
+                    return Err(KalpaResult::ERR_INVALID_ARG);
+                }
+                out.push(CompiledResAccess {
+                    handle: r.handle,
+                    comp_id: entry.comp_id,
+                    is_state: false,
+                    state_slot_ptr: None,
+                    writable,
+                })
+            }
             HandleKind::State => {
                 if writable {
                     return Err(KalpaResult::ERR_INVALID_ARG);
@@ -361,6 +371,86 @@ unsafe fn compile_accesses(
     ))
 }
 
+/// Dry-run validation of a system/observer's `(queries, resources)` slices against the current
+/// registry plus projected handles from `comps`/`states` before `World` is mutated.
+///
+/// # Safety
+/// - `q_ptr` (when `q_count > 0`) and `r_ptr` (when `r_count > 0`) MUST point to valid guest slices.
+unsafe fn validate_accesses(
+    q_ptr: *const QueryDesc,
+    q_count: usize,
+    r_ptr: *const ResourceAccessDesc,
+    r_count: usize,
+    reg: &KalpaHostRegistry,
+    projected: &HashMap<HandleId, (HandleKind, bool)>,
+) -> Result<(), KalpaResult> {
+    // SAFETY: Caller guarantees descriptor slice validity when counts are non-zero.
+    let raw_q = unsafe { slice_from_raw(q_ptr, q_count)? };
+    // SAFETY: Caller guarantees descriptor slice validity when counts are non-zero.
+    let raw_r = unsafe { slice_from_raw(r_ptr, r_count)? };
+
+    let resolve_kind_ro = |h: HandleId| -> Option<(HandleKind, bool)> {
+        reg.get(h)
+            .map(|e| (e.kind, e.readonly))
+            .or_else(|| projected.get(&h).copied())
+    };
+
+    for q in raw_q {
+        // SAFETY: `slice_from_raw` validates non-null when `term_count > 0`; `ModuleDesc` guarantees slice validity.
+        let raw_terms = unsafe { slice_from_raw::<QueryTermDesc>(q.terms, q.term_count as usize)? };
+        let is_message = (q.flags & QUERY_KIND_MESSAGE) != 0;
+        let is_rel_target = (q.flags & QUERY_KIND_RELATION_TARGET) != 0;
+        if is_rel_target && raw_terms.is_empty() {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
+        let mut data_count = 0usize;
+        for (idx, t) in raw_terms.iter().enumerate() {
+            let (kind, readonly) = resolve_kind_ro(t.component).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+            if is_message {
+                if kind != HandleKind::Message {
+                    return Err(KalpaResult::ERR_INVALID_ARG);
+                }
+            } else if is_rel_target && idx == 0 {
+                if kind != HandleKind::Relation && t.component != reg.child_of_handle {
+                    return Err(KalpaResult::ERR_INVALID_ARG);
+                }
+            } else if !matches!(kind, HandleKind::Component | HandleKind::Relation) {
+                return Err(KalpaResult::ERR_INVALID_ARG);
+            }
+            let is_rel_header = is_rel_target && idx == 0;
+            if !is_rel_header && (t.flags & COL_FLAG_WRITE) != 0 && readonly {
+                return Err(KalpaResult::ERR_INVALID_ARG);
+            }
+            if !is_rel_header && (t.flags & (TERM_FILTER_WITH | TERM_FILTER_WITHOUT)) == 0 {
+                data_count += 1;
+            }
+        }
+        if data_count > 63 {
+            return Err(KalpaResult::ERR_INVALID_ARG);
+        }
+    }
+
+    for r in raw_r {
+        let (kind, readonly) = resolve_kind_ro(r.handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
+        let writable = (r.flags & COL_FLAG_WRITE) != 0;
+        match kind {
+            HandleKind::Resource => {
+                if writable && readonly {
+                    return Err(KalpaResult::ERR_INVALID_ARG);
+                }
+            }
+            HandleKind::State => {
+                if writable {
+                    return Err(KalpaResult::ERR_INVALID_ARG);
+                }
+            }
+            _ => return Err(KalpaResult::ERR_INVALID_ARG),
+        }
+    }
+
+    Ok(())
+}
+
 /// Validation step of Slot 0: pure checks on all module descriptors before touching `World`.
 fn validate_module_descs(
     world: &World,
@@ -370,14 +460,36 @@ fn validate_module_descs(
     observers: &[ObserverDesc],
     exports: &[ExportedFnDesc],
 ) -> Result<(), (KalpaResult, String)> {
-    if let Some(reg) = world.get_resource::<KalpaHostRegistry>() {
-        reg.validate_components(comps)?;
+    let Some(reg) = world.get_resource::<KalpaHostRegistry>() else {
+        return Err((KalpaResult::ERR_NOT_FOUND, "KalpaHostRegistry".to_owned()));
+    };
+    let mut projected = reg.validate_components(comps)?;
+
+    let mut known_states: HashSet<&str> = HashSet::new();
+    for desc in comps {
+        if (desc.flags & COMP_FLAG_STATE) != 0
+            && let Ok(name) = str_from_view(desc.name)
+        {
+            known_states.insert(name);
+        }
     }
+    let mut next_handle = (reg.entries().len() + 1 + projected.len()) as u32;
+
     let bad_arg = || (KalpaResult::ERR_INVALID_ARG, String::new());
     for s in states {
-        if str_from_view(s.name).is_err() || str_from_view(s.parent_state).is_err() {
-            return Err(bad_arg());
+        let sname = str_from_view(s.name).map_err(|_| bad_arg())?;
+        let pname = str_from_view(s.parent_state).map_err(|_| bad_arg())?;
+        if !pname.is_empty()
+            && !known_states.contains(pname)
+            && reg.lookup_by_name(HandleKind::State, pname).is_none()
+        {
+            return Err((KalpaResult::ERR_NOT_FOUND, pname.to_owned()));
         }
+        if !known_states.contains(sname) && reg.lookup_by_name(HandleKind::State, sname).is_none() {
+            projected.insert(HandleId(next_handle), (HandleKind::State, false));
+            next_handle = next_handle.saturating_add(1);
+        }
+        known_states.insert(sname);
     }
     for sys in systems {
         if sys.entry_fn.is_none()
@@ -386,10 +498,34 @@ fn validate_module_descs(
         {
             return Err(bad_arg());
         }
+        // SAFETY: `sys.queries` and `sys.resources` come from `ModuleDesc` validated by caller.
+        unsafe {
+            validate_accesses(
+                sys.queries,
+                sys.query_count as usize,
+                sys.resources,
+                sys.res_count as usize,
+                reg,
+                &projected,
+            )
+            .map_err(|e| (e, String::new()))?;
+        }
     }
     for obs in observers {
         if obs.entry_fn.is_none() || str_from_view(obs.name).is_err() {
             return Err(bad_arg());
+        }
+        // SAFETY: `obs.queries` and `obs.resources` come from `ModuleDesc` validated by caller.
+        unsafe {
+            validate_accesses(
+                obs.queries,
+                obs.query_count as usize,
+                obs.resources,
+                obs.res_count as usize,
+                reg,
+                &projected,
+            )
+            .map_err(|e| (e, String::new()))?;
         }
     }
     for ex in exports {
@@ -402,49 +538,64 @@ fn validate_module_descs(
 
 /// Commit step of Slot 0: registers components, resources, message channels, states, and Slot 11 exports.
 fn commit_module_descs(
-    world: &mut World,
+    ctx: &mut LoadCtxData<'_, '_>,
     comps: &[ComponentDesc],
     states: &[StateDesc],
     exports: &[ExportedFnDesc],
 ) -> Result<Vec<HandleId>, (KalpaResult, String)> {
-    world.resource_scope(|world, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
-        let local_handles = reg.commit_components(world, comps)?;
-        if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
-            for &h in &local_handles {
-                if let Some(entry) = reg.get(h)
-                    && entry.kind == HandleKind::Message
-                {
-                    queues.ensure_channel(h, entry.size, entry.schema_hash);
+    // Clear `registry_during_init` before `try_resource_scope` temporarily removes
+    // `KalpaHostRegistry` from `World`, then immediately refresh it with live provenance afterward.
+    ctx.registry_during_init
+        .store(ptr::null_mut(), Ordering::Release);
+    let scope_res = ctx
+        .world
+        .try_resource_scope(|world, mut reg: bevy::prelude::Mut<KalpaHostRegistry>| {
+            let local_handles = reg.commit_components(world, comps)?;
+            if let Some(mut queues) = world.get_resource_mut::<DynamicMessageQueues>() {
+                for &h in &local_handles {
+                    if let Some(entry) = reg.get(h)
+                        && entry.kind == HandleKind::Message
+                    {
+                        queues.ensure_channel(h, entry.size, entry.schema_hash);
+                    }
                 }
             }
-        }
-        for s in states {
-            let sname = str_from_view(s.name).map_err(|e| (e, String::new()))?;
-            let pname = str_from_view(s.parent_state).map_err(|e| (e, String::new()))?;
-            let parent = if pname.is_empty() {
-                None
-            } else {
-                let ph = reg
-                    .lookup_by_name(HandleKind::State, pname)
-                    .ok_or_else(|| (KalpaResult::ERR_NOT_FOUND, pname.to_owned()))?;
-                Some((ph, s.parent_variant))
-            };
-            let sh = reg.register_or_reuse_state(sname);
-            if let Some(mut dyn_states) = world.get_resource_mut::<DynamicStates>() {
-                dyn_states.register_state(sh, parent, s.variant_count, s.default_variant);
-                dyn_states.set_state_metadata(sh, sname, Vec::new());
+            for s in states {
+                let sname = str_from_view(s.name).map_err(|e| (e, String::new()))?;
+                let pname = str_from_view(s.parent_state).map_err(|e| (e, String::new()))?;
+                let parent = if pname.is_empty() {
+                    None
+                } else {
+                    let ph = reg
+                        .lookup_by_name(HandleKind::State, pname)
+                        .ok_or_else(|| (KalpaResult::ERR_NOT_FOUND, pname.to_owned()))?;
+                    Some((ph, s.parent_variant))
+                };
+                let sh = reg.register_or_reuse_state(sname);
+                if let Some(mut dyn_states) = world.get_resource_mut::<DynamicStates>() {
+                    dyn_states.register_state(sh, parent, s.variant_count, s.default_variant);
+                    dyn_states.set_state_metadata(sh, sname, Vec::new());
+                }
             }
-        }
-        let mut exported_handles = Vec::with_capacity(exports.len());
-        for ex in exports {
-            let ename = str_from_view(ex.name).map_err(|e| (e, String::new()))?;
-            if let Some(func) = ex.func {
-                exported_handles.push(reg.register_exported_fn(ename, ex.sig_hash, func));
+            let mut exported_handles = Vec::with_capacity(exports.len());
+            for ex in exports {
+                let ename = str_from_view(ex.name).map_err(|e| (e, String::new()))?;
+                if let Some(func) = ex.func {
+                    exported_handles.push(reg.register_exported_fn(ename, ex.sig_hash, func));
+                }
             }
-        }
-        reg.refresh_exported_snapshot();
-        Ok(exported_handles)
-    })
+            reg.refresh_exported_snapshot();
+            Ok(exported_handles)
+        });
+
+    let refreshed_ptr = ctx
+        .world
+        .get_resource::<KalpaHostRegistry>()
+        .map_or(ptr::null_mut(), |r| ptr::from_ref(r).cast_mut());
+    ctx.registry_during_init
+        .store(refreshed_ptr, Ordering::Release);
+
+    scope_res.unwrap_or_else(|| Err((KalpaResult::ERR_NOT_FOUND, "KalpaHostRegistry".to_owned())))
 }
 
 /// System Compilation step of Slot 0: compiles raw [`SystemDesc`] slices into [`StagedSystem`] entries.
@@ -529,7 +680,7 @@ fn stage_observers(
 }
 
 /// Executes the 3-step Slot 0 `register_module` pipeline against an aligned stack `ModuleDesc`.
-fn register_module_inner(ctx: &mut LoadCtxData<'_>, md: &ModuleDesc) -> KalpaResult {
+fn register_module_inner(ctx: &mut LoadCtxData<'_, '_>, md: &ModuleDesc) -> KalpaResult {
     if md.struct_size != size_of::<ModuleDesc>() as u32 || md.abi_version != ABI_VERSION {
         ctx.last_error = Some((KalpaResult::ERR_SCHEMA_MISMATCH, "ABI".to_owned()));
         return KalpaResult::ERR_SCHEMA_MISMATCH;
@@ -565,7 +716,7 @@ fn register_module_inner(ctx: &mut LoadCtxData<'_>, md: &ModuleDesc) -> KalpaRes
     }
 
     // Commit: register components, resources, message channels, states, and exported functions.
-    let exported_handles = match commit_module_descs(ctx.world, comps, states, exports) {
+    let exported_handles = match commit_module_descs(ctx, comps, states, exports) {
         Ok(handles) => handles,
         Err((code, name)) => {
             ctx.last_error = Some((code, name));
@@ -611,7 +762,7 @@ unsafe extern "C" fn slot_register_module(
 ) -> KalpaResult {
     ffi_guard(KalpaResult::ERR_FAULT, || {
         // SAFETY: `load_ctx` was created on the host stack exclusively for `kalpa_module_init`.
-        let Some(ctx) = (unsafe { ctx_mut::<LoadCtx, LoadCtxData<'_>>(load_ctx) }) else {
+        let Some(ctx) = (unsafe { ctx_mut::<LoadCtx, LoadCtxData<'_, '_>>(load_ctx) }) else {
             return KalpaResult::ERR_NULL_PTR;
         };
         // SAFETY: Caller guarantees `desc` points to an initialized `ModuleDesc`.
@@ -744,16 +895,19 @@ unsafe extern "C" fn slot_cmd_flush_or_grow(
     min_bytes: usize,
 ) -> KalpaResult {
     ffi_guard(KalpaResult::ERR_FAULT, || {
-        // SAFETY: `sys_ctx` and `cmd_buf` are valid, unaliased worker pointers per caller contract.
-        let (Some(worker), Some(buf)) = (unsafe {
-            (
-                ctx_mut::<SysCtx, WorkerSysCtx<'_, '_>>(sys_ctx),
-                ctx_mut::<CmdBuf, CmdBuf>(cmd_buf),
-            )
-        }) else {
+        if sys_ctx.is_null() || cmd_buf.is_null() {
             return KalpaResult::ERR_NULL_PTR;
-        };
-        worker.grow_cmd_buf(buf, min_bytes)
+        }
+        // SAFETY: `sys_ctx` points to a live stack-resident `WorkerSysCtx` and `cmd_buf` points to
+        // a valid `CmdBuf` (which may alias `(*worker).cmd_buf`); `grow_cmd_buf_raw` accesses both
+        // via disjoint field projection and raw reads/writes without co-existing `&mut` aliases.
+        unsafe {
+            WorkerSysCtx::grow_cmd_buf_raw(
+                sys_ctx.cast::<WorkerSysCtx<'_, '_>>(),
+                cmd_buf,
+                min_bytes,
+            )
+        }
     })
 }
 

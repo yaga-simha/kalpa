@@ -44,6 +44,18 @@ impl Default for AnimPlayback {
     }
 }
 
+/// Maximum cross-fade transition duration (in seconds) accepted from scripts.
+const MAX_TRANSITION_SECS: f32 = 3600.0;
+
+/// Converts a script-supplied transition duration in seconds into a safe finite [`Duration`].
+#[inline]
+fn safe_transition_duration(secs: f32) -> Duration {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f32(secs.min(MAX_TRANSITION_SECS)).unwrap_or(Duration::ZERO)
+}
+
 /// Resolves the [`AnimationNodeIndex`] corresponding to `clip_index`, inspecting the attached
 /// [`AnimationGraph`] when available or falling back to `clip_index + 1` (after graph root `0`).
 fn resolve_clip_node(
@@ -98,7 +110,7 @@ pub(crate) fn sync_animations(
         } else {
             RepeatAnimation::Never
         };
-        let transition_dur = Duration::from_secs_f32(ap.transition_secs.max(0.0));
+        let transition_dur = safe_transition_duration(ap.transition_secs);
 
         match (player_opt, transitions_opt) {
             (Some(mut player), Some(mut transitions)) => {

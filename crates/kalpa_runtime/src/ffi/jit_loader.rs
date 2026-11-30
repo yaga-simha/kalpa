@@ -73,16 +73,17 @@ use super::ModuleInitFn;
 use super::host_api::HOST_API;
 #[cfg(not(target_arch = "wasm32"))]
 use super::lifecycle_ffi::{ModuleBackend, is_lifecycle_safe_now, run_module_init_and_commit};
-use super::registry::{HandleKind, KalpaHostRegistry, ManifestHostItemKind, clean_default_bytes};
+use super::registry::{
+    HandleKind, KalpaHostRegistry, ManifestHostItemKind, clean_default_bytes,
+    runtime_disabled_sync_catalog,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::types::ModLoadError;
 use crate::types::{
     EntityName, ExternalSetRegistry, FrameTime, InputSnapshot, KalpaDespawnOnExit, KratuLoadError,
     ModId, TransformLayoutRes,
 };
-use kalpa_sync::schema::{
-    SyncFieldType, SyncItemKind, disabled_sync_feature_catalog, sync_type_schemas,
-};
+use kalpa_sync::schema::{SyncFieldType, SyncItemKind, sync_type_schemas};
 
 const _: () = {
     assert!(size_of::<ChildOf>() == 8 && align_of::<ChildOf>() == 8);
@@ -681,25 +682,31 @@ pub fn build_host_schema(world: &World) -> HostSchema {
                     ManifestHostItemKind::Component => HostItemKind::Component,
                     ManifestHostItemKind::Resource => HostItemKind::Resource,
                     ManifestHostItemKind::OpaqueResource => HostItemKind::OpaqueResource,
+                    ManifestHostItemKind::Event => HostItemKind::Event,
                     ManifestHostItemKind::EntityEvent => HostItemKind::EntityEvent,
                     ManifestHostItemKind::Message => HostItemKind::Message,
+                    ManifestHostItemKind::Set => HostItemKind::Set,
+                    ManifestHostItemKind::ExternFn => HostItemKind::ExternFn,
                 },
                 required_feature: d.required_feature.clone(),
             });
         }
     }
-    for (sym_name, feat) in disabled_sync_feature_catalog() {
+    for (sym_name, kind, required_feature) in runtime_disabled_sync_catalog() {
         if !disabled_catalog.iter().any(|d| d.canonical_name == sym_name) {
-            let kind = match sym_name {
-                "AmbientParams" => HostItemKind::Resource,
-                "PlaySound" => HostItemKind::Message,
-                "PointerEventPayload" => HostItemKind::EntityEvent,
-                _ => HostItemKind::Component,
-            };
             disabled_catalog.push(DisabledFeatureSymbol {
                 canonical_name: sym_name.to_owned(),
-                kind,
-                required_feature: format!("kalpa/{feat}"),
+                kind: match kind {
+                    ManifestHostItemKind::Component => HostItemKind::Component,
+                    ManifestHostItemKind::Resource => HostItemKind::Resource,
+                    ManifestHostItemKind::OpaqueResource => HostItemKind::OpaqueResource,
+                    ManifestHostItemKind::Event => HostItemKind::Event,
+                    ManifestHostItemKind::EntityEvent => HostItemKind::EntityEvent,
+                    ManifestHostItemKind::Message => HostItemKind::Message,
+                    ManifestHostItemKind::Set => HostItemKind::Set,
+                    ManifestHostItemKind::ExternFn => HostItemKind::ExternFn,
+                },
+                required_feature,
             });
         }
     }

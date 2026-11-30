@@ -66,392 +66,149 @@ fn field(name: &str, ty: MirType, offset: u32, readonly: bool) -> HostFieldSchem
     }
 }
 
-/// Writes little-endian `f32` defaults into `buf` starting at `offset`.
+/// Writes little-endian `f32` defaults into `buf` starting at `offset` without panicking.
 fn write_f32s(buf: &mut [u8], offset: usize, vals: &[f32]) {
-    for (i, v) in vals.iter().enumerate() {
-        buf[offset + i * 4..offset + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    if let Some(slice) = buf.get_mut(offset..) {
+        for (dst, v) in slice.as_chunks_mut::<4>().0.iter_mut().zip(vals) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
-/// Constructs a [`HostTypeSchema`] entry with explicit layout metadata and `default_bytes`.
-fn schema_type(
-    name: &str,
-    size: u32,
-    align: u32,
-    readonly: bool,
-    fields: Vec<HostFieldSchema>,
-    default_bytes: Vec<u8>,
-) -> HostTypeSchema {
-    HostTypeSchema {
-        name: name.to_owned(),
-        schema_hash: 0,
-        size,
-        align,
-        readonly,
-        fields,
-        default_bytes,
-        ..HostTypeSchema::default()
-    }
-}
-
-/// Builds the host ECS [`HostSchema`] matching `kalpa_sync` and `kalpa_runtime` for build-time transpilation.
+/// Builds the host ECS [`HostSchema`] matching `kalpa_sync`, `kalpa_runtime`, and `kalpa_avian3d`
+/// for build-time transpilation.
 ///
 /// # Constraints & Order of Operations
-/// Non-zero default payloads (identity `Transform` quaternion/scale, white `SurfaceParams`,
-/// default `LightParams`, default `CameraParams`) are patched into `default_bytes` before
-/// `kratu::analyze` embeds them into generated Rust `Default` / `spawn` initializers.
+/// Starts from [`HostSchema::standard`] (keeping `SurfaceParams`, `LightParams`, `CameraParams`,
+/// `InputSnapshot`, and all core Bevy/Kalpa layouts in lockstep) and appends the sandbox's
+/// `kalpa_avian3d` physics types and test externs (`noise::fbm3`, `host::sync_bounds`).
 fn host_schema() -> HostSchema {
-    let mut tf_def = vec![0u8; 48];
-    write_f32s(&mut tf_def, 28, &[1.0, 1.0, 1.0, 1.0]);
+    let mut schema = HostSchema::standard();
 
-    let mut sp_def = vec![0u8; 48];
-    write_f32s(&mut sp_def, 0, &[1.0, 1.0, 1.0, 1.0]);
-    write_f32s(&mut sp_def, 36, &[0.5]);
-
-    let mut lp_def = vec![0u8; 28];
-    write_f32s(&mut lp_def, 0, &[1.0, 1.0, 1.0, 1.0, 1000.0, 20.0]);
-    lp_def[24] = 1;
-
-    let mut cp_def = vec![0u8; 32];
-    write_f32s(&mut cp_def, 0, &[0.05, 0.05, 0.07, 1.0, 45.0, 0.1, 1000.0]);
-    cp_def[28] = 1;
-
-    HostSchema {
-        components: vec![
-            schema_type(
-                "Transform",
-                48,
-                16,
-                false,
-                vec![
-                    field("translation", MirType::Vec3, 0, false),
-                    field("rotation", MirType::Quat, 16, false),
-                    field("scale", MirType::Vec3, 32, false),
-                ],
-                tf_def,
-            ),
-            schema_type("GlobalTransform", 64, 16, true, Vec::new(), vec![0u8; 64]),
-            schema_type(
-                "SurfaceParams",
-                48,
-                4,
-                false,
-                vec![
-                    field("base_color", MirType::Vec4, 0, false),
-                    field("emissive", MirType::Vec4, 16, false),
-                    field("metallic", MirType::F32, 32, false),
-                    field("roughness", MirType::F32, 36, false),
-                    field("unlit", MirType::U8, 40, false),
-                    field("alpha_mode", MirType::U8, 41, false),
-                    field("cull_mode", MirType::U8, 42, false),
-                    field("shader_defs", MirType::U32, 44, false),
-                ],
-                sp_def,
-            ),
-            schema_type(
-                "ShaderUniforms",
-                128,
-                4,
-                false,
-                vec![field(
-                    "params",
-                    MirType::Array(Box::new(MirType::Vec4), 8),
-                    0,
-                    false,
-                )],
-                vec![0u8; 128],
-            ),
-            schema_type(
-                "SurfaceAssets",
-                792,
-                4,
-                false,
-                vec![
-                    field("vert_shader", MirType::InlineStr(128), 0, false),
-                    field("frag_shader", MirType::InlineStr(128), 132, false),
-                    field(
-                        "tex_paths",
-                        MirType::Array(Box::new(MirType::InlineStr(128)), 4),
-                        264,
-                        false,
-                    ),
-                ],
-                vec![0u8; 792],
-            ),
-            schema_type(
-                "MeshSource",
-                152,
-                4,
-                false,
-                vec![
-                    field("kind", MirType::U8, 0, false),
-                    HostFieldSchema {
-                        name: "dims".to_owned(),
-                        ty: MirType::Vec4,
-                        offset: 4,
-                        size: 16,
-                        align: 4,
-                        readonly: false,
-                    },
-                    field("path", MirType::InlineStr(128), 20, false),
-                ],
-                vec![0u8; 152],
-            ),
-            schema_type(
-                "LightParams",
-                28,
-                4,
-                false,
-                vec![
-                    HostFieldSchema {
-                        name: "color".to_owned(),
-                        ty: MirType::Vec4,
-                        offset: 0,
-                        size: 16,
-                        align: 4,
-                        readonly: false,
-                    },
-                    field("intensity", MirType::F32, 16, false),
-                    field("range", MirType::F32, 20, false),
-                    field("shadows_enabled", MirType::U8, 24, false),
-                    field("kind", MirType::U8, 25, false),
-                ],
-                lp_def,
-            ),
-            schema_type(
-                "CameraParams",
-                32,
-                4,
-                false,
-                vec![
-                    HostFieldSchema {
-                        name: "clear_color".to_owned(),
-                        ty: MirType::Vec4,
-                        offset: 0,
-                        size: 16,
-                        align: 4,
-                        readonly: false,
-                    },
-                    field("fov_deg", MirType::F32, 16, false),
-                    field("near", MirType::F32, 20, false),
-                    field("far", MirType::F32, 24, false),
-                    field("active", MirType::U8, 28, false),
-                ],
-                cp_def,
-            ),
-            schema_type(
-                "EntityName",
-                68,
-                4,
-                false,
-                vec![field("value", MirType::InlineStr(64), 0, false)],
-                vec![0u8; 68],
-            ),
-            schema_type(
-                "DespawnOnExit",
-                8,
-                4,
-                false,
-                vec![
-                    field("state", MirType::U32, 0, false),
-                    field("variant", MirType::U32, 4, false),
-                ],
-                vec![0u8; 8],
-            ),
-            schema_type(
-                "ChildOf",
-                8,
-                8,
-                true,
-                vec![field("parent", MirType::Entity, 0, true)],
-                vec![0u8; 8],
-            ),
-            HostTypeSchema {
-                name: "BodyCollider".to_owned(),
-                kind: HostItemKind::Component,
-                schema_hash: 0,
-                size: 32,
-                align: 4,
-                readonly: false,
-                fields: vec![
-                    field("body_kind", MirType::U8, 0, false),
-                    field("shape_kind", MirType::U8, 1, false),
-                    field("sensor", MirType::U8, 2, false),
-                    field("friction", MirType::F32, 4, false),
-                    field("restitution", MirType::F32, 8, false),
-                    field("dims", MirType::Vec4, 12, false),
-                ],
-                default_bytes: {
-                    let mut b = vec![0u8; 32];
-                    write_f32s(&mut b, 4, &[0.5, 0.0, 1.0, 1.0, 1.0, 0.0]);
-                    b
+    schema.components.extend([
+        HostTypeSchema {
+            name: "BodyCollider".to_owned(),
+            kind: HostItemKind::Component,
+            schema_hash: 0,
+            size: 32,
+            align: 4,
+            readonly: false,
+            fields: vec![
+                field("body_kind", MirType::U8, 0, false),
+                field("shape_kind", MirType::U8, 1, false),
+                field("sensor", MirType::U8, 2, false),
+                field("friction", MirType::F32, 4, false),
+                field("restitution", MirType::F32, 8, false),
+                HostFieldSchema {
+                    name: "dims".to_owned(),
+                    ty: MirType::Vec4,
+                    offset: 12,
+                    size: 16,
+                    align: 4,
+                    readonly: false,
                 },
-                rust_import_path: "kalpa_avian3d::BodyCollider".to_owned(),
-                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-                required_feature: Some("kalpa/avian3d".to_owned()),
-                ..HostTypeSchema::default()
+            ],
+            default_bytes: {
+                let mut b = vec![0u8; 32];
+                write_f32s(&mut b, 4, &[0.5, 0.0, 1.0, 1.0, 1.0, 0.0]);
+                b
             },
-            HostTypeSchema {
-                name: "LinearVelocity".to_owned(),
-                kind: HostItemKind::Component,
-                schema_hash: 0,
-                size: 12,
-                align: 4,
-                readonly: false,
-                fields: vec![field("value", MirType::Vec3, 0, false)],
-                default_bytes: vec![0u8; 12],
-                rust_import_path: "avian3d::prelude::LinearVelocity".to_owned(),
-                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-                required_feature: Some("kalpa/avian3d".to_owned()),
-                ..HostTypeSchema::default()
-            },
-            HostTypeSchema {
+            rust_import_path: "kalpa_avian3d::BodyCollider".to_owned(),
+            rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+            required_feature: Some("kalpa/avian3d".to_owned()),
+            ..HostTypeSchema::default()
+        },
+        HostTypeSchema {
+            name: "LinearVelocity".to_owned(),
+            kind: HostItemKind::Component,
+            schema_hash: 0,
+            size: 12,
+            align: 4,
+            readonly: false,
+            fields: vec![field("value", MirType::Vec3, 0, false)],
+            default_bytes: vec![0u8; 12],
+            rust_import_path: "avian3d::prelude::LinearVelocity".to_owned(),
+            rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+            required_feature: Some("kalpa/avian3d".to_owned()),
+            ..HostTypeSchema::default()
+        },
+        HostTypeSchema {
+            name: "RayProbeHit".to_owned(),
+            kind: HostItemKind::Component,
+            schema_hash: 0,
+            size: 24,
+            align: 8,
+            readonly: false,
+            fields: vec![
+                field("entity", MirType::U64, 0, false),
+                field("toi", MirType::F32, 8, false),
+                field("normal", MirType::Vec3, 12, false),
+            ],
+            default_bytes: vec![0u8; 24],
+            rust_import_path: "kalpa_avian3d::RayProbeHit".to_owned(),
+            rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+            required_feature: Some("kalpa/avian3d".to_owned()),
+            ..HostTypeSchema::default()
+        },
+    ]);
+
+    schema.resources.push(HostTypeSchema {
+        name: "SpatialWorld".to_owned(),
+        kind: HostItemKind::OpaqueResource,
+        schema_hash: 0,
+        size: 0,
+        align: 1,
+        readonly: true,
+        fields: Vec::new(),
+        default_bytes: Vec::new(),
+        rust_import_path: "kalpa_avian3d::SpatialWorld".to_owned(),
+        rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
+        required_feature: Some("kalpa/avian3d".to_owned()),
+        ..HostTypeSchema::default()
+    });
+
+    schema.extern_fns.extend([
+        HostFnSig {
+            path: "noise::fbm3".to_owned(),
+            symbol: "noise_fbm3".to_owned(),
+            params: vec![MirType::Vec3, MirType::U32],
+            ret: MirType::F32,
+            ..HostFnSig::default()
+        },
+        HostFnSig {
+            path: "avian::raycast".to_owned(),
+            symbol: "avian_raycast".to_owned(),
+            params: vec![
+                MirType::OpaqueResource("SpatialWorld".to_owned()),
+                MirType::Vec3,
+                MirType::Vec3,
+                MirType::F32,
+                MirType::Option(Box::new(MirType::Entity)),
+            ],
+            param_modes: vec![
+                ExternParamMode::Ref,
+                ExternParamMode::Value,
+                ExternParamMode::Value,
+                ExternParamMode::Value,
+                ExternParamMode::Value,
+            ],
+            ret: MirType::Struct {
                 name: "RayProbeHit".to_owned(),
-                kind: HostItemKind::Component,
-                schema_hash: 0,
                 size: 24,
                 align: 8,
-                readonly: true,
                 fields: vec![
-                    field("entity", MirType::U64, 0, true),
-                    field("toi", MirType::F32, 8, true),
-                    field("normal", MirType::Vec3, 12, true),
+                    mir_field("entity", MirType::U64, 0),
+                    mir_field("toi", MirType::F32, 8),
+                    mir_field("normal", MirType::Vec3, 12),
                 ],
-                default_bytes: vec![0u8; 24],
-                rust_import_path: "kalpa_avian3d::RayProbeHit".to_owned(),
-                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-                required_feature: Some("kalpa/avian3d".to_owned()),
-                ..HostTypeSchema::default()
             },
-        ],
-        resources: vec![
-            schema_type(
-                "FrameTime",
-                24,
-                8,
-                true,
-                vec![
-                    field("dt", MirType::F32, 0, true),
-                    field("fixed_dt", MirType::F32, 4, true),
-                    field("elapsed", MirType::F64, 8, true),
-                    field("frame", MirType::U64, 16, true),
-                ],
-                vec![0u8; 24],
-            ),
-            schema_type(
-                "InputSnapshot",
-                96,
-                8,
-                true,
-                vec![
-                    field(
-                        "keys_down",
-                        MirType::Array(Box::new(MirType::U64), 4),
-                        0,
-                        true,
-                    ),
-                    field(
-                        "keys_just_pressed",
-                        MirType::Array(Box::new(MirType::U64), 4),
-                        32,
-                        true,
-                    ),
-                    field("mouse_buttons", MirType::U32, 64, true),
-                    field("cursor_pos", MirType::Vec2, 72, true),
-                    field("cursor_delta", MirType::Vec2, 80, true),
-                    field("scroll_delta", MirType::Vec2, 88, true),
-                ],
-                vec![0u8; 96],
-            ),
-            schema_type(
-                "TransformLayout",
-                24,
-                4,
-                true,
-                vec![
-                    field("size", MirType::U32, 0, true),
-                    field("align", MirType::U32, 4, true),
-                    field("translation_offset", MirType::U32, 8, true),
-                    field("rotation_offset", MirType::U32, 12, true),
-                    field("scale_offset", MirType::U32, 16, true),
-                    field("pad", MirType::U32, 20, true),
-                ],
-                vec![0u8; 24],
-            ),
-            HostTypeSchema {
-                name: "SpatialWorld".to_owned(),
-                kind: HostItemKind::OpaqueResource,
-                schema_hash: 0,
-                size: 0,
-                align: 1,
-                readonly: true,
-                fields: Vec::new(),
-                default_bytes: Vec::new(),
-                rust_import_path: "kalpa_avian3d::SpatialWorld".to_owned(),
-                rust_plugin_path: Some("kalpa_avian3d::KalpaAvianPlugin".to_owned()),
-                required_feature: Some("kalpa/avian3d".to_owned()),
-                ..HostTypeSchema::default()
-            },
-        ],
-        events: Vec::new(),
-        messages: vec![schema_type(
-            "AppExit",
-            1,
-            1,
-            false,
-            vec![field("code", MirType::U8, 0, false)],
-            vec![0u8],
-        )],
-        extern_fns: vec![
-            HostFnSig {
-                path: "math::quat_from_euler".to_owned(),
-                symbol: "host_quat_from_euler".to_owned(),
-                params: vec![MirType::Vec3],
-                ret: MirType::Quat,
-                ..HostFnSig::default()
-            },
-            HostFnSig {
-                path: "noise::fbm3".to_owned(),
-                symbol: "noise_fbm3".to_owned(),
-                params: vec![MirType::Vec3, MirType::U32],
-                ret: MirType::F32,
-                ..HostFnSig::default()
-            },
-            HostFnSig {
-                path: "avian::raycast".to_owned(),
-                symbol: "avian_raycast".to_owned(),
-                params: vec![
-                    MirType::OpaqueResource("SpatialWorld".to_owned()),
-                    MirType::Vec3,
-                    MirType::Vec3,
-                    MirType::F32,
-                    MirType::Option(Box::new(MirType::Entity)),
-                ],
-                param_modes: vec![
-                    ExternParamMode::Ref,
-                    ExternParamMode::Value,
-                    ExternParamMode::Value,
-                    ExternParamMode::Value,
-                    ExternParamMode::Value,
-                ],
-                ret: MirType::Struct {
-                    name: "RayProbeHit".to_owned(),
-                    size: 24,
-                    align: 8,
-                    fields: vec![
-                        mir_field("entity", MirType::U64, 0),
-                        mir_field("toi", MirType::F32, 8),
-                        mir_field("normal", MirType::Vec3, 12),
-                    ],
-                },
-                rust_import_path: Some("kalpa_avian3d::raycast".to_owned()),
-                required_feature: Some("kalpa/avian3d".to_owned()),
-            },
-        ],
-        extern_systems: vec!["host::sync_bounds".to_owned()],
-        extern_sets: Vec::new(),
-        disabled_catalog: Vec::new(),
-    }
+            rust_import_path: Some("kalpa_avian3d::raycast".to_owned()),
+            required_feature: Some("kalpa/avian3d".to_owned()),
+        },
+    ]);
+
+    schema.extern_systems.push("host::sync_bounds".to_owned());
+    schema
 }
 
 /// Parses, semantically analyzes, and transpiles `src_path` (`.kratu`) into standalone Bevy Rust at `out_path`.

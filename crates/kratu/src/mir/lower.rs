@@ -82,6 +82,14 @@ pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
     let mut enums: Vec<_> = ctx.enums.iter().collect();
     enums.sort_by_key(|(k, _)| *k);
     enums.retain(|(k, _)| !ctx.fsms.contains_key(*k));
+    let enum_defaults: Vec<(String, Vec<u8>)> = enums
+        .iter()
+        .filter_map(|(k, _)| {
+            ctx.struct_defaults
+                .get(*k)
+                .map(|bytes| ((*k).clone(), bytes.clone()))
+        })
+        .collect();
     let mut extern_fns: Vec<_> = ctx.extern_fns.values().cloned().collect();
     extern_fns.sort_by(|a, b| a.path.cmp(&b.path));
     let mut resources = ctx.mir_resources();
@@ -99,6 +107,7 @@ pub(crate) fn lower_module(root: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirModule {
         host_imports,
         structs: structs.into_iter().map(|(_, v)| v.clone()).collect(),
         enums: enums.into_iter().map(|(_, v)| v.clone()).collect(),
+        enum_defaults,
         components: ctx.mir_components(),
         resources,
         states: ctx
@@ -265,6 +274,25 @@ fn collect_host_imports(ctx: &SemaCtx<'_>) -> Vec<MirHostImport> {
             out.push(MirHostImport {
                 canonical_name: sig.path.clone(),
                 kind: HostItemKind::ExternFn,
+                rust_import_path: rpath,
+                rust_plugin_path: None,
+                is_sync_component: false,
+            });
+        }
+    }
+    let mut extern_sets: Vec<&String> = ctx.extern_sets.iter().collect();
+    extern_sets.sort();
+    for name in extern_sets {
+        let rpath = ctx
+            .candidate_host_imports
+            .get(name)
+            .filter(|imp| imp.kind == HostItemKind::Set && !imp.rust_import_path.is_empty())
+            .map(|imp| imp.rust_import_path.clone())
+            .unwrap_or_else(|| name.clone());
+        if seen.insert((name.clone(), HostItemKind::Set)) {
+            out.push(MirHostImport {
+                canonical_name: name.clone(),
+                kind: HostItemKind::Set,
                 rust_import_path: rpath,
                 rust_plugin_path: None,
                 is_sync_component: false,
@@ -1279,9 +1307,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                                         else {
                                             continue;
                                         };
-                                        let bname = first_child(&fp, SyntaxKind::Pattern)
-                                            .and_then(|sub| direct_pat_binding(&sub))
-                                            .unwrap_or_else(|| fname.to_owned());
+                                        let bname = if let Some(sub) = first_child(&fp, SyntaxKind::Pattern) {
+                                            if sub.text().to_string().trim() == "_" {
+                                                "_".to_owned()
+                                            } else {
+                                                direct_pat_binding(&sub)
+                                                    .unwrap_or_else(|| fname.to_owned())
+                                            }
+                                        } else {
+                                            fname.to_owned()
+                                        };
                                         if bname != "_" {
                                             self.bind_local(
                                                 bname.clone(),
@@ -1664,28 +1699,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             } = &fsm.enum_ty
                 && let Some(var) = variants.iter().find(|v| v.name == var_name)
             {
-                let mut default_bytes = vec![0u8; *size as usize];
-                if !default_bytes.is_empty() {
-                    default_bytes[0] = var.discriminant;
-                }
-                if let Some(pdefs) = self
-                    .ctx
-                    .tagged_variant_defaults
-                    .get(&(fsm_name.to_owned(), var.discriminant))
-                {
-                    let start = var.payload_offset as usize;
-                    let end = start.saturating_add(pdefs.len()).min(default_bytes.len());
-                    if end > start {
-                        default_bytes[start..end].copy_from_slice(&pdefs[..end - start]);
-                    }
-                }
-                let writes = default_tagged_variant_writes(self.ctx, fsm_name, var);
+                let default_bytes =
+                    tagged_variant_default_bytes(self.ctx, fsm_name, *size, var);
+                let field_writes = first_child(ce, SyntaxKind::FieldInitList)
+                    .map(|fil| self.lower_field_writes(&fil, &var.fields, out))
+                    .unwrap_or_default();
                 return Some(MirSpawnComp {
                     comp_name: fsm_name.to_owned(),
                     is_extern: false,
                     size: *size,
                     align: *align,
-                    default_bytes,
+                    default_bytes: default_bytes.clone(),
                     field_writes: vec![(
                         0,
                         MirExpr::TaggedEnumLit {
@@ -1693,7 +1717,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                             variant: var.name.clone(),
                             discriminant: var.discriminant,
                             size: *size,
-                            field_writes: writes,
+                            default_bytes,
+                            field_writes,
                         },
                     )],
                 });
@@ -1917,7 +1942,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn lower_expr_node(&mut self, node: &SyntaxNode, out: &mut Vec<MirStmt>) -> MirExpr {
         let ty = self.expr_type(node);
         match node.kind() {
-            SyntaxKind::ParenExpr => self.lower_first_expr(node, MirConst::Unit, out),
+            SyntaxKind::ParenExpr | SyntaxKind::RefExpr => {
+                self.lower_first_expr(node, MirConst::Unit, out)
+            }
             SyntaxKind::TupleExpr => {
                 let mut elems: Vec<MirExpr> = expr_children_iter(node)
                     .map(|e| self.lower_expr_ref(&e, out))
@@ -2041,22 +2068,28 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             SyntaxKind::StructLitExpr => {
                 let name = first_path_text(node);
-                if let Some((discriminant, sz, fields)) = match &ty {
-                    MirType::TaggedEnum { size, variants, .. } => name
+                if let Some((ename, sz, var)) = match &ty {
+                    MirType::TaggedEnum {
+                        name: en,
+                        size,
+                        variants,
+                        ..
+                    } => name
                         .split_once("::")
                         .and_then(|(_, vn)| variants.iter().find(|v| v.name == vn))
-                        .map(|var| (var.discriminant, *size, var.fields.clone())),
+                        .map(|var| (en.clone(), *size, var.clone())),
                     _ => None,
                 } {
-                    let vname = name.split_once("::").map_or("", |(_, vn)| vn).to_owned();
+                    let default_bytes = tagged_variant_default_bytes(self.ctx, &ename, sz, &var);
                     let field_writes = first_child(node, SyntaxKind::FieldInitList)
-                        .map(|fil| self.lower_field_writes(&fil, &fields, out))
+                        .map(|fil| self.lower_field_writes(&fil, &var.fields, out))
                         .unwrap_or_default();
                     return MirExpr::TaggedEnumLit {
                         ty,
-                        variant: vname,
-                        discriminant,
+                        variant: var.name,
+                        discriminant: var.discriminant,
                         size: sz,
+                        default_bytes,
                         field_writes,
                     };
                 }
@@ -2468,11 +2501,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 MirType::TaggedEnum { size, variants, .. } => {
                     if let Some(var) = variants.iter().find(|v| v.name == vname) {
+                        let default_bytes =
+                            tagged_variant_default_bytes(self.ctx, ename, *size, var);
                         return MirExpr::TaggedEnumLit {
                             ty: en.clone(),
                             variant: vname.to_owned(),
                             discriminant: var.discriminant,
                             size: *size,
+                            default_bytes,
                             field_writes: Vec::new(),
                         };
                     }
@@ -2603,7 +2639,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 "related_from" => {
                     if let Some(p) = first_child(op, SyntaxKind::Path)
-                        && let Some(ex) = expr_children(op).first()
+                        && let Some(ex) = expr_children_after_lparen(op).first()
                     {
                         let rel_name = path_text(&p);
                         let target_expr = self.lower_expr_ref(ex, out);
@@ -3101,89 +3137,32 @@ fn lower_obs(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirObserver {
         event_ty,
         params,
         queries,
+        fuel_limit: ctx.obs_fuel_limits.get(&key_of(node)).copied(),
         body,
     }
 }
 
-fn decode_f32_at(bytes: &[u8], off: usize) -> Option<f32> {
-    let arr: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
-    Some(f32::from_le_bytes(arr))
-}
-
-fn decode_const_from_bytes(ty: &MirType, bytes: &[u8], off: usize) -> Option<MirConst> {
-    match ty {
-        MirType::Bool => Some(MirConst::Bool(bytes.get(off).copied().unwrap_or(0) != 0)),
-        MirType::U8 => Some(MirConst::U8(bytes.get(off).copied().unwrap_or(0))),
-        MirType::I8 => Some(MirConst::I8(bytes.get(off).copied().unwrap_or(0) as i8)),
-        MirType::U16 => Some(MirConst::U16(u16::from_le_bytes(
-            bytes.get(off..off + 2)?.try_into().ok()?,
-        ))),
-        MirType::I16 => Some(MirConst::I16(i16::from_le_bytes(
-            bytes.get(off..off + 2)?.try_into().ok()?,
-        ))),
-        MirType::U32 => Some(MirConst::U32(u32::from_le_bytes(
-            bytes.get(off..off + 4)?.try_into().ok()?,
-        ))),
-        MirType::I32 => Some(MirConst::I32(i32::from_le_bytes(
-            bytes.get(off..off + 4)?.try_into().ok()?,
-        ))),
-        MirType::U64 => Some(MirConst::U64(u64::from_le_bytes(
-            bytes.get(off..off + 8)?.try_into().ok()?,
-        ))),
-        MirType::I64 => Some(MirConst::I64(i64::from_le_bytes(
-            bytes.get(off..off + 8)?.try_into().ok()?,
-        ))),
-        MirType::F32 => Some(MirConst::F32(decode_f32_at(bytes, off)?)),
-        MirType::F64 => Some(MirConst::F64(f64::from_le_bytes(
-            bytes.get(off..off + 8)?.try_into().ok()?,
-        ))),
-        MirType::Vec2 => Some(MirConst::Vec2([
-            decode_f32_at(bytes, off)?,
-            decode_f32_at(bytes, off + 4)?,
-        ])),
-        MirType::Vec3 => Some(MirConst::Vec3([
-            decode_f32_at(bytes, off)?,
-            decode_f32_at(bytes, off + 4)?,
-            decode_f32_at(bytes, off + 8)?,
-        ])),
-        MirType::Vec4 => Some(MirConst::Vec4([
-            decode_f32_at(bytes, off)?,
-            decode_f32_at(bytes, off + 4)?,
-            decode_f32_at(bytes, off + 8)?,
-            decode_f32_at(bytes, off + 12)?,
-        ])),
-        MirType::Quat => Some(MirConst::Quat([
-            decode_f32_at(bytes, off)?,
-            decode_f32_at(bytes, off + 4)?,
-            decode_f32_at(bytes, off + 8)?,
-            decode_f32_at(bytes, off + 12)?,
-        ])),
-        _ => None,
-    }
-}
-
-fn default_tagged_variant_writes(
+fn tagged_variant_default_bytes(
     ctx: &SemaCtx<'_>,
     enum_name: &str,
+    size: u32,
     var: &MirEnumVariant,
-) -> Vec<(u32, MirExpr)> {
-    let Some(pdefs) = ctx
+) -> Vec<u8> {
+    let mut bytes = vec![0u8; size as usize];
+    if !bytes.is_empty() {
+        bytes[0] = var.discriminant;
+    }
+    if let Some(pdefs) = ctx
         .tagged_variant_defaults
         .get(&(enum_name.to_owned(), var.discriminant))
-    else {
-        return Vec::new();
-    };
-    let mut writes = Vec::new();
-    for f in &var.fields {
-        if f.is_padding {
-            continue;
-        }
-        let rel = f.offset.saturating_sub(var.payload_offset) as usize;
-        if let Some(c) = decode_const_from_bytes(&f.ty, pdefs, rel) {
-            writes.push((f.offset, MirExpr::Literal(c)));
+    {
+        let start = var.payload_offset as usize;
+        let end = start.saturating_add(pdefs.len()).min(bytes.len());
+        if end > start {
+            bytes[start..end].copy_from_slice(&pdefs[..end - start]);
         }
     }
-    writes
+    bytes
 }
 
 /// Desugars a single-header-query `fsm` into one fused [`MirSystem`] with column `0 = &mut Fsm`.
@@ -3336,7 +3315,8 @@ fn lower_fsm_sys(node: &SyntaxNode, ctx: &SemaCtx<'_>) -> MirSystem {
                         variant: to_var.name.clone(),
                         discriminant: to_disc,
                         size: *size,
-                        field_writes: default_tagged_variant_writes(ctx, &fsm_name, to_var),
+                        default_bytes: tagged_variant_default_bytes(ctx, &fsm_name, *size, to_var),
+                        field_writes: Vec::new(),
                     }
                 } else {
                     MirExpr::Literal(MirConst::EnumVariant {
@@ -5768,14 +5748,35 @@ impl From<&ConstVal> for MirExpr {
                 ty,
                 bytes,
                 field_writes,
-            } => MirExpr::ConstructStruct {
-                ty: ty.clone(),
-                default_bytes: bytes.clone(),
-                field_writes: field_writes
-                    .iter()
-                    .map(|(o, v)| (*o, MirExpr::from(v)))
-                    .collect(),
-            },
+            } => {
+                if let MirType::TaggedEnum { size, variants, .. } = ty {
+                    let disc = bytes.first().copied().unwrap_or(0);
+                    let variant = variants
+                        .iter()
+                        .find(|v| v.discriminant == disc)
+                        .map_or_else(String::new, |v| v.name.clone());
+                    MirExpr::TaggedEnumLit {
+                        ty: ty.clone(),
+                        variant,
+                        discriminant: disc,
+                        size: *size,
+                        default_bytes: bytes.clone(),
+                        field_writes: field_writes
+                            .iter()
+                            .map(|(o, v)| (*o, MirExpr::from(v)))
+                            .collect(),
+                    }
+                } else {
+                    MirExpr::ConstructStruct {
+                        ty: ty.clone(),
+                        default_bytes: bytes.clone(),
+                        field_writes: field_writes
+                            .iter()
+                            .map(|(o, v)| (*o, MirExpr::from(v)))
+                            .collect(),
+                    }
+                }
+            }
         }
     }
 }
@@ -6247,6 +6248,15 @@ fn push_tail_expr_as_stmt(expr: MirExpr, out: &mut Vec<MirStmt>) {
                 scrutinee: *scrutinee,
                 scrutinee_ty,
                 arms: lowered_arms,
+            });
+        }
+        MirExpr::ExternFnCall { .. } | MirExpr::HelperFnCall { .. } => {
+            let ty = expr.ty();
+            out.push(MirStmt::Let {
+                name: "_".into(),
+                ty,
+                mutable: false,
+                expr,
             });
         }
         _ => {}

@@ -490,13 +490,19 @@ module.exports = grammar({
     _fsm_state_variant: $ => seq(
       repeat($.attribute),
       field('name', $._ident_no_transition),
-      optional(field('fields', $.field_block)),
+      optional(field('fields', alias($._nonempty_field_block, $.field_block))),
       optional(field('body', $.fsm_variant_body)),
+    ),
+
+    _nonempty_field_block: $ => seq(
+      '{',
+      commaSep1($.field_declaration),
+      '}',
     ),
 
     fsm_variant_body: $ => seq(
       '{',
-      repeat1(seq($.fsm_hook, optional(','))),
+      repeat(seq($.fsm_hook, optional(','))),
       '}',
     ),
 
@@ -780,9 +786,10 @@ module.exports = grammar({
       field('operator', choice('..', '..=')),
       field('end', $._expr),
       ',',
-      '|',
-      field('param', $._ident_or_ctx),
-      '|',
+      choice(
+        '||',
+        seq('|', field('param', $._ident_or_ctx), '|'),
+      ),
       field('body', $.spawn_body),
       ')',
       ';',
@@ -999,9 +1006,10 @@ module.exports = grammar({
       seq(
         field('op', 'spawn'),
         '(',
-        '|',
-        field('param', $._closure_param),
-        '|',
+        choice(
+          '||',
+          seq('|', optional(commaSep1(field('param', $._closure_param))), '|'),
+        ),
         field('body', $.spawn_body),
         ')',
       ),
@@ -1086,7 +1094,13 @@ module.exports = grammar({
       optional(seq(':', field('value', $._expr))),
     ),
 
-    argument_list: $ => commaSep1($._expr),
+    argument_list: $ => commaSep1(choice($.reference_expression, $._expr)),
+
+    reference_expression: $ => seq(
+      '&',
+      optional('mut'),
+      field('value', $._expr),
+    ),
 
     parenthesized_expression: $ => seq('(', $._expr, ')'),
 

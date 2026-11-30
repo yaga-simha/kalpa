@@ -341,6 +341,7 @@ pub struct InputSnapshot {
 /// Exposed to native `.cdylib` modules via Slot 4 (`res_ptr`) under `"TransformLayout"` and used by
 /// Kratu JIT schema construction so guests manipulate Bevy's `#[repr(Rust)]` `Transform` safely
 /// without relying on hardcoded struct field offsets.
+#[repr(transparent)]
 #[derive(Resource, Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TransformLayoutRes(pub TransformLayout);
 
@@ -491,6 +492,27 @@ pub trait KalpaWorldExt {
     fn write_schema_manifest(&self, path: &Path) -> std::io::Result<()>;
 }
 
+/// Category of a host-exposed ECS item or leaf symbol for disabled-feature catalogs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum KalpaHostItemKind {
+    /// Dense or sparse ECS component.
+    Component,
+    /// Singleton POD resource.
+    Resource,
+    /// Non-POD opaque host resource borrowed via Slot 4 `res_ptr`.
+    OpaqueResource,
+    /// Global observer event.
+    Event,
+    /// Entity-targeted observer event.
+    EntityEvent,
+    /// Double-buffered message type.
+    Message,
+    /// Host Bevy `SystemSet`.
+    Set,
+    /// Direct-linked C ABI leaf function.
+    ExternFn,
+}
+
 /// Safe field metadata input passed to [`KalpaAppExt`] registration builders (`#![forbid(unsafe_code)]`).
 #[derive(Clone, Debug)]
 pub struct KalpaSchemaFieldInput {
@@ -634,6 +656,23 @@ pub trait KalpaAppExt {
         params: &[KalpaLeafParam],
         ret_type_name: &'static str,
         rust_import_path: Option<&'static str>,
+    ) -> &mut Self;
+
+    /// Records a disabled feature-gated host symbol in the runtime's `disabled_catalog` for
+    /// `.kalpa/schema_manifest.json` and Kratu/LSP diagnostics.
+    fn register_kalpa_disabled_symbol(
+        &mut self,
+        canonical_name: &str,
+        kind: KalpaHostItemKind,
+        required_feature: &str,
+    ) -> &mut Self;
+
+    /// Associates a Cargo `required_feature` label (e.g. `"kalpa/avian3d"`) with a previously
+    /// registered host type entry or direct-linked leaf function.
+    fn set_kalpa_symbol_required_feature(
+        &mut self,
+        canonical_name: &str,
+        required_feature: &str,
     ) -> &mut Self;
 }
 

@@ -12,8 +12,8 @@ pub(crate) mod encode;
 use std::collections::HashMap;
 
 use crate::backend_types::{
-    CompiledKratuWasm, HOST_COSF_SYM, HOST_QUAT_FROM_EULER_SYM, HOST_SINF_SYM, KratuError,
-    KratuModuleMeta,
+    CompiledKratuWasm, HOST_COSF_SYM, HOST_QUAT_FROM_EULER_SYM, HOST_SINF_SYM, JIT_LOOP_FUEL,
+    KratuError, KratuModuleMeta,
 };
 use crate::mir::{MirModule, MirType};
 
@@ -243,6 +243,7 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
             plan.in_state_res_idx,
             None,
             None,
+            sys.fuel_limit.unwrap_or(JIT_LOOP_FUEL),
         );
         let _ = fe.emit_stmts(&sys.body)?;
         let code_idx = (sys_func_indices[si] - NUM_IMPORT_FUNCS) as usize;
@@ -267,6 +268,7 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
             w.in_state_res_idx,
             None,
             None,
+            JIT_LOOP_FUEL,
         );
         fe.eval_expr(&cond_expr)?;
         fe.push_if_void();
@@ -291,6 +293,7 @@ pub fn compile_wasm(mir: &MirModule) -> Result<CompiledKratuWasm, KratuError> {
             plan.in_state_res_idx,
             None,
             None,
+            obs.fuel_limit.unwrap_or(JIT_LOOP_FUEL),
         );
         fe.emit_observer_body(obs.kind, &obs.event_ty, &obs.body)?;
         let code_idx = (obs_func_indices[oi] - NUM_IMPORT_FUNCS) as usize;
@@ -1192,6 +1195,7 @@ console.log('M1_OPT_WASM_OK');
                             variant: "Gain".into(),
                             discriminant: 1,
                             size: 8,
+                            default_bytes: Vec::new(),
                             field_writes: vec![(4, MirExpr::Literal(MirConst::F32(0.5)))],
                         },
                     },

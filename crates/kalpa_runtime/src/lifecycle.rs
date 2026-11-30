@@ -79,15 +79,16 @@ use kalpa_abi::InlineStr;
 use kalpa_sync::KalpaSyncPlugin;
 
 use crate::ffi::{
-    init_ffi_resources, once_queue_non_empty, register_host_entity_event,
-    register_host_external_set, register_host_leaf_fn, register_host_message,
-    register_host_opaque_resource, register_host_pod_component, register_host_pod_resource,
-    register_host_readonly_component, register_host_sparse_component, run_mod_lifecycle_flush,
-    run_once_queue,
+    init_ffi_resources, once_queue_non_empty, register_host_disabled_symbol,
+    register_host_entity_event, register_host_external_set, register_host_leaf_fn,
+    register_host_message, register_host_opaque_resource, register_host_pod_component,
+    register_host_pod_resource, register_host_readonly_component, register_host_sparse_component,
+    run_mod_lifecycle_flush, run_once_queue, set_host_symbol_required_feature,
 };
 use crate::states::{DynamicStates, kalpa_state_transition_system};
 use crate::types::{
     EntityName, ExternalSetRegistry, FrameTime, InputSnapshot, KalpaAppExt, KalpaDynamicSet,
+    KalpaHostItemKind,
     KalpaInputSet, KalpaLeafParam, KalpaPlugin, KalpaSchemaFieldInput, LogRingBuffer,
     ModLifecycleFlush, OncePhase, ScheduleControl, SimTransport, TransformLayoutRes,
 };
@@ -443,6 +444,25 @@ impl KalpaAppExt for App {
             ret_type_name,
             rust_import_path,
         );
+        self
+    }
+
+    fn register_kalpa_disabled_symbol(
+        &mut self,
+        canonical_name: &str,
+        kind: KalpaHostItemKind,
+        required_feature: &str,
+    ) -> &mut Self {
+        register_host_disabled_symbol(self.world_mut(), canonical_name, kind, required_feature);
+        self
+    }
+
+    fn set_kalpa_symbol_required_feature(
+        &mut self,
+        canonical_name: &str,
+        required_feature: &str,
+    ) -> &mut Self {
+        set_host_symbol_required_feature(self.world_mut(), canonical_name, required_feature);
         self
     }
 }

@@ -4018,6 +4018,14 @@ fn manifest_discovery_mtime_cache_and_fallback() {
     )
     .expect("disabled symbol hover");
     assert!(sp_md.contains("kalpa/bevy_sprite"), "{sp_md}");
+    assert!(
+        sp_md.contains("kalpa = { features = [\"bevy_sprite\"] }"),
+        "expected stripped feature flag snippet, got: {sp_md}"
+    );
+    assert!(
+        !sp_md.contains("features = [\"kalpa/"),
+        "feature snippet must not duplicate kalpa/ prefix: {sp_md}"
+    );
     let _ = doc;
 
     let _ = fs::remove_dir_all(&tmp_root);
@@ -4135,4 +4143,171 @@ fn tagged_enum_and_tagged_fsm_hover_cards() {
     .expect("Tagged FSM hover");
     assert!(fsm_md.contains("#[repr(C, u8)] fsm RaiderAi"), "{fsm_md}");
     assert!(fsm_md.contains("remaining: f32"), "{fsm_md}");
+}
+
+#[test]
+fn manifest_cache_handles_corruption_and_deletion_without_disk_thrash() {
+    use std::fs;
+    use std::thread;
+    use std::time::Duration;
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "kratu_lsp_manifest_corrupt_delete_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_root);
+    let kalpa_dir = tmp_root.join(".kalpa");
+    let scripts_dir = tmp_root.join("assets").join("scripts");
+    fs::create_dir_all(&kalpa_dir).unwrap();
+    fs::create_dir_all(&scripts_dir).unwrap();
+    let script_path = scripts_dir.join("probe.kratu");
+    let script_uri = format!("file://{}", script_path.display());
+    let manifest_path = kalpa_dir.join("schema_manifest.json");
+
+    let mut schema = crate::schema::cached_host_schema().clone();
+    schema.components.push(kratu::mir::HostTypeSchema {
+        name: "CustomCollider".into(),
+        kind: kratu::mir::HostItemKind::Component,
+        schema_hash: 0x1234,
+        size: 16,
+        align: 4,
+        readonly: false,
+        fields: vec![],
+        default_bytes: vec![0; 16],
+        ..kratu::mir::HostTypeSchema::default()
+    });
+    let valid_json = schema.to_manifest_json().unwrap();
+    fs::write(&manifest_path, &valid_json).unwrap();
+
+    let src = "module demo::corrupt;\nextern component CustomCollider;\nsys s { query(c: &CustomCollider).count(); }\nschedule Update { s }\n";
+    let mut lsp = crate::LspState::new();
+    let open = lsp
+        .handle_notification(
+            "textDocument/didOpen",
+            &json!({
+                "textDocument": { "uri": script_uri, "languageId": "kratu", "version": 1, "text": src }
+            }),
+        )
+        .unwrap();
+    assert_eq!(open["diagnostics"].as_array().unwrap().len(), 0);
+    assert_eq!(lsp.manifest_load_count(), 1);
+    assert_eq!(lsp.manifest_read_attempts(), 1);
+    assert!(lsp.active_schema().components.iter().any(|c| c.name == "CustomCollider"));
+
+    // Corrupt the manifest with a newer mtime: must retain LKG active_schema and advance mtime
+    // so subsequent didChange keystrokes do NOT re-read/re-parse disk.
+    thread::sleep(Duration::from_millis(25));
+    fs::write(&manifest_path, "{ not valid json").unwrap();
+    let _ = lsp
+        .handle_notification(
+            "textDocument/didChange",
+            &json!({
+                "textDocument": { "uri": script_uri, "version": 2 },
+                "contentChanges": [{ "text": src }]
+            }),
+        )
+        .unwrap();
+    assert_eq!(lsp.manifest_load_count(), 1);
+    assert_eq!(lsp.manifest_read_attempts(), 2);
+    assert!(
+        lsp.active_schema().components.iter().any(|c| c.name == "CustomCollider"),
+        "corrupt manifest must retain LKG schema"
+    );
+
+    for v in 3..=7 {
+        let _ = lsp
+            .handle_notification(
+                "textDocument/didChange",
+                &json!({
+                    "textDocument": { "uri": script_uri, "version": v },
+                    "contentChanges": [{ "text": src }]
+                }),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        lsp.manifest_read_attempts(),
+        2,
+        "didChange after manifest corruption must hit mtime cache without re-reading disk"
+    );
+
+    // Restoring valid JSON with a newer mtime reloads cleanly.
+    thread::sleep(Duration::from_millis(25));
+    fs::write(&manifest_path, &valid_json).unwrap();
+    let _ = lsp
+        .handle_notification(
+            "textDocument/didChange",
+            &json!({
+                "textDocument": { "uri": script_uri, "version": 8 },
+                "contentChanges": [{ "text": src }]
+            }),
+        )
+        .unwrap();
+    assert_eq!(lsp.manifest_load_count(), 2);
+    assert_eq!(lsp.manifest_read_attempts(), 3);
+
+    // Deleting the manifest clears dir_probe_cache, resets to default_schema, and avoids disk thrash.
+    fs::remove_file(&manifest_path).unwrap();
+    let _ = lsp
+        .handle_notification(
+            "textDocument/didChange",
+            &json!({
+                "textDocument": { "uri": script_uri, "version": 9 },
+                "contentChanges": [{ "text": src }]
+            }),
+        )
+        .unwrap();
+    assert!(
+        !lsp.active_schema().components.iter().any(|c| c.name == "CustomCollider"),
+        "deleted manifest must reset active_schema to default_schema"
+    );
+    let attempts_after_delete = lsp.manifest_read_attempts();
+    for v in 10..=14 {
+        let _ = lsp
+            .handle_notification(
+                "textDocument/didChange",
+                &json!({
+                    "textDocument": { "uri": script_uri, "version": v },
+                    "contentChanges": [{ "text": src }]
+                }),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        lsp.manifest_read_attempts(),
+        attempts_after_delete,
+        "didChange after manifest deletion must not repeatedly attempt load_manifest"
+    );
+
+    // Corrupt manifest on initial load must fall back to default_schema and avoid re-reads on didChange.
+    fs::write(&manifest_path, "{ broken initial").unwrap();
+    let mut fresh = crate::LspState::new();
+    let _ = fresh
+        .handle_notification(
+            "textDocument/didOpen",
+            &json!({
+                "textDocument": { "uri": script_uri, "languageId": "kratu", "version": 1, "text": src }
+            }),
+        )
+        .unwrap();
+    assert_eq!(fresh.manifest_load_count(), 0);
+    assert_eq!(fresh.manifest_read_attempts(), 1);
+    for v in 2..=5 {
+        let _ = fresh
+            .handle_notification(
+                "textDocument/didChange",
+                &json!({
+                    "textDocument": { "uri": script_uri, "version": v },
+                    "contentChanges": [{ "text": src }]
+                }),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        fresh.manifest_read_attempts(),
+        1,
+        "didChange on initially corrupt manifest must hit mtime cache"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_root);
 }

@@ -1210,6 +1210,7 @@ impl BodyChecker<'_, '_> {
                                 | MirType::Quat
                                 | MirType::Entity
                                 | MirType::Enum { .. }
+                                | MirType::TaggedEnum { .. }
                                 | MirType::InlineStr(_)
                                 | MirType::Option(_)
                                 | MirType::Struct { .. }

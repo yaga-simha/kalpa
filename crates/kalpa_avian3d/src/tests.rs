@@ -708,3 +708,367 @@ fn non_finite_inputs_are_safely_ignored() {
     );
     assert_eq!(out.entity, 0);
 }
+
+#[test]
+fn zero_scale_global_transform_does_not_panic_in_spatial_queries() {
+    // Direct check of `resolve_world_pose` with zero-scale GlobalTransform (no Position/Rotation).
+    let singular_gt =
+        GlobalTransform::from(Transform::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::ZERO));
+    let (pos, rot) = crate::spatial::resolve_world_pose(None, None, Some(&singular_gt), None);
+    assert_eq!(pos, Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(rot, Quat::IDENTITY);
+
+    let mut app = headless_avian_app();
+
+    let zero_scale_collider = app
+        .world_mut()
+        .spawn((
+            Collider::sphere(0.5),
+            Transform::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::ZERO),
+        ))
+        .id();
+    let zero_scale_probe = app
+        .world_mut()
+        .spawn((
+            RayProbe {
+                origin_offset: [0.0, 0.0, 0.0],
+                dir: [0.0, -1.0, 0.0],
+                max_toi: 10.0,
+                solid: 1,
+                _pad: [0; 3],
+            },
+            Transform::from_xyz(0.0, 5.0, 0.0).with_scale(Vec3::ZERO),
+        ))
+        .id();
+
+    app.update();
+    app.update();
+
+    let sw = app.world().resource::<SpatialWorld>();
+    let entry = sw
+        .entries()
+        .iter()
+        .find(|e| e.entity == zero_scale_collider)
+        .expect("zero-scale collider should be snapshotted without panic");
+    assert_eq!(entry.pos, Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(entry.rot, Quat::IDENTITY);
+    assert!(app.world().get::<RayProbeHit>(zero_scale_probe).is_some());
+}
+
+#[test]
+fn scene_hierarchy_collider_fires_collision_hit_and_ended_on_body_collider() {
+    let mut app = headless_avian_app();
+    app.init_resource::<TestCollisionSink>();
+
+    let floor_mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::from(Cuboid::new(10.0, 1.0, 10.0)));
+    let scene_child = app
+        .world_mut()
+        .spawn((Mesh3d(floor_mesh), Transform::default()))
+        .id();
+    let scene_root = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 1,
+                shape_kind: 4, // SceneTrimesh -> ColliderConstructorHierarchy
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, -0.5, 0.0),
+        ))
+        .add_child(scene_child)
+        .id();
+
+    let ball = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 0,
+                shape_kind: 1,
+                dims: [0.5, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ))
+        .id();
+
+    // Wait for `ColliderConstructorHierarchy` + `on_collider_added` and then physics contact.
+    for _ in 0..50 {
+        app.update();
+        let sink = app.world().resource::<TestCollisionSink>();
+        if sink
+            .started
+            .iter()
+            .any(|(target, p)| *target == scene_root && p.other == ball.to_bits())
+        {
+            break;
+        }
+    }
+
+    assert!(
+        app.world().get::<Collider>(scene_child).is_some(),
+        "descendant mesh should receive Collider"
+    );
+    assert!(
+        app.world()
+            .get::<CollisionEventsEnabled>(scene_child)
+            .is_some(),
+        "descendant scene Collider must receive CollisionEventsEnabled"
+    );
+
+    let sink = app.world().resource::<TestCollisionSink>();
+    assert!(
+        sink.started
+            .iter()
+            .any(|(target, p)| *target == scene_root && p.other == ball.to_bits()),
+        "expected CollisionHit targeted at owning scene BodyCollider, got {:?}",
+        sink.started
+    );
+    assert!(
+        sink.started
+            .iter()
+            .any(|(target, p)| *target == ball && p.other == scene_root.to_bits()),
+        "expected CollisionHit on ball referencing owning scene BodyCollider, got {:?}",
+        sink.started
+    );
+
+    // Move ball far above the scene floor so CollisionEnd fires.
+    if let Some(mut pos) = app.world_mut().get_mut::<Position>(ball) {
+        pos.0 = Vec3::new(0.0, 20.0, 0.0);
+    }
+    if let Some(mut tf) = app.world_mut().get_mut::<Transform>(ball) {
+        tf.translation = Vec3::new(0.0, 20.0, 0.0);
+    }
+    if let Some(mut vel) = app.world_mut().get_mut::<LinearVelocity>(ball) {
+        vel.0 = Vec3::ZERO;
+    }
+
+    for _ in 0..15 {
+        app.update();
+        let sink = app.world().resource::<TestCollisionSink>();
+        if sink
+            .ended
+            .iter()
+            .any(|(target, p)| *target == scene_root && p.other == ball.to_bits())
+        {
+            break;
+        }
+    }
+
+    let sink = app.world().resource::<TestCollisionSink>();
+    assert!(
+        sink.ended
+            .iter()
+            .any(|(target, p)| *target == scene_root && p.other == ball.to_bits()),
+        "expected CollisionEnded targeted at owning scene BodyCollider, got {:?}",
+        sink.ended
+    );
+    assert!(
+        sink.ended
+            .iter()
+            .any(|(target, p)| *target == ball && p.other == scene_root.to_bits()),
+        "expected CollisionEnded on ball referencing owning scene BodyCollider, got {:?}",
+        sink.ended
+    );
+}
+
+#[test]
+fn avian_symbols_tag_required_feature_in_schema_manifest() {
+    use kalpa_runtime::KalpaWorldExt;
+
+    let app = headless_avian_app();
+    let manifest_path = std::env::temp_dir().join(format!(
+        "kalpa_avian3d_schema_manifest_{}.json",
+        std::process::id()
+    ));
+    app.world()
+        .write_schema_manifest(&manifest_path)
+        .expect("write_schema_manifest");
+    let json = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let _ = std::fs::remove_file(&manifest_path);
+
+    let expected_symbols = [
+        "LinearVelocity",
+        "AngularVelocity",
+        "ConstantForce",
+        "GravityScale",
+        "Dominance",
+        "ExternalForce",
+        "ExternalImpulse",
+        "BodyCollider",
+        "RayProbe",
+        "RayProbeHit",
+        "SpatialWorld",
+        "CollisionHit",
+        "CollisionEnded",
+        "avian::raycast",
+        "avian::shapecast",
+    ];
+    for sym in expected_symbols {
+        let needle = format!("\"name\": \"{sym}\"");
+        let alt_needle = format!("\"path\": \"{sym}\"");
+        let pos = json
+            .find(&needle)
+            .or_else(|| json.find(&alt_needle))
+            .unwrap_or_else(|| panic!("missing Avian symbol {sym} in schema manifest"));
+        let snippet = &json[pos..];
+        let entry_end = snippet
+            .find("\n    },")
+            .or_else(|| snippet.find("\n    }"))
+            .unwrap_or(snippet.len());
+        let entry = &snippet[..entry_end];
+        assert!(
+            entry.contains("\"required_feature\": \"kalpa/avian3d\""),
+            "expected required_feature=kalpa/avian3d for {sym}, got entry:\n{entry}"
+        );
+    }
+}
+
+#[test]
+fn scene_hierarchy_propagates_and_toggles_sensor_stopping_at_nested_body_colliders() {
+    let mut app = headless_avian_app();
+    app.init_resource::<TestCollisionSink>();
+
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::from(Cuboid::new(10.0, 1.0, 10.0)));
+    let hull_mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::from(Cuboid::new(2.0, 2.0, 2.0)));
+
+    // Multi-level scene hierarchy under a sensor `BodyCollider` (shape_kind 4) with a nested
+    // non-sensor `BodyCollider` subtree that must NOT inherit the outer `Sensor`.
+    let scene_leaf = app
+        .world_mut()
+        .spawn((Mesh3d(mesh), Transform::default()))
+        .id();
+    let mid_node = app
+        .world_mut()
+        .spawn(Transform::default())
+        .add_child(scene_leaf)
+        .id();
+    let nested_leaf = app
+        .world_mut()
+        .spawn((Mesh3d(hull_mesh.clone()), Transform::default()))
+        .id();
+    let nested_body = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 1,
+                shape_kind: 5, // SceneConvexHull, sensor = 0
+                sensor: 0,
+                ..Default::default()
+            },
+            Transform::from_xyz(50.0, 0.0, 0.0),
+        ))
+        .add_child(nested_leaf)
+        .id();
+    let scene_root = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 1,
+                shape_kind: 4, // SceneTrimesh, sensor = 1
+                sensor: 1,
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, -0.5, 0.0),
+        ))
+        .add_children(&[mid_node, nested_body])
+        .id();
+
+    // Also verify `shape_kind: 5` (SceneConvexHull) with `sensor: 1`.
+    let hull_leaf = app
+        .world_mut()
+        .spawn((Mesh3d(hull_mesh), Transform::default()))
+        .id();
+    let hull_root = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 1,
+                shape_kind: 5,
+                sensor: 1,
+                ..Default::default()
+            },
+            Transform::from_xyz(-50.0, 0.0, 0.0),
+        ))
+        .add_child(hull_leaf)
+        .id();
+
+    // Drop a dynamic sphere onto the sensor `scene_root`; it should fire `CollisionHit` and pass
+    // straight through instead of bouncing on a solid floor.
+    let ball = app
+        .world_mut()
+        .spawn((
+            BodyCollider {
+                body_kind: 0,
+                shape_kind: 1,
+                dims: [0.5, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ))
+        .id();
+
+    for _ in 0..60 {
+        app.update();
+    }
+
+    let w = app.world();
+    assert!(w.get::<Collider>(scene_leaf).is_some());
+    assert!(w.get::<CollisionEventsEnabled>(scene_leaf).is_some());
+    assert!(
+        w.get::<Sensor>(scene_leaf).is_some(),
+        "descendant collider under sensor shape_kind=4 BodyCollider must have Sensor"
+    );
+    assert!(
+        w.get::<Sensor>(hull_leaf).is_some(),
+        "descendant collider under sensor shape_kind=5 BodyCollider must have Sensor"
+    );
+    assert!(
+        w.get::<Sensor>(nested_body).is_none() && w.get::<Sensor>(nested_leaf).is_none(),
+        "nested BodyCollider subtree must not inherit outer Sensor"
+    );
+
+    let sink = w.resource::<TestCollisionSink>();
+    assert!(
+        sink.started
+            .iter()
+            .any(|(target, p)| *target == scene_root && p.other == ball.to_bits()),
+        "sensor scene collider must still forward CollisionHit to owning BodyCollider"
+    );
+    let ball_y = w.get::<Transform>(ball).expect("ball tf").translation.y;
+    assert!(
+        ball_y < -1.0,
+        "ball should pass through sensor scene collider (got y={ball_y})"
+    );
+
+    // Runtime toggle `sensor: 1 -> 0` must remove `Sensor` from `scene_leaf` (leaving `hull_leaf`
+    // and `nested_leaf` unaffected).
+    if let Some(mut bc) = app.world_mut().get_mut::<BodyCollider>(scene_root) {
+        bc.sensor = 0;
+    }
+    app.update();
+    assert!(app.world().get::<Sensor>(scene_root).is_none());
+    assert!(app.world().get::<Sensor>(scene_leaf).is_none());
+    assert!(app.world().get::<Sensor>(hull_leaf).is_some());
+    assert!(app.world().get::<Sensor>(nested_leaf).is_none());
+
+    // Runtime toggle `sensor: 0 -> 1` must re-attach `Sensor` onto `scene_leaf` (and still stop at
+    // `nested_body`).
+    if let Some(mut bc) = app.world_mut().get_mut::<BodyCollider>(scene_root) {
+        bc.sensor = 1;
+    }
+    app.update();
+    assert!(app.world().get::<Sensor>(scene_root).is_some());
+    assert!(app.world().get::<Sensor>(scene_leaf).is_some());
+    assert!(app.world().get::<Sensor>(nested_body).is_none());
+    assert!(app.world().get::<Sensor>(nested_leaf).is_none());
+    let _ = hull_root;
+}

@@ -186,14 +186,31 @@ fn inspector_ext_metadata_live_rw_errors_and_tick_bumping() {
         Err(KalpaResult::ERR_INVALID_ARG)
     );
 
-    // Live resource read/write round-trip on FrameTime.
+    // Live resource read on read-only FrameTime succeeds while write is rejected.
     assert!(app.world().read_pod_resource_into(ft_h, &mut buf));
     assert_eq!(buf.len(), size_of::<kalpa_runtime::FrameTime>());
-    buf[0..4].copy_from_slice(&0.25_f32.to_le_bytes());
+    assert_eq!(
+        app.world_mut().write_pod_resource(ft_h, &buf),
+        Err(KalpaResult::ERR_INVALID_ARG)
+    );
+
+    // Live resource read/write round-trip on writable AmbientParams.
+    let amb_h = app
+        .world()
+        .kalpa_types()
+        .iter()
+        .find(|t| t.name == "AmbientParams")
+        .expect("AmbientParams")
+        .handle;
+    assert!(app.world().read_pod_resource_into(amb_h, &mut buf));
+    assert_eq!(buf.len(), size_of::<kalpa_runtime::AmbientParams>());
+    buf[16..20].copy_from_slice(&420.0_f32.to_le_bytes());
     app.world_mut()
-        .write_pod_resource(ft_h, &buf)
-        .expect("write FrameTime");
-    assert!((app.world().resource::<kalpa_runtime::FrameTime>().dt - 0.25).abs() < 1e-6);
+        .write_pod_resource(amb_h, &buf)
+        .expect("write AmbientParams");
+    assert!(
+        (app.world().resource::<kalpa_runtime::AmbientParams>().brightness - 420.0).abs() < 1e-6
+    );
 
     #[cfg(feature = "kratu-jit")]
     {

@@ -7,7 +7,7 @@ license.workspace = true
 description = "Bevy 0.20 host runtime for Kalpa (hot/cold AbstractMaterial COW sync, ChunkView push, CmdBuf, TalcLock ModHeap, ModLifecycleFlush, OncePre/OncePost)"
 
 [features]
-default = []
+default = ["bevy_camera", "bevy_light", "bevy_pbr"]
 # Optional Cranelift JIT loader for live .kratu compilation.
 kratu-jit = ["dep:kratu", "dep:cranelift-jit", "dep:cranelift-module"]
 # Optional gamepad polling backend via Gilrs.
@@ -33,8 +33,8 @@ profiling-callgrind = ["profiling", "hotpath/hotpath-callgrind"]
 
 [dependencies]
 kalpa_abi.workspace = true
-kalpa_sync.workspace = true
-bevy = { workspace = true, features = ["bevy_curve"] }
+kalpa_sync = { path = "../kalpa_sync", default-features = false }
+bevy = { workspace = true, features = ["bevy_curve", "gamepad"] }
 talc.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true

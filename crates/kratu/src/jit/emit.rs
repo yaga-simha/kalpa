@@ -515,12 +515,13 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     /// Initializes `loop_fuel_var` by loading from an outer `fuel_ptr` (`*mut u32`).
     pub(crate) fn init_fuel_from_ptr(&mut self, fp: Value) {
         self.fuel_ptr = Some(fp);
+        let fallback = self.fuel_limit;
         let nn = self.is_non_null(fp);
         let v = self.emit_branch(
             nn,
             clif_types::I32,
             |ctx| ctx.load(clif_types::I32, fp, 0),
-            |ctx| ctx.i32(i64::from(JIT_LOOP_FUEL)),
+            |ctx| ctx.i32(i64::from(fallback)),
         );
         self.builder.def_var(self.loop_fuel_var, v);
     }
@@ -1130,7 +1131,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     /// Stamps `changed_ticks[row] = this_run_tick` and sets bit `col_idx` (`0..=62`) in
     /// `dirty_mask_var` whenever a mutable query column is actually written.
-    fn mark_query_col_dirty(&mut self, q_idx: u32, col_idx: u32) {
+    pub(crate) fn mark_query_col_dirty(&mut self, q_idx: u32, col_idx: u32) {
         if col_idx < 63
             && let Some((sq, mask)) = self.straight_line_dirty
             && sq == q_idx
@@ -1507,7 +1508,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         }
     }
 
-    fn lvalue_guaranteed_non_null(&self, target: &MirLValue) -> bool {
+    pub(crate) fn lvalue_guaranteed_non_null(&self, target: &MirLValue) -> bool {
         match target {
             MirLValue::QueryCol {
                 query_idx, col_idx, ..
@@ -1720,6 +1721,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         self.straight_line_dirty = None;
         self.builder.switch_to_block(body_b);
         self.builder.seal_block(body_b);
+        if static_trip_count.is_none() {
+            self.emit_fuel_tick(exit_b)?;
+        }
         self.loop_stack.push(LoopTargets {
             step_block: step_b,
             exit_block: exit_b,
@@ -1732,9 +1736,6 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
         self.builder.switch_to_block(step_b);
         self.builder.seal_block(step_b);
-        if static_trip_count.is_none() {
-            self.emit_fuel_tick(exit_b)?;
-        }
         let cur2 = self.builder.use_var(idx_var);
         if inclusive {
             let not_end = self.builder.ins().icmp(IntCC::NotEqual, cur2, e_val);
@@ -3238,7 +3239,7 @@ pub(crate) fn emit_observer_fn(
         env,
         clif_out,
         |ectx, params| {
-            ectx.init_fuel_with_slot();
+            ectx.init_fuel_with_slot_limit(obs.fuel_limit.unwrap_or(JIT_LOOP_FUEL));
             ectx.sys_ctx = Some(params[0]);
             ectx.cache_opaque_res_ptrs(&obs.params)?;
             ectx.event_target = Some(params[1]);
@@ -3338,7 +3339,7 @@ pub(crate) fn emit_chunk_cb(
             let (chunk_ptr, ud_ptr) = (params[0], params[1]);
             let z64 = ectx.i64(0);
 
-            let row_fuel_init = if let Some(foff) = pcb.fuel_offset {
+            let par_row_fuel = if let Some(foff) = pcb.fuel_offset {
                 if pcb.chain.parallel {
                     let cap = ectx.load(clif_types::I32, ud_ptr, foff);
                     let max_f = ectx.i32(i64::from(pcb.fuel_limit));
@@ -3346,15 +3347,17 @@ pub(crate) fn emit_chunk_cb(
                     let worker_fp = ectx.alloc_stack_buf(4, 4);
                     ectx.fuel_ptr = Some(worker_fp);
                     ectx.builder.def_var(ectx.loop_fuel_var, clamped);
-                    clamped
+                    Some(clamped)
                 } else {
                     let fp = ectx.load(ptr_ty, ud_ptr, foff);
                     ectx.init_fuel_from_ptr(fp);
-                    ectx.i32(i64::from(pcb.fuel_limit))
+                    None
                 }
             } else {
                 ectx.init_fuel_with_slot_limit(pcb.fuel_limit);
-                ectx.i32(i64::from(pcb.fuel_limit))
+                pcb.chain
+                    .parallel
+                    .then(|| ectx.i32(i64::from(pcb.fuel_limit)))
             };
             for &(res_idx, roff) in &pcb.opaque_res_captures {
                 let rp = ectx.load(ptr_ty, ud_ptr, roff);
@@ -3636,7 +3639,9 @@ pub(crate) fn emit_chunk_cb(
 
             ectx.builder.switch_to_block(row_body);
             ectx.builder.seal_block(row_body);
-            ectx.builder.def_var(ectx.loop_fuel_var, row_fuel_init);
+            if let Some(rf) = par_row_fuel {
+                ectx.builder.def_var(ectx.loop_fuel_var, rf);
+            }
             ectx.straight_line_dirty = None;
 
             let row_entity = match ent_hoist {

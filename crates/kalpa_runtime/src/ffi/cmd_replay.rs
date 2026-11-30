@@ -89,6 +89,7 @@ use super::registry::{
     write_live_resource_bytes,
 };
 use crate::states::DynamicStates;
+use crate::types::ModId;
 
 /// Maximum re-entrant synchronous observer cascade depth before aborting nested replay.
 pub(crate) const MAX_OBSERVER_DEPTH: usize = 16;
@@ -493,6 +494,7 @@ struct ReplayContext {
     exported: Arc<Vec<Option<ExportedEntryFn>>>,
     has_on_add: bool,
     has_on_remove: bool,
+    current_mod_id: Option<ModId>,
     temp_slots: TempSlots,
     raw_comps: Vec<RawCompRange>,
     prepared: Vec<PreparedItem>,
@@ -549,6 +551,7 @@ impl ReplayContext {
             exported,
             has_on_add,
             has_on_remove,
+            current_mod_id: None,
             temp_slots: TempSlots::default(),
             raw_comps: Vec::new(),
             prepared: Vec::new(),
@@ -583,7 +586,7 @@ impl ReplayContext {
             .get_resource::<KalpaHostRegistry>()
             .ok_or(KalpaResult::ERR_NOT_FOUND)?;
         let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
-        if entry.kind != HandleKind::Component {
+        if entry.kind != HandleKind::Component || entry.readonly {
             return Err(KalpaResult::ERR_INVALID_ARG);
         }
         let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
@@ -593,6 +596,9 @@ impl ReplayContext {
             let Some(req_entry) = reg.get(req_h) else {
                 continue;
             };
+            if req_entry.readonly {
+                return Err(KalpaResult::ERR_INVALID_ARG);
+            }
             let Some(req_cid) = req_entry.comp_id else {
                 continue;
             };
@@ -921,6 +927,7 @@ fn replay_slab_slice_at_depth(
         if buf.is_empty() {
             continue;
         }
+        ctx.current_mod_id = slab.issuer_mod_id;
         ctx.temp_slots.clear();
         let mut records = CmdRecordIter::new(buf);
         while let Some((opcode, flags, payload)) = records.next() {
@@ -962,6 +969,9 @@ pub(crate) fn trigger_kalpa_entity_event_impl<T: Copy + Send + Sync + 'static>(
     target: Entity,
     payload: &T,
 ) {
+    if !world.entities().contains(target) {
+        return;
+    }
     let Some(event_handle) = world.get_resource::<KalpaHostRegistry>().and_then(|reg| {
         let h = reg.lookup_by_name(HandleKind::Event, event_name)?;
         let entry = reg.get(h)?;
@@ -1276,6 +1286,10 @@ fn replay_despawn(
         if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
             edges.remove_entity(entity);
         }
+        if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
+            rt.prune_entity_observers(EntityBits(entity.to_bits()));
+        }
+        ctx.refresh_observer_flags(world);
         let _ = world.despawn(entity);
         return;
     }
@@ -1292,6 +1306,10 @@ fn replay_despawn(
             if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
                 edges.remove_entity(entity);
             }
+            if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
+                rt.prune_entity_observers(EntityBits(entity.to_bits()));
+            }
+            ctx.refresh_observer_flags(world);
             world.despawn(entity);
             return;
         };
@@ -1309,6 +1327,10 @@ fn replay_despawn(
     if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
         edges.remove_entity(entity);
     }
+    if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
+        rt.prune_entity_observers(EntityBits(entity.to_bits()));
+    }
+    ctx.refresh_observer_flags(world);
     if world.entities().contains(entity) {
         world.despawn(entity);
     }
@@ -1475,7 +1497,11 @@ fn replay_insert_res(world: &mut World, payload: &[u8]) {
     let Some((comp_id, expected_size, align)) = world
         .get_resource::<KalpaHostRegistry>()
         .and_then(|reg| reg.get(ch.comp))
-        .filter(|e| e.kind == HandleKind::Resource && (e.comp_flags & COMP_FLAG_OPAQUE_RES) == 0)
+        .filter(|e| {
+            e.kind == HandleKind::Resource
+                && (e.comp_flags & COMP_FLAG_OPAQUE_RES) == 0
+                && !e.readonly
+        })
         .and_then(|e| Some((e.comp_id?, e.size, e.align.max(ch.align.max(1) as usize))))
     else {
         return;
@@ -1499,7 +1525,11 @@ fn replay_remove_res(world: &mut World, payload: &[u8]) {
     if let Some(cid) = world
         .get_resource::<KalpaHostRegistry>()
         .and_then(|reg| reg.get(HandleId(raw)))
-        .filter(|e| e.kind == HandleKind::Resource && (e.comp_flags & COMP_FLAG_OPAQUE_RES) == 0)
+        .filter(|e| {
+            e.kind == HandleKind::Resource
+                && (e.comp_flags & COMP_FLAG_OPAQUE_RES) == 0
+                && !e.readonly
+        })
         .and_then(|e| e.comp_id)
     {
         world.remove_resource_by_id(cid);
@@ -1538,9 +1568,32 @@ fn replay_trigger(
     let Some(resolved) = ctx.temp_slots.resolve_or_root(target_kind, target_ref) else {
         return;
     };
+    if let Some(target_ent) = resolved
+        && !world.entities().contains(target_ent)
+    {
+        return;
+    }
+    let event_handle = HandleId(event_raw);
+    let Some(expected_size) = world
+        .get_resource::<KalpaHostRegistry>()
+        .and_then(|reg| reg.get(event_handle))
+        .filter(|e| e.kind == HandleKind::Event)
+        .map(|e| e.size)
+    else {
+        return;
+    };
+    if event_bytes.len() != expected_size {
+        tracing::error!(
+            event_handle = event_raw,
+            got = event_bytes.len(),
+            expected = expected_size,
+            "kalpa: Trigger payload byte length mismatch; skipping observer dispatch"
+        );
+        return;
+    }
     let target_bits = resolved.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
     if let Some(rt) = world.get_resource::<KalpaRuntimeState>() {
-        rt.matching_observers_into(HandleId(event_raw), 0, target_bits, &mut ctx.matched_obs);
+        rt.matching_observers_into(event_handle, 0, target_bits, &mut ctx.matched_obs);
     } else {
         ctx.matched_obs.clear();
     }
@@ -1624,6 +1677,7 @@ unsafe fn run_matched_observers_raw(
         let last_run = world.last_change_tick();
         let shared = SharedSysData {
             world_cell: world.as_unsafe_world_cell(),
+            issuer_mod_id: Some(obs.mod_id),
             mod_name: &obs.mod_name,
             sys_name: &obs.name,
             last_run,
@@ -1782,7 +1836,7 @@ fn replay_send_msg(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]) {
     }
 }
 
-/// Replays `CmdOpcode::Observe`: attaches an entity-scoped observer index to `target_ref`.
+/// Replays `CmdOpcode::Observe`: attaches a module-local entity-scoped observer index to `target_ref`.
 fn replay_observe(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]) {
     let mut r = CmdReader::new(payload);
     let (Some(target_ref), Some(observer_idx)) = (r.read_u64(), r.read_u32()) else {
@@ -1792,14 +1846,20 @@ fn replay_observe(world: &mut World, ctx: &mut ReplayContext, payload: &[u8]) {
     let Some(resolved) = ctx.temp_slots.resolve_or_root(target_kind, target_ref) else {
         return;
     };
+    if let Some(target_ent) = resolved
+        && !world.entities().contains(target_ent)
+    {
+        return;
+    }
     let target = resolved.map_or(EntityBits::INVALID, |e| EntityBits(e.to_bits()));
     if let Some(mut rt) = world.get_resource_mut::<KalpaRuntimeState>() {
-        rt.attach_observer_index(observer_idx, target);
+        rt.attach_observer_index(ctx.current_mod_id, observer_idx, target);
     }
     ctx.refresh_observer_flags(world);
 }
 
-/// Replays `CmdOpcode::AddRelation` / `RemoveRelation`: updates `RelationEdges` and Bevy `ChildOf` or relation components.
+/// Replays `CmdOpcode::AddRelation` / `RemoveRelation`: updates Bevy `ChildOf` or custom relation
+/// components and `RelationEdges` (strictly after validating handles and entity liveness).
 fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: bool) {
     let mut r = CmdReader::new(payload);
     let (Some(src_ref), Some(dst_ref), Some(rel_raw)) = (r.read_u64(), r.read_u64(), r.read_u32())
@@ -1815,14 +1875,6 @@ fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: 
         return;
     };
     let rel_h = HandleId(rel_raw);
-
-    if let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
-        if add {
-            edges.add(src, rel_h, dst);
-        } else {
-            edges.remove(src, rel_h, dst);
-        }
-    }
 
     let is_child_of = rel_h == ctx.child_of_handle;
     let comp_id_opt = if is_child_of {
@@ -1841,12 +1893,14 @@ fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: 
     if !world.entities().contains(src) {
         return;
     }
+    if add && !world.entities().contains(dst) {
+        return;
+    }
 
     if is_child_of {
+        // `ChildOf` uses Bevy's native `Children` reverse index; never pollute `RelationEdges`.
         if add {
-            if world.entities().contains(dst)
-                && let Ok(mut em) = world.get_entity_mut(src)
-            {
+            if let Ok(mut em) = world.get_entity_mut(src) {
                 em.insert(ChildOf(dst));
             }
         } else if let Ok(mut em) = world.get_entity_mut(src)
@@ -1856,22 +1910,45 @@ fn replay_relation(world: &mut World, ctx: &ReplayContext, payload: &[u8], add: 
         }
     } else if let Some(comp_id) = comp_id_opt {
         if add {
+            let prev_dst = world.get_entity(src).ok().and_then(|er| {
+                let ptr = er.get_by_id(comp_id).ok()?;
+                // SAFETY: `comp_id` is an 8 B relation component storing `EntityBits(u64)`.
+                let bits = unsafe { ptr::read_unaligned(ptr.as_ptr().cast::<u64>()) };
+                Entity::try_from_bits(bits)
+            });
             let bytes = EntityBits(dst.to_bits()).0.to_ne_bytes();
+            let mut inserted = false;
             if let Ok(mut buf) = AlignedPodBuf::from_slice(&bytes, 8)
                 && let Ok(mut em) = world.get_entity_mut(src)
             {
                 let ptr = buf.owning_ptr();
                 // SAFETY: `ptr` owns an initialized 8 B / align 8 `EntityBits` matching `comp_id`.
                 unsafe { em.insert_by_id(comp_id, ptr) };
+                inserted = true;
             }
-        } else if let Ok(mut em) = world.get_entity_mut(src) {
-            let matches_dst = em.get_by_id(comp_id).is_ok_and(|ptr| {
-                // SAFETY: `comp_id` is an 8 B relation component storing `EntityBits(u64)`.
-                let bits = unsafe { ptr::read_unaligned(ptr.as_ptr().cast::<u64>()) };
-                bits == dst.to_bits()
-            });
-            if matches_dst {
-                em.remove_by_id(comp_id);
+            if inserted && let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
+                if let Some(old_dst) = prev_dst
+                    && old_dst != dst
+                {
+                    edges.remove(src, rel_h, old_dst);
+                }
+                edges.add(src, rel_h, dst);
+            }
+        } else {
+            let mut removed = false;
+            if let Ok(mut em) = world.get_entity_mut(src) {
+                let matches_dst = em.get_by_id(comp_id).is_ok_and(|ptr| {
+                    // SAFETY: `comp_id` is an 8 B relation component storing `EntityBits(u64)`.
+                    let bits = unsafe { ptr::read_unaligned(ptr.as_ptr().cast::<u64>()) };
+                    bits == dst.to_bits()
+                });
+                if matches_dst {
+                    em.remove_by_id(comp_id);
+                    removed = true;
+                }
+            }
+            if removed && let Some(mut edges) = world.get_resource_mut::<RelationEdges>() {
+                edges.remove(src, rel_h, dst);
             }
         }
     }

@@ -201,6 +201,14 @@ pub(crate) fn sync_pickables(
     sync_tag_component::<KalpaPickable, Pickable>(commands, added, removed);
 }
 
+/// Clears any unconsumed [`PendingPointerEvents`] in `Last` so standalone `KalpaSyncPlugin` apps
+/// without `kalpa_runtime` never accumulate pointer events unboundedly.
+pub(crate) fn clear_pending_pointer_events(mut pending: ResMut<PendingPointerEvents>) {
+    if !pending.events.is_empty() {
+        pending.events.clear();
+    }
+}
+
 const _: () = {
     assert!(core::mem::size_of::<PointerEventPayload>() == 24);
     assert!(core::mem::align_of::<PointerEventPayload>() == 4);

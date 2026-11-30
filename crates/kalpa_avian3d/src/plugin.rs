@@ -13,7 +13,10 @@ use kalpa_abi::{FIELD_TYPE_F32, FIELD_TYPE_I8, FIELD_TYPE_U8, FIELD_TYPE_U64, FI
 use kalpa_runtime::{KalpaAppExt, KalpaLeafParam, KalpaSchemaFieldInput};
 
 use crate::spatial::{SpatialWorld, avian_raycast, avian_shapecast, refresh_spatial_world, sync_ray_probes};
-use crate::sync::{on_collision_end, on_collision_start, sync_body_colliders, sync_external_forces};
+use crate::sync::{
+    on_collider_added, on_collision_end, on_collision_start, sync_body_colliders,
+    sync_external_forces,
+};
 use crate::{
     BodyCollider, CollisionEnded, CollisionHit, ExternalForce, ExternalImpulse, RayProbe,
     RayProbeHit,
@@ -110,6 +113,7 @@ pub struct AvianLeafFnSpec {
 }
 
 const AVIAN_PLUGIN_PATH: Option<&'static str> = Some("kalpa_avian3d::KalpaAvianPlugin");
+const AVIAN_REQUIRED_FEATURE: &str = "kalpa/avian3d";
 
 const LINEAR_VELOCITY_FIELDS: &[AvianFieldSpec] = &[AvianFieldSpec {
     name: "value",
@@ -534,7 +538,8 @@ fn register_pod_spec<T: bevy_ecs::prelude::Component + Clone + Default + 'static
         &fields,
         spec.rust_import_path,
         spec.rust_plugin_path,
-    );
+    )
+    .set_kalpa_symbol_required_feature(spec.name, AVIAN_REQUIRED_FEATURE);
 }
 
 /// Bevy [`Plugin`] installing Avian `0.8.0` physics and Kalpa/Kratu zero-copy POD bridges.
@@ -585,6 +590,7 @@ impl Plugin for KalpaAvianPlugin {
                 PostUpdate,
                 refresh_spatial_world.after(TransformSystems::Propagate),
             )
+            .add_observer(on_collider_added)
             .add_observer(on_collision_start)
             .add_observer(on_collision_end);
 
@@ -620,7 +626,8 @@ impl Plugin for KalpaAvianPlugin {
                     spec.name,
                     spec.rust_import_path,
                     spec.rust_plugin_path,
-                );
+                )
+                .set_kalpa_symbol_required_feature(spec.name, AVIAN_REQUIRED_FEATURE);
             }
         }
         for spec in AVIAN_ENTITY_EVENT_SPECS {
@@ -632,7 +639,8 @@ impl Plugin for KalpaAvianPlugin {
                         &fields,
                         spec.rust_import_path,
                         spec.rust_plugin_path,
-                    );
+                    )
+                    .set_kalpa_symbol_required_feature(spec.name, AVIAN_REQUIRED_FEATURE);
                 }
                 "CollisionEnded" => {
                     app.register_kalpa_entity_event::<CollisionEnded>(
@@ -640,7 +648,8 @@ impl Plugin for KalpaAvianPlugin {
                         &fields,
                         spec.rust_import_path,
                         spec.rust_plugin_path,
-                    );
+                    )
+                    .set_kalpa_symbol_required_feature(spec.name, AVIAN_REQUIRED_FEATURE);
                 }
                 _ => {}
             }
@@ -661,7 +670,8 @@ impl Plugin for KalpaAvianPlugin {
                 &params,
                 spec.ret_type_name,
                 spec.rust_import_path,
-            );
+            )
+            .set_kalpa_symbol_required_feature(spec.path, AVIAN_REQUIRED_FEATURE);
         }
     }
 }

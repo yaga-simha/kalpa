@@ -851,6 +851,8 @@ pub struct MirModule {
     pub structs: Vec<MirType>,
     /// User-declared `enum` types (excluding `fsm` component enums).
     pub enums: Vec<MirType>,
+    /// Canonical default byte images for standalone `enum` types (sorted by enum name).
+    pub enum_defaults: Vec<(String, Vec<u8>)>,
     /// Local and extern components & tags (including desugared `fsm` enum components).
     pub components: Vec<MirComponent>,
     /// Local and extern singleton resources.
@@ -1177,6 +1179,8 @@ pub struct MirObserver {
     /// Invariant: MIR Passes 1–4 MUST keep `MirObserver::queries[q.query_idx]`
     /// and any embedded `MirStmt::QueryChain` / `MirExpr::QueryExpr` in `body` synchronized.
     pub queries: Vec<MirQueryChain>,
+    /// Optional `@fuel(N)` override for dynamic `for` loops (default `65_536`).
+    pub fuel_limit: Option<u32>,
     /// Observer body statements.
     pub body: Vec<MirStmt>,
 }
@@ -1837,6 +1841,8 @@ pub enum MirExpr {
         discriminant: u8,
         /// Pre-zeroed byte buffer length (`ty.size()`).
         size: u32,
+        /// Full variant default bytes (discriminant at offset `0` + payload defaults at `payload_offset`).
+        default_bytes: Vec<u8>,
         /// Explicit `(byte_offset, expr)` payload field writes.
         field_writes: Vec<(u32, MirExpr)>,
     },

@@ -76,6 +76,10 @@
           "named": true
         },
         {
+          "type": "reference_expression",
+          "named": true
+        },
+        {
           "type": "some_expression",
           "named": true
         },
@@ -1917,6 +1921,10 @@
           "named": true
         },
         {
+          "type": "reference_expression",
+          "named": true
+        },
+        {
           "type": "some_expression",
           "named": true
         },
@@ -2591,7 +2599,7 @@
         ]
       },
       "param": {
-        "multiple": false,
+        "multiple": true,
         "required": false,
         "types": [
           {
@@ -7348,7 +7356,7 @@
     "fields": {},
     "children": {
       "multiple": true,
-      "required": true,
+      "required": false,
       "types": [
         {
           "type": "fsm_hook",
@@ -10585,6 +10593,110 @@
     }
   },
   {
+    "type": "reference_expression",
+    "named": true,
+    "fields": {
+      "value": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "array_expression",
+            "named": true
+          },
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "block",
+            "named": true
+          },
+          {
+            "type": "boolean_literal",
+            "named": true
+          },
+          {
+            "type": "call_expression",
+            "named": true
+          },
+          {
+            "type": "cast_expression",
+            "named": true
+          },
+          {
+            "type": "chain_expression",
+            "named": true
+          },
+          {
+            "type": "field_expression",
+            "named": true
+          },
+          {
+            "type": "float_literal",
+            "named": true
+          },
+          {
+            "type": "if_expression",
+            "named": true
+          },
+          {
+            "type": "in_state_expression",
+            "named": true
+          },
+          {
+            "type": "index_expression",
+            "named": true
+          },
+          {
+            "type": "int_literal",
+            "named": true
+          },
+          {
+            "type": "match_expression",
+            "named": true
+          },
+          {
+            "type": "none_expression",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "path",
+            "named": true
+          },
+          {
+            "type": "some_expression",
+            "named": true
+          },
+          {
+            "type": "string_literal",
+            "named": true
+          },
+          {
+            "type": "struct_expression",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
+            "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "unit_literal",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "relation_declaration",
     "named": true,
     "fields": {
@@ -12737,7 +12849,7 @@
       },
       "param": {
         "multiple": false,
-        "required": true,
+        "required": false,
         "types": [
           {
             "type": "Entity",

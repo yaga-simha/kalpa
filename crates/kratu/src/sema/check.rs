@@ -147,8 +147,9 @@ pub(super) struct BodyChecker<'a, 'b> {
     pub(super) narrowed_opt_cols: Vec<(usize, String, String)>,
     /// Enclosing system/observer/fsm static fuel ceiling (default `65_536` or `@fuel(N)`).
     pub(super) fuel_limit: u32,
-    /// Product of enclosing constant `for` trip counts around the current statement.
-    pub(super) static_loop_multiplier: u128,
+    /// Product of enclosing constant `for` trip counts around the current statement (`None` inside
+    /// dynamic `for` loops or pure helper `fn`s where static fuel elision is unsound).
+    pub(super) static_loop_multiplier: Option<u128>,
     /// Scoped union-find table for bidirectional integer literal inference.
     pub(super) int_vars: Vec<IntVarState>,
 }
@@ -751,7 +752,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             has_entity_cmds: false,
             narrowed_opt_cols: Vec::new(),
             fuel_limit: 65_536,
-            static_loop_multiplier: 1,
+            static_loop_multiplier: (!in_pure_fn).then_some(1),
             int_vars: Vec::new(),
         }
     }
@@ -1563,6 +1564,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     SemaTy::Known(MirType::I32)
                 };
                 let prev_mult = self.static_loop_multiplier;
+                let mut inner_mult: Option<u128> = None;
                 if bounds.len() == 2 {
                     let vars = &self.vars;
                     let res_params = &self.res_params;
@@ -1585,32 +1587,35 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             e.saturating_sub(s)
                         };
                         let trips: u128 = if raw_trips <= 0 { 0 } else { raw_trips as u128 };
-                        let total_trips = prev_mult.saturating_mul(trips);
                         let early_exit = first_child(stmt, SyntaxKind::Block)
                             .is_some_and(|blk| has_direct_loop_exit(&blk));
-                        if total_trips > u128::from(self.fuel_limit) {
-                            if !early_exit {
-                                self.ctx.err_help(
-                                    "E0205",
-                                    span_of(stmt),
-                                    format!(
-                                        "constant `for` loop trip count ({total_trips}) exceeds fuel limit ({})",
-                                        self.fuel_limit
-                                    ),
-                                    "exceeds static fuel budget",
-                                    "reduce loop bounds or add `@fuel(N)` to the enclosing `sys`/`on`/`fsm`",
-                                );
+                        if let Some(pm) = prev_mult {
+                            let total_trips = pm.saturating_mul(trips);
+                            if total_trips > u128::from(self.fuel_limit) {
+                                if !early_exit {
+                                    self.ctx.err_help(
+                                        "E0205",
+                                        span_of(stmt),
+                                        format!(
+                                            "constant `for` loop trip count ({total_trips}) exceeds fuel limit ({})",
+                                            self.fuel_limit
+                                        ),
+                                        "exceeds static fuel budget",
+                                        "reduce loop bounds or add `@fuel(N)` to the enclosing `sys`/`on`/`fsm`",
+                                    );
+                                }
+                            } else if !early_exit
+                                && let Ok(trips_u32) = u32::try_from(trips)
+                            {
+                                self.ctx
+                                    .static_for_trips
+                                    .insert(SyntaxNodePtr::new(stmt), trips_u32);
                             }
-                        } else if !early_exit
-                            && let Ok(trips_u32) = u32::try_from(trips)
-                        {
-                            self.ctx
-                                .static_for_trips
-                                .insert(SyntaxNodePtr::new(stmt), trips_u32);
+                            inner_mult = Some(total_trips);
                         }
-                        self.static_loop_multiplier = total_trips;
                     }
                 }
+                self.static_loop_multiplier = inner_mult;
                 self.loop_depth += 1;
                 self.push_scope();
                 if let Some(vt) = var_tok {

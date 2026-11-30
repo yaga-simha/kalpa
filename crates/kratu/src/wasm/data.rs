@@ -963,7 +963,8 @@ fn collect_cmd_assets(
         },
         WalkItem::Expr(e) => match e {
             MirExpr::StateHandle(st) => on_handle(RESOLVE_KIND_STATE, st),
-            MirExpr::ConstructStruct { default_bytes, .. } => on_default(default_bytes),
+            MirExpr::ConstructStruct { default_bytes, .. }
+            | MirExpr::TaggedEnumLit { default_bytes, .. } => on_default(default_bytes),
             MirExpr::QueryExpr(q) => collect_sink_assets(q, on_handle, on_default),
             _ => {}
         },
@@ -1102,6 +1103,9 @@ fn walk_query<'a, F: FnMut(WalkItem<'a>)>(q: &'a MirQueryChain, f: &mut F) {
     }
     if let Some(e) = &q.entity_target {
         walk_expr(e, f);
+    }
+    if let Some(rt) = &q.relation_target {
+        walk_expr(&rt.target_expr, f);
     }
     if let Some(fl) = &q.filter {
         walk_expr(fl, f);

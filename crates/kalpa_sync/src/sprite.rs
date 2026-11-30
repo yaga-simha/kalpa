@@ -110,8 +110,12 @@ pub struct AtlasLayoutKey {
     pub rows: u16,
 }
 
+/// Maximum number of tiles (`cols * rows`) allowed in a procedural sprite atlas grid.
+pub const MAX_ATLAS_TILES: u32 = 65_536;
+
 impl AtlasLayoutKey {
-    /// Extracts a grid key when `cols > 0`, `rows > 0`, and `tile_size` is non-zero.
+    /// Extracts a grid key when `cols > 0`, `rows > 0`, `tile_size` is non-zero,
+    /// `cols * rows <= MAX_ATLAS_TILES`, and `tile_size * [cols, rows]` does not overflow `u32`.
     #[inline]
     pub fn from_sprite_assets(assets: &SpriteAssets) -> Option<Self> {
         if assets.atlas_cols == 0
@@ -121,6 +125,13 @@ impl AtlasLayoutKey {
         {
             return None;
         }
+        let cols = u32::from(assets.atlas_cols);
+        let rows = u32::from(assets.atlas_rows);
+        if cols.checked_mul(rows)? > MAX_ATLAS_TILES {
+            return None;
+        }
+        assets.tile_size[0].checked_mul(cols)?;
+        assets.tile_size[1].checked_mul(rows)?;
         Some(Self {
             tile_size: assets.tile_size,
             cols: assets.atlas_cols,

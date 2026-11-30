@@ -732,6 +732,16 @@ impl SemaCtx<'_> {
             if !bytes.is_empty() {
                 bytes[0] = var.discriminant;
             }
+            if let Some(pdefs) = self
+                .tagged_variant_defaults
+                .get(&(ename.to_owned(), var.discriminant))
+            {
+                let start = var.payload_offset as usize;
+                let end = start.saturating_add(pdefs.len()).min(bytes.len());
+                if end > start {
+                    bytes[start..end].copy_from_slice(&pdefs[..end - start]);
+                }
+            }
             let mut field_writes = Vec::new();
             if let Some(fil) = first_child(node, SyntaxKind::FieldInitList) {
                 for fi in children_of(&fil, SyntaxKind::FieldInit) {

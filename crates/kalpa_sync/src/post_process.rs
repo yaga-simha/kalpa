@@ -3,9 +3,11 @@
 
 use bevy_core_pipeline::tonemapping::Tonemapping;
 use bevy_ecs::prelude::*;
+#[cfg(feature = "bevy_pbr")]
 use bevy_pbr::{DistanceFog, FogFalloff};
 use bevy_post_process::bloom::{Bloom, BloomPrefilter};
 
+#[cfg(feature = "bevy_pbr")]
 use crate::linear_rgba_color;
 
 /// Camera post-processing & distance fog parameters (`40 B`, align `4`, zero implicit padding).
@@ -85,6 +87,7 @@ impl PostProcessParams {
     }
 
     /// Builds a [`DistanceFog`] component when `fog_mode != 0`, or `None` when disabled.
+    #[cfg(feature = "bevy_pbr")]
     #[inline]
     pub(crate) fn fog_bevy(&self) -> Option<DistanceFog> {
         let falloff = match self.fog_mode {
@@ -108,6 +111,7 @@ impl PostProcessParams {
     }
 }
 
+#[cfg(feature = "bevy_pbr")]
 type PostProcessQuery<'w, 's> = Query<
     'w,
     's,
@@ -121,29 +125,28 @@ type PostProcessQuery<'w, 's> = Query<
     Changed<PostProcessParams>,
 >;
 
-/// Synchronizes changed [`PostProcessParams`] into [`Bloom`], [`Tonemapping`], and [`DistanceFog`].
+#[cfg(not(feature = "bevy_pbr"))]
+type PostProcessQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static PostProcessParams,
+        Option<&'static mut Bloom>,
+        Option<&'static mut Tonemapping>,
+    ),
+    Changed<PostProcessParams>,
+>;
+
+/// Synchronizes changed [`PostProcessParams`] into [`Bloom`], [`Tonemapping`], and (when
+/// `bevy_pbr` is enabled) [`DistanceFog`].
 pub(crate) fn sync_post_process(mut commands: Commands, mut query: PostProcessQuery) {
     if query.is_empty() {
         return;
     }
+    #[cfg(feature = "bevy_pbr")]
     for (entity, pp, bloom, tonemapping, fog) in &mut query {
-        if pp.bloom_enabled != 0 {
-            let target = pp.bloom_bevy();
-            if let Some(mut b) = bloom {
-                *b = target;
-            } else {
-                commands.entity(entity).insert(target);
-            }
-        } else if bloom.is_some() {
-            commands.entity(entity).try_remove::<Bloom>();
-        }
-
-        let target_tm = pp.tonemapping_bevy();
-        if let Some(mut tm) = tonemapping {
-            *tm = target_tm;
-        } else {
-            commands.entity(entity).insert(target_tm);
-        }
+        sync_bloom_and_tonemapping(&mut commands, entity, pp, bloom, tonemapping);
 
         if let Some(target_fog) = pp.fog_bevy() {
             if let Some(mut f) = fog {
@@ -154,6 +157,36 @@ pub(crate) fn sync_post_process(mut commands: Commands, mut query: PostProcessQu
         } else if fog.is_some() {
             commands.entity(entity).try_remove::<DistanceFog>();
         }
+    }
+    #[cfg(not(feature = "bevy_pbr"))]
+    for (entity, pp, bloom, tonemapping) in &mut query {
+        sync_bloom_and_tonemapping(&mut commands, entity, pp, bloom, tonemapping);
+    }
+}
+
+fn sync_bloom_and_tonemapping(
+    commands: &mut Commands,
+    entity: Entity,
+    pp: &PostProcessParams,
+    bloom: Option<Mut<'_, Bloom>>,
+    tonemapping: Option<Mut<'_, Tonemapping>>,
+) {
+    if pp.bloom_enabled != 0 {
+        let target = pp.bloom_bevy();
+        if let Some(mut b) = bloom {
+            *b = target;
+        } else {
+            commands.entity(entity).insert(target);
+        }
+    } else if bloom.is_some() {
+        commands.entity(entity).try_remove::<Bloom>();
+    }
+
+    let target_tm = pp.tonemapping_bevy();
+    if let Some(mut tm) = tonemapping {
+        *tm = target_tm;
+    } else {
+        commands.entity(entity).insert(target_tm);
     }
 }
 

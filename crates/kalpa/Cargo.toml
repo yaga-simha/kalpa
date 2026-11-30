@@ -10,7 +10,16 @@ description = "Lockstep umbrella crate for Bevy 0.20.1, Kalpa runtime/sync, and 
 default = ["default_app"]
 
 # --- Bevy 0.20.1 Lockstep Feature Profiles ---
-default_app = ["bevy/default_app"]
+default_app = [
+    "bevy/default_app",
+    "bevy/bevy_render",
+    "bevy/bevy_winit",
+    "bevy/bevy_core_pipeline",
+    "bevy/bevy_image",
+    "bevy/png",
+    "bevy/tonemapping_luts",
+    "bevy/zstd_rust",
+]
 2d = [
     "default_app",
     "bevy/2d",
@@ -56,7 +65,7 @@ bevy_gilrs = ["bevy/bevy_gilrs", "kalpa_runtime/bevy_gilrs"]
 bevy.workspace = true
 kalpa_abi.workspace = true
 kalpa_sync = { path = "../kalpa_sync", default-features = false }
-kalpa_runtime.workspace = true
+kalpa_runtime = { path = "../kalpa_runtime", default-features = false }
 kalpa_avian3d = { workspace = true, optional = true }
 
 [[bin]]

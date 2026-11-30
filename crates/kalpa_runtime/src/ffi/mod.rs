@@ -104,9 +104,10 @@ pub use jit_loader::build_host_schema;
 pub use jit_loader::{host_api_syms, host_api_syms_for_world};
 
 pub(crate) use registry::{
-    register_host_entity_event, register_host_external_set, register_host_leaf_fn,
-    register_host_message, register_host_opaque_resource, register_host_pod_component,
-    register_host_pod_resource, register_host_readonly_component, register_host_sparse_component,
+    register_host_disabled_symbol, register_host_entity_event, register_host_external_set,
+    register_host_leaf_fn, register_host_message, register_host_opaque_resource,
+    register_host_pod_component, register_host_pod_resource, register_host_readonly_component,
+    register_host_sparse_component, set_host_symbol_required_feature,
 };
 
 #[cfg(all(feature = "kratu-jit", not(target_arch = "wasm32")))]

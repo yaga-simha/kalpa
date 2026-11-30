@@ -262,6 +262,8 @@ struct ProcUsage {
     rel_queries: BTreeMap<String, String>,
     /// Active loop fuel variable name (`__kratu_fuel`) when dynamic `ForRange` loops exist in scope.
     fuel_var: Option<String>,
+    /// True when `fuel_var` is a `&mut u32` parameter (inside helper `fn`s) rather than an owned `u32`.
+    fuel_is_ref: bool,
     /// Per-system fuel budget (`sys.fuel_limit.unwrap_or(JIT_LOOP_FUEL)`).
     fuel_limit: u32,
     /// Helper fn parameter names actually referenced in body.
@@ -323,6 +325,7 @@ struct TranspileCtx<'a> {
     once: HashSet<String>,
     sys_names: HashMap<String, String>,
     obs_names: Vec<String>,
+    fuel_helpers: HashSet<String>,
     u: ProcUsage,
 }
 
@@ -413,6 +416,7 @@ pub fn transpile_rust_unformatted(mir: &MirModule) -> Result<String, KratuError>
         once: HashSet::new(),
         sys_names: HashMap::new(),
         obs_names: Vec::new(),
+        fuel_helpers: compute_fuel_helpers(mir),
         u: ProcUsage::default(),
     };
     c.emit_all();
@@ -499,6 +503,21 @@ impl<'a> TranspileCtx<'a> {
         None
     }
 
+    /// Looks up the imported Rust `SystemSet` path for an `extern set` canonical name, if present.
+    fn lookup_host_set_path(&self, raw: &str) -> Option<String> {
+        self.mir
+            .host_imports
+            .iter()
+            .find(|h| h.kind == HostItemKind::Set && h.canonical_name == raw)
+            .map(|h| {
+                if h.rust_import_path.is_empty() {
+                    h.canonical_name.clone()
+                } else {
+                    h.rust_import_path.clone()
+                }
+            })
+    }
+
     /// Returns `true` if component `n` is a sync component requiring `Changed<T>` equality guards.
     fn is_sync_comp(&self, n: &str) -> bool {
         if let Some(hi) = self.mir.host_imports.iter().find(|h| h.canonical_name == n) {
@@ -551,7 +570,17 @@ impl<'a> TranspileCtx<'a> {
             MirType::Tuple(ts) => each! {ts, t => self.note_ty(t)},
             MirType::Struct { name, fields, .. } => {
                 self.note_n(name);
-                if !matches!(name.as_str(), "EntityName" | "SurfaceAssets" | "MeshSource") {
+                if !matches!(
+                    name.as_str(),
+                    "EntityName"
+                        | "SurfaceAssets"
+                        | "MeshSource"
+                        | "SpriteAssets"
+                        | "WorldText"
+                        | "GltfScene"
+                        | "AnimClip"
+                        | "PlaySound"
+                ) {
                     each! {fields, f => on! {!f.is_padding, self.note_ty(&f.ty)}};
                 }
             },
@@ -784,7 +813,7 @@ impl<'a> TranspileCtx<'a> {
         self.init_module_names();
         let sdefs = collect_struct_defs(self.mir);
         each! { &self.mir.schedules, e => {
-            each! {[&e.set_name, &e.before_set, &e.after_set].into_iter().flatten(), raw => on! {!self.sets.contains_key(raw), {
+            each! {[&e.set_name, &e.before_set, &e.after_set].into_iter().flatten(), raw => on! {self.lookup_host_set_path(raw).is_none() && !self.sets.contains_key(raw), {
                 let b = safe_set_variant(pascal(raw));
                 let (mut cand, mut n) = (b.clone(), 2usize);
                 while self.sets.values().any(|v| v == &cand) { cand = f! {"{b}_{n}"}; n += 1; }
@@ -810,7 +839,18 @@ impl<'a> TranspileCtx<'a> {
         each! { &self.mir.enums, en => {
             match en {
                 MirType::Enum { name, variants } => self.enm("#[repr(u8)]\n#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]", name, variants, 0),
-                MirType::TaggedEnum { name, variants, .. } => self.tagged_enm("#[repr(C, u8)]\n#[derive(Copy, Clone, Debug, PartialEq)]", name, variants, 0),
+                MirType::TaggedEnum { name, variants, .. } => {
+                    let def_bs = self
+                        .mir
+                        .enum_defaults
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map_or_else(
+                            || sdefs.get(name.as_str()).copied().unwrap_or(&[]),
+                            |(_, b)| b.as_slice(),
+                        );
+                    self.tagged_enm("#[repr(C, u8)]\n#[derive(Copy, Clone, Debug, PartialEq)]", name, variants, 0, def_bs);
+                }
                 _ => {}
             }
         }};
@@ -819,7 +859,7 @@ impl<'a> TranspileCtx<'a> {
             let imm = iff! {mc.immutable, "\n#[component(immutable)]", ""};
             let rqs: Vec<_> = mc.required_comps.iter().map(|r| { self.note_n(r); comp_rn_ident(r) }).collect();
             let rq = iff! {rqs.is_empty(), String::new(), f! {"\n#[require({})]", rqs.join(", ")}};
-            if let Some(vs) = &mc.tagged_variants { let h = f! {"#[repr(C, u8)]\n#[derive(Component, Copy, Clone, Debug, PartialEq)]\n#[component({st})]{imm}{rq}"}; self.tagged_enm(&h, &mc.name, vs, mc.default_bytes.first().copied().unwrap_or(0)); }
+            if let Some(vs) = &mc.tagged_variants { let h = f! {"#[repr(C, u8)]\n#[derive(Component, Copy, Clone, Debug, PartialEq)]\n#[component({st})]{imm}{rq}"}; self.tagged_enm(&h, &mc.name, vs, mc.default_bytes.first().copied().unwrap_or(0), &mc.default_bytes); }
             else if let Some(vs) = &mc.enum_variants { let h = f! {"#[repr(u8)]\n#[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]\n#[component({st})]{imm}{rq}"}; self.enm(&h, &mc.name, vs, mc.default_bytes.first().copied().unwrap_or(0)); }
             else if mc.size == 0 { w! {self, "#[derive(Component, Copy, Clone, Debug, Default, PartialEq, Eq)]\n#[component({st})]{imm}{rq}\npub struct {};\n", ident(&mc.name)}; }
             else { let h = f! {"#[derive(Component, Copy, Clone, Debug, PartialEq)]\n#[component({st})]{imm}{rq}"}; self.pod(&h, &mc.name, &mc.fields, &mc.default_bytes); }
@@ -840,25 +880,31 @@ impl<'a> TranspileCtx<'a> {
             each! {&hf.params, (pn, _) => { scope.reserved.insert(ident(pn)); }};
             let mut assign_candidates = BTreeSet::new();
             collect_assign_candidates(&hf.body, &mut assign_candidates);
-            let need_fuel = has_dynamic_for_outside_queries(&hf.body);
+            let need_fuel = self.fuel_helpers.contains(&hf.name);
             let fuel_var = need_fuel.then(|| scope.alloc("__kratu_fuel"));
             self.u = ProcUsage {
                 scope,
                 assign_candidates,
                 fuel_var: fuel_var.clone(),
+                fuel_is_ref: need_fuel,
                 fuel_limit: JIT_LOOP_FUEL,
                 ..Default::default()
             };
             let ret_ty = (hf.ret != MirType::Unit).then_some(&hf.ret);
-            let mut hb = self.sub(|c| c.stmts_inner(&hf.body, ret_ty, None));
+            let hb = self.sub(|c| c.stmts_inner(&hf.body, ret_ty, None));
+            let mut param_parts: Vec<String> = hf
+                .params
+                .iter()
+                .map(|(n, t)| {
+                    let id = ident(n);
+                    let pn = iff! {self.u.hf_reads.contains(n) || id.starts_with('_'), id, prefix_underscore(&id)};
+                    f! {"{pn}: {}", rust_ty(t)}
+                })
+                .collect();
             if let Some(fv) = fuel_var {
-                hb = f! {"    let mut {fv}: u32 = {};\n{hb}", JIT_LOOP_FUEL};
+                param_parts.push(f! {"{fv}: &mut u32"});
             }
-            let params_s = j! {hf.params.iter(), |(n, t)| {
-                let id = ident(n);
-                let pn = iff! {self.u.hf_reads.contains(n) || id.starts_with('_'), id, prefix_underscore(&id)};
-                f! {"{pn}: {}", rust_ty(t)}
-            }};
+            let params_s = param_parts.join(", ");
             on! {self.u.allow_unused_assignments, w! {self, "#[allow(unused_assignments)]"}};
             w! {self, "pub fn {}({params_s}){} {{\n{hb}}}\n", ident(&hf.name), iff! {hf.ret == MirType::Unit, String::new(), f! {" -> {}", rust_ty(&hf.ret)}}};
         }};
@@ -875,7 +921,8 @@ impl<'a> TranspileCtx<'a> {
                 .cloned()
                 .unwrap_or_else(|| ident(&o.name));
             self.note_n(&o.target_name);
-            self.emit_proc(&fn_name, &o.name, JIT_LOOP_FUEL, (&o.params, &o.queries, &o.body, Some(o)));
+            let fuel_limit = o.fuel_limit.unwrap_or(JIT_LOOP_FUEL);
+            self.emit_proc(&fn_name, &o.name, fuel_limit, (&o.params, &o.queries, &o.body, Some(o)));
         }
         self.emit_math_helpers();
         self.emit_plugin();
@@ -909,7 +956,7 @@ impl<'a> TranspileCtx<'a> {
     }
 
     /// Emits a `#[repr(C, u8)]` tagged-union enum and `impl Default` using variant `def` (or variant 0).
-    fn tagged_enm(&mut self, hdr: &str, name: &str, vars: &[MirEnumVariant], def: u8) {
+    fn tagged_enm(&mut self, hdr: &str, name: &str, vars: &[MirEnumVariant], def: u8, bs: &[u8]) {
         let en = ident(name);
         w! {self, "{hdr}\npub enum {en} {{"};
         for v in vars {
@@ -932,7 +979,7 @@ impl<'a> TranspileCtx<'a> {
             let body = if fields.is_empty() {
                 f! {"{en}::{dvn}"}
             } else {
-                let fs = j! {fields.iter(), |f| f! {"{}: {}", ident(&f.name), dec_def(self.mir, &f.ty, &[], 0)}};
+                let fs = j! {fields.iter(), |f| f! {"{}: {}", ident(&f.name), dec_def(self.mir, &f.ty, bs, f.offset as usize)}};
                 f! {"{en}::{dvn} {{ {fs} }}"}
             };
             w! {self, "impl Default for {en} {{\n    fn default() -> Self {{\n        {body}\n    }}\n}}\n"};
@@ -1038,7 +1085,8 @@ impl<'a> TranspileCtx<'a> {
         let once = obs.is_none() && self.once.contains(raw_name);
         self.init_proc_scope(res, qs, body, obs, once);
         self.u.fuel_limit = fuel_limit;
-        let need_outer_fuel = has_dynamic_for_outside_queries(body);
+        let need_outer_fuel =
+            has_dynamic_for_or_fuel_helper(body, &self.fuel_helpers, true);
         if need_outer_fuel {
             self.u.fuel_var = Some(self.u.scope.alloc("__kratu_fuel"));
         }
@@ -1269,7 +1317,13 @@ impl<'a> TranspileCtx<'a> {
             if e.is_extern_sys { w! {self, "        // extern sys {}", e.system}; continue; }
             let sched = match &e.schedule_state { Some((st, v)) if matches!(e.schedule.as_str(), "OnEnter" | "OnExit") => f! {"{}({}::{})", e.schedule, ident(st), state_var(self.mir, st, *v)}, _ => e.schedule.clone() };
             let mut cfg = self.sys_names.get(&e.system).cloned().unwrap_or_else(|| ident(&e.system));
-            each! {[(&e.set_name, "in_set"), (&e.before_set, "before"), (&e.after_set, "after")], (opt, m) => on! {let Some(raw) = opt, on! {let Some(v) = self.sets.get(raw), cfg = f! {"{cfg}.{m}(KratuSet::{v})"}}}};
+            each! {[(&e.set_name, "in_set"), (&e.before_set, "before"), (&e.after_set, "after")], (opt, m) => on! {let Some(raw) = opt, {
+                if let Some(host_path) = self.lookup_host_set_path(raw) {
+                    cfg = f! {"{cfg}.{m}({host_path})"};
+                } else if let Some(v) = self.sets.get(raw) {
+                    cfg = f! {"{cfg}.{m}(KratuSet::{v})"};
+                }
+            }}};
             on! {let Some(dv) = self.dyn_sets.get(&sched_key(e)), cfg = f! {"{cfg}.{}(KratuSet::{dv})", match e.once_phase { Some(MirOncePhase::Pre) => "before", Some(MirOncePhase::Post) => "after", None => "in_set" }}};
             on! {let Some((ws, wv)) = &e.when_state, cfg = f! {"{cfg}.run_if(in_state({}::{}))", ident(ws), state_var(self.mir, ws, *wv)}};
             on! {let Some(wc) = &e.when_cond, cfg = f! {"{cfg}.run_if({})", emit_when_cond(self.mir, wc)}};
@@ -1368,6 +1422,28 @@ impl<'a> TranspileCtx<'a> {
         });
         self.u.flags = iff! {q.entity_target.is_none() && rt_info.is_none() && (q.is_message || matches!(q.sink, MirSink::Any { .. } | MirSink::Reduce { .. })), self.u.flags | 4, self.u.flags & !4};
         let et = q.entity_target.as_ref().map(|e| self.ex(e));
+        let is_par_q = query_is_par_in_rust(q);
+        let par_needs_fuel = is_par_q
+            && (q
+                .named_target
+                .as_ref()
+                .is_some_and(|e| expr_uses_fuel(e, &self.fuel_helpers))
+                || q.filter
+                    .as_ref()
+                    .is_some_and(|e| expr_uses_fuel(e, &self.fuel_helpers))
+                || match &q.sink {
+                    MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                        has_dynamic_for_or_fuel_helper(body, &self.fuel_helpers, true)
+                    }
+                    _ => false,
+                });
+        let par_row_fuel = par_needs_fuel.then(|| self.u.scope.alloc("__kratu_fuel"));
+        let saved_par_fuel = is_par_q.then(|| {
+            (
+                mem::replace(&mut self.u.fuel_var, par_row_fuel.clone()),
+                mem::replace(&mut self.u.fuel_is_ref, false),
+            )
+        });
         let (cond, gf) = (self.row_cond(q), iff! {q_mut(q), "get_mut", "get"});
         let src_r = iff! {q.is_message, msg_src, f! {"{qv}.iter()"}};
         let own_pset = self
@@ -1525,16 +1601,6 @@ impl<'a> TranspileCtx<'a> {
                         on! {need_r, wi! {c, "{}", iff! {par, f! {"{cnt}.fetch_add(1, std::sync::atomic::Ordering::Relaxed);"}, f! {"{cnt} += 1;"}}}};
                         cases! { &q.sink;
                             MirSink::Update { body, .. } | MirSink::ForEach { body } => {
-                                let row_fuel = has_dynamic_for_outside_queries(body)
-                                    .then(|| c.u.scope.alloc("__kratu_fuel"));
-                                if let Some(ref rf) = row_fuel {
-                                    wi! {c, "let mut {rf}: u32 = {};", c.u.fuel_limit};
-                                }
-                                let prev_fuel = if row_fuel.is_some() {
-                                    mem::replace(&mut c.u.fuel_var, row_fuel.clone())
-                                } else {
-                                    c.u.fuel_var.clone()
-                                };
                                 let (has_ret, needs_lbl) = iff! {par, (false, false), scan_callback_returns(body, false)};
                                 let lbl = (!par && has_ret && (et.is_some() || needs_lbl))
                                     .then(|| c.u.scope.alloc("cb"));
@@ -1590,10 +1656,6 @@ impl<'a> TranspileCtx<'a> {
                                 c.u.cb_inner_locals = prev_cb_locals;
                                 c.u.overwritten_after = prev_oa;
                                 c.u.cb_return = prev_cb;
-                                if let Some(ref rf) = row_fuel {
-                                    c.u.fuel_var = prev_fuel;
-                                    c.u.scope.release(std::slice::from_ref(rf));
-                                }
                             },
                             MirSink::SpawnBatch { item, .. } => wi! {c, "{}spawn({});", c.cmd(), c.spawn(item, c.ind)},
                             MirSink::Despawn => { c.u.ent_q.insert(q.query_idx); wi! {c, "{}entity({}).try_despawn();", c.cmd(), c.ent_var(q.query_idx).to_owned()}; },
@@ -1632,6 +1694,11 @@ impl<'a> TranspileCtx<'a> {
                             f! {"for {pat} in {} {{", iff! {q.is_message, src_r, iff! {q_mut(q), f! {"&mut {qv}"}, f! {"&{qv}"}}}}
                         };
                         w! {c, "{ip}{hd}"};
+                        if par
+                            && let Some(ref rf) = par_row_fuel
+                        {
+                            w! {c, "{ip}    let mut {rf}: u32 = {};", c.u.fuel_limit};
+                        }
                         on! {let Some(cd) = &cond, w! {c, "{ip}    if {} {{", unp(cd)}};
                         c.out.push_str(&sb);
                         on! {cond.is_some(), w! {c, "{ip}    }}"}};
@@ -1646,6 +1713,13 @@ impl<'a> TranspileCtx<'a> {
             }
             on! {wrap, { let _ = write!(c.out, "{p}}}"); }};
         });
+        if let Some((prev_fv, prev_ref)) = saved_par_fuel {
+            self.u.fuel_var = prev_fv;
+            self.u.fuel_is_ref = prev_ref;
+        }
+        if let Some(ref rf) = par_row_fuel {
+            self.u.scope.release(std::slice::from_ref(rf));
+        }
         self.u.flags = (self.u.flags & !4) | (pf & 4);
         self.u.scope.release(&pushed);
         body_s
@@ -2221,8 +2295,9 @@ impl<'a> TranspileCtx<'a> {
                     if static_trip_count.is_none()
                         && let Some(fuel_v) = self.u.fuel_var.clone()
                     {
-                        wi! {self, "if {fuel_v} == 0 {{ bevy::log::error!(\"Kratu loop fuel exhausted\"); break; }}"};
-                        wi! {self, "{fuel_v} -= 1;"};
+                        let pfx = iff! {self.u.fuel_is_ref, "*", ""};
+                        wi! {self, "if {pfx}{fuel_v} == 0 {{ bevy::log::error!(\"Kratu loop fuel exhausted\"); break; }}"};
+                        wi! {self, "{pfx}{fuel_v} -= 1;"};
                         self.u.allow_unused_assignments = true;
                     }
                     self.stmts(body, false);
@@ -2371,8 +2446,8 @@ impl<'a> TranspileCtx<'a> {
             return f! {"{}({tgt})", ident(&sc.comp_name)};
         }
         on! {let Some(mc) = self.mir.components.iter().find(|x| x.name == sc.comp_name), {
-            on! {mc.enum_variants.is_some(), return match sc.field_writes.first() { Some((_, MirExpr::Literal(MirConst::EnumVariant { enum_name, discriminant, ty }))) => enum_lit(enum_name, *discriminant, ty), _ => f! {"{}::default()", ident(&sc.comp_name)} }};
             on! {mc.tagged_variants.is_some(), return match sc.field_writes.first() { Some((_, e @ MirExpr::TaggedEnumLit { .. })) => self.ex(e), _ => f! {"{}::default()", ident(&sc.comp_name)} }};
+            on! {mc.enum_variants.is_some(), return match sc.field_writes.first() { Some((_, MirExpr::Literal(MirConst::EnumVariant { enum_name, discriminant, ty }))) => enum_lit(enum_name, *discriminant, ty), _ => f! {"{}::default()", ident(&sc.comp_name)} }};
             on! {mc.size == 0, return ident(&sc.comp_name)};
         }};
         let db = iff! {sc.is_extern, &[][..], &sc.default_bytes[..]};
@@ -2511,7 +2586,7 @@ impl<'a> TranspileCtx<'a> {
                 }
             },
             MirExpr::StateHandle(_) => "0_u32".into(),
-            MirExpr::TaggedEnumLit { ty, variant, field_writes, .. } => {
+            MirExpr::TaggedEnumLit { ty, variant, default_bytes, field_writes, .. } => {
                 self.note_ty(ty);
                 let en = match ty {
                     MirType::TaggedEnum { name, .. } | MirType::Struct { name, .. } => ident(name),
@@ -2552,7 +2627,7 @@ impl<'a> TranspileCtx<'a> {
                                 _ => unp(&self.ex_typed_for(expr, Some(&f.ty))).to_owned(),
                             }
                         } else {
-                            dec_def(self.mir, &f.ty, &[], 0)
+                            dec_def(self.mir, &f.ty, default_bytes, f.offset as usize)
                         };
                         push! {ps, "{}: {val}", ident(&f.name)};
                     }
@@ -2749,7 +2824,11 @@ impl<'a> TranspileCtx<'a> {
                 Some(n) => f! {"[{}; {n}]", elems.first().map_or_else(|| "Default::default()".into(), |e| unp(&self.ex_typed_for(e, Some(elem_ty))).to_owned())},
                 None => f! {"[{}]", j! {elems.iter(), |e| unp(&self.ex_typed_for(e, Some(elem_ty))).to_owned()}},
             },
-            MirExpr::ConstructStruct { ty, default_bytes, field_writes } => match ty { MirType::Struct { name, fields, .. } => self.st_lit(name, iff! {fields.is_empty(), find_fields(self.mir, name), fields}, field_writes, default_bytes, None), _ => "()".into() },
+            MirExpr::ConstructStruct { ty, default_bytes, field_writes } => match ty {
+                MirType::Struct { name, fields, .. } => self.st_lit(name, iff! {fields.is_empty(), find_fields(self.mir, name), fields}, field_writes, default_bytes, None),
+                MirType::TaggedEnum { .. } => dec_def(self.mir, ty, default_bytes, 0),
+                _ => "()".into(),
+            },
             MirExpr::ConstructTuple { elems, .. } => {
                 let exp_ts = match expected {
                     Some(MirType::Tuple(ts)) => Some(ts.as_slice()),
@@ -2800,7 +2879,7 @@ impl<'a> TranspileCtx<'a> {
             },
             MirExpr::InlineStrMethod { kind, expr, .. } => f! {"{}.{}", atom(&self.ex_m(expr, false, None)), iff! {matches!(kind, InlineStrMethodKind::Len), "len", "as_str().is_empty()"}},
             MirExpr::MathIntrinsic { kind, args, ty } => self.e_intr(*kind, args, ty),
-            MirExpr::ExternFnCall { path, args, param_modes, .. } => {
+            MirExpr::ExternFnCall { path, args, param_modes, ret, .. } => {
                 if path == "math::quat_from_euler" && let [arg] = args.as_slice() {
                     let a = self.ex(arg);
                     if is_simple_place(arg) {
@@ -2817,6 +2896,7 @@ impl<'a> TranspileCtx<'a> {
                         path.clone()
                     };
                     let mut rendered_args = Vec::with_capacity(args.len());
+                    let mut writebacks: Vec<(String, &'static str, String)> = Vec::new();
                     for (idx, a) in args.iter().enumerate() {
                         let mode = param_modes.get(idx).copied().unwrap_or(ExternParamMode::Value);
                         let s = match mode {
@@ -2833,30 +2913,107 @@ impl<'a> TranspileCtx<'a> {
                                 }
                                 _ => f! {"&{}", atom(&self.ex(a))},
                             },
-                            ExternParamMode::RefMut => match a {
-                                MirExpr::ResRead { res_idx, .. } => {
-                                    *self.u.res.entry(*res_idx).or_default() |= 3;
-                                    f! {"&mut *{}", self.ex_m(a, false, None)}
+                            ExternParamMode::RefMut => {
+                                let mut root = a;
+                                loop {
+                                    match root {
+                                        MirExpr::Field { base, .. }
+                                        | MirExpr::Index { base, .. } => root = base,
+                                        MirExpr::Swizzle { base, indices, .. }
+                                            if indices.len() == 1 =>
+                                        {
+                                            root = base;
+                                        }
+                                        _ => break,
+                                    }
                                 }
-                                MirExpr::QueryColRead { query_idx, term_idx, is_opt: false, .. }
-                                    if !self.u.copied_cols.contains(&(*query_idx, *term_idx)) =>
-                                {
-                                    self.set_col(*query_idx, *term_idx, 4);
-                                    f! {"&mut *{}", self.ex_m(a, false, None)}
+                                match root {
+                                    MirExpr::ResRead { res_idx, .. } => {
+                                        *self.u.res.entry(*res_idx).or_default() |= 3;
+                                    }
+                                    MirExpr::QueryColRead {
+                                        query_idx,
+                                        term_idx,
+                                        is_opt,
+                                        ..
+                                    } => {
+                                        self.set_col(*query_idx, *term_idx, iff! {*is_opt, 2, 4});
+                                    }
+                                    _ => {}
                                 }
-                                _ => f! {"&mut {}", atom(&self.ex(a))},
+                                match a {
+                                    MirExpr::Swizzle { base, indices, .. }
+                                        if indices.len() == 1 =>
+                                    {
+                                        if let Some((raw_place, _)) = self.sync_array_place(base) {
+                                            f! {"&mut {raw_place}[{}]", indices[0] as usize & 3}
+                                        } else {
+                                            f! {"&mut {}", atom(&self.ex_m(a, false, None))}
+                                        }
+                                    }
+                                    MirExpr::ResRead { .. } => {
+                                        f! {"&mut *{}", self.ex_m(a, false, None)}
+                                    }
+                                    MirExpr::QueryColRead {
+                                        query_idx,
+                                        term_idx,
+                                        is_opt: false,
+                                        ..
+                                    } if !self.u.copied_cols.contains(&(*query_idx, *term_idx)) => {
+                                        f! {"&mut *{}", self.ex_m(a, false, None)}
+                                    }
+                                    _ => {
+                                        if let Some((raw_place, vty)) = self.sync_array_place(a) {
+                                            let tv = f! {"__v{}", writebacks.len()};
+                                            writebacks.push((tv.clone(), vty, raw_place));
+                                            f! {"&mut {tv}"}
+                                        } else {
+                                            f! {"&mut {}", atom(&self.ex_m(a, false, None))}
+                                        }
+                                    }
+                                }
                             },
                             ExternParamMode::Value => unp(&self.ex_typed(a)).to_owned(),
                         };
                         rendered_args.push(s);
                     }
-                    f! {"{call_path}({})", rendered_args.join(", ")}
+                    let call_expr = f! {"{call_path}({})", rendered_args.join(", ")};
+                    if writebacks.is_empty() {
+                        call_expr
+                    } else {
+                        let inits = writebacks
+                            .iter()
+                            .map(|(tv, vty, raw)| f! {"let mut {tv} = {vty}::from_array({raw});"})
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let stores = writebacks
+                            .iter()
+                            .map(|(tv, _, raw)| f! {"{raw} = {tv}.to_array();"})
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if *ret == MirType::Unit {
+                            f! {"{{ {inits} {call_expr}; {stores} }}"}
+                        } else {
+                            f! {"{{ {inits} let __r = {call_expr}; {stores} __r }}"}
+                        }
+                    }
                 }
             },
             MirExpr::HelperFnCall { name, args, .. } => {
                 let param_tys: Vec<MirType> = self.mir.helper_fns.iter().find(|h| h.name == *name).map(|h| h.params.iter().map(|(_, t)| t.clone()).collect()).unwrap_or_default();
-                let rendered = j! {args.iter().enumerate(), |(idx, a)| unp(&self.ex_for(a, param_tys.get(idx))).to_owned()};
-                f! {"{}({rendered})", ident(name)}
+                let mut rendered: Vec<String> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| unp(&self.ex_for(a, param_tys.get(idx))).to_owned())
+                    .collect();
+                if self.fuel_helpers.contains(name) {
+                    if let Some(fv) = &self.u.fuel_var {
+                        rendered.push(iff! {self.u.fuel_is_ref, f! {"&mut *{fv}"}, f! {"&mut {fv}"}});
+                    } else {
+                        rendered.push(f! {"&mut {}_u32", self.u.fuel_limit});
+                    }
+                }
+                f! {"{}({})", ident(name), rendered.join(", ")}
             },
             MirExpr::InputMethod { res_idx: i, kind, code } => {
                 let (bit, vkind) = match kind {
@@ -3178,6 +3335,45 @@ impl<'a> TranspileCtx<'a> {
             on! {let Some(v) = b.1, wi! {c, "{}", unp(&c.ex_for(v, expected))}};
             c.ind -= 1;
         })
+    }
+
+    /// If `expr` addresses a `[f32; N]`-backed `kalpa_sync` vector field (or `ShaderUniforms.params[i]`),
+    /// returns `(raw_array_place, "Vec2"|"Vec3"|"Vec4")` so `ExternParamMode::RefMut` can emit
+    /// in-place swizzle indexing or writeback blocks instead of mutating a temporary `VecN::from_array` copy.
+    fn sync_array_place(&mut self, expr: &MirExpr) -> Option<(String, &'static str)> {
+        match expr {
+            MirExpr::Field { base, offset, .. } => {
+                let MirType::Struct { name, fields, .. } = base.ty() else {
+                    return None;
+                };
+                let f = field_at(self.mir, &name, &fields, *offset)?;
+                let vty = match sync_vec_array(&name, &f.name)? {
+                    2 => "Vec2",
+                    3 => "Vec3",
+                    _ => "Vec4",
+                };
+                let raw = f! {"{}.{}", atom(&self.ex_m(base, false, None)), ident(&f.name)};
+                Some((raw, vty))
+            }
+            MirExpr::Index {
+                base, index, len, ..
+            } if *len > 0 => {
+                if let MirExpr::Field {
+                    base: ub,
+                    offset: 0,
+                    ..
+                } = &**base
+                    && matches!(ub.ty(), MirType::Struct { name, .. } if name == "ShaderUniforms")
+                {
+                    let idx = self.arr_idx(index, *len);
+                    let raw = f! {"{}.params[{idx}]", self.ex_m(ub, false, None)};
+                    Some((raw, "Vec4"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Lowers field reads on vectors, `FrameTime`, `InputSnapshot`, `AppExit`, `EntityName`,
@@ -3773,6 +3969,7 @@ fn collect_struct_defs<'a>(mir: &'a MirModule) -> HashMap<&'a str, &'a [u8]> {
     fn ws<'a>(s: &'a MirStmt, m: &mut HashMap<&'a str, &'a [u8]>) {
         cases! { s;
             MirStmt::Let { expr: MirExpr::ConstructStruct { ty: MirType::Struct { name, .. }, default_bytes: db, field_writes: fw }, .. } if fw.is_empty() && !db.is_empty() => { m.entry(name.as_str()).or_insert(db); },
+            MirStmt::Let { expr: MirExpr::TaggedEnumLit { ty: MirType::TaggedEnum { name, .. }, discriminant: 0, default_bytes: db, .. }, .. } if !db.is_empty() => { m.entry(name.as_str()).or_insert(db); },
             MirStmt::If { then_body, else_body, .. } => each! {then_body.iter().chain(else_body), x => ws(x, m)},
             MirStmt::Match { arms, .. } => each! {arms.iter().flat_map(|(_, b)| b), x => ws(x, m)},
             MirStmt::ForRange { body, .. } => each! {body, x => ws(x, m)},
@@ -3784,7 +3981,18 @@ fn collect_struct_defs<'a>(mir: &'a MirModule) -> HashMap<&'a str, &'a [u8]> {
     each! {&mir.helper_fns, h => each! {&h.body, x => ws(x, &mut m)}};
     each! {&mir.systems, s => each! {&s.body, x => ws(x, &mut m)}};
     each! {&mir.observers, o => each! {&o.body, x => ws(x, &mut m)}};
-    let mut add = |fs: &'a [MirField], db: &'a [u8]| each! {fs, f => on! {!f.is_padding, on! {let MirType::Struct { name, size, .. } = &f.ty, on! {db.len() >= (f.offset + *size) as usize, m.entry(name.as_str()).or_insert(&db[f.offset as usize..(f.offset + *size) as usize])}}}};
+    let mut add = |fs: &'a [MirField], db: &'a [u8]| each! {fs, f => on! {!f.is_padding, match &f.ty {
+        MirType::Struct { name, size, .. } if db.len() >= (f.offset + *size) as usize => {
+            m.entry(name.as_str()).or_insert(&db[f.offset as usize..(f.offset + *size) as usize]);
+        }
+        MirType::TaggedEnum { name, size, .. }
+            if db.len() >= (f.offset + *size) as usize
+                && db.get(f.offset as usize).copied() == Some(0) =>
+        {
+            m.entry(name.as_str()).or_insert(&db[f.offset as usize..(f.offset + *size) as usize]);
+        }
+        _ => {}
+    }}};
     each! {&mir.components, c => add(&c.fields, &c.default_bytes)};
     each! {&mir.resources, r => add(&r.fields, &r.default_bytes)};
     m
@@ -5760,9 +5968,36 @@ fn scan_local_use_full(
             | MirExpr::ConstructArray { elems, .. }
             | MirExpr::ConstructTuple { elems, .. }
             | MirExpr::MathIntrinsic { args: elems, .. }
-            | MirExpr::ExternFnCall { args: elems, .. }
             | MirExpr::HelperFnCall { args: elems, .. } => {
                 for a in elems {
+                    scan_expr(mir, a, target, ext_read, self_read, mutated);
+                }
+            }
+            MirExpr::ExternFnCall {
+                args, param_modes, ..
+            } => {
+                for (idx, a) in args.iter().enumerate() {
+                    if param_modes.get(idx).copied() == Some(ExternParamMode::RefMut) {
+                        let mut cur = a;
+                        loop {
+                            match cur {
+                                MirExpr::Field { base, .. } => cur = base,
+                                MirExpr::Swizzle { base, indices, .. } if indices.len() == 1 => {
+                                    cur = base;
+                                }
+                                MirExpr::Index { base, index, .. } => {
+                                    scan_expr(mir, index, target, ext_read, self_read, mutated);
+                                    cur = base;
+                                }
+                                MirExpr::Local { name, .. } if name == target => {
+                                    *mutated = true;
+                                    *ext_read = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
                     scan_expr(mir, a, target, ext_read, self_read, mutated);
                 }
             }
@@ -6685,9 +6920,102 @@ fn emit_fallback_single_val(c: &TranspileCtx<'_>, q: &MirQueryChain) -> String {
     }
 }
 
-fn has_dynamic_for_outside_queries(ss: &[MirStmt]) -> bool {
-    fn in_expr(e: &MirExpr) -> bool {
+fn query_is_par_in_rust(q: &MirQueryChain) -> bool {
+    q.entity_target.is_none()
+        && q.relation_target.is_none()
+        && !q.is_message
+        && q.parallel
+        && matches!(q.sink, MirSink::Update { .. } | MirSink::Count)
+}
+
+fn compute_fuel_helpers(mir: &MirModule) -> HashSet<String> {
+    let mut fuel_helpers = HashSet::new();
+    loop {
+        let mut changed = false;
+        for hf in &mir.helper_fns {
+            if !fuel_helpers.contains(&hf.name)
+                && has_dynamic_for_or_fuel_helper(&hf.body, &fuel_helpers, true)
+            {
+                fuel_helpers.insert(hf.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    fuel_helpers
+}
+
+fn expr_uses_fuel(expr: &MirExpr, fuel_helpers: &HashSet<String>) -> bool {
+    has_dynamic_for_or_fuel_helper(
+        &[MirStmt::Return(Some(expr.clone()))],
+        fuel_helpers,
+        true,
+    )
+}
+
+fn has_dynamic_for_or_fuel_helper(
+    ss: &[MirStmt],
+    fuel_helpers: &HashSet<String>,
+    include_seq_queries: bool,
+) -> bool {
+    fn in_spawn(sp: &MirSpawn, fh: &HashSet<String>, seq_q: bool) -> bool {
+        sp.comps
+            .iter()
+            .any(|c| c.field_writes.iter().any(|(_, e)| in_expr(e, fh, seq_q)))
+            || sp.children.iter().any(|ch| in_spawn(ch, fh, seq_q))
+    }
+    fn in_query(q: &MirQueryChain, fh: &HashSet<String>, seq_q: bool) -> bool {
+        let is_par = query_is_par_in_rust(q);
+        if q.entity_target.as_ref().is_some_and(|e| in_expr(e, fh, seq_q))
+            || q.relation_target
+                .as_ref()
+                .is_some_and(|rt| in_expr(&rt.target_expr, fh, seq_q))
+        {
+            return true;
+        }
+        if seq_q
+            && !is_par
+            && (q.named_target.as_ref().is_some_and(|e| in_expr(e, fh, seq_q))
+                || q.filter.as_ref().is_some_and(|e| in_expr(e, fh, seq_q)))
+        {
+            return true;
+        }
+        match &q.sink {
+            MirSink::Update { body, .. } | MirSink::ForEach { body } => {
+                seq_q && !is_par && has_dynamic_for_or_fuel_helper(body, fh, seq_q)
+            }
+            MirSink::Any { expr } => seq_q && in_expr(expr, fh, seq_q),
+            MirSink::Reduce { init, expr, .. } => {
+                in_expr(init, fh, seq_q) || (seq_q && in_expr(expr, fh, seq_q))
+            }
+            MirSink::SpawnBatch { item, .. } => seq_q && in_spawn(item, fh, seq_q),
+            MirSink::Trigger {
+                payload, target, ..
+            } => {
+                seq_q
+                    && (in_expr(payload, fh, seq_q)
+                        || target.as_ref().is_some_and(|t| in_expr(t, fh, seq_q)))
+            }
+            MirSink::SendMsg { payload, .. } => seq_q && in_expr(payload, fh, seq_q),
+            MirSink::Count | MirSink::Single { .. } | MirSink::Despawn => false,
+        }
+    }
+    fn in_lvalue(lv: &MirLValue, fh: &HashSet<String>, seq_q: bool) -> bool {
+        match lv {
+            MirLValue::Field { base, .. } => in_lvalue(base, fh, seq_q),
+            MirLValue::Index { base, index, .. } => {
+                in_lvalue(base, fh, seq_q) || in_expr(index, fh, seq_q)
+            }
+            _ => false,
+        }
+    }
+    fn in_expr(e: &MirExpr, fh: &HashSet<String>, seq_q: bool) -> bool {
         match e {
+            MirExpr::HelperFnCall { name, args, .. } => {
+                fh.contains(name) || args.iter().any(|a| in_expr(a, fh, seq_q))
+            }
             MirExpr::IfExpr {
                 cond,
                 then_body,
@@ -6696,18 +7024,19 @@ fn has_dynamic_for_outside_queries(ss: &[MirStmt]) -> bool {
                 else_val,
                 ..
             } => {
-                in_expr(cond)
-                    || has_dynamic_for_outside_queries(then_body)
-                    || then_val.as_deref().is_some_and(in_expr)
-                    || has_dynamic_for_outside_queries(else_body)
-                    || else_val.as_deref().is_some_and(in_expr)
+                in_expr(cond, fh, seq_q)
+                    || has_dynamic_for_or_fuel_helper(then_body, fh, seq_q)
+                    || then_val.as_deref().is_some_and(|v| in_expr(v, fh, seq_q))
+                    || has_dynamic_for_or_fuel_helper(else_body, fh, seq_q)
+                    || else_val.as_deref().is_some_and(|v| in_expr(v, fh, seq_q))
             }
             MirExpr::MatchExpr {
                 scrutinee, arms, ..
             } => {
-                in_expr(scrutinee)
+                in_expr(scrutinee, fh, seq_q)
                     || arms.iter().any(|(_, b, v)| {
-                        has_dynamic_for_outside_queries(b) || v.as_deref().is_some_and(in_expr)
+                        has_dynamic_for_or_fuel_helper(b, fh, seq_q)
+                            || v.as_deref().is_some_and(|x| in_expr(x, fh, seq_q))
                     })
             }
             MirExpr::Unary { expr, .. }
@@ -6717,28 +7046,30 @@ fn has_dynamic_for_outside_queries(ss: &[MirStmt]) -> bool {
             | MirExpr::OptionSome { expr, .. }
             | MirExpr::InlineStrMethod { expr, .. }
             | MirExpr::GlobalTransformMethod { expr, .. }
-            | MirExpr::FrameTimeWrappedSecs { period: expr, .. } => in_expr(expr),
+            | MirExpr::FrameTimeWrappedSecs { period: expr, .. } => in_expr(expr, fh, seq_q),
             MirExpr::Binary { lhs, rhs, .. }
             | MirExpr::Index {
                 base: lhs,
                 index: rhs,
                 ..
-            } => in_expr(lhs) || in_expr(rhs),
+            } => in_expr(lhs, fh, seq_q) || in_expr(rhs, fh, seq_q),
             MirExpr::ConstructVec { elems, .. }
             | MirExpr::ConstructMat { elems }
             | MirExpr::ConstructArray { elems, .. }
             | MirExpr::ConstructTuple { elems, .. }
             | MirExpr::MathIntrinsic { args: elems, .. }
-            | MirExpr::ExternFnCall { args: elems, .. }
-            | MirExpr::HelperFnCall { args: elems, .. } => elems.iter().any(in_expr),
+            | MirExpr::ExternFnCall { args: elems, .. } => {
+                elems.iter().any(|a| in_expr(a, fh, seq_q))
+            }
             MirExpr::ConstructStruct { field_writes, .. }
             | MirExpr::TaggedEnumLit { field_writes, .. } => {
-                field_writes.iter().any(|(_, v)| in_expr(v))
+                field_writes.iter().any(|(_, v)| in_expr(v, fh, seq_q))
             }
             MirExpr::OptionMethod { expr, default, .. } => {
-                in_expr(expr) || default.as_deref().is_some_and(in_expr)
+                in_expr(expr, fh, seq_q)
+                    || default.as_deref().is_some_and(|d| in_expr(d, fh, seq_q))
             }
-            MirExpr::QueryExpr(_) => false,
+            MirExpr::QueryExpr(q) => in_query(q, fh, seq_q),
             _ => false,
         }
     }
@@ -6749,31 +7080,85 @@ fn has_dynamic_for_outside_queries(ss: &[MirStmt]) -> bool {
         } => true,
         MirStmt::ForRange {
             start, end, body, ..
-        } => in_expr(start) || in_expr(end) || has_dynamic_for_outside_queries(body),
+        } => {
+            in_expr(start, fuel_helpers, include_seq_queries)
+                || in_expr(end, fuel_helpers, include_seq_queries)
+                || has_dynamic_for_or_fuel_helper(body, fuel_helpers, include_seq_queries)
+        }
         MirStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            in_expr(cond)
-                || has_dynamic_for_outside_queries(then_body)
-                || has_dynamic_for_outside_queries(else_body)
+            in_expr(cond, fuel_helpers, include_seq_queries)
+                || has_dynamic_for_or_fuel_helper(then_body, fuel_helpers, include_seq_queries)
+                || has_dynamic_for_or_fuel_helper(else_body, fuel_helpers, include_seq_queries)
         }
         MirStmt::Match {
             scrutinee, arms, ..
         } => {
-            in_expr(scrutinee)
+            in_expr(scrutinee, fuel_helpers, include_seq_queries)
                 || arms
                     .iter()
-                    .any(|(_, b)| has_dynamic_for_outside_queries(b))
+                    .any(|(_, b)| has_dynamic_for_or_fuel_helper(b, fuel_helpers, include_seq_queries))
         }
-        MirStmt::Let { expr, .. } | MirStmt::Assign { expr, .. } | MirStmt::Return(Some(expr)) => {
-            in_expr(expr)
+        MirStmt::Let { expr, .. } | MirStmt::Return(Some(expr)) => {
+            in_expr(expr, fuel_helpers, include_seq_queries)
+        }
+        MirStmt::Assign { target, expr, .. } => {
+            in_lvalue(target, fuel_helpers, include_seq_queries)
+                || in_expr(expr, fuel_helpers, include_seq_queries)
         }
         MirStmt::LetPat {
             expr, else_body, ..
-        } => in_expr(expr) || else_body.as_deref().is_some_and(has_dynamic_for_outside_queries),
-        _ => false,
+        } => {
+            in_expr(expr, fuel_helpers, include_seq_queries)
+                || else_body.as_deref().is_some_and(|b| {
+                    has_dynamic_for_or_fuel_helper(b, fuel_helpers, include_seq_queries)
+                })
+        }
+        MirStmt::QueryChain(q) => in_query(q, fuel_helpers, include_seq_queries),
+        MirStmt::Spawn(sp) => in_spawn(sp, fuel_helpers, include_seq_queries),
+        MirStmt::SpawnBatch {
+            start, end, item, ..
+        } => {
+            in_expr(start, fuel_helpers, include_seq_queries)
+                || in_expr(end, fuel_helpers, include_seq_queries)
+                || in_spawn(item, fuel_helpers, include_seq_queries)
+        }
+        MirStmt::Insert { entity, comps } => {
+            in_expr(entity, fuel_helpers, include_seq_queries)
+                || comps.iter().any(|c| {
+                    c.field_writes
+                        .iter()
+                        .any(|(_, e)| in_expr(e, fuel_helpers, include_seq_queries))
+                })
+        }
+        MirStmt::Remove { entity, .. } | MirStmt::Despawn { entity } => {
+            in_expr(entity, fuel_helpers, include_seq_queries)
+        }
+        MirStmt::AddRelation { src, dst, .. } | MirStmt::RemoveRelation { src, dst, .. } => {
+            in_expr(src, fuel_helpers, include_seq_queries)
+                || in_expr(dst, fuel_helpers, include_seq_queries)
+        }
+        MirStmt::Trigger {
+            payload, target, ..
+        } => {
+            in_expr(payload, fuel_helpers, include_seq_queries)
+                || target
+                    .as_ref()
+                    .is_some_and(|t| in_expr(t, fuel_helpers, include_seq_queries))
+        }
+        MirStmt::SendMsg { payload, .. } => in_expr(payload, fuel_helpers, include_seq_queries),
+        MirStmt::Log { args, .. } => args
+            .iter()
+            .any(|a| in_expr(a, fuel_helpers, include_seq_queries)),
+        MirStmt::Assert { cond, .. } => in_expr(cond, fuel_helpers, include_seq_queries),
+        MirStmt::SetState { .. }
+        | MirStmt::Break
+        | MirStmt::Continue
+        | MirStmt::Return(None)
+        | MirStmt::DebugGizmo { .. } => false,
     })
 }
 
@@ -6887,8 +7272,9 @@ fn sync_vec_array(s: &str, f: &str) -> Option<u8> {
         | ("MeshSource", "dims")
         | ("LightParams", "color")
         | ("CameraParams", "clear_color")
+        | ("PostProcessParams", "fog_color")
         | ("BodyCollider", "dims")
-        | ("SpriteParams", "color")
+        | ("SpriteParams", "color" | "rect")
         | ("WorldText", "color")
         | ("AmbientParams", "color") => Some(4),
         ("ExternalForce", "force")
@@ -6896,9 +7282,11 @@ fn sync_vec_array(s: &str, f: &str) -> Option<u8> {
         | ("RayProbe", "origin_offset" | "dir")
         | ("RayProbeHit", "normal")
         | ("CollisionHit" | "CollisionEnded", "normal")
-        | ("PanOrbitParams", "focus") => Some(3),
-        ("SpriteParams", "custom_size" | "anchor")
-        | ("PointerEventPayload", "position") => Some(2),
+        | ("PointerEventPayload", "world_pos") => Some(3),
+        ("SurfaceParams", "uv_scale" | "uv_offset")
+        | ("SpriteParams", "custom_size")
+        | ("PointerEventPayload", "position")
+        | ("PanOrbitParams", "orbit_sensitivity") => Some(2),
         _ => None,
     }
 }
@@ -7902,6 +8290,7 @@ schedule Update { tick }
                             variant: "Hit".into(),
                             discriminant: 1,
                             size: 16,
+                            default_bytes: Vec::new(),
                             field_writes: vec![(4, MirExpr::Literal(MirConst::F32(1.5)))],
                         },
                     },

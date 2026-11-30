@@ -249,6 +249,7 @@ pub(crate) struct FuncEmit<'a> {
     chunk_dirty_local: Option<u32>,
     chunk_row_exit_depth: Option<u32>,
     fuel_mode: FuelMode,
+    fuel_limit: u32,
     fuel_local: u32,
     fuel_ptr_local: u32,
     stack: StackFrameInfo,
@@ -297,6 +298,7 @@ impl<'a> FuncEmit<'a> {
             chunk_dirty_local: None,
             chunk_row_exit_depth: None,
             fuel_mode,
+            fuel_limit: JIT_LOOP_FUEL,
             fuel_local,
             fuel_ptr_local,
             stack: StackFrameInfo {
@@ -324,6 +326,7 @@ impl<'a> FuncEmit<'a> {
         in_state_map: HashMap<String, u32>,
         ret_ty: Option<MirType>,
         par_ud: Option<(u32, u32)>,
+        fuel_limit: u32,
     ) -> Self {
         let mut fe = Self::new(
             builder,
@@ -343,6 +346,7 @@ impl<'a> FuncEmit<'a> {
         );
         let slot_off = fe.alloc_stack(4, 4);
         fe.fuel_mode = FuelMode::OwnedStack { slot_off, par_ud };
+        fe.fuel_limit = fuel_limit;
         fe
     }
 
@@ -383,16 +387,16 @@ impl<'a> FuncEmit<'a> {
                     pre.local_get(ud_arg);
                     pre.i32_load(ud_off);
                     pre.local_tee(raw_f);
-                    pre.i32_const(JIT_LOOP_FUEL as i32);
+                    pre.i32_const(self.fuel_limit as i32);
                     pre.op(0x4B); // i32.gt_u
                     pre.if_val(ValType::I32);
-                    pre.i32_const(JIT_LOOP_FUEL as i32);
+                    pre.i32_const(self.fuel_limit as i32);
                     pre.else_();
                     pre.local_get(raw_f);
                     pre.end();
                     pre.local_set(self.fuel_local);
                 } else {
-                    pre.i32_const(JIT_LOOP_FUEL as i32);
+                    pre.i32_const(self.fuel_limit as i32);
                     pre.local_set(self.fuel_local);
                 }
                 pre.local_get(self.fuel_ptr_local);
@@ -686,7 +690,11 @@ impl<'a> FuncEmit<'a> {
                 self.fb.local_get(addr_local);
                 self.fb.i32_load(offset);
             }
-            MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity => {
+            MirType::U64
+            | MirType::I64
+            | MirType::Usize
+            | MirType::Entity
+            | MirType::OpaqueResource(_) => {
                 self.fb.local_get(addr_local);
                 self.fb.i64_load(offset);
             }
@@ -742,7 +750,11 @@ impl<'a> FuncEmit<'a> {
                 self.fb.local_get(val_local);
                 self.fb.i32_store(offset);
             }
-            MirType::U64 | MirType::I64 | MirType::Usize | MirType::Entity => {
+            MirType::U64
+            | MirType::I64
+            | MirType::Usize
+            | MirType::Entity
+            | MirType::OpaqueResource(_) => {
                 self.fb.local_get(dst_local);
                 self.fb.local_get(val_local);
                 self.fb.i64_store(offset);
@@ -2137,9 +2149,10 @@ impl<'a> FuncEmit<'a> {
                 HashMap::new(),
                 None,
                 Some((ud_arg, fuel_ud_off)),
+                self.fuel_limit,
             )
         } else {
-            FuncEmit::new(
+            let mut ctx = FuncEmit::new(
                 self.builder,
                 self.data,
                 self.mir,
@@ -2154,7 +2167,9 @@ impl<'a> FuncEmit<'a> {
                     ud_arg,
                     ud_off: fuel_ud_off,
                 },
-            )
+            );
+            ctx.fuel_limit = self.fuel_limit;
+            ctx
         };
         let sys_ctx_loc = cb_ctx.fb.local(ValType::I32);
         cb_ctx.fb.local_get(chunk_arg);
@@ -2201,10 +2216,10 @@ impl<'a> FuncEmit<'a> {
         if chain.parallel {
             self.fb.local_get(ud_ptr);
             self.fb.local_get(self.fuel_local);
-            self.fb.i32_const(JIT_LOOP_FUEL as i32);
+            self.fb.i32_const(self.fuel_limit as i32);
             self.fb.op(0x4B); // i32.gt_u
             self.push_if_val(ValType::I32);
-            self.fb.i32_const(JIT_LOOP_FUEL as i32);
+            self.fb.i32_const(self.fuel_limit as i32);
             self.fb.else_();
             self.fb.local_get(self.fuel_local);
             self.pop_end();
@@ -2215,6 +2230,28 @@ impl<'a> FuncEmit<'a> {
             self.fb.local_get(self.fuel_ptr_local);
             self.fb.i32_store(fuel_ud_off);
         }
+
+        let pass_ud_ptr = if let Some(rt) = &chain.relation_target {
+            let tgt_loc = self.emit_eval_to_local(&rt.target_expr, &MirType::Entity)?;
+            let env_off = self.alloc_stack(16, 8);
+            let env_ptr = self.fb.local(ValType::I32);
+            self.fb.local_get(self.stack.sp_local);
+            self.fb.i32_const(env_off as i32);
+            self.fb.op(0x6A);
+            self.fb.local_set(env_ptr);
+            self.fb.local_get(env_ptr);
+            self.fb.local_get(tgt_loc);
+            self.fb.i64_store(0);
+            self.fb.local_get(env_ptr);
+            self.fb.local_get(ud_ptr);
+            self.fb.i32_store(8);
+            self.fb.local_get(env_ptr);
+            self.fb.i32_const(0);
+            self.fb.i32_store(12);
+            env_ptr
+        } else {
+            ud_ptr
+        };
 
         let ctx_loc = self.unit_ctx_local.ok_or_else(|| {
             KratuError::Codegen("Slot 2 query outside runnable unit context".into())
@@ -2227,7 +2264,7 @@ impl<'a> FuncEmit<'a> {
             self.fb.i32_const(cb_rel_table_idx as i32);
             self.fb.op(0x6A);
         }
-        self.fb.local_get(ud_ptr);
+        self.fb.local_get(pass_ud_ptr);
         self.emit_slot_idx(2);
         self.fb.call_indirect(self.types.ty_slot2);
         self.fb.drop_();
@@ -2373,7 +2410,7 @@ impl<'a> FuncEmit<'a> {
                 chain.query_idx,
                 t.term_idx.unwrap_or(0),
                 cidx,
-                t.sparse,
+                t.sparse || chain.relation_target.is_some(),
                 false,
             )?;
             self.fb.local_get(np);
@@ -2636,7 +2673,12 @@ impl<'a> FuncEmit<'a> {
             }
             MirExpr::ResRead { res_idx, ty } => {
                 let p = self.emit_call_res_ptr(*res_idx)?;
-                self.emit_safe_load_or_zero(p, ty);
+                if matches!(ty, MirType::OpaqueResource(_)) {
+                    self.fb.local_get(p);
+                    self.fb.op(0xAD); // i64.extend_i32_u
+                } else {
+                    self.emit_safe_load_or_zero(p, ty);
+                }
             }
             MirExpr::EventPayload(ty) => match self.event_payload.clone() {
                 Some((ploc, _)) => self.emit_safe_load_or_zero(ploc, ty),
@@ -2671,6 +2713,7 @@ impl<'a> FuncEmit<'a> {
                 ty,
                 size,
                 discriminant,
+                default_bytes,
                 field_writes,
                 ..
             } => {
@@ -2681,11 +2724,15 @@ impl<'a> FuncEmit<'a> {
                 self.fb.local_get(self.stack.sp_local);
                 self.fb.i32_const(off as i32);
                 self.fb.op(0x6A);
-                self.fb.local_tee(dst);
-                self.emit_zero_mem(dst, sz);
-                self.fb.local_get(dst);
-                self.fb.i32_const(i32::from(*discriminant));
-                self.fb.i32_store8(0);
+                self.fb.local_set(dst);
+                if default_bytes.is_empty() {
+                    self.emit_zero_mem(dst, sz);
+                    self.fb.local_get(dst);
+                    self.fb.i32_const(i32::from(*discriminant));
+                    self.fb.i32_store8(0);
+                } else {
+                    self.emit_init_bytes_into(dst, sz, default_bytes);
+                }
                 for (foff, ex) in field_writes {
                     let fty = ex.ty();
                     let val_loc = self.emit_eval_for_type_to_local(ex, &fty)?;
@@ -3577,6 +3624,26 @@ impl<'a> FuncEmit<'a> {
         _out_ty: &MirType,
     ) -> Result<(), KratuError> {
         if matches!(op, BinOp::Eq | BinOp::Ne) {
+            if let Some(lanes) = vec_lanes(lty).or_else(|| vec_lanes(rty)) {
+                let acc = self.fb.local(ValType::I32);
+                self.fb.i32_const(1);
+                self.fb.local_set(acc);
+                for i in 0..lanes {
+                    self.fb.local_get(acc);
+                    self.fb.local_get(lv);
+                    self.fb.f32_load(i * 4);
+                    self.fb.local_get(rv);
+                    self.fb.f32_load(i * 4);
+                    self.fb.op(0x5B);
+                    self.fb.op(0x71);
+                    self.fb.local_set(acc);
+                }
+                self.fb.local_get(acc);
+                if op == BinOp::Ne {
+                    self.fb.op(0x45);
+                }
+                return Ok(());
+            }
             if let MirType::InlineStr(a_cap) = lty {
                 let b_cap = match rty {
                     MirType::InlineStr(c) => *c,
@@ -3621,6 +3688,26 @@ impl<'a> FuncEmit<'a> {
                     self.fb.local_set(eq_loc);
                 }
                 self.fb.local_get(eq_loc);
+                if op == BinOp::Ne {
+                    self.fb.op(0x45);
+                }
+                return Ok(());
+            }
+            if let MirType::TaggedEnum { variants, .. } = lty {
+                self.emit_tagged_enum_eq(lv, rv, variants)?;
+                if op == BinOp::Ne {
+                    self.fb.op(0x45);
+                }
+                return Ok(());
+            }
+            if let MirType::Option(inner) = lty
+                && matches!(
+                    MirType::option_niche_layout(inner),
+                    OptionLayout::TaggedEnumNiche { .. }
+                )
+                && let MirType::TaggedEnum { variants, .. } = inner.as_ref()
+            {
+                self.emit_tagged_enum_eq(lv, rv, variants)?;
                 if op == BinOp::Ne {
                     self.fb.op(0x45);
                 }
@@ -4658,7 +4745,7 @@ impl<'a> FuncEmit<'a> {
                 self.fb.local_get(self.stack.sp_local);
                 self.fb.i32_const(off as i32);
                 self.fb.op(0x6A);
-                self.fb.local_tee(dst);
+                self.fb.local_set(dst);
                 self.emit_zero_mem(dst, size);
                 self.fb.local_get(dst);
                 self.fb.i32_const(255);
@@ -4828,14 +4915,15 @@ impl<'a> FuncEmit<'a> {
                     let bloc = self.fb.local(wasm_val_type(fty));
                     self.emit_load_from_addr(sv, *offset, fty);
                     self.fb.local_set(bloc);
-                    out.push((
-                        bname.clone(),
-                        fty.clone(),
+                    let lb = if wasm_scalar_type(fty).is_some() {
                         LocalBinding::Scalar {
                             local_idx: bloc,
                             ty: fty.clone(),
-                        },
-                    ));
+                        }
+                    } else {
+                        LocalBinding::PtrLocal { local_idx: bloc }
+                    };
+                    out.push((bname.clone(), fty.clone(), lb));
                 }
                 Ok(out)
             }
@@ -5076,6 +5164,56 @@ impl<'a> FuncEmit<'a> {
         self.pop_end();
         self.pop_end();
         self.fb.local_get(ok);
+    }
+
+    fn emit_tagged_enum_eq(
+        &mut self,
+        lv: u32,
+        rv: u32,
+        variants: &[crate::mir::MirEnumVariant],
+    ) -> Result<(), KratuError> {
+        let da = self.fb.local(ValType::I32);
+        let eq_loc = self.fb.local(ValType::I32);
+        self.fb.local_get(lv);
+        self.fb.i32_load8_u(0);
+        self.fb.local_tee(da);
+        self.fb.local_get(rv);
+        self.fb.i32_load8_u(0);
+        self.fb.op(0x46); // i32.eq
+        self.fb.local_tee(eq_loc);
+        let has_payload = variants
+            .iter()
+            .any(|v| v.fields.iter().any(|f| !f.is_padding));
+        if !has_payload {
+            return Ok(());
+        }
+        self.push_if_void();
+        for v in variants {
+            let fields: Vec<_> = v.fields.iter().filter(|f| !f.is_padding).collect();
+            if fields.is_empty() {
+                continue;
+            }
+            self.fb.local_get(da);
+            self.fb.i32_const(i32::from(v.discriminant));
+            self.fb.op(0x46); // i32.eq
+            self.push_if_void();
+            for f in fields {
+                let fl = self.fb.local(wasm_val_type(&f.ty));
+                self.emit_load_from_addr(lv, f.offset, &f.ty);
+                self.fb.local_set(fl);
+                let fr = self.fb.local(wasm_val_type(&f.ty));
+                self.emit_load_from_addr(rv, f.offset, &f.ty);
+                self.fb.local_set(fr);
+                self.apply_binary_locals(BinOp::Eq, &f.ty, fl, &f.ty, fr, &MirType::Bool)?;
+                self.fb.local_get(eq_loc);
+                self.fb.op(0x71); // i32.and
+                self.fb.local_set(eq_loc);
+            }
+            self.pop_end();
+        }
+        self.pop_end();
+        self.fb.local_get(eq_loc);
+        Ok(())
     }
 
     fn emit_pod_bytes_eq(&mut self, a: u32, b: u32, size: u32, pod_opt_val_off: Option<u32>) {

@@ -4,6 +4,7 @@
 use bevy_asset::AssetServer;
 use bevy_camera::Camera;
 use bevy_ecs::prelude::*;
+use bevy_math::Quat;
 use bevy_sprite::Text2d;
 use bevy_text::{Font, FontSize, FontSource, TextColor, TextFont};
 use bevy_transform::components::{GlobalTransform, Transform};
@@ -117,6 +118,27 @@ pub(crate) fn sync_world_text(
     }
 }
 
+/// Extracts a finite world-space rotation from a [`GlobalTransform`], falling back to
+/// [`Quat::IDENTITY`] when the linear 3x3 matrix is singular, near-zero, or non-finite.
+#[inline]
+fn safe_global_rotation(gt: &GlobalTransform) -> Quat {
+    let m = gt.affine().matrix3;
+    let det = m.determinant();
+    let axes_ok = m.x_axis.is_finite()
+        && m.y_axis.is_finite()
+        && m.z_axis.is_finite()
+        && m.x_axis.length_squared() > 1e-12
+        && m.y_axis.length_squared() > 1e-12
+        && m.z_axis.length_squared() > 1e-12;
+    if det.is_finite() && det.abs() > 1e-12 && axes_ok {
+        let rot = gt.to_scale_rotation_translation().1;
+        if rot.is_finite() {
+            return rot;
+        }
+    }
+    Quat::IDENTITY
+}
+
 /// Orients [`WorldText`] entities with `billboard != 0` toward the active [`Camera`].
 pub(crate) fn sync_text_billboards(
     cameras: Query<(&Camera, &GlobalTransform)>,
@@ -125,9 +147,9 @@ pub(crate) fn sync_text_billboards(
     let Some((_, cam_xform)) = cameras.iter().find(|(cam, _)| cam.is_active) else {
         return;
     };
-    let cam_rot = cam_xform.to_scale_rotation_translation().1;
+    let cam_rot = safe_global_rotation(cam_xform);
     for (wt, mut xform) in &mut texts {
-        if wt.billboard != 0 {
+        if wt.billboard != 0 && xform.rotation != cam_rot {
             xform.rotation = cam_rot;
         }
     }

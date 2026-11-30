@@ -1201,6 +1201,7 @@ schedule Update { tick }
                             variant: "Circle".into(),
                             discriminant: 1,
                             size: 16,
+                            default_bytes: Vec::new(),
                             field_writes: vec![(4, MirExpr::Literal(MirConst::F32(3.0)))],
                         },
                     },
@@ -1308,7 +1309,7 @@ schedule Update { tick }
         );
         assert!(
             cb0_clif.contains("iconst.i32 500"),
-            "chunk_cb_0 must reset per-row fuel to 500:\n{cb0_clif}"
+            "sequential chunk_cb_0 must carry @fuel(500) fallback while sharing caller fuel_ptr:\n{cb0_clif}"
         );
         assert!(
             cb0_clif.contains("fcmp.f32 ne"),

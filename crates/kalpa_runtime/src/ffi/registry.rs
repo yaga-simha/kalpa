@@ -83,10 +83,9 @@ use serde::Serialize;
 use crate::states::DynamicStates;
 use crate::types::{
     DynamicStateInfo, EntityName, FrameTime, InputSnapshot, KalpaDespawnOnExit, KalpaFieldMeta,
-    KalpaInspectorExt, KalpaLeafParam, KalpaSchemaFieldInput, KalpaTypeMeta, OnceSystemInfo,
-    TransformLayoutRes,
+    KalpaHostItemKind, KalpaInspectorExt, KalpaLeafParam, KalpaSchemaFieldInput, KalpaTypeMeta,
+    OnceSystemInfo, TransformLayoutRes,
 };
-use crate::{CameraParams, LightParams, MeshSource, ShaderUniforms, SurfaceAssets, SurfaceParams};
 use kalpa_sync::schema::{
     SyncFieldType, SyncItemKind, disabled_sync_feature_catalog, sync_type_schemas,
 };
@@ -412,6 +411,7 @@ pub(crate) struct RegisteredEntry {
     pub(crate) align: usize,
     pub(crate) storage_type: StorageType,
     pub(crate) comp_flags: u32,
+    pub(crate) readonly: bool,
     pub(crate) comp_id: Option<ComponentId>,
     pub(crate) default_bytes: PodBytes,
     pub(crate) fields: Vec<RegisteredField>,
@@ -433,6 +433,7 @@ impl RegisteredEntry {
             align: align.max(1),
             storage_type: StorageType::Table,
             comp_flags: 0,
+            readonly: false,
             comp_id: None,
             default_bytes: PodBytes::empty(),
             fields: Vec::new(),
@@ -486,14 +487,31 @@ impl KalpaHostRegistry {
 
         builtin_comps!(
             Transform => "Transform",
-            GlobalTransform => "GlobalTransform",
-            SurfaceParams => "SurfaceParams",
-            ShaderUniforms => "ShaderUniforms",
-            SurfaceAssets => "SurfaceAssets",
-            MeshSource => "MeshSource",
-            LightParams => "LightParams",
-            CameraParams => "CameraParams",
+        );
+        let gt_h = self.register_builtin_comp::<GlobalTransform>(
+            world,
+            "GlobalTransform",
+            default_pod_of::<GlobalTransform>,
+        );
+        if let Some(entry) = self.get_mut(gt_h) {
+            entry.readonly = true;
+        }
+
+        #[cfg(feature = "bevy_pbr")]
+        builtin_comps!(
+            kalpa_sync::SurfaceParams => "SurfaceParams",
+            kalpa_sync::ShaderUniforms => "ShaderUniforms",
+            kalpa_sync::SurfaceAssets => "SurfaceAssets",
+            kalpa_sync::MeshSource => "MeshSource",
+        );
+        #[cfg(feature = "bevy_light")]
+        builtin_comps!(
+            kalpa_sync::LightParams => "LightParams",
             kalpa_sync::KalpaNotShadowCaster => "KalpaNotShadowCaster",
+        );
+        #[cfg(feature = "bevy_camera")]
+        builtin_comps!(
+            kalpa_sync::CameraParams => "CameraParams",
             kalpa_sync::KalpaHidden => "KalpaHidden",
         );
 
@@ -560,13 +578,23 @@ impl KalpaHostRegistry {
 
         let child_of_h =
             self.register_builtin_comp::<ChildOf>(world, "ChildOf", zeroed_pod_of::<ChildOf>);
+        if let Some(entry) = self.get_mut(child_of_h) {
+            entry.readonly = true;
+        }
         self.child_of_handle = child_of_h;
         self.by_name
             .insert((HandleKind::Relation, "ChildOf".to_owned()), child_of_h);
 
-        self.register_builtin_res::<FrameTime>(world, "FrameTime");
-        self.register_builtin_res::<InputSnapshot>(world, "InputSnapshot");
-        self.register_builtin_res::<TransformLayoutRes>(world, "TransformLayout");
+        let frame_time_h = self.register_builtin_res::<FrameTime>(world, "FrameTime");
+        let input_snap_h = self.register_builtin_res::<InputSnapshot>(world, "InputSnapshot");
+        let transform_layout_h =
+            self.register_builtin_res::<TransformLayoutRes>(world, "TransformLayout");
+        for ro_h in [frame_time_h, input_snap_h, transform_layout_h] {
+            if let Some(entry) = self.get_mut(ro_h) {
+                entry.readonly = true;
+            }
+        }
+        #[cfg(feature = "bevy_light")]
         self.register_builtin_res::<kalpa_sync::AmbientParams>(world, "AmbientParams");
         self.transform_layout = world
             .get_resource::<TransformLayoutRes>()
@@ -766,10 +794,27 @@ impl KalpaHostRegistry {
     }
 
     /// Pure validation of `ComponentDesc` entries before mutating any world/registry state.
+    ///
+    /// Validates layout invariants, existing schema compatibility (for components, relations,
+    /// events, messages, opaque resources, and readonly resources), `FieldDesc` UTF-8/slices, and
+    /// `required_comps` resolution + cycle freedom so Step 2 (`commit_components`) cannot partially
+    /// fail after migrating/resizing a resource.
     pub(crate) fn validate_components(
         &self,
         descs: &[ComponentDesc],
-    ) -> Result<(), (KalpaResult, String)> {
+    ) -> Result<HashMap<HandleId, (HandleKind, bool)>, (KalpaResult, String)> {
+        struct ProjectedComp {
+            handle: HandleId,
+            hash: u64,
+            size: usize,
+            align: usize,
+            flags: u32,
+        }
+        let mut projected_by_name: HashMap<(HandleKind, String), ProjectedComp> = HashMap::new();
+        let mut projected_handles: HashMap<HandleId, (HandleKind, bool)> = HashMap::new();
+        let mut local_handles = Vec::with_capacity(descs.len());
+        let mut next_new_handle = (self.entries.len() + 1) as u32;
+
         for desc in descs {
             let name = str_from_view(desc.name)
                 .map_err(|_| (KalpaResult::ERR_INVALID_ARG, String::new()))?;
@@ -785,24 +830,147 @@ impl KalpaHostRegistry {
             if kind == CompDescKind::Relation && (size != 8 || align != 8) {
                 return Err((KalpaResult::ERR_INVALID_ARG, name.to_owned()));
             }
-            // Resizing or changing flags on a live component/relation is disallowed without soft reset.
-            if matches!(kind, CompDescKind::Component | CompDescKind::Relation)
-                && let Some(existing) = self.lookup_by_name(kind.as_handle_kind(), name)
-                && let Some(entry) = self.get(existing)
-                && (entry.schema_hash != desc.schema_hash
-                    || entry.size != size
-                    || entry.align != align
-                    || entry.comp_flags != desc.flags)
-            {
-                return Err((KalpaResult::ERR_SCHEMA_MISMATCH, name.to_owned()));
-            }
             if (desc.field_count > 0 && desc.fields.is_null())
                 || (desc.required_count > 0 && desc.required_comps.is_null())
             {
                 return Err((KalpaResult::ERR_NULL_PTR, name.to_owned()));
             }
+            // Validate field slices & UTF-8 upfront before any World mutation.
+            let _ = read_fields(desc)?;
+
+            let hkind = kind.as_handle_kind();
+            if let Some(existing) = self.lookup_by_name(hkind, name) {
+                if let Some(entry) = self.get(existing) {
+                    match kind {
+                        CompDescKind::Component | CompDescKind::Relation => {
+                            if entry.schema_hash != desc.schema_hash
+                                || entry.size != size
+                                || entry.align != align
+                                || entry.comp_flags != desc.flags
+                            {
+                                return Err((KalpaResult::ERR_SCHEMA_MISMATCH, name.to_owned()));
+                            }
+                        }
+                        CompDescKind::Event | CompDescKind::Message => {
+                            if entry.schema_hash != desc.schema_hash
+                                || entry.size != size
+                                || entry.align != align
+                            {
+                                return Err((KalpaResult::ERR_SCHEMA_MISMATCH, name.to_owned()));
+                            }
+                        }
+                        CompDescKind::Resource => {
+                            if (entry.comp_flags & COMP_FLAG_OPAQUE_RES) != 0 || entry.readonly {
+                                return Err((KalpaResult::ERR_SCHEMA_MISMATCH, name.to_owned()));
+                            }
+                        }
+                        CompDescKind::State => {}
+                    }
+                }
+                local_handles.push(existing);
+            } else if let Some(prev) = projected_by_name.get(&(hkind, name.to_owned())) {
+                if matches!(
+                    kind,
+                    CompDescKind::Component
+                        | CompDescKind::Relation
+                        | CompDescKind::Event
+                        | CompDescKind::Message
+                ) && (prev.hash != desc.schema_hash
+                    || prev.size != size
+                    || prev.align != align
+                    || (matches!(kind, CompDescKind::Component | CompDescKind::Relation)
+                        && prev.flags != desc.flags))
+                {
+                    return Err((KalpaResult::ERR_SCHEMA_MISMATCH, name.to_owned()));
+                }
+                local_handles.push(prev.handle);
+            } else {
+                let h = HandleId(next_new_handle);
+                next_new_handle = next_new_handle
+                    .checked_add(1)
+                    .ok_or_else(|| (KalpaResult::ERR_OUT_OF_MEMORY, name.to_owned()))?;
+                projected_by_name.insert(
+                    (hkind, name.to_owned()),
+                    ProjectedComp {
+                        handle: h,
+                        hash: desc.schema_hash,
+                        size,
+                        align,
+                        flags: desc.flags,
+                    },
+                );
+                projected_handles.insert(h, (hkind, false));
+                local_handles.push(h);
+            }
         }
-        Ok(())
+
+        // Validate `required_comps` target existence, self-cycles, and transitive cycles upfront.
+        let mut proposed_reqs: HashMap<HandleId, Vec<HandleId>> = HashMap::new();
+        for (i, desc) in descs.iter().enumerate() {
+            // SAFETY: Validated non-null when `required_count > 0`; `ModuleDesc` guarantees valid slice.
+            let raw_reqs =
+                unsafe { slice_from_raw(desc.required_comps, desc.required_count as usize) }
+                    .map_err(|e| (e, String::new()))?;
+            if raw_reqs.is_empty() {
+                continue;
+            }
+            let mut resolved = Vec::with_capacity(raw_reqs.len());
+            for &raw in raw_reqs {
+                let target = if (raw.0 & LOCAL_COMP_HANDLE_BIT) != 0 {
+                    let local_idx = (raw.0 & !LOCAL_COMP_HANDLE_BIT) as usize;
+                    *local_handles
+                        .get(local_idx)
+                        .ok_or_else(|| (KalpaResult::ERR_INVALID_ARG, String::new()))?
+                } else {
+                    if self.get(raw).is_none() {
+                        return Err((KalpaResult::ERR_NOT_FOUND, String::new()));
+                    }
+                    raw
+                };
+                if target == local_handles[i] {
+                    return Err((KalpaResult::ERR_INVALID_ARG, String::new()));
+                }
+                resolved.push(target);
+            }
+            proposed_reqs.insert(local_handles[i], resolved);
+        }
+
+        if !proposed_reqs.is_empty() {
+            fn dfs_check(
+                reg: &KalpaHostRegistry,
+                proposed: &HashMap<HandleId, Vec<HandleId>>,
+                node: HandleId,
+                visiting: &mut HashSet<HandleId>,
+                visited: &mut HashSet<HandleId>,
+            ) -> Result<(), (KalpaResult, String)> {
+                if !visiting.insert(node) {
+                    return Err((KalpaResult::ERR_INVALID_ARG, String::new()));
+                }
+                let edges: &[HandleId] = proposed
+                    .get(&node)
+                    .map(Vec::as_slice)
+                    .or_else(|| reg.get(node).map(|e| e.required_comps.as_slice()))
+                    .unwrap_or(&[]);
+                for &dep in edges {
+                    if visited.contains(&dep) {
+                        continue;
+                    }
+                    dfs_check(reg, proposed, dep, visiting, visited)?;
+                }
+                visiting.remove(&node);
+                visited.insert(node);
+                Ok(())
+            }
+            let mut visiting = HashSet::new();
+            let mut visited = HashSet::new();
+            for &h in &local_handles {
+                if !visited.contains(&h) {
+                    dfs_check(self, &proposed_reqs, h, &mut visiting, &mut visited)?;
+                }
+            }
+        }
+
+        Ok(projected_handles)
     }
 
     /// Commits validated `ComponentDesc` declarations and intra-module `required_comps`.
@@ -1083,7 +1251,7 @@ impl KalpaHostRegistry {
                 .get(existing)
                 .ok_or(KalpaResult::ERR_NOT_FOUND)?
                 .clone();
-            if (old.comp_flags & COMP_FLAG_OPAQUE_RES) != 0 {
+            if (old.comp_flags & COMP_FLAG_OPAQUE_RES) != 0 || old.readonly {
                 return Err(KalpaResult::ERR_SCHEMA_MISMATCH);
             }
             let old_comp_id = old.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
@@ -1795,16 +1963,15 @@ impl KalpaInspectorExt for World {
                 .get_resource::<KalpaHostRegistry>()
                 .ok_or(KalpaResult::ERR_NOT_FOUND)?;
             let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
-            if entry.kind != HandleKind::Component && entry.kind != HandleKind::Relation {
+            if entry.readonly
+                || (entry.kind != HandleKind::Component && entry.kind != HandleKind::Relation)
+            {
                 return Err(KalpaResult::ERR_INVALID_ARG);
             }
             let comp_id = entry.comp_id.ok_or(KalpaResult::ERR_NOT_FOUND)?;
             (comp_id, entry.size, entry.storage_type, entry.name.clone())
         };
 
-        if name == "GlobalTransform" {
-            return Err(KalpaResult::ERR_INVALID_ARG);
-        }
         if bytes.len() != expected_size {
             return Err(KalpaResult::ERR_INVALID_ARG);
         }
@@ -1887,7 +2054,9 @@ impl KalpaInspectorExt for World {
                 .get_resource::<KalpaHostRegistry>()
                 .ok_or(KalpaResult::ERR_NOT_FOUND)?;
             let entry = reg.get(handle).ok_or(KalpaResult::ERR_NOT_FOUND)?;
-            if entry.kind != HandleKind::Resource || (entry.comp_flags & COMP_FLAG_OPAQUE_RES) != 0
+            if entry.readonly
+                || entry.kind != HandleKind::Resource
+                || (entry.comp_flags & COMP_FLAG_OPAQUE_RES) != 0
             {
                 return Err(KalpaResult::ERR_INVALID_ARG);
             }
@@ -1994,18 +2163,46 @@ impl KalpaHostRegistry {
     }
 
     /// Records a disabled feature-gated symbol for `.kalpa/schema_manifest.json` diagnostics.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push_disabled_symbol(
         &mut self,
         canonical_name: &str,
         kind: ManifestHostItemKind,
         required_feature: &str,
     ) {
-        self.disabled_catalog.push(DisabledCatalogEntry {
-            canonical_name: canonical_name.to_owned(),
-            kind,
-            required_feature: required_feature.to_owned(),
-        });
+        if let Some(existing) = self
+            .disabled_catalog
+            .iter_mut()
+            .find(|d| d.canonical_name == canonical_name)
+        {
+            existing.kind = kind;
+            existing.required_feature = required_feature.to_owned();
+        } else {
+            self.disabled_catalog.push(DisabledCatalogEntry {
+                canonical_name: canonical_name.to_owned(),
+                kind,
+                required_feature: required_feature.to_owned(),
+            });
+        }
+    }
+
+    /// Sets `required_feature` on any matching host-registered type entry or direct-linked leaf fn.
+    pub(crate) fn set_symbol_required_feature(
+        &mut self,
+        canonical_name: &str,
+        required_feature: &str,
+    ) {
+        for entry in &mut self.entries {
+            if entry.name == canonical_name
+                && let Some(meta) = &mut entry.host_meta
+            {
+                meta.required_feature = Some(required_feature.to_owned());
+            }
+        }
+        for leaf in &mut self.leaf_fns {
+            if leaf.path == canonical_name {
+                leaf.required_feature = Some(required_feature.to_owned());
+            }
+        }
     }
 
     /// Records a host external `SystemSet` name (deduplicated).
@@ -2049,6 +2246,7 @@ impl KalpaHostRegistry {
                 entry.align = align.max(1);
                 entry.storage_type = storage_type;
                 entry.comp_flags = comp_flags;
+                entry.readonly = host_meta.readonly;
                 entry.comp_id = comp_id;
                 entry.default_bytes = default_bytes;
                 entry.fields = reg_fields;
@@ -2059,6 +2257,7 @@ impl KalpaHostRegistry {
         let mut entry = RegisteredEntry::new(name, kind, size, align);
         entry.storage_type = storage_type;
         entry.comp_flags = comp_flags;
+        entry.readonly = host_meta.readonly;
         entry.comp_id = comp_id;
         entry.default_bytes = default_bytes;
         entry.fields = reg_fields;
@@ -2271,7 +2470,7 @@ pub(crate) fn register_host_sparse_component<T: Component + Copy + Default + 'st
     };
     let meta = HostRegMeta {
         readonly: false,
-        is_sparse: true,
+        is_sparse,
         is_opaque_res: false,
         is_entity_event: false,
         rust_import_path: rust_import_path.to_owned(),
@@ -2471,6 +2670,65 @@ pub(crate) fn register_host_external_set(world: &mut World, name: &'static str) 
         .record_external_set(name);
 }
 
+/// Records a disabled feature-gated host symbol in [`KalpaHostRegistry`].
+pub(crate) fn register_host_disabled_symbol(
+    world: &mut World,
+    canonical_name: &str,
+    kind: KalpaHostItemKind,
+    required_feature: &str,
+) {
+    world
+        .get_resource_or_init::<KalpaHostRegistry>()
+        .push_disabled_symbol(canonical_name, kind, required_feature);
+}
+
+/// Sets `required_feature` on a previously registered host type entry or direct-linked leaf fn.
+pub(crate) fn set_host_symbol_required_feature(
+    world: &mut World,
+    canonical_name: &str,
+    required_feature: &str,
+) {
+    world
+        .get_resource_or_init::<KalpaHostRegistry>()
+        .set_symbol_required_feature(canonical_name, required_feature);
+}
+
+/// Returns the complete disabled-feature catalog for `kalpa_sync` and runtime-forwarded sync events
+/// (including the 5 `pointer_{press,release,click,over,out}` entity events when `bevy_picking` is
+/// disabled).
+pub(crate) fn runtime_disabled_sync_catalog() -> Vec<(&'static str, ManifestHostItemKind, String)> {
+    let mut out = Vec::new();
+    let mut picking_disabled = cfg!(not(feature = "bevy_picking"));
+    for (sym_name, feat) in disabled_sync_feature_catalog() {
+        let kind = match sym_name {
+            "AmbientParams" => ManifestHostItemKind::Resource,
+            "PlaySound" => ManifestHostItemKind::Message,
+            "PointerEventPayload" => {
+                picking_disabled = true;
+                ManifestHostItemKind::EntityEvent
+            }
+            _ => ManifestHostItemKind::Component,
+        };
+        out.push((sym_name, kind, format!("kalpa/{feat}")));
+    }
+    if picking_disabled {
+        for ev_name in [
+            "pointer_press",
+            "pointer_release",
+            "pointer_click",
+            "pointer_over",
+            "pointer_out",
+        ] {
+            out.push((
+                ev_name,
+                ManifestHostItemKind::EntityEvent,
+                "kalpa/bevy_picking".to_owned(),
+            ));
+        }
+    }
+    out
+}
+
 /// Safe wrapper implementing [`crate::KalpaWorldExt::write_schema_manifest`].
 pub(crate) fn write_schema_manifest_impl(world: &World, path: &Path) -> std::io::Result<()> {
     let Some(reg) = world.get_resource::<KalpaHostRegistry>() else {
@@ -2486,14 +2744,7 @@ pub(crate) fn write_schema_manifest_impl(world: &World, path: &Path) -> std::io:
 // Manifest Serialization Mirrors (`kratu::HostSchema` JSON Wire Format)
 // ---------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug, Serialize)]
-pub(crate) enum ManifestHostItemKind {
-    Component,
-    Resource,
-    OpaqueResource,
-    EntityEvent,
-    Message,
-}
+pub(crate) use crate::types::KalpaHostItemKind as ManifestHostItemKind;
 
 #[derive(Copy, Clone, Debug, Serialize)]
 enum ManifestExternParamMode {
@@ -3045,8 +3296,9 @@ impl ManifestHostSchema {
                 ManifestHostItemKind::Resource | ManifestHostItemKind::OpaqueResource => {
                     &mut resources
                 }
-                ManifestHostItemKind::EntityEvent => &mut events,
+                ManifestHostItemKind::Event | ManifestHostItemKind::EntityEvent => &mut events,
                 ManifestHostItemKind::Message => &mut messages,
+                ManifestHostItemKind::Set | ManifestHostItemKind::ExternFn => continue,
             };
             if let Some(existing) = target_vec.iter_mut().find(|t| t.name == ty_schema.name) {
                 *existing = ty_schema;
@@ -3113,18 +3365,12 @@ impl ManifestHostSchema {
                 required_feature: d.required_feature.clone(),
             })
             .collect();
-        for (sym_name, feat) in disabled_sync_feature_catalog() {
+        for (sym_name, kind, required_feature) in runtime_disabled_sync_catalog() {
             if !disabled_catalog.iter().any(|d| d.canonical_name == sym_name) {
-                let kind = match sym_name {
-                    "AmbientParams" => ManifestHostItemKind::Resource,
-                    "PlaySound" => ManifestHostItemKind::Message,
-                    "PointerEventPayload" => ManifestHostItemKind::EntityEvent,
-                    _ => ManifestHostItemKind::Component,
-                };
                 disabled_catalog.push(ManifestDisabledFeatureSymbol {
                     canonical_name: sym_name.to_owned(),
                     kind,
-                    required_feature: format!("kalpa/{feat}"),
+                    required_feature,
                 });
             }
         }

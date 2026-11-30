@@ -69,10 +69,10 @@ use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use bevy::ecs::archetype::Archetype;
+use bevy::ecs::archetype::{Archetype, ArchetypeId};
 use bevy::ecs::change_detection::{DetectChangesMut, Tick};
 use bevy::ecs::component::ComponentId;
-use bevy::ecs::storage::{Storages, Table, TableId};
+use bevy::ecs::storage::{Storages, Table, TableId, TableRow};
 use bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell;
 use bevy::prelude::{ChildOf, Children, Entity};
 use bevy::tasks::ComputeTaskPool;
@@ -80,11 +80,12 @@ use kalpa_abi::{
     CHUNK_STOP, COL_FLAG_OPTIONAL, COL_FLAG_SPARSE, COL_FLAG_UNTRACKED, COL_FLAG_WRITE,
     ChunkCallbackFn, ChunkView, CmdBuf, ColView, EntityBits, ExportedEntryFn, FOR_EACH_PAR,
     HandleId, KalpaResult, QUERY_KIND_MESSAGE, QUERY_KIND_RELATION_TARGET, RelationTargetQueryEnv,
-    SysCtx, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITHOUT,
+    SysCtx, TERM_FILTER_ADDED, TERM_FILTER_CHANGED, TERM_FILTER_WITH, TERM_FILTER_WITHOUT,
 };
 use parking_lot::Mutex;
 
 use super::registry::{DynamicMessageQueues, RelationEdges};
+use crate::types::ModId;
 
 // ABI layout proofs: Bevy's `UnsafeCell<Tick>` must match the ABI's 4-byte `u32` tick arrays,
 // and `Entity` must match `EntityBits(u64)` for zero-copy entity column exposure on little-endian.
@@ -102,6 +103,7 @@ pub(crate) struct OwnedCmdSlab {
     ptr: Option<NonNull<u8>>,
     pub(crate) cursor: usize,
     cap: usize,
+    pub(crate) issuer_mod_id: Option<ModId>,
 }
 
 // SAFETY: `OwnedCmdSlab` uniquely owns its heap allocation; it is only moved across threads or
@@ -117,6 +119,7 @@ impl OwnedCmdSlab {
             ptr: None,
             cursor: 0,
             cap: 0,
+            issuer_mod_id: None,
         }
     }
 
@@ -239,6 +242,7 @@ pub(crate) struct CompiledResAccess {
 /// Immutable per-invocation context shared across parallel `ComputeTaskPool` workers.
 pub(crate) struct SharedSysData<'w> {
     pub(crate) world_cell: UnsafeWorldCell<'w>,
+    pub(crate) issuer_mod_id: Option<ModId>,
     pub(crate) mod_name: &'w str,
     pub(crate) sys_name: &'w str,
     pub(crate) last_run: Tick,
@@ -306,12 +310,17 @@ pub(crate) struct WorkerSysCtx<'a, 'w> {
     pub(crate) shared: &'a SharedSysData<'w>,
     pub(crate) cmd_slab: OwnedCmdSlab,
     pub(crate) cmd_buf: CmdBuf,
+    pub(crate) in_parallel_worker: bool,
+    pub(crate) in_message_push: bool,
     sparse_gather: Vec<Vec<*mut u8>>,
     col_views: Vec<ColView>,
     matching_tables: Vec<(TableId, usize)>,
+    matching_archetypes: Vec<(ArchetypeId, usize)>,
+    arch_rows: Vec<TableRow>,
     rel_entities: Vec<EntityBits>,
     rel_added_ticks: Vec<Vec<u32>>,
     rel_changed_ticks: Vec<Vec<u32>>,
+    rel_pre_changed_ticks: Vec<Vec<u32>>,
 }
 
 impl<'a, 'w> WorkerSysCtx<'a, 'w> {
@@ -327,40 +336,73 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
             shared,
             cmd_slab,
             cmd_buf,
+            in_parallel_worker: false,
+            in_message_push: false,
             sparse_gather: Vec::new(),
             col_views: Vec::new(),
             matching_tables: Vec::new(),
+            matching_archetypes: Vec::new(),
+            arch_rows: Vec::new(),
             rel_entities: Vec::new(),
             rel_added_ticks: Vec::new(),
             rel_changed_ticks: Vec::new(),
+            rel_pre_changed_ticks: Vec::new(),
         }
     }
 
     /// Clamps and copies a guest-updated `CmdBuf.cursor` back into the backing `OwnedCmdSlab`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sync_cmd_cursor(&mut self, incoming: &CmdBuf) {
         self.cmd_slab.cursor = incoming.cursor.min(self.cmd_slab.cap);
         self.cmd_buf.cursor = self.cmd_slab.cursor;
     }
 
-    /// Slot 6 (`cmd_flush_or_grow`) handler: grows the worker slab and refreshes `*incoming`.
-    pub(crate) fn grow_cmd_buf(&mut self, incoming: &mut CmdBuf, min_bytes: usize) -> KalpaResult {
-        if !incoming.ptr.is_null() && incoming.cap > 0 {
-            self.sync_cmd_cursor(incoming);
+    /// Slot 6 (`cmd_flush_or_grow`) handler using raw pointers so `incoming == &raw mut (*raw_worker).cmd_buf`
+    /// never forms co-existing `&mut WorkerSysCtx` and `&mut CmdBuf` aliases.
+    ///
+    /// # Safety
+    /// - `raw_worker` MUST point to a live, properly aligned `WorkerSysCtx` owned by the calling worker.
+    /// - `incoming` MUST be non-null and valid for reading and writing one `CmdBuf` (it may alias
+    ///   `(*raw_worker).cmd_buf`).
+    pub(crate) unsafe fn grow_cmd_buf_raw(
+        raw_worker: *mut Self,
+        incoming: *mut CmdBuf,
+        min_bytes: usize,
+    ) -> KalpaResult {
+        // SAFETY: Caller guarantees `incoming` is valid for reading one `CmdBuf`.
+        let incoming_val = unsafe { ptr::read(incoming) };
+        // SAFETY: `cmd_slab` is a sibling field of `WorkerSysCtx` strictly disjoint from `cmd_buf`
+        // (and from any external guest stack `CmdBuf`), so borrowing `&mut (*raw_worker).cmd_slab`
+        // projects directly to the field without aliasing `incoming` or `(*raw_worker).cmd_buf`.
+        let cmd_slab = unsafe { &mut (*raw_worker).cmd_slab };
+        // SAFETY: Projecting a raw pointer to the `cmd_buf` field without forming `&mut`.
+        let worker_cmd_buf_ptr = unsafe { &raw mut (*raw_worker).cmd_buf };
+
+        if !incoming_val.ptr.is_null() && incoming_val.cap > 0 {
+            cmd_slab.cursor = incoming_val.cursor.min(cmd_slab.cap);
         } else {
-            self.cmd_slab.cursor = self.cmd_buf.cursor.min(self.cmd_slab.cap);
-            self.cmd_buf.cursor = self.cmd_slab.cursor;
+            // SAFETY: `worker_cmd_buf_ptr` points to the initialized `cmd_buf` field.
+            let cur = unsafe { ptr::read(worker_cmd_buf_ptr).cursor };
+            cmd_slab.cursor = cur.min(cmd_slab.cap);
         }
-        if let Err(err) = self.cmd_slab.grow(min_bytes) {
+        if let Err(err) = cmd_slab.grow(min_bytes) {
             return err;
         }
-        self.cmd_buf = self.cmd_slab.as_cmd_buf();
-        *incoming = self.cmd_buf;
+        let new_buf = cmd_slab.as_cmd_buf();
+        // SAFETY: Write through raw pointers so `incoming == worker_cmd_buf_ptr` never aliases `&mut`.
+        unsafe {
+            ptr::write(worker_cmd_buf_ptr, new_buf);
+            if incoming != worker_cmd_buf_ptr {
+                ptr::write(incoming, new_buf);
+            }
+        }
         KalpaResult::OK
     }
 
     /// Flushes any written command bytes from this worker into `out`.
     pub(crate) fn finish_into(mut self, out: &mut Vec<OwnedCmdSlab>) {
         self.cmd_slab.cursor = self.cmd_buf.cursor.min(self.cmd_slab.cap);
+        self.cmd_slab.issuer_mod_id = self.shared.issuer_mod_id;
         if self.cmd_slab.cursor > 0 {
             out.push(self.cmd_slab);
         }
@@ -369,6 +411,7 @@ impl<'a, 'w> WorkerSysCtx<'a, 'w> {
     /// Pushes this worker's slab into `out` if non-empty or already holding capacity for reuse.
     pub(crate) fn finish_into_always(mut self, out: &mut Vec<OwnedCmdSlab>) {
         self.cmd_slab.cursor = self.cmd_buf.cursor.min(self.cmd_slab.cap);
+        self.cmd_slab.issuer_mod_id = self.shared.issuer_mod_id;
         if self.cmd_slab.cursor > 0 || self.cmd_slab.cap() > 0 {
             out.push(self.cmd_slab);
         }
@@ -406,6 +449,19 @@ pub(crate) fn for_each_chunk_impl(
         return KalpaResult::ERR_INVALID_ARG;
     };
 
+    // Inside a `FOR_EACH_PAR` worker thread, nested message-queue reads (which mutably borrow
+    // `DynamicMessageQueues`) and nested writable ECS/relation queries would race across sibling
+    // `ComputeTaskPool` workers. Reject them cleanly and keep nested read-only queries sequential.
+    if worker.in_parallel_worker
+        && ((query.kind & QUERY_KIND_MESSAGE) != 0
+            || query
+                .terms
+                .iter()
+                .any(|t| (t.flags & COL_FLAG_WRITE) != 0))
+    {
+        return KalpaResult::ERR_INVALID_ARG;
+    }
+
     if (query.kind & QUERY_KIND_MESSAGE) != 0 {
         return push_message_chunks(worker, query, cb, user_data);
     }
@@ -417,6 +473,63 @@ pub(crate) fn for_each_chunk_impl(
         return KalpaResult::ERR_INVALID_ARG;
     }
 
+    let has_sparse_term = query.terms.iter().any(|t| t.is_sparse);
+    if has_sparse_term {
+        let mut matching_archetypes = core::mem::take(&mut worker.matching_archetypes);
+        collect_matching_archetypes(shared.world_cell, query, &mut matching_archetypes);
+        if matching_archetypes.is_empty() {
+            worker.matching_archetypes = matching_archetypes;
+            return KalpaResult::OK;
+        }
+
+        let total_rows: usize = matching_archetypes.iter().map(|(_, n)| *n).sum();
+        let run_par = cfg!(not(target_arch = "wasm32"))
+            && !worker.in_parallel_worker
+            && (flags & FOR_EACH_PAR) != 0
+            && matching_archetypes.len() > 1
+            && total_rows >= 64;
+
+        if !run_par {
+            for &(arch_id, _) in &matching_archetypes {
+                if push_archetype_chunk(worker, query, arch_id, cb, user_data) {
+                    break;
+                }
+            }
+            worker.cmd_slab.cursor = worker.cmd_buf.cursor.min(worker.cmd_slab.cap);
+            worker.matching_archetypes = matching_archetypes;
+            return KalpaResult::OK;
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let send_cb = SendChunkCb { cb, user_data };
+        ComputeTaskPool::get().scope(|scope| {
+            for &(arch_id, _) in &matching_archetypes {
+                let stop_ref = &stop_flag;
+                scope.spawn(async move {
+                    let send_cb = send_cb;
+                    if stop_ref.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut local_worker = WorkerSysCtx::new(shared);
+                    local_worker.in_parallel_worker = true;
+                    if push_archetype_chunk(
+                        &mut local_worker,
+                        query,
+                        arch_id,
+                        send_cb.cb,
+                        send_cb.user_data,
+                    ) {
+                        stop_ref.store(true, Ordering::Relaxed);
+                    }
+                    local_worker.finish_into(&mut shared.worker_cmds.lock());
+                });
+            }
+        });
+
+        worker.matching_archetypes = matching_archetypes;
+        return KalpaResult::OK;
+    }
+
     let mut matching_tables = core::mem::take(&mut worker.matching_tables);
     collect_matching_tables(shared.world_cell, query, &mut matching_tables);
     if matching_tables.is_empty() {
@@ -426,6 +539,7 @@ pub(crate) fn for_each_chunk_impl(
 
     let total_rows: usize = matching_tables.iter().map(|(_, n)| *n).sum();
     let run_par = cfg!(not(target_arch = "wasm32"))
+        && !worker.in_parallel_worker
         && (flags & FOR_EACH_PAR) != 0
         && matching_tables.len() > 1
         && total_rows >= 64;
@@ -452,6 +566,7 @@ pub(crate) fn for_each_chunk_impl(
                     return;
                 }
                 let mut local_worker = WorkerSysCtx::new(shared);
+                local_worker.in_parallel_worker = true;
                 if push_table_chunk(
                     &mut local_worker,
                     query,
@@ -468,6 +583,22 @@ pub(crate) fn for_each_chunk_impl(
 
     worker.matching_tables = matching_tables;
     KalpaResult::OK
+}
+
+/// Collects non-empty Bevy `ArchetypeId`s matching `query`'s required/without filters (used whenever
+/// any term in `query` is `@sparse` so archetype boundaries inside shared tables are preserved).
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn collect_matching_archetypes(
+    world_cell: UnsafeWorldCell<'_>,
+    query: &CompiledQuery,
+    matching_archetypes: &mut Vec<(ArchetypeId, usize)>,
+) {
+    matching_archetypes.clear();
+    for arch in world_cell.archetypes().iter() {
+        if !arch.is_empty() && archetype_matches(arch, query) {
+            matching_archetypes.push((arch.id(), arch.entities().len()));
+        }
+    }
 }
 
 /// Collects unique non-empty Bevy `TableId`s matching `query`'s required/without filters.
@@ -490,8 +621,32 @@ fn collect_matching_tables(
 
 /// Pushes unread message halves `(buf_a, buf_b)` for `QUERY_KIND_MESSAGE` and updates the
 /// persistent `(mod_name, sys_name, msg_schema_hash)` reader cursor.
+///
+/// Guards against re-entrant `QUERY_KIND_MESSAGE` dispatch on the same worker (which would
+/// otherwise form a second live `&mut DynamicMessageQueues` aliasing the outer borrow).
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn push_message_chunks(
+    worker: &mut WorkerSysCtx<'_, '_>,
+    query: &CompiledQuery,
+    cb: ChunkCallbackFn,
+    user_data: *mut c_void,
+) -> KalpaResult {
+    if worker.in_message_push {
+        return KalpaResult::ERR_INVALID_ARG;
+    }
+    worker.in_message_push = true;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        push_message_chunks_inner(worker, query, cb, user_data)
+    }));
+    worker.in_message_push = false;
+    match res {
+        Ok(rc) => rc,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Inner body of [`push_message_chunks`] executed with `worker.in_message_push == true`.
+fn push_message_chunks_inner(
     worker: &mut WorkerSysCtx<'_, '_>,
     query: &CompiledQuery,
     cb: ChunkCallbackFn,
@@ -502,7 +657,8 @@ fn push_message_chunks(
     };
     let shared = worker.shared;
     // SAFETY: Systems declaring `QUERY_KIND_MESSAGE` register write access to `DynamicMessageQueues`
-    // in `FilteredAccessSet`, and observers/one-shots execute with exclusive `&mut World` access.
+    // in `FilteredAccessSet`, observers/one-shots execute with exclusive `&mut World` access,
+    // `worker.in_parallel_worker` is false, and `worker.in_message_push` prevents re-entrant aliasing.
     let Some(mut queues) =
         (unsafe { shared.world_cell.get_resource_mut::<DynamicMessageQueues>() })
     else {
@@ -702,28 +858,39 @@ fn push_relation_target_chunks(
     if worker.rel_changed_ticks.len() < data_count {
         worker.rel_changed_ticks.resize_with(data_count, Vec::new);
     }
+    if worker.rel_pre_changed_ticks.len() < data_count {
+        worker.rel_pre_changed_ticks.resize_with(data_count, Vec::new);
+    }
 
     worker.col_views.clear();
     let row_count = worker.rel_entities.len();
+    let this_run_raw = shared.this_run.get();
+    let changed_sentinel = this_run_raw.wrapping_sub(1);
 
     for (col_idx, &term_idx) in query.data_term_indices.iter().enumerate() {
         let term = &query.terms[term_idx];
         let gather = &mut worker.sparse_gather[col_idx];
         let added_buf = &mut worker.rel_added_ticks[col_idx];
         let changed_buf = &mut worker.rel_changed_ticks[col_idx];
+        let pre_changed_buf = &mut worker.rel_pre_changed_ticks[col_idx];
         gather.clear();
         gather.reserve(row_count);
         added_buf.clear();
         changed_buf.clear();
+        pre_changed_buf.clear();
 
         let need_added = (term.flags & TERM_FILTER_ADDED) != 0;
-        let need_changed = (term.flags & (COL_FLAG_WRITE | TERM_FILTER_CHANGED)) != 0;
+        let need_read_changed = (term.flags & TERM_FILTER_CHANGED) != 0;
         let is_write = (term.flags & COL_FLAG_WRITE) != 0;
+        let need_changed = is_write || need_read_changed;
         if need_added {
             added_buf.reserve(row_count);
         }
         if need_changed {
             changed_buf.reserve(row_count);
+        }
+        if need_read_changed && is_write {
+            pre_changed_buf.reserve(row_count);
         }
 
         let mut any_present = false;
@@ -749,15 +916,23 @@ fn push_relation_target_chunks(
                             gather.push(ptr::null_mut());
                         }
                     }
-                    if need_added || need_changed {
+                    if need_added || need_read_changed {
                         // SAFETY: `cid` was declared in `FilteredAccessSet`.
                         let ticks = unsafe { ec.get_change_ticks_by_id(cid) };
                         if need_added {
                             added_buf.push(ticks.map_or(0, |t| t.added.get()));
                         }
-                        if need_changed {
-                            changed_buf.push(ticks.map_or(0, |t| t.changed.get()));
+                        if need_read_changed {
+                            let ct = ticks.map_or(0, |t| t.changed.get());
+                            changed_buf.push(ct);
+                            if is_write {
+                                pre_changed_buf.push(ct);
+                            }
+                        } else if is_write {
+                            changed_buf.push(changed_sentinel);
                         }
+                    } else if is_write {
+                        changed_buf.push(changed_sentinel);
                     }
                 }
                 _ => {
@@ -766,7 +941,14 @@ fn push_relation_target_chunks(
                         added_buf.push(0);
                     }
                     if need_changed {
-                        changed_buf.push(0);
+                        changed_buf.push(if need_read_changed {
+                            0
+                        } else {
+                            changed_sentinel
+                        });
+                        if need_read_changed && is_write {
+                            pre_changed_buf.push(0);
+                        }
                     }
                 }
             }
@@ -793,8 +975,15 @@ fn push_relation_target_chunks(
         }
     }
 
+    // Move ALL scratch buffers referenced by `ColView` or post-call tick stamping into stack locals
+    // so nested `for_each_chunk` calls from inside `cb` can never reallocate or clobber them.
     let cols = core::mem::take(&mut worker.col_views);
     let rel_entities = core::mem::take(&mut worker.rel_entities);
+    let sparse_gather = core::mem::take(&mut worker.sparse_gather);
+    let rel_added_ticks = core::mem::take(&mut worker.rel_added_ticks);
+    let rel_changed_ticks = core::mem::take(&mut worker.rel_changed_ticks);
+    let rel_pre_changed_ticks = core::mem::take(&mut worker.rel_pre_changed_ticks);
+
     let mask = invoke_chunk_cb(
         worker,
         cb,
@@ -804,12 +993,9 @@ fn push_relation_target_chunks(
         row_count,
         QUERY_KIND_RELATION_TARGET,
     );
-    worker.col_views = cols;
-    worker.rel_entities = rel_entities;
 
     let dirty_mask = mask & !CHUNK_STOP;
     if dirty_mask != 0 {
-        let this_run_raw = shared.this_run.get();
         // SAFETY: Read-only lookup into table column metadata (`AtomicTick`) for `summary_tick`.
         let storages = unsafe { shared.world_cell.storages() };
         for (col_idx, &term_idx) in query.data_term_indices.iter().enumerate() {
@@ -823,10 +1009,18 @@ fn push_relation_target_chunks(
             let Some(cid) = term.comp_id else {
                 continue;
             };
-            let changed_buf = &worker.rel_changed_ticks[col_idx];
+            let need_read_changed = (term.flags & TERM_FILTER_CHANGED) != 0;
+            let changed_buf = &rel_changed_ticks[col_idx];
+            let pre_buf = &rel_pre_changed_ticks[col_idx];
             let mut any_row_tick_written = false;
-            for (row, &src_bits) in worker.rel_entities.iter().enumerate() {
-                if changed_buf.get(row).copied() == Some(this_run_raw) {
+            for (row, &src_bits) in rel_entities.iter().enumerate() {
+                let post = changed_buf.get(row).copied();
+                let wrote_this_row = if need_read_changed {
+                    post == Some(this_run_raw) && pre_buf.get(row).copied() != Some(this_run_raw)
+                } else {
+                    post == Some(this_run_raw)
+                };
+                if wrote_this_row {
                     any_row_tick_written = true;
                     stamp_entity_and_summary_tick(
                         shared.world_cell,
@@ -839,7 +1033,7 @@ fn push_relation_target_chunks(
                 }
             }
             if !any_row_tick_written {
-                for &src_bits in &worker.rel_entities {
+                for &src_bits in &rel_entities {
                     stamp_entity_and_summary_tick(
                         shared.world_cell,
                         storages,
@@ -852,6 +1046,13 @@ fn push_relation_target_chunks(
             }
         }
     }
+
+    worker.col_views = cols;
+    worker.rel_entities = rel_entities;
+    worker.sparse_gather = sparse_gather;
+    worker.rel_added_ticks = rel_added_ticks;
+    worker.rel_changed_ticks = rel_changed_ticks;
+    worker.rel_pre_changed_ticks = rel_pre_changed_ticks;
 
     KalpaResult::OK
 }
@@ -923,34 +1124,75 @@ fn should_skip_by_summary_tick(
     })
 }
 
-/// Gathers per-entity pointers for a `@sparse` component into a reusable `WorkerSysCtx` buffer
-/// and returns a `ColView` tagged with `COL_FLAG_SPARSE`.
-fn build_sparse_col_view(
+/// Gathers per-entity pointers and Bevy change ticks for a `@sparse` component into reusable
+/// `WorkerSysCtx` buffers and returns a `ColView` tagged with `COL_FLAG_SPARSE`.
+#[allow(clippy::too_many_arguments)]
+fn build_sparse_col_view_with_ticks(
     storages: &Storages,
     entities: &[Entity],
     term: &CompiledQueryTerm,
     comp_id: ComponentId,
-    sparse_gather: &mut Vec<Vec<*mut u8>>,
-    sparse_slot: &mut usize,
+    this_run_raw: u32,
+    gather: &mut Vec<*mut u8>,
+    added_buf: &mut Vec<u32>,
+    changed_buf: &mut Vec<u32>,
+    pre_changed_buf: &mut Vec<u32>,
 ) -> ColView {
     let Some(sparse_set) = storages.sparse_sets.get(comp_id) else {
         return empty_col_view(term);
     };
-    if *sparse_slot >= sparse_gather.len() {
-        sparse_gather.push(Vec::new());
-    }
-    let gather = &mut sparse_gather[*sparse_slot];
-    *sparse_slot += 1;
+    let row_count = entities.len();
+    let need_added = (term.flags & TERM_FILTER_ADDED) != 0;
+    let need_read_changed = (term.flags & TERM_FILTER_CHANGED) != 0;
+    let is_write = (term.flags & COL_FLAG_WRITE) != 0;
+    let need_changed = is_write || need_read_changed;
+    let sentinel = this_run_raw.wrapping_sub(1);
+
     gather.clear();
-    gather.reserve(entities.len());
+    gather.reserve(row_count);
+    added_buf.clear();
+    changed_buf.clear();
+    pre_changed_buf.clear();
+    if need_added {
+        added_buf.reserve(row_count);
+    }
+    if need_changed {
+        changed_buf.reserve(row_count);
+    }
+    if need_read_changed && is_write {
+        pre_changed_buf.reserve(row_count);
+    }
 
     let mut any_present = false;
     for &entity in entities {
-        if let Some(ptr) = sparse_set.get(entity) {
+        if let Some((ptr, ticks)) = sparse_set.get_with_ticks(entity) {
             gather.push(ptr.as_ptr().cast_mut());
             any_present = true;
+            if need_added {
+                // SAFETY: `comp_id` read/write access was declared in `FilteredAccessSet`.
+                added_buf.push(unsafe { (*ticks.added.get()).get() });
+            }
+            if need_read_changed {
+                // SAFETY: `comp_id` read/write access was declared in `FilteredAccessSet`.
+                let ct = unsafe { (*ticks.changed.get()).get() };
+                changed_buf.push(ct);
+                if is_write {
+                    pre_changed_buf.push(ct);
+                }
+            } else if is_write {
+                changed_buf.push(sentinel);
+            }
         } else {
             gather.push(ptr::null_mut());
+            if need_added {
+                added_buf.push(0);
+            }
+            if need_changed {
+                changed_buf.push(if need_read_changed { 0 } else { sentinel });
+                if need_read_changed && is_write {
+                    pre_changed_buf.push(0);
+                }
+            }
         }
     }
     if !any_present && (term.flags & COL_FLAG_OPTIONAL) != 0 {
@@ -958,46 +1200,49 @@ fn build_sparse_col_view(
     }
     ColView {
         ptr: gather.as_mut_ptr().cast::<u8>(),
-        added_ticks: ptr::null(),
-        changed_ticks: ptr::null_mut(),
+        added_ticks: if need_added {
+            added_buf.as_ptr()
+        } else {
+            ptr::null()
+        },
+        changed_ticks: if need_changed {
+            changed_buf.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        },
         stride: term.stride,
         flags: term.flags | COL_FLAG_SPARSE,
     }
 }
 
-/// Builds a contiguous SoA [`ColView`] for a dense table column, exposing `added_ticks` and
-/// `changed_ticks` only when requested by `term.flags`.
-fn build_dense_col_view(
-    world_cell: UnsafeWorldCell<'_>,
+/// Builds a contiguous SoA [`ColView`] for rows `start_row..start_row + run_len` of a dense table
+/// column, exposing `added_ticks` and `changed_ticks` only when requested by `term.flags`.
+fn build_dense_col_view_range(
     table: &Table,
-    entities: &[Entity],
+    table_len: usize,
+    start_row: TableRow,
     term: &CompiledQueryTerm,
     comp_id: ComponentId,
 ) -> ColView {
-    let len = entities.len();
     let Some(col) = table.get_column(comp_id) else {
         return empty_col_view(term);
     };
-    let Ok(Some(row0)) = world_cell.entities().get(entities[0]) else {
-        return empty_col_view(term);
-    };
-    // SAFETY: `len == table.entity_count() > 0` and `row0.table_row` is row 0 of `table`.
-    let data_ptr = unsafe { col.get_data_unchecked(row0.table_row) }
+    let row_offset = start_row.index();
+    // SAFETY: `start_row.index() < table_len == table.entity_count()`.
+    let data_ptr = unsafe { col.get_data_unchecked(start_row) }
         .as_ptr()
         .cast_mut();
     let added_ticks = if (term.flags & TERM_FILTER_ADDED) != 0 {
-        // SAFETY: `len` equals `table.entity_count()` and `UnsafeCell<Tick>` is 4B-aligned `u32`.
-        unsafe { col.get_added_ticks_slice(len) }
-            .as_ptr()
-            .cast::<u32>()
+        // SAFETY: `table_len == table.entity_count()`, `row_offset < table_len`, and
+        // `UnsafeCell<Tick>` is a 4B-aligned `u32`.
+        unsafe { col.get_added_ticks_slice(table_len).as_ptr().add(row_offset) }.cast::<u32>()
     } else {
         ptr::null()
     };
     let changed_ticks = if (term.flags & (COL_FLAG_WRITE | TERM_FILTER_CHANGED)) != 0 {
-        // SAFETY: `len` equals `table.entity_count()` and `UnsafeCell<Tick>` is a 4B-aligned
-        // interior-mutable `u32` (asserted at compile time at top of file).
-        unsafe { col.get_changed_ticks_slice(len) }
-            .as_ptr()
+        // SAFETY: `table_len == table.entity_count()`, `row_offset < table_len`, and
+        // `UnsafeCell<Tick>` is a 4B-aligned interior-mutable `u32`.
+        unsafe { col.get_changed_ticks_slice(table_len).as_ptr().add(row_offset) }
             .cast::<u32>()
             .cast_mut()
     } else {
@@ -1012,8 +1257,224 @@ fn build_dense_col_view(
     }
 }
 
-/// Assembles `ColView`s for `table_id`, invokes `cb`, stamps `summary_tick`s from the returned
-/// dirty bitmask, and returns `true` if `CHUNK_STOP` was requested.
+/// Pushes one contiguous `TableRow` run of `table` belonging strictly to a single matching
+/// archetype, propagating sparse ticks and preserving scratch buffers across nested calls.
+#[allow(clippy::too_many_arguments)]
+fn push_archetype_table_run(
+    worker: &mut WorkerSysCtx<'_, '_>,
+    query: &CompiledQuery,
+    storages: &Storages,
+    table: &Table,
+    table_len: usize,
+    start_row: TableRow,
+    run_len: usize,
+    cb: ChunkCallbackFn,
+    user_data: *mut c_void,
+) -> bool {
+    let shared = worker.shared;
+    let row_start = start_row.index();
+    let run_entities = &table.entities()[row_start..row_start + run_len];
+    let data_count = query.data_term_indices.len();
+    if worker.sparse_gather.len() < data_count {
+        worker.sparse_gather.resize_with(data_count, Vec::new);
+    }
+    if worker.rel_added_ticks.len() < data_count {
+        worker.rel_added_ticks.resize_with(data_count, Vec::new);
+    }
+    if worker.rel_changed_ticks.len() < data_count {
+        worker.rel_changed_ticks.resize_with(data_count, Vec::new);
+    }
+    if worker.rel_pre_changed_ticks.len() < data_count {
+        worker.rel_pre_changed_ticks.resize_with(data_count, Vec::new);
+    }
+
+    worker.col_views.clear();
+    let this_run_raw = shared.this_run.get();
+
+    for (col_idx, &term_idx) in query.data_term_indices.iter().enumerate() {
+        let term = &query.terms[term_idx];
+        let view = match term.comp_id {
+            None => empty_col_view(term),
+            Some(comp_id) if term.is_sparse => build_sparse_col_view_with_ticks(
+                storages,
+                run_entities,
+                term,
+                comp_id,
+                this_run_raw,
+                &mut worker.sparse_gather[col_idx],
+                &mut worker.rel_added_ticks[col_idx],
+                &mut worker.rel_changed_ticks[col_idx],
+                &mut worker.rel_pre_changed_ticks[col_idx],
+            ),
+            Some(comp_id) => {
+                build_dense_col_view_range(table, table_len, start_row, term, comp_id)
+            }
+        };
+        worker.col_views.push(view);
+    }
+
+    // Move ALL scratch buffers referenced by `ColView` or post-call tick stamping into stack locals
+    // so nested `for_each_chunk` calls from inside `cb` can never reallocate or clobber them.
+    let cols = core::mem::take(&mut worker.col_views);
+    let sparse_gather = core::mem::take(&mut worker.sparse_gather);
+    let rel_added_ticks = core::mem::take(&mut worker.rel_added_ticks);
+    let rel_changed_ticks = core::mem::take(&mut worker.rel_changed_ticks);
+    let rel_pre_changed_ticks = core::mem::take(&mut worker.rel_pre_changed_ticks);
+
+    let entities_ptr = if cfg!(target_endian = "little") {
+        run_entities.as_ptr().cast::<EntityBits>()
+    } else {
+        ptr::null()
+    };
+    let mask = invoke_chunk_cb(worker, cb, user_data, entities_ptr, &cols, run_len, 0);
+
+    let dirty_mask = mask & !CHUNK_STOP;
+    stamp_dirty_summary_ticks(table, query, dirty_mask, shared.this_run);
+
+    // Propagate dirty `changed_ticks` back into Bevy's `ComponentSparseSet` for written `@sparse` columns.
+    if dirty_mask != 0 {
+        for (col_idx, &term_idx) in query.data_term_indices.iter().enumerate() {
+            if (dirty_mask & (1u64 << col_idx)) == 0 {
+                continue;
+            }
+            let term = &query.terms[term_idx];
+            if !term.is_sparse
+                || (term.flags & COL_FLAG_WRITE) == 0
+                || (term.flags & COL_FLAG_UNTRACKED) != 0
+            {
+                continue;
+            }
+            let Some(cid) = term.comp_id else {
+                continue;
+            };
+            let Some(sparse_set) = storages.sparse_sets.get(cid) else {
+                continue;
+            };
+            let need_read_changed = (term.flags & TERM_FILTER_CHANGED) != 0;
+            let changed_buf = &rel_changed_ticks[col_idx];
+            let pre_buf = &rel_pre_changed_ticks[col_idx];
+            let mut any_row_tick_written = false;
+            for (row, &entity) in run_entities.iter().enumerate() {
+                let post = changed_buf.get(row).copied();
+                let wrote_this_row = if need_read_changed {
+                    post == Some(this_run_raw) && pre_buf.get(row).copied() != Some(this_run_raw)
+                } else {
+                    post == Some(this_run_raw)
+                };
+                if wrote_this_row {
+                    any_row_tick_written = true;
+                    if let Some(cell) = sparse_set.get_changed_tick(entity) {
+                        // SAFETY: Query declared write access on `cid` in `FilteredAccessSet` and
+                        // parallel archetype workers touch disjoint entities.
+                        unsafe { *cell.get() = shared.this_run };
+                    }
+                }
+            }
+            if !any_row_tick_written {
+                for &entity in run_entities {
+                    if let Some(cell) = sparse_set.get_changed_tick(entity) {
+                        // SAFETY: Query declared write access on `cid` in `FilteredAccessSet` and
+                        // parallel archetype workers touch disjoint entities.
+                        unsafe { *cell.get() = shared.this_run };
+                    }
+                }
+            }
+        }
+    }
+
+    worker.col_views = cols;
+    worker.sparse_gather = sparse_gather;
+    worker.rel_added_ticks = rel_added_ticks;
+    worker.rel_changed_ticks = rel_changed_ticks;
+    worker.rel_pre_changed_ticks = rel_pre_changed_ticks;
+
+    (mask & CHUNK_STOP) != 0
+}
+
+/// Pushes only the entities belonging to `arch_id` (preserving archetype boundaries inside shared
+/// tables for `@sparse` components and sparse `With`/`Without` filters) in maximal contiguous
+/// `TableRow` runs so dense columns remain zero-copy contiguous `ColView` slices.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+fn push_archetype_chunk(
+    worker: &mut WorkerSysCtx<'_, '_>,
+    query: &CompiledQuery,
+    arch_id: ArchetypeId,
+    cb: ChunkCallbackFn,
+    user_data: *mut c_void,
+) -> bool {
+    let shared = worker.shared;
+    let Some(arch) = shared.world_cell.archetypes().get(arch_id) else {
+        return false;
+    };
+    let arch_len = arch.entities().len();
+    if arch_len == 0 {
+        return false;
+    }
+    // SAFETY: Caller's `FilteredAccessSet` guarantees disjoint access to the queried columns.
+    let storages = unsafe { shared.world_cell.storages() };
+    let Some(table) = storages.tables.get(arch.table_id()) else {
+        return false;
+    };
+    let table_len = table.entity_count() as usize;
+    if table_len == 0
+        || should_skip_by_summary_tick(table, query, shared.last_run, shared.this_run)
+    {
+        return false;
+    }
+
+    // Fast path: this archetype is the sole occupant of its table, so rows `0..table_len` are one run.
+    if arch_len == table_len {
+        let Ok(Some(loc0)) = shared.world_cell.entities().get(table.entities()[0]) else {
+            return false;
+        };
+        return push_archetype_table_run(
+            worker,
+            query,
+            storages,
+            table,
+            table_len,
+            loc0.table_row,
+            table_len,
+            cb,
+            user_data,
+        );
+    }
+
+    // Multiple archetypes share `table`: collect this archetype's exact `TableRow`s, sort them,
+    // and dispatch one contiguous sub-slice chunk per maximal contiguous run.
+    let mut arch_rows = core::mem::take(&mut worker.arch_rows);
+    arch_rows.clear();
+    arch_rows.reserve(arch_len);
+    for ae in arch.entities() {
+        arch_rows.push(ae.table_row());
+    }
+    arch_rows.sort_unstable_by_key(|r| r.index());
+
+    let mut stopped = false;
+    let mut i = 0;
+    while i < arch_rows.len() {
+        let start_row = arch_rows[i];
+        let mut run_len = 1usize;
+        while i + run_len < arch_rows.len()
+            && arch_rows[i + run_len].index() == start_row.index() + run_len
+        {
+            run_len += 1;
+        }
+        if push_archetype_table_run(
+            worker, query, storages, table, table_len, start_row, run_len, cb, user_data,
+        ) {
+            stopped = true;
+            break;
+        }
+        i += run_len;
+    }
+
+    worker.arch_rows = arch_rows;
+    stopped
+}
+
+/// Assembles `ColView`s for dense-only `table_id`, invokes `cb`, stamps `summary_tick`s from the
+/// returned dirty bitmask, and returns `true` if `CHUNK_STOP` was requested.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 fn push_table_chunk(
     worker: &mut WorkerSysCtx<'_, '_>,
@@ -1032,25 +1493,18 @@ fn push_table_chunk(
     if len == 0 || should_skip_by_summary_tick(table, query, shared.last_run, shared.this_run) {
         return false;
     }
+    let entities = table.entities();
+    let Ok(Some(row0)) = shared.world_cell.entities().get(entities[0]) else {
+        return false;
+    };
 
     worker.col_views.clear();
-    let mut sparse_slot = 0usize;
-    let entities = table.entities();
-
     for &term_idx in &query.data_term_indices {
         let term = &query.terms[term_idx];
         let view = match term.comp_id {
             None => empty_col_view(term),
-            Some(comp_id) if term.is_sparse => build_sparse_col_view(
-                storages,
-                entities,
-                term,
-                comp_id,
-                &mut worker.sparse_gather,
-                &mut sparse_slot,
-            ),
             Some(comp_id) => {
-                build_dense_col_view(shared.world_cell, table, entities, term, comp_id)
+                build_dense_col_view_range(table, len, row0.table_row, term, comp_id)
             }
         };
         worker.col_views.push(view);
@@ -1087,6 +1541,8 @@ fn stamp_dirty_summary_ticks(
         }
         let term = &query.terms[term_idx];
         if !term.is_sparse
+            && (term.flags & COL_FLAG_WRITE) != 0
+            && (term.flags & COL_FLAG_UNTRACKED) == 0
             && let Some(comp_id) = term.comp_id
             && let Some(col) = table.get_column(comp_id)
             && let Some(summary) = col.get_summary_tick()
@@ -1117,8 +1573,11 @@ fn invoke_chunk_cb(
     len: usize,
     flags: u32,
 ) -> u64 {
-    let sys_ctx_ptr = ptr::from_mut(worker).cast::<SysCtx>();
-    let cmd_buf_ptr = ptr::from_mut(&mut worker.cmd_buf);
+    let raw_worker: *mut WorkerSysCtx<'_, '_> = ptr::from_mut(worker);
+    let sys_ctx_ptr = raw_worker.cast::<SysCtx>();
+    // SAFETY: Projecting `cmd_buf` through `raw_worker` avoids forming a second `&mut` that would
+    // invalidate `sys_ctx_ptr`'s provenance under Stacked/Tree Borrows when Slot 6 receives both.
+    let cmd_buf_ptr = unsafe { &raw mut (*raw_worker).cmd_buf };
     let chunk = ChunkView {
         sys_ctx: sys_ctx_ptr,
         entities,
@@ -1153,18 +1612,26 @@ pub(crate) fn entity_get_impl(
     term_idx: u32,
     is_mut: u8,
 ) -> *mut u8 {
-    let Some(term) = worker
-        .shared
-        .queries
-        .get(query_idx as usize)
-        .and_then(|q| q.terms.get(term_idx as usize))
-    else {
+    let Some(query) = worker.shared.queries.get(query_idx as usize) else {
         return ptr::null_mut();
     };
+    if (query.kind & QUERY_KIND_MESSAGE) != 0 {
+        return ptr::null_mut();
+    }
+    let is_rel_target = (query.kind & QUERY_KIND_RELATION_TARGET) != 0;
+    if is_rel_target && term_idx == 0 {
+        return ptr::null_mut();
+    }
+    let Some(term) = query.terms.get(term_idx as usize) else {
+        return ptr::null_mut();
+    };
+    if (term.flags & (TERM_FILTER_WITH | TERM_FILTER_WITHOUT)) != 0 {
+        return ptr::null_mut();
+    }
     let Some(comp_id) = term.comp_id else {
         return ptr::null_mut();
     };
-    if is_mut != 0 && (term.flags & COL_FLAG_WRITE) == 0 {
+    if is_mut != 0 && ((term.flags & COL_FLAG_WRITE) == 0 || worker.in_parallel_worker) {
         return ptr::null_mut();
     }
     let Some(e) = Entity::try_from_bits(entity.0) else {
@@ -1174,9 +1641,26 @@ pub(crate) fn entity_get_impl(
         return ptr::null_mut();
     };
 
+    // Enforce the query's `With`/`Without`/required filters so `entity_get` cannot bypass
+    // `FilteredAccessSet` disjointness guarantees.
+    if is_rel_target {
+        if !relation_source_matches(
+            worker.shared.world_cell,
+            e,
+            query.terms.get(1..).unwrap_or(&[]),
+            worker.shared.last_run,
+            worker.shared.this_run,
+        ) {
+            return ptr::null_mut();
+        }
+    } else if !archetype_matches(entity_cell.archetype(), query) {
+        return ptr::null_mut();
+    }
+
     if is_mut != 0 {
         let loc = entity_cell.location();
-        // SAFETY: Query declared write access on `comp_id` in `FilteredAccessSet`; `into_inner()`
+        // SAFETY: Query declared write access on `comp_id` in `FilteredAccessSet`, filter
+        // predicates passed above, and `worker.in_parallel_worker` is false; `into_inner()`
         // stamps the entity's `changed_tick`, and we explicitly bump `summary_tick` below.
         let Ok(mut_untyped) = (unsafe { entity_cell.get_mut_by_id(comp_id) }) else {
             return ptr::null_mut();
@@ -1207,7 +1691,7 @@ pub(crate) fn res_ptr_impl(worker: &WorkerSysCtx<'_, '_>, res_idx: u32, is_mut: 
     let Some(res) = worker.shared.resources.get(res_idx as usize) else {
         return ptr::null_mut();
     };
-    if is_mut != 0 && !res.writable {
+    if is_mut != 0 && (!res.writable || worker.in_parallel_worker) {
         return ptr::null_mut();
     }
     if res.is_state {

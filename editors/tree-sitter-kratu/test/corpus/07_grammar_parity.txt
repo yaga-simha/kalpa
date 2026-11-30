@@ -1,0 +1,163 @@
+================================================================================
+Grammar Parity: Ref Arguments, Empty `||` Spawn Closures, Empty FSM Variant Body
+================================================================================
+
+module test::grammar_parity;
+
+extern opaque resource SpatialWorld;
+extern fn avian::raycast(world: &SpatialWorld, origin: vec3) -> f32;
+extern fn avian::mutate(world: &mut SpatialWorld);
+
+tag Marker;
+
+fsm BotAi for entity query(tf: &Transform) {
+    @default Idle {},
+    Attack {
+        remaining: f32 = 1.0,
+    } {},
+    transition Idle -> Attack when |c| c.tf.translation.x > 0.0;
+}
+
+sys spawn_and_probe(world: &mut SpatialWorld) {
+    let hit = avian::raycast(&world, vec3::ZERO);
+    avian::mutate(&mut world);
+    spawn_batch(0..4, || {
+        Marker,
+    });
+    query(tf: &Transform).spawn(|| {
+        Marker,
+    });
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (path
+    (identifier)
+    (identifier))
+  (extern_declaration
+    (path
+      (identifier)))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier)))))
+    (type
+      (path
+        (identifier))))
+  (extern_declaration
+    (path
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type
+          (path
+            (identifier))))))
+  (tag_declaration
+    (identifier))
+  (fsm_declaration
+    (identifier)
+    (query_source
+      (query_term
+        (identifier)
+        (path
+          (identifier))))
+    (state_variant
+      (attribute
+        (identifier))
+      (identifier)
+      (fsm_variant_body))
+    (state_variant
+      (identifier)
+      (field_block
+        (field_declaration
+          (identifier)
+          (type
+            (path
+              (identifier)))
+          (float_literal)))
+      (fsm_variant_body))
+    (fsm_transition
+      (identifier)
+      (identifier)
+      (identifier)
+      (binary_expression
+        (field_expression
+          (field_expression
+            (field_expression
+              (path
+                (identifier)))
+            (field_expression)
+            (field_expression
+              (identifier)))
+          (field_expression)
+          (field_expression
+            (identifier)))
+        (field_expression)
+        (field_expression
+          (identifier)))
+      (binary_expression)
+      (binary_expression
+        (float_literal))))
+  (sys_declaration
+    (identifier)
+    (sys_param_list
+      (sys_param
+        (identifier)
+        (path
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (path
+            (identifier)
+            (identifier))
+          (argument_list
+            (reference_expression
+              (path
+                (identifier)))
+            (path
+              (identifier)
+              (identifier)))))
+      (expression_statement
+        (call_expression
+          (path
+            (identifier)
+            (identifier))
+          (argument_list
+            (reference_expression
+              (path
+                (identifier))))))
+      (spawn_batch_statement
+        (int_literal)
+        (int_literal)
+        (spawn_body
+          (component_init_entry
+            (path
+              (identifier)))))
+      (expression_statement
+        (chain_expression
+          (query_source
+            (query_term
+              (identifier)
+              (path
+                (identifier))))
+          (chain_op
+            (spawn_body
+              (component_init_entry
+                (path
+                  (identifier))))))))))

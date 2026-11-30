@@ -75,7 +75,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     self, Endianness, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value,
 };
-use cranelift_frontend::FunctionBuilder;
+use cranelift_frontend::{FunctionBuilder, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 use kalpa_abi::RESOLVE_KIND_STATE;
 
@@ -843,15 +843,20 @@ impl FnEmitCtx<'_, '_> {
                 ty,
                 size,
                 discriminant,
+                default_bytes,
                 field_writes,
                 ..
             } => {
                 let (sz, al) = ty.layout();
                 let sz = sz.max(*size);
                 let dst = self.alloc_stack_buf(sz, al);
-                emit_mem_zero(&mut self.builder, self.ptr_ty, dst, sz);
-                let disc = self.i8(i64::from(*discriminant));
-                self.store(disc, dst, 0);
+                if default_bytes.is_empty() {
+                    emit_mem_zero(&mut self.builder, self.ptr_ty, dst, sz);
+                    let disc = self.i8(i64::from(*discriminant));
+                    self.store(disc, dst, 0);
+                } else {
+                    self.init_bytes_into(dst, sz, default_bytes);
+                }
                 for (off, ex) in field_writes {
                     let fptr = self.ptr_add(dst, i64::from(*off));
                     let fty = ex.ty();
@@ -2444,6 +2449,8 @@ impl FnEmitCtx<'_, '_> {
         let conv = LeafCallConv::plan(params, ret)?;
         let func_id = self.require_leaf_func(symbol, params, param_modes, ret)?;
         let mut call_args = Vec::with_capacity(conv.abi_params.len());
+        let mut scalar_writebacks: Vec<(Value, Variable, ir::Type)> = Vec::new();
+        let mut dirty_marks: Vec<(u32, u32, Option<Value>)> = Vec::new();
         for (i, (p_ty, arg_expr)) in params.iter().zip(args.iter()).enumerate() {
             let mode = param_modes.get(i).copied().unwrap_or(ExternParamMode::Value);
             if matches!(p_ty, MirType::OpaqueResource(_)) {
@@ -2454,7 +2461,62 @@ impl FnEmitCtx<'_, '_> {
                     self.builder.ins().uextend(ir::types::I64, ptr)
                 };
                 call_args.push(arg64);
-            } else if matches!(mode, ExternParamMode::Ref | ExternParamMode::RefMut) {
+            } else if mode == ExternParamMode::RefMut {
+                if *p_ty == MirType::Unit {
+                    let _ = self.eval_expr_for_type(arg_expr, p_ty)?;
+                    call_args.push(self.ptr_const(0));
+                } else if let Some(lv) = expr_to_lvalue(arg_expr) {
+                    if let MirLValue::Local { name, .. } = &lv
+                        && let Some(binding) = self.locals.get(name).cloned()
+                    {
+                        match binding {
+                            LocalBinding::Scalar { var, ty, .. } => {
+                                let (sz, al) = p_ty.layout();
+                                let slot = self.alloc_stack_buf(sz, al);
+                                let cur = self.builder.use_var(var);
+                                self.store(cur, slot, 0);
+                                let cty = clif_scalar_type(&ty).unwrap_or(self.ptr_ty);
+                                scalar_writebacks.push((slot, var, cty));
+                                call_args.push(slot);
+                            }
+                            LocalBinding::UserDataScalar { ud_ptr, offset, .. } => {
+                                call_args.push(self.ptr_add(ud_ptr, i64::from(offset)));
+                            }
+                            _ => {
+                                let (addr, _) = self.eval_lvalue_addr(&lv)?;
+                                call_args.push(addr);
+                            }
+                        }
+                    } else {
+                        let guaranteed_nn = self.lvalue_guaranteed_non_null(&lv);
+                        let (addr, qinfo) = self.eval_lvalue_addr(&lv)?;
+                        if guaranteed_nn {
+                            if let Some((q_idx, _, col_idx)) = qinfo {
+                                dirty_marks.push((q_idx, col_idx, None));
+                            }
+                            call_args.push(addr);
+                        } else {
+                            let (sz, al) = p_ty.layout();
+                            let scratch = self.alloc_stack_buf(sz, al);
+                            emit_mem_zero(&mut self.builder, self.ptr_ty, scratch, sz);
+                            let is_null = self.is_null(addr);
+                            let safe_ptr = self.builder.ins().select(is_null, scratch, addr);
+                            if let Some((q_idx, _, col_idx)) = qinfo {
+                                let nn = self.is_non_null(addr);
+                                dirty_marks.push((q_idx, col_idx, Some(nn)));
+                            }
+                            call_args.push(safe_ptr);
+                        }
+                    }
+                } else if clif_scalar_type(p_ty).is_some() {
+                    let (sz, al) = p_ty.layout();
+                    let slot = self.alloc_stack_buf(sz, al);
+                    self.eval_into_mem(arg_expr, slot, Some(p_ty))?;
+                    call_args.push(slot);
+                } else {
+                    call_args.push(self.eval_expr_for_type(arg_expr, p_ty)?);
+                }
+            } else if mode == ExternParamMode::Ref {
                 if *p_ty == MirType::Unit {
                     let _ = self.eval_expr_for_type(arg_expr, p_ty)?;
                     call_args.push(self.ptr_const(0));
@@ -2486,7 +2548,19 @@ impl FnEmitCtx<'_, '_> {
             }
             _ => None,
         };
-        Ok(self.emit_direct_call(func_id, &call_args, out_ptr))
+        let res = self.emit_direct_call(func_id, &call_args, out_ptr);
+        for (slot, var, cty) in scalar_writebacks {
+            let updated = self.load(cty, slot, 0);
+            self.builder.def_var(var, updated);
+        }
+        for (q_idx, col_idx, nn_cond) in dirty_marks {
+            if let Some(nn) = nn_cond {
+                self.emit_if(nn, |ctx| ctx.mark_query_col_dirty(q_idx, col_idx));
+            } else {
+                self.mark_query_col_dirty(q_idx, col_idx);
+            }
+        }
+        Ok(res)
     }
 
     fn eval_helper_call(
@@ -3013,6 +3087,62 @@ pub(crate) fn field_type_at_offset(ty: &MirType, offset: u32) -> Option<MirType>
             .iter()
             .find(|f| !f.is_padding && f.offset == offset)
             .map(|f| f.ty.clone()),
+        _ => None,
+    }
+}
+
+/// Converts a place-like [`MirExpr`] (`Local`, `ResRead`, `QueryColRead`, `Field`, `Index`) into
+/// a writable [`MirLValue`] for `extern fn` `&mut T` arguments.
+fn expr_to_lvalue(expr: &MirExpr) -> Option<MirLValue> {
+    match expr {
+        MirExpr::Local { name, ty } => Some(MirLValue::Local {
+            name: name.clone(),
+            ty: ty.clone(),
+        }),
+        MirExpr::ResRead { res_idx, ty } => Some(MirLValue::Res {
+            res_idx: *res_idx,
+            ty: ty.clone(),
+        }),
+        MirExpr::QueryColRead {
+            query_idx,
+            term_idx,
+            col_idx,
+            is_opt,
+            sparse,
+            ty,
+        } => Some(MirLValue::QueryCol {
+            query_idx: *query_idx,
+            term_idx: *term_idx,
+            col_idx: *col_idx,
+            is_opt: *is_opt,
+            sparse: *sparse,
+            ty: ty.clone(),
+        }),
+        MirExpr::Field { base, offset, ty } => Some(MirLValue::Field {
+            base: Box::new(expr_to_lvalue(base)?),
+            offset: *offset,
+            ty: ty.clone(),
+        }),
+        MirExpr::Index {
+            base,
+            index,
+            elem_size,
+            len,
+            elem_ty,
+        } => Some(MirLValue::Index {
+            base: Box::new(expr_to_lvalue(base)?),
+            index: index.clone(),
+            elem_size: *elem_size,
+            len: *len,
+            elem_ty: elem_ty.clone(),
+        }),
+        MirExpr::Swizzle {
+            base, indices, ty, ..
+        } if indices.len() == 1 => Some(MirLValue::Field {
+            base: Box::new(expr_to_lvalue(base)?),
+            offset: u32::from(indices[0]) * 4,
+            ty: ty.clone(),
+        }),
         _ => None,
     }
 }
