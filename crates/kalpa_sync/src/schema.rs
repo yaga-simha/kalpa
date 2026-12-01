@@ -608,6 +608,11 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
             offset_of!(PostProcessParams, fog_mode),
             pp.fog_mode,
         );
+        put_u8(
+            &mut pp_bytes,
+            offset_of!(PostProcessParams, sky_mode),
+            pp.sky_mode,
+        );
 
         out.push(SyncTypeMeta {
             name: "PostProcessParams",
@@ -624,6 +629,7 @@ pub fn sync_type_schemas() -> Vec<SyncTypeMeta> {
                 field_meta!(PostProcessParams, tonemapping: SyncFieldType::U8, u8),
                 field_meta!(PostProcessParams, bloom_enabled: SyncFieldType::U8, u8),
                 field_meta!(PostProcessParams, fog_mode: SyncFieldType::U8, u8),
+                field_meta!(PostProcessParams, sky_mode: SyncFieldType::U8, u8),
             ],
             default_bytes: pp_bytes,
             rust_import_path: "kalpa_sync::PostProcessParams",

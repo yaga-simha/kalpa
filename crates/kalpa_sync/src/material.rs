@@ -374,7 +374,16 @@ impl MeshKey {
                 z,
             ],
             MeshKind::Sphere => [norm_f32_bits(src.dims[0]), z, z, z],
-            MeshKind::Plane3d => [norm_f32_bits(src.dims[0]), z, norm_f32_bits(src.dims[2]), z],
+            MeshKind::Plane3d => [
+                norm_f32_bits(src.dims[0]),
+                norm_f32_bits(if src.dims[1].is_finite() && src.dims[1] > 0.0 {
+                    src.dims[1].floor().min(256.0)
+                } else {
+                    0.0
+                }),
+                norm_f32_bits(src.dims[2]),
+                z,
+            ],
             MeshKind::Cylinder | MeshKind::Capsule3d | MeshKind::Rectangle => {
                 [norm_f32_bits(src.dims[0]), norm_f32_bits(src.dims[1]), z, z]
             }

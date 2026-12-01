@@ -19,7 +19,7 @@
 //! ```text
 //! ParseOutput (lossless CST) + HostSchema (Bevy host components/resources/extern fns)
 //!   │
-//!   ├─► Pre-check: Advisory script-length lint (`W0101`) + module name
+//!   ├─► Pre-check: Module name extraction
 //!   ├─► Pass 1 (collect_pass_1): Forward declarations & shallow symbols
 //!   │     use, extern, tag, relation, enum, state/substate, fsm header, sys names
 //!   ├─► Pass 2 (collect_pass_2): Dependency-ordered POD layout & constant solving
@@ -40,7 +40,7 @@
 //!   `Err(errors)` without lowering partial/invalid IR to MIR.
 //!
 //! # Outcomes
-//! Returns `Ok((MirModule, Vec<Diagnostic>))` (warnings `W0101`–`W0104`) on success, or
+//! Returns `Ok((MirModule, Vec<Diagnostic>))` (warnings `W0102`–`W0104`) on success, or
 //! `Err(Vec<Diagnostic>)` with exact UTF-8 byte spans and fix-it hints (`E0101`–`E0405`).
 //!
 //! # Example
@@ -157,7 +157,6 @@
 //! | `E0402` | Error | Invalid log format placeholder count/type or invalid `debug::gizmo_*` call |
 //! | `E0403` | Error | Global `event` vs targeted `entity event` mismatch in `on` or `trigger` |
 //! | `E0405` | Error | Internal frontend invariant failure (e.g. missing CST root) |
-//! | `W0101` | Warning | Advisory script-length lint |
 //! | `W0102` | Warning | Unused local variable, declaration, or unscheduled `sys` |
 //! | `W0103` | Warning | `spawn { ... }` inside a `for` loop (prefer `spawn_batch`) |
 //! | `W0104` | Warning | Dense component exceeds 64-byte cache-line budget |
@@ -257,7 +256,7 @@ impl SemaTy {
 ///
 /// # Intent
 /// Convenience wrapper around [`analyze_with_warnings`] when the caller only needs fatal errors
-/// or the compiled [`MirModule`] (ignoring `W0101`–`W0104` lints).
+/// or the compiled [`MirModule`] (ignoring `W0102`–`W0104` lints).
 ///
 /// # How It Delivers
 /// Delegates directly to [`analyze_with_warnings`] and discards the warning vector on `Ok`.
@@ -272,7 +271,7 @@ pub fn analyze(parse: &ParseOutput, schema: &HostSchema) -> Result<MirModule, Ve
 }
 
 /// Analyzes a [`ParseOutput`] against [`HostSchema`], returning both the optimized [`MirModule`]
-/// and any non-fatal compiler warnings (`W0101`–`W0104`).
+/// and any non-fatal compiler warnings (`W0102`–`W0104`).
 ///
 /// # Intent
 /// Provide the full frontend-to-middle-end driver used by `kratu::analyze`, `kratu_lsp`, and
@@ -285,7 +284,7 @@ pub fn analyze(parse: &ParseOutput, schema: &HostSchema) -> Result<MirModule, Ve
 /// 4. If no `Severity::Error` was recorded, runs `mir::lower::lower_module` and `mir::passes::run_passes`.
 ///
 /// # Constraints & Order of Operations
-/// Warnings (`W0101`–`W0104`) never block MIR lowering or live hot-reload; only `Severity::Error`
+/// Warnings (`W0102`–`W0104`) never block MIR lowering or live hot-reload; only `Severity::Error`
 /// aborts compilation.
 ///
 /// # Outcomes
@@ -541,7 +540,6 @@ pub(crate) enum MethodTarget {
 /// inference.
 pub(crate) struct SemaCtx<'a> {
     pub(crate) schema: &'a HostSchema,
-    pub(crate) source: &'a str,
     pub(crate) diags: Vec<Diagnostic>,
     pub(crate) module_name: String,
     pub(crate) imports: Vec<String>,
@@ -694,7 +692,6 @@ impl<'a> SemaCtx<'a> {
         let est_toks = (source.len() / 64).clamp(16, 1024);
         let mut ctx = Self {
             schema,
-            source,
             diags: Vec::new(),
             module_name: String::new(),
             imports: Vec::new(),
@@ -862,7 +859,7 @@ impl<'a> SemaCtx<'a> {
         self.err("E0102", span, msg, label);
     }
 
-    /// Pushes a non-fatal compiler warning (`W0101`–`W0104`).
+    /// Pushes a non-fatal compiler warning (`W0102`–`W0104`).
     pub(super) fn warn(
         &mut self,
         code: &'static str,
@@ -905,19 +902,9 @@ impl<'a> SemaCtx<'a> {
 
     // --- 5-Pass Pipeline Driver ---
 
-    /// Runs the advisory script-length lint (`W0101`) followed by Semantic Passes 1 through 5.
+    /// Runs Semantic Passes 1 through 5.
     #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn collect_and_check(&mut self, root: &SyntaxNode) {
-        let lines = self.source.lines().count();
-        if lines > 300 {
-            self.warn(
-                "W0101",
-                0..self.source.len().min(1),
-                "script exceeds the 300-line Kratu complexity ceiling",
-                format!("file has {lines} lines (budget <= 300)"),
-                "split into focused modules via `use` or graduate hot logic to native Rust",
-            );
-        }
         if let Some(mod_path) = first_child(root, SyntaxKind::Path) {
             self.module_name = path_text(&mod_path);
         }

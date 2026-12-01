@@ -1,10 +1,6 @@
 // ============================================================================
-// Feature 08: 2D Sprites, Texture Atlases, WorldText/Text2d & sprite_2d.wesl
+// Feature 08: 2D Sprites, 256px Texture Atlases & WorldText/Text2d
 // ============================================================================
-// Demonstrates `bevy_sprite` (`SpriteParams`, `SpriteAssets`), `bevy_text`
-// (`WorldText`, `FontAsset`), a 2D orthographic `CameraParams`, and a custom
-// 2D quad driven by `shaders/sprite_2d.wesl` + `ShaderUniforms`.
-
 @meta(title: "08 - 2D Sprites & Text2d", color: "#ec4899")
 module features::sprites_text_2d;
 
@@ -12,7 +8,7 @@ use kalpa::prelude;
 
 extern component SpriteParams, SpriteAssets, WorldText, FontAsset;
 
-tag AtlasSprite, ShaderSpriteQuad, StatusBanner;
+tag AtlasSprite, StatusBanner, BackdropStar;
 
 component SpriteAnim {
     timer: f32 = 0.0,
@@ -21,64 +17,87 @@ component SpriteAnim {
 }
 
 sys spawn_2d_stage {
-    // 2D orthographic camera looking down -Z onto the XY plane.
+    // True 2D orthographic camera (`projection_mode: 2_u8` = Camera2d) so Sprites & WorldText render crisply!
     spawn {
         EntityName("camera_2d"),
         Transform { translation: vec3(0.0, 0.0, 100.0) },
         CameraParams {
-            clear_color: vec4(0.02, 0.02, 0.07, 1.0),
-            projection_mode: 1_u8,
-            ortho_scale: 0.02,
+            clear_color: vec4(0.014, 0.018, 0.044, 1.0),
+            projection_mode: 2_u8,
+            ortho_scale: 1.0,
             active: 1_u8,
         },
     };
 
-    // Native `bevy_sprite` atlas entities using `textures/ast_sheet.png`.
+    // Atmospheric twinkling 2D starfield
+    spawn_batch(0_u32..28_u32, |i| {
+        BackdropStar,
+        Transform {
+            translation: vec3(
+                sin((i as f32) * 3.17) * 520.0,
+                cos((i as f32) * 2.41) * 290.0,
+                -2.0,
+            ),
+        },
+        SpriteParams {
+            color: if i % 2_u32 == 0_u32 { vec4(0.28, 0.88, 1.0, 0.65) } else { vec4(0.95, 0.45, 0.85, 0.55) },
+            custom_size: vec2(8.0 + ((i % 3_u32) as f32) * 5.0, 8.0 + ((i % 3_u32) as f32) * 5.0),
+            atlas_index: 3_u32,
+        },
+        SpriteAssets {
+            path: "textures/brk_neon.png",
+            atlas_cols: 2_u16,
+            atlas_rows: 2_u16,
+            tile_size: [128_u32, 128_u32],
+        },
+    });
+
+    // 4 crisp 256px `ast_sheet.png` (2x2 of 128x128) sprites showcasing atlas animation & tinting
     spawn_batch(0_u32..4_u32, |i| {
             AtlasSprite,
-            SpriteAnim { frame: i, bob_phase: (i as f32) * 0.9 },
-            Transform { translation: vec3((i as f32 - 1.5) * 2.2, 0.8, 0.0) },
+            SpriteAnim { frame: i, bob_phase: (i as f32) * 1.1 },
+            Transform { translation: vec3(((i as f32) - 1.5) * 180.0, 20.0, 1.0) },
             SpriteParams {
-                color: vec4(1.0, 0.95, 0.95, 1.0),
-                custom_size: vec2(1.4, 1.4),
+                color: vec4(1.0, 1.0, 1.0, 1.0),
+                custom_size: vec2(128.0, 128.0),
                 atlas_index: i % 4_u32,
                 flip_x: if i % 2_u32 == 1_u32 { 1_u8 } else { 0_u8 },
                 alpha_mode: 2_u8,
             },
             SpriteAssets {
                 path: "textures/ast_sheet.png",
-                atlas_cols: 4_u16,
-                atlas_rows: 4_u16,
+                atlas_cols: 2_u16,
+                atlas_rows: 2_u16,
+                tile_size: [128_u32, 128_u32],
             },
         });
 
-    // Custom `shaders/sprite_2d.wesl` quad demonstrating UV atlas + flash + scanlines.
-    spawn {
-        EntityName("custom_sprite_2d_quad"),
-        ShaderSpriteQuad,
-        Transform { translation: vec3(0.0, -1.5, 0.0) },
-        MeshSource { kind: 6_u8, dims: vec4(2.0, 2.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(1.0, 1.0, 1.0, 1.0), alpha_mode: 2_u8, unlit: 1_u8 },
-        ShaderUniforms {
-            params: [
-                0: vec4(0.0, 0.0, 4.0, 4.0),
-                1: vec4(0.35, 0.95, 1.0, 1.0),
-                2: vec4(0.0, 0.35, 0.0, 0.75),
-                ..
-            ],
+    // Bottom row of glowing `brk_neon.png` energy modules
+    spawn_batch(0_u32..4_u32, |i| {
+        Transform { translation: vec3(((i as f32) - 1.5) * 180.0, -140.0, 1.0) },
+        SpriteParams {
+            color: vec4(1.0, 1.0, 1.0, 0.95),
+            custom_size: vec2(110.0, 110.0),
+            atlas_index: i % 4_u32,
+            alpha_mode: 2_u8,
         },
-        SurfaceAssets { frag_shader: "shaders/sprite_2d.wesl", tex_paths: [0: "textures/ast_sheet.png", ..] },
-    };
+        SpriteAssets {
+            path: "textures/brk_neon.png",
+            atlas_cols: 2_u16,
+            atlas_rows: 2_u16,
+            tile_size: [128_u32, 128_u32],
+        },
+    });
 
-    // `WorldText` (`bevy::sprite::Text2d`) label using default font (`FontAsset { path: "" }`).
+    // `WorldText` (`bevy::sprite::Text2d`) title banner
     spawn {
         EntityName("sprite_2d_label"),
         StatusBanner,
-        Transform { translation: vec3(0.0, 2.8, 0.0) },
+        Transform { translation: vec3(0.0, 175.0, 2.0) },
         WorldText {
-            text: "Kratu 2D Sprites + Text2d",
-            color: vec4(0.35, 0.92, 1.0, 1.0),
-            font_size: 28.0,
+            text: "KALPA 2D SPRITE ATLASES + WORLDTEXT",
+            color: vec4(0.32, 0.94, 1.0, 1.0),
+            font_size: 32.0,
             billboard: 0_u8,
         },
         FontAsset { path: "" },
@@ -93,28 +112,20 @@ sys animate_sprites_and_text(time: &FrameTime) {
         .with<AtlasSprite>()
         .update(|(anim, sp, tf)| {
             anim.timer += dt;
-            if anim.timer >= 0.25 {
+            if anim.timer >= 0.45 {
                 anim.timer = 0.0;
-                anim.frame = (anim.frame + 1_u32) % 16_u32;
+                anim.frame = (anim.frame + 1_u32) % 4_u32;
                 sp.atlas_index = anim.frame;
             }
-            tf.translation.y = 0.8 + sin(t * 2.5 + anim.bob_phase) * 0.25;
-            sp.color = mix(vec4(0.4, 0.9, 1.0, 1.0), vec4(1.0, 0.45, 0.85, 1.0), 0.5 + 0.5 * sin(t + anim.bob_phase));
-        });
-
-    query(uni: &mut ShaderUniforms)
-        .with<ShaderSpriteQuad>()
-        .update(|(uni)| {
-            let col = ((t * 4.0) as u32 % 4_u32) as f32;
-            uni.params[0].x = col;
-            uni.params[2].x = max(0.0, sin(t * 5.0) * 0.35);
-            uni.params[2].z = t;
+            tf.translation.y = 20.0 + sin(t * 2.6 + anim.bob_phase) * 24.0;
+            tf.rotation = math::quat_from_euler(vec3(0.0, 0.0, sin(t * 1.8 + anim.bob_phase) * 0.16));
+            sp.color = mix(vec4(0.85, 0.96, 1.0, 1.0), vec4(1.0, 0.78, 0.96, 1.0), 0.5 + 0.5 * sin(t + anim.bob_phase));
         });
 
     query(wt: &mut WorldText)
         .with<StatusBanner>()
         .update(|(wt)| {
-            wt.color = mix(vec4(0.35, 0.92, 1.0, 1.0), vec4(1.0, 0.85, 0.35, 1.0), 0.5 + 0.5 * cos(t * 2.0));
+            wt.color = mix(vec4(0.28, 0.94, 1.0, 1.0), vec4(1.0, 0.76, 0.32, 1.0), 0.5 + 0.5 * cos(t * 2.0));
         });
 }
 

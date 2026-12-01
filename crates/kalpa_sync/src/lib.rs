@@ -602,7 +602,6 @@ pub struct KalpaHidden;
     feature = "bevy_pbr",
     feature = "bevy_light",
     feature = "bevy_camera",
-    feature = "bevy_post_process",
     feature = "bevy_gltf",
     feature = "bevy_animation",
     feature = "bevy_sprite",
@@ -628,8 +627,6 @@ struct KalpaSceneSyncParams<'w, 's> {
     light: sync::LightSyncParams<'w, 's>,
     #[cfg(feature = "bevy_camera")]
     camera: sync::CameraSyncParams<'w, 's>,
-    #[cfg(feature = "bevy_post_process")]
-    post_process: post_process::PostProcessSyncParams<'w, 's>,
     #[cfg(feature = "bevy_gltf")]
     gltf: gltf::GltfSyncParams<'w, 's>,
     #[cfg(feature = "bevy_animation")]
@@ -653,7 +650,6 @@ struct KalpaSceneSyncParams<'w, 's> {
     feature = "bevy_pbr",
     feature = "bevy_light",
     feature = "bevy_camera",
-    feature = "bevy_post_process",
     feature = "bevy_gltf",
     feature = "bevy_animation",
     feature = "bevy_sprite",
@@ -681,9 +677,6 @@ fn sync_kalpa_scene(mut params: KalpaSceneSyncParams) {
     #[cfg(feature = "bevy_camera")]
     params.camera.sync(&mut params.commands);
 
-    #[cfg(feature = "bevy_post_process")]
-    params.post_process.sync(&mut params.commands);
-
     #[cfg(feature = "bevy_gltf")]
     params.gltf.sync(&mut params.commands, server);
 
@@ -704,6 +697,14 @@ fn sync_kalpa_scene(mut params: KalpaSceneSyncParams) {
 
     #[cfg(feature = "bevy_camera_controller")]
     params.camera_controller.sync(&mut params.commands);
+}
+
+#[cfg(feature = "bevy_post_process")]
+fn sync_kalpa_post_process(
+    mut commands: Commands,
+    mut post_process: post_process::PostProcessSyncParams,
+) {
+    post_process.sync(&mut commands);
 }
 
 /// Unconditional UI-agnostic entity event queued by host sync plugins (`bevy_ui`/`bevy_feathers`
@@ -806,7 +807,6 @@ impl Plugin for KalpaSyncPlugin {
             feature = "bevy_pbr",
             feature = "bevy_light",
             feature = "bevy_camera",
-            feature = "bevy_post_process",
             feature = "bevy_gltf",
             feature = "bevy_animation",
             feature = "bevy_sprite",
@@ -816,6 +816,15 @@ impl Plugin for KalpaSyncPlugin {
             feature = "bevy_camera_controller"
         ))]
         app.add_systems(PostUpdate, sync_kalpa_scene);
+
+        #[cfg(feature = "bevy_post_process")]
+        app.add_systems(PostUpdate, sync_kalpa_post_process.after(sync_kalpa_scene));
+
+        #[cfg(all(feature = "bevy_gltf", feature = "bevy_animation"))]
+        app.add_systems(
+            PostUpdate,
+            animation::sync_gltf_scene_animations.after(sync_kalpa_scene),
+        );
 
         #[cfg(feature = "bevy_text")]
         app.add_systems(

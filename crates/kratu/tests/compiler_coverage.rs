@@ -169,7 +169,7 @@ remove<OptComp>(Entity::from_raw(0_u32));
 
 #[test]
 fn lint_covers_all_14_rules_overrides_and_broken_syntax() {
-    assert_eq!(ALL_LINTS.len(), 15);
+    assert_eq!(ALL_LINTS.len(), 14);
     for rule in ALL_LINTS {
         assert_eq!(find_lint_rule(rule.code), Some(rule));
         assert_eq!(find_lint_rule(&rule.code.to_ascii_lowercase()), Some(rule));
@@ -177,7 +177,7 @@ fn lint_covers_all_14_rules_overrides_and_broken_syntax() {
     }
     assert!(find_lint_rule("W9999").is_none());
 
-    // W0101 (>300 lines), W0102 (unused decl), W0103 (spawn in for loop), W0104 (>64B dense comp)
+    // W0102 (unused decl), W0103 (spawn in for loop), W0104 (>64B dense comp); >300 lines emits no W0101
     let mut long_src = String::from(
         "module demo::w01xx;\n\
          component UnusedComp { a: f32 = 1.0 }\n\
@@ -195,7 +195,7 @@ fn lint_covers_all_14_rules_overrides_and_broken_syntax() {
     }
     let w01_rep = lint_kratu(&long_src, &HostSchema::default(), &LintConfig::default());
     let w01_codes: Vec<&str> = w01_rep.diagnostics.iter().map(|d| d.code).collect();
-    assert!(w01_codes.contains(&"W0101"), "{w01_codes:?}");
+    assert!(!w01_codes.contains(&"W0101"), "{w01_codes:?}");
     assert!(w01_codes.contains(&"W0102"), "{w01_codes:?}");
     assert!(w01_codes.contains(&"W0103"), "{w01_codes:?}");
     assert!(w01_codes.contains(&"W0104"), "{w01_codes:?}");

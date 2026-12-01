@@ -166,7 +166,7 @@ Prove termination, type safety, `#[repr(C)]` POD binary compatibility with Bevy,
 
 [`crates/kratu/src/sema/mod.rs`](../crates/kratu/src/sema/mod.rs) executes five linear passes against `HostSchema`:
 
-1. **Module & Script-Size Lint:** Binds the module name and emits `W0101` if the file exceeds the soft script-size lint threshold.
+1. **Module Name Extraction:** Binds the module name from the `module` declaration.
 2. **Pass 1 (`collect_pass_1`):** Collects shallow declarations (`use`, `extern`, `tag`, `relation`, `enum`, `state`/`substate`, `fsm` headers, `sys` names).
 3. **Pass 2 (`collect_pass_2`):** Dependency-ordered POD layout & constant solving (`const` → `struct` → `component`/`resource`/`event`/`message` → `require(...)` → helper `fn` signatures).
    - **Layout solver ([`layout.rs`](../crates/kratu/src/sema/layout.rs)):** Places fields in declaration order using C alignment (`align_up(offset, field.align)`), inserting explicit zeroed `_kalpa_pad_N` fields and computing canonical 64-bit FNV-1a `schema_hash` (which ignores `@meta` and padding).

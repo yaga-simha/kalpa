@@ -6,6 +6,7 @@ module stress::stress_par_swarm;
 
 use kalpa::prelude;
 
+extern component PostProcessParams;
 extern fn ease::cubic_in_out(t: f32) -> f32;
 extern fn ease::smoothstep(t: f32) -> f32;
 
@@ -38,8 +39,14 @@ fn swarm_orbit_pos(t: f32, phase: f32, radius: f32, speed: f32) -> vec3 {
 sys spawn_swarm {
     spawn {
         EntityName("swarm_cam"),
-        Transform { translation: vec3(0.0, 14.0, 18.0), rotation: math::quat_from_euler(vec3(-0.65, 0.0, 0.0)) },
-        CameraParams { clear_color: vec4(0.02, 0.03, 0.06, 1.0) },
+        Transform { translation: vec3(0.0, 12.0, 16.5), rotation: math::quat_from_euler(vec3(-0.58, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.012, 0.016, 0.036, 1.0), fov_deg: 46.0, hdr: 1_u8 },
+        PostProcessParams { bloom_intensity: 0.36, bloom_threshold: 0.72, tonemapping: 5_u8, bloom_enabled: 1_u8 },
+    };
+    spawn {
+        EntityName("swarm_key_light"),
+        Transform { translation: vec3(0.0, 8.0, 0.0) },
+        LightParams { kind: 0_u8, color: vec4(0.32, 0.85, 1.0, 1.0), intensity: 600000.0, range: 40.0, shadows_enabled: 0_u8 },
     };
     spawn_batch(0..SWARM_COUNT, |i| {
         SwarmAgent,
@@ -51,8 +58,13 @@ sys spawn_swarm {
             active: true,
         },
         Transform { translation: vec3(0.0, 0.5, 0.0) },
-        MeshSource { kind: 1_u8, dims: vec4(0.18, 0.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.2, 0.85, 1.0, 1.0), metallic: 0.3, roughness: 0.25 },
+        MeshSource { kind: 1_u8, dims: vec4(0.20, 0.0, 0.0, 0.0) },
+        SurfaceParams {
+            base_color: if i % 3_u32 == 0_u32 { vec4(0.18, 0.90, 1.0, 1.0) } else { vec4(0.45, 0.55, 1.0, 1.0) },
+            emissive: if i % 3_u32 == 0_u32 { vec4(0.18, 1.45, 2.2, 1.0) } else { vec4(0.55, 0.35, 1.65, 1.0) },
+            metallic: 0.35,
+            roughness: 0.18,
+        },
     });
 }
 
@@ -85,7 +97,9 @@ sys par_swarm_10pct_dirty(time: &FrameTime) {
         .filter(|c| (c.ag.idx % 10_u32) == 0_u32)
         .probe("swarm_10pct")
         .update(|c| {
-            c.surf.base_color = mix(vec4(0.15, 0.85, 1.0, 1.0), vec4(1.0, 0.35, 0.72, 1.0), w);
+            let col = mix(vec4(0.15, 0.92, 1.0, 1.0), vec4(1.0, 0.35, 0.72, 1.0), w);
+            c.surf.base_color = col;
+            c.surf.emissive = col * 2.6;
             c.surf.roughness = clamp(0.15 + w * 0.65, 0.1, 0.9);
         });
 }

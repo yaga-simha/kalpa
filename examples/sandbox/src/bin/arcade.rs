@@ -28,9 +28,10 @@ use bevy::feathers::{
     controls::{ButtonVariant, FeathersButton},
     display::{caption, label, label_small},
     rounded_corners::RoundedCorners,
-    theme::ThemeBackgroundColor,
+    theme::{ThemeBackgroundColor, ThemeBorderColor},
     tokens,
 };
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::input_focus::InputFocus;
 use bevy::log::{BoxedLayer, LogPlugin};
 use bevy::prelude::*;
@@ -38,8 +39,9 @@ use bevy::ui_widgets::Activate;
 use kalpa::KalpaDefaultPlugins;
 use kalpa::abi::{InlineStr, LOG_LEVEL_ERROR, LOG_LEVEL_WARN};
 use kalpa::runtime::{
-    CameraParams, EntityName, KalpaDespawnOnExit, KalpaLogLayer, LightParams, LogRingBuffer,
-    MeshSource, SimTransport, SurfaceParams,
+    AmbientParams, CameraParams, EntityName, KalpaDespawnOnExit, KalpaLogLayer, LightParams,
+    LogRingBuffer, MeshSource, PostProcessParams, ShaderUniforms, SimTransport, SurfaceAssets,
+    SurfaceParams,
 };
 #[cfg(feature = "kratu-jit")]
 use kalpa::runtime::{KalpaModuleAsset, KalpaWorldExt, KratuAssetRegistry};
@@ -51,10 +53,10 @@ const DEFAULT_CARTRIDGE_INDEX: usize = 14;
 const SLOTS_PER_PAGE: usize = 8;
 
 /// Maximum log tail lines shown in the bottom status bar.
-const STATUS_LOG_TAIL_LINES: usize = 3;
+const STATUS_LOG_TAIL_LINES: usize = 2;
 
 /// Maximum characters displayed per log line in the compact HUD bar.
-const MAX_LOG_LINE_CHARS: usize = 132;
+const MAX_LOG_LINE_CHARS: usize = 148;
 
 /// Relative asset path for the live-replaced texture (`F11`).
 const LIVE_TEX_REL: &str = "textures/clm_aether.png";
@@ -226,6 +228,7 @@ struct CartridgeSpec {
     hotpatch_from: &'static str,
     hotpatch_to: &'static str,
     needs_host_3d_cam: bool,
+    needs_host_floor: bool,
 }
 
 /// Complete 25-entry runnable catalog covering all 28 `.kratu` scripts under
@@ -243,6 +246,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "const BASE_SPEED: f32 = 1.6;",
         hotpatch_to: "const BASE_SPEED: f32 = 3.2;",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -255,6 +259,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -267,6 +272,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -279,6 +285,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -291,30 +298,33 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "const COLOR_HI: vec4 = vec4(0.98, 0.36, 0.68, 1.0);",
         hotpatch_to: "const COLOR_HI: vec4 = vec4(1.0, 0.85, 0.22, 1.0);",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
-        title: "06 3D PBR & Camera",
+        title: "06 PBR & Sky IBL",
         module_name: "features::pbr_camera_3d",
         script_path: "scripts/features/06_3d_pbr_camera.kratu",
         preload_paths: &[],
-        controls_hint: "V: Toggle Aux Ortho Camera | PBR, Bloom, AgX, Fog, Lights",
+        controls_hint: "L: Cycle Sky Mood | V: Toggle Ortho Cam | ToyCar + ShaderBall + IridescenceLamp",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
-        title: "07 Custom Shaders",
+        title: "07 .wesl Shader Lab",
         module_name: "features::custom_shaders",
         script_path: "scripts/features/07_custom_shaders.kratu",
         preload_paths: &[],
-        controls_hint: "neon_grid + hologram + plasma_core + toon_rim + live_fx (.wesl)",
+        controls_hint: "Space: Ripple Wave | F11: Hot-swap live_fx.wesl + skins | Gerstner + Aurora",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
-        needs_host_3d_cam: true,
+        needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -322,11 +332,12 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         module_name: "features::sprites_text_2d",
         script_path: "scripts/features/08_2d_sprites_text.kratu",
         preload_paths: &[],
-        controls_hint: "2D Camera, SpriteParams/SpriteAssets, WorldText, sprite_2d.wesl",
+        controls_hint: "2D Camera, 256px Sprite Atlases, WorldText, live animations",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -334,11 +345,12 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         module_name: "features::audio_input_picking",
         script_path: "scripts/features/09_audio_input_picking.kratu",
         preload_paths: &[],
-        controls_hint: "Space/Click: Audio + Picking observers (pointer_click/over/out)",
+        controls_hint: "WASD: Move | Click targets: Impulse + SFX | Space: Pulse | M: Mute",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -346,11 +358,12 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         module_name: "features::physics_avian3d",
         script_path: "scripts/features/10_physics_avian3d.kratu",
         preload_paths: &[],
-        controls_hint: "BodyCollider, Impulses, CollisionHit, avian::raycast & shapecast",
+        controls_hint: "Space: Launch | Right Arrow: Push | Shift: Low-G | Ray & Shapecast",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -358,11 +371,12 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         module_name: "features::ui_layout",
         script_path: "scripts/features/11_ui_layout.kratu",
         preload_paths: &[],
-        controls_hint: "UiLayout flex/grid, UiPool, gradients, shadows, ui_badge.wesl",
+        controls_hint: "Hover/Click Cards, Scroll Pane | Flex/Grid, Gradients, ui_badge.wesl",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -370,11 +384,12 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         module_name: "features::feathers_widgets",
         script_path: "scripts/features/12_feathers_widgets.kratu",
         preload_paths: &[],
-        controls_hint: "Buttons, sliders, toggles, tabs, dialog, swatches, theme tokens",
+        controls_hint: "Interactive Feathers Deck: Buttons, Sliders, Swatches, Theme Tokens",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
@@ -387,67 +402,73 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Features,
-        title: "14 glTF & Animation",
+        title: "14 glTF Sanctuary",
         module_name: "features::gltf_animation",
         script_path: "scripts/features/14_gltf_animation.kratu",
         preload_paths: &[],
-        controls_hint: "SceneSource, AnimPlayback, InputSnapshot gamepad/gilrs",
+        controls_hint: "1/2/3 or N: Fox Clips | Space: Pause | A/D: Turn | Fox + CesiumMan + Ocean",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
-        needs_host_3d_cam: true,
+        needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     // --- Combined Projects (4 projects spanning 6 files) ---
     CartridgeSpec {
         category: ExampleCategory::Combined,
-        title: "Physics + UI Sandbox",
+        title: "Solstice Cove (Ocean)",
         module_name: "combined::physics_ui_sandbox",
         script_path: "scripts/combined/physics_ui_sandbox.kratu",
         preload_paths: &[],
-        controls_hint: "Click crates to impulse | Live Feathers HUD controls physics & PBR",
+        controls_hint: "Click buoys | Space: Tsunami | E: Fire Cannon | T: Solar Orbit | Right Inspector",
         hotpatch_label: "ACCENT_CYAN -> Emerald",
         hotpatch_from: "const ACCENT_CYAN: vec4 = vec4(0.18, 0.84, 1.0, 1.0);",
         hotpatch_to: "const ACCENT_CYAN: vec4 = vec4(0.18, 0.96, 0.62, 1.0);",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Combined,
-        title: "Tactical FSM + HUD",
+        title: "Ironclad Bastion FSM",
         module_name: "combined::tactical_fsm_hud",
         script_path: "scripts/combined/tactical_fsm_hud.kratu",
         preload_paths: &[],
-        controls_hint: "States/SubStates, FSM squads, @prefab rigs, Feathers HUD, audio",
+        controls_hint: "Enter / Deploy Squad | Click Boss or Strike Pulse | Coastal Harbor Siege",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Combined,
-        title: "2D Arcade Shader+Audio",
+        title: "Neon Interceptor 2D",
         module_name: "combined::arcade_2d_shader_audio",
         script_path: "scripts/combined/arcade_2d_shader_audio.kratu",
         preload_paths: &[],
-        controls_hint: "WASD/Arrows + Space: 2D sprites, retro_crt_bg.wesl, HUD, audio",
+        controls_hint: "Enter: Launch | A/D or Arrows: Move | Space: Fire Laser | R: Restart",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Combined,
-        title: "Multi-Module World (3-file)",
+        title: "Aether Observatory DAG",
         module_name: "combined::multi_module_world_ui",
         script_path: "scripts/combined/multi_module_world_ui.kratu",
         preload_paths: &[],
-        controls_hint: "3-file use DAG: core (Avian3D) -> fx (.wesl/post) -> ui (Feathers)",
+        controls_hint: "3-file use DAG: Core (Physics) -> FX (Shaders) -> UI (Right HUD)",
         hotpatch_label: "",
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     // --- Stress Tests (7 scripts) ---
     CartridgeSpec {
@@ -461,6 +482,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "const SWARM_COUNT: u32 = 256;",
         hotpatch_to: "const SWARM_COUNT: u32 = 512;",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Stress,
@@ -473,6 +495,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Stress,
@@ -485,6 +508,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "const TARGET_CHAIN_DEPTH: u32 = 12;",
         hotpatch_to: "const TARGET_CHAIN_DEPTH: u32 = 18;",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Stress,
@@ -497,6 +521,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Stress,
@@ -509,6 +534,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
     CartridgeSpec {
         category: ExampleCategory::Stress,
@@ -521,6 +547,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: true,
+        needs_host_floor: true,
     },
     CartridgeSpec {
         category: ExampleCategory::Stress,
@@ -533,6 +560,7 @@ const CARTRIDGES: [CartridgeSpec; 25] = [
         hotpatch_from: "",
         hotpatch_to: "",
         needs_host_3d_cam: false,
+        needs_host_floor: false,
     },
 ];
 
@@ -565,9 +593,55 @@ const DISK_PRESETS: [DiskPreset; 3] = [
 #[derive(Component, Copy, Clone, Default)]
 struct ArcadeHostEntity;
 
-/// Marker on the root container of the collapsible Studio HUD (`Tab` toggles visibility).
+/// Marker on the collapsible left Catalog drawer (`Tab` or Catalog button toggles visibility).
 #[derive(Component, Copy, Clone, Default)]
 struct ArcadeHudRoot;
+
+/// Marker on the studio fallback floor for subtle shader time animation.
+#[derive(Component, Copy, Clone, Default)]
+struct StudioFallbackFloor;
+
+/// Identifies a prev/next global example cycle button (`-1` or `+1`) in the top toolbar.
+#[derive(Component, Copy, Clone, Default)]
+struct CycleExampleButton(i32);
+
+/// Smooth studio 3D Orbit / Pan / Zoom camera state attached automatically to any active `Camera3d`.
+#[derive(Resource)]
+struct StudioOrbitCam {
+    attached_cam: Option<Entity>,
+    focus: Vec3,
+    target_focus: Vec3,
+    yaw: f32,
+    pitch: f32,
+    radius: f32,
+    target_yaw: f32,
+    target_pitch: f32,
+    target_radius: f32,
+    initial_focus: Vec3,
+    initial_yaw: f32,
+    initial_pitch: f32,
+    initial_radius: f32,
+}
+
+impl Default for StudioOrbitCam {
+    fn default() -> Self {
+        Self {
+            attached_cam: None,
+            focus: Vec3::new(0.0, 1.0, 0.0),
+            target_focus: Vec3::new(0.0, 1.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.36,
+            radius: 9.0,
+            target_yaw: 0.0,
+            target_pitch: 0.36,
+            target_radius: 9.0,
+            initial_focus: Vec3::new(0.0, 1.0, 0.0),
+            initial_yaw: 0.0,
+            initial_pitch: 0.36,
+            initial_radius: 9.0,
+        }
+    }
+}
 
 /// Identifies a category filter tab button in the left drawer.
 #[derive(Component, Copy, Clone, Default)]
@@ -742,18 +816,42 @@ fn resolve_assets_dir() -> Option<PathBuf> {
     None
 }
 
-/// Resolves `--example <name|idx>` or `--cartridge <idx>`, plus `--list` mode.
+/// Resolves `--example <name|idx>` or `--cartridge <idx>`, plus `--list`.
+#[cfg(test)]
 fn parse_cli_selection<I>(iter: I) -> (usize, bool)
+where
+    I: IntoIterator<Item = String>,
+{
+    let (idx, list_only, _) = parse_cli_options(iter);
+    (idx, list_only)
+}
+
+fn parse_cli_options<I>(iter: I) -> (usize, bool, Option<PathBuf>)
 where
     I: IntoIterator<Item = String>,
 {
     let mut args = iter.into_iter();
     let mut selected = DEFAULT_CARTRIDGE_INDEX;
     let mut list_only = false;
+    let mut capture_dir = None;
 
     while let Some(arg) = args.next() {
         if arg == "--list" {
             list_only = true;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--capture-tour=") {
+            if !val.is_empty() {
+                capture_dir = Some(PathBuf::from(val));
+            }
+            continue;
+        }
+        if arg == "--capture-tour" {
+            if let Some(val) = args.next()
+                && !val.is_empty()
+            {
+                capture_dir = Some(PathBuf::from(val));
+            }
             continue;
         }
         let query = if let Some(val) = arg.strip_prefix("--example=") {
@@ -785,7 +883,7 @@ where
             }
         }
     }
-    (selected, list_only)
+    (selected, list_only, capture_dir)
 }
 
 fn print_catalog() {
@@ -805,7 +903,7 @@ fn print_catalog() {
 }
 
 fn main() {
-    let (initial_cartridge, list_only) = parse_cli_selection(env::args().skip(1));
+    let (initial_cartridge, list_only, capture_dir) = parse_cli_options(env::args().skip(1));
     if list_only {
         print_catalog();
         return;
@@ -862,6 +960,8 @@ fn main() {
     })
     .init_resource::<HudVisibility>()
     .init_resource::<DiskMutationGuard>()
+    .init_resource::<StudioOrbitCam>()
+    .insert_resource(CaptureTourState::new(capture_dir))
     .add_systems(
         Startup,
         (setup_host_camera, setup_arcade_hud, load_default_cartridge),
@@ -874,9 +974,130 @@ fn main() {
             sync_hud_visibility.after(handle_arcade_hotkeys),
             sync_browser_buttons,
             refresh_hud_status_text,
+            drive_studio_orbit_camera,
+            animate_fallback_floor,
+            drive_capture_tour,
         ),
     )
     .run();
+}
+
+#[derive(Resource)]
+struct CaptureTourState {
+    dir: Option<PathBuf>,
+    queue: Vec<usize>,
+    step: usize,
+    frames_in_step: u32,
+    captured: bool,
+}
+
+impl CaptureTourState {
+    fn new(dir: Option<PathBuf>) -> Self {
+        let queue = if dir.is_some() {
+            if let Ok(only) = env::var("KALPA_TOUR_ONLY")
+                && let Ok(i) = only.parse::<usize>()
+            {
+                vec![i.min(CARTRIDGES.len() - 1)]
+            } else {
+                // Start on default (14), then test every Feat (0..14), rest of Comb (15..18), and Stress (18..25)
+                let mut q = vec![DEFAULT_CARTRIDGE_INDEX];
+                for i in 0..CARTRIDGES.len() {
+                    if i != DEFAULT_CARTRIDGE_INDEX {
+                        q.push(i);
+                    }
+                }
+                q
+            }
+        } else {
+            Vec::new()
+        };
+        Self {
+            dir,
+            queue,
+            step: 0,
+            frames_in_step: 0,
+            captured: false,
+        }
+    }
+}
+
+type TourCameraQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Camera,
+        Has<Camera3d>,
+        Has<Camera2d>,
+        Has<ArcadeHostEntity>,
+        Option<&'static Transform>,
+    ),
+>;
+
+#[allow(clippy::too_many_arguments)]
+fn drive_capture_tour(
+    mut tour: ResMut<CaptureTourState>,
+    active: Res<ActiveCartridge>,
+    mut commands: Commands,
+    mut exit: MessageWriter<bevy::app::AppExit>,
+    cams: TourCameraQuery,
+    meshes: Query<(), With<Mesh3d>>,
+    world_assets: Query<(), With<bevy::world_serialization::WorldAssetRoot>>,
+) {
+    let Some(dir) = tour.dir.clone() else {
+        return;
+    };
+    if tour.step >= tour.queue.len() {
+        if tour.frames_in_step >= 10 {
+            exit.write(bevy::app::AppExit::Success);
+        }
+        tour.frames_in_step += 1;
+        return;
+    }
+
+    tour.frames_in_step += 1;
+    let idx = tour.queue[tour.step];
+    let spec = &CARTRIDGES[idx];
+
+    if tour.frames_in_step == 35 && !tour.captured {
+        tour.captured = true;
+        let _ = fs::create_dir_all(&dir);
+        let cam_summary: Vec<String> = cams
+            .iter()
+            .map(|(e, c, is3d, is2d, host, tf)| {
+                let pos = tf.map_or(Vec3::ZERO, |t| t.translation);
+                format!(
+                    "{e:?}(3d={is3d},2d={is2d},host={host},act={},ord={},pos=[{:.1},{:.1},{:.1}])",
+                    c.is_active, c.order, pos.x, pos.y, pos.z
+                )
+            })
+            .collect();
+        bevy::log::info!(
+            target: "kalpa::tour",
+            step = tour.step,
+            idx,
+            active_idx = active.index,
+            title = spec.title,
+            meshes = meshes.iter().count(),
+            world_assets = world_assets.iter().count(),
+            cams = %cam_summary.join(" | "),
+            "Tour frame diagnostics"
+        );
+        let safe_name = spec
+            .module_name
+            .replace("::", "_");
+        let out_path = dir.join(format!("{:02}_{safe_name}.png", idx));
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(bevy::render::view::screenshot::save_to_disk(out_path));
+    } else if tour.frames_in_step >= 45 {
+        tour.step += 1;
+        tour.frames_in_step = 0;
+        tour.captured = false;
+        if let Some(&next_idx) = tour.queue.get(tour.step) {
+            commands.queue(move |world: &mut World| switch_cartridge(world, next_idx));
+        }
+    }
 }
 
 // ============================================================================
@@ -889,29 +1110,156 @@ fn setup_host_camera(mut commands: Commands) {
         Camera2d,
         Camera {
             order: 100,
-            clear_color: ClearColorConfig::None,
+            // Clear this overlay camera's own main texture to transparent black (0,0,0,0) every frame
+            // so it never leaks stale/uninitialized SDR pixels over HDR (`Rgba16Float`) 3D scene cameras.
+            // Because `order: 100` sorts above scene cameras (`order: 0`), Bevy's upscaling pass
+            // automatically alpha-blends this transparent UI layer over the swapchain.
+            clear_color: ClearColorConfig::Custom(Color::NONE),
             ..default()
         },
+        bevy::camera::visibility::RenderLayers::layer(31),
         IsDefaultUiCamera,
     ));
 }
 
-fn spawn_fallback_3d_stage(world: &mut World) {
+fn spawn_fallback_3d_stage(world: &mut World, with_floor: bool) {
+    if let Some(mut amb) = world.get_resource_mut::<AmbientParams>() {
+        amb.color = [0.22, 0.30, 0.48, 1.0];
+        amb.brightness = 240.0;
+    }
+
     world.spawn((
         EntityName(InlineStr::from_str_trunc("StudioFallbackCam")),
-        CameraParams::default(),
-        Transform::from_xyz(0.0, 4.2, 8.5).looking_at(Vec3::ZERO, Vec3::Y),
+        CameraParams {
+            clear_color: [0.018, 0.024, 0.044, 1.0],
+            fov_deg: 44.0,
+            hdr: 1,
+            ..Default::default()
+        },
+        PostProcessParams {
+            bloom_intensity: 0.22,
+            bloom_threshold: 0.90,
+            fog_color: [0.018, 0.024, 0.044, 1.0],
+            fog_start: 14.0,
+            fog_end: 42.0,
+            fog_density: 0.012,
+            tonemapping: 5, // AgX
+            bloom_enabled: 1,
+            fog_mode: 0,
+            sky_mode: 2, // Deep Twilight Atmospheric Scattering + Real-Time Sky IBL!
+        },
+        Transform::from_xyz(0.0, 4.0, 8.8).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
     ));
+
+    // Warm golden-hour studio directional light calibrated for physical Atmosphere (sky_mode: 2)
     world.spawn((
         EntityName(InlineStr::from_str_trunc("StudioFallbackSun")),
         LightParams {
             kind: 1,
-            color: [1.0, 0.98, 0.94, 1.0],
-            intensity: 4800.0,
+            color: [1.0, 0.92, 0.80, 1.0],
+            intensity: 78_000.0,
+            shadows_enabled: 1,
             ..Default::default()
         },
-        Transform::from_xyz(5.0, 9.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(8.5, 9.5, 9.5).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+
+    // Cool electric-cyan rim accent light
+    world.spawn((
+        EntityName(InlineStr::from_str_trunc("StudioFallbackRim")),
+        LightParams {
+            kind: 0,
+            color: [0.22, 0.86, 1.0, 1.0],
+            intensity: 3_600_000.0,
+            range: 34.0,
+            shadows_enabled: 0,
+            ..Default::default()
+        },
+        Transform::from_xyz(-5.5, 4.4, 4.5),
+    ));
+
+    // Warm amber-rose fill accent light
+    world.spawn((
+        EntityName(InlineStr::from_str_trunc("StudioFallbackFill")),
+        LightParams {
+            kind: 0,
+            color: [1.0, 0.56, 0.34, 1.0],
+            intensity: 2_600_000.0,
+            range: 30.0,
+            shadows_enabled: 0,
+            ..Default::default()
+        },
+        Transform::from_xyz(5.5, 3.2, 4.0),
+    ));
+
+    if with_floor {
+        // Calm shimmering twilight reflecting sea spanning to the full horizon (540m x 540m)
+        world.spawn((
+            EntityName(InlineStr::from_str_trunc("StudioFallbackFloor")),
+            StudioFallbackFloor,
+            MeshSource {
+                kind: 2, // Subdivided Plane3d
+                dims: [540.0, 112.0, 540.0, 0.0],
+                ..Default::default()
+            },
+            SurfaceParams {
+                base_color: [0.02, 0.06, 0.14, 1.0],
+                metallic: 0.15,
+                roughness: 0.10,
+                ..Default::default()
+            },
+            ShaderUniforms {
+                params: [
+                    [0.0, 0.12, 0.85, 0.28],
+                    [0.002, 0.014, 0.038, 1.0],
+                    [0.008, 0.11, 0.17, 1.0],
+                    [0.42, 0.24, 0.87, 3.0],
+                    [0.03, 0.07, 0.22, 1.0],
+                    [0.46, 0.24, 0.32, 1.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                ],
+            },
+            SurfaceAssets {
+                vert_shader: InlineStr::from_str_trunc("shaders/ocean_water_vert.wesl"),
+                frag_shader: InlineStr::from_str_trunc("shaders/ocean_water_frag.wesl"),
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, -0.32, 0.0),
+        ));
+
+        // Sleek dark obsidian architectural turntable platform with brushed brass trim
+        world.spawn((
+            EntityName(InlineStr::from_str_trunc("StudioFallbackDeck")),
+            MeshSource {
+                kind: 3, // Cylinder
+                dims: [4.4, 0.30, 0.0, 0.0],
+                ..Default::default()
+            },
+            SurfaceParams {
+                base_color: [0.045, 0.052, 0.068, 1.0],
+                metallic: 0.32,
+                roughness: 0.18,
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, -0.17, 0.0),
+        ));
+        world.spawn((
+            EntityName(InlineStr::from_str_trunc("StudioFallbackTrim")),
+            MeshSource {
+                kind: 3, // Cylinder
+                dims: [4.54, 0.16, 0.0, 0.0],
+                ..Default::default()
+            },
+            SurfaceParams {
+                base_color: [0.76, 0.58, 0.30, 1.0],
+                metallic: 0.88,
+                roughness: 0.24,
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, -0.22, 0.0),
+        ));
+    }
 }
 
 fn load_default_cartridge(
@@ -924,7 +1272,8 @@ fn load_default_cartridge(
     let idx = active.index.min(CARTRIDGES.len() - 1);
     let spec = &CARTRIDGES[idx];
     if spec.needs_host_3d_cam {
-        commands.queue(spawn_fallback_3d_stage);
+        let with_floor = spec.needs_host_floor;
+        commands.queue(move |world: &mut World| spawn_fallback_3d_stage(world, with_floor));
     }
     #[cfg(feature = "kratu-jit")]
     {
@@ -976,30 +1325,42 @@ fn setup_arcade_hud(mut commands: Commands) {
         }
         Pickable::IGNORE
         ArcadeHostEntity
-        ArcadeHudRoot
         Children [
-            // Left Drawer: Category Tabs + Paged Catalog Selector
+            // Sleek Top Studio Bar (full width, 46px high — never overlaps center or right script HUDs)
             Node {
                 position_type: PositionType::Absolute,
-                left: px(12),
-                top: px(12),
-                width: px(244),
-                padding: UiRect::all(px(10)),
-                flex_direction: FlexDirection::Column,
-                row_gap: px(5),
-                border_radius: BorderRadius::all(px(6)),
+                left: px(0),
+                right: px(0),
+                top: px(0),
+                height: px(46),
+                padding: UiRect::axes(px(12), px(6)),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                border: UiRect::bottom(px(1)),
             }
             ThemeBackgroundColor(tokens::WINDOW_BG)
+            ThemeBorderColor(tokens::PANE_HEADER_BORDER)
             ArcadeHostEntity
             Children [
-                @label("KALPA EXAMPLES [Tab:HUD]")
-                --
+                // Left: Brand + Catalog Drawer Toggle + Category Tabs
                 Node {
                     flex_direction: FlexDirection::Row,
-                    column_gap: px(4),
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
                 }
                 ArcadeHostEntity
                 Children [
+                    @label("KALPA STUDIO")
+                    --
+                    @FeathersButton {
+                        @variant: ButtonVariant::Normal,
+                        @caption: bsn! { @caption("Catalog [Tab]") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_toggle_catalog_btn)
+                    --
                     @FeathersButton {
                         @variant: ButtonVariant::Normal,
                         @caption: bsn! { @caption("Feat") },
@@ -1023,8 +1384,98 @@ fn setup_arcade_hud(mut commands: Commands) {
                     }
                     CategoryButton(ExampleCategory::Stress)
                     on(on_select_category_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("<") },
+                        @corners: RoundedCorners::All,
+                    }
+                    CycleExampleButton(-1)
+                    on(on_cycle_example_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption(">") },
+                        @corners: RoundedCorners::All,
+                    }
+                    CycleExampleButton(1)
+                    on(on_cycle_example_btn)
                 ]
                 --
+                // Right: Compact Live Lab Transport Controls
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(5),
+                }
+                ArcadeHostEntity
+                Children [
+                    @FeathersButton {
+                        @variant: ButtonVariant::Primary,
+                        @caption: bsn! { @caption("Play/Pause") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_play_pause_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("+1") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_step_once_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Once") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_run_once_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Reset") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_reset_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Patch [F10]") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_hotpatch_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Skin [F11]") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_disk_assets_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("LKG") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_lkg_error_btn)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Restore") },
+                        @corners: RoundedCorners::All,
+                    }
+                    on(on_restore_files_btn)
+                ]
+            ]
+            --
+            // Collapsible Left Catalog Drawer (toggled via Tab or Catalog button; right side 100% clear for script HUDs!)
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(12),
+                top: px(56),
+                width: px(228),
+                padding: UiRect::all(px(10)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(5),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
+            }
+            ThemeBackgroundColor(tokens::WINDOW_BG)
+            ThemeBorderColor(tokens::PANE_HEADER_BORDER)
+            ArcadeHostEntity
+            ArcadeHudRoot
+            Children [
                 Node {
                     flex_direction: FlexDirection::Row,
                     justify_content: JustifyContent::SpaceBetween,
@@ -1040,7 +1491,7 @@ fn setup_arcade_hud(mut commands: Commands) {
                     PageButton(-1)
                     on(on_page_btn)
                     --
-                    @label_small("Page 1/1 | [/]:Cycle")
+                    @label_small("Pg 1/1 | [/]")
                     StatusTextRole::PageInfo
                     --
                     @FeathersButton {
@@ -1114,89 +1565,25 @@ fn setup_arcade_hud(mut commands: Commands) {
                 }
                 SlotButton(7)
                 on(on_select_slot_btn)
-            ]
-            --
-            // Right Drawer: Live Lab Controls
-            Node {
-                position_type: PositionType::Absolute,
-                right: px(12),
-                top: px(12),
-                width: px(218),
-                padding: UiRect::all(px(10)),
-                flex_direction: FlexDirection::Column,
-                row_gap: px(6),
-                border_radius: BorderRadius::all(px(6)),
-            }
-            ThemeBackgroundColor(tokens::WINDOW_BG)
-            ArcadeHostEntity
-            Children [
-                @label("LIVE LAB")
                 --
                 @label_small("Sim: Running | Patch: OFF")
                 StatusTextRole::Lab
-                --
-                @FeathersButton {
-                    @variant: ButtonVariant::Primary,
-                    @caption: bsn! { @caption("Play / Pause (F9)") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_play_pause_btn)
-                --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Step +1 (.)") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_step_once_btn)
-                --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Run Once (O)") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_run_once_btn)
-                --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Reset (R)") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_reset_btn)
-                --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Hot-Patch (F10)") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_hotpatch_btn)
-                --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Disk Assets (F11)") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_disk_assets_btn)
-                --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Test LKG Error") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_lkg_error_btn)
-                --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Restore Files") },
-                    @corners: RoundedCorners::All,
-                }
-                on(on_restore_files_btn)
             ]
             --
-            // Bottom Compact Status & Log Bar
+            // Compact Bottom Telemetry & Controls Dock
             Node {
                 position_type: PositionType::Absolute,
                 left: px(12),
                 right: px(12),
-                bottom: px(12),
-                padding: UiRect::all(px(10)),
+                bottom: px(10),
+                padding: UiRect::axes(px(12), px(7)),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(4),
-                border_radius: BorderRadius::all(px(6)),
+                row_gap: px(3),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
             }
             ThemeBackgroundColor(tokens::WINDOW_BG)
+            ThemeBorderColor(tokens::PANE_HEADER_BORDER)
             ArcadeHostEntity
             Children [
                 @label("Combined: Physics + UI Sandbox | Mods: 0")
@@ -1207,6 +1594,37 @@ fn setup_arcade_hud(mut commands: Commands) {
             ]
         ]
     });
+}
+
+fn on_toggle_catalog_btn(
+    _ev: On<Activate>,
+    mut hud_vis: ResMut<HudVisibility>,
+    focus: Option<ResMut<InputFocus>>,
+) {
+    clear_ui_focus(focus);
+    hud_vis.visible = !hud_vis.visible;
+}
+
+fn on_cycle_example_btn(
+    ev: On<Activate>,
+    buttons: Query<&CycleExampleButton>,
+    active: Res<ActiveCartridge>,
+    mut commands: Commands,
+    focus: Option<ResMut<InputFocus>>,
+) {
+    clear_ui_focus(focus);
+    if let Ok(btn) = buttons.get(ev.entity) {
+        let next = if btn.0 < 0 {
+            if active.index == 0 {
+                CARTRIDGES.len() - 1
+            } else {
+                active.index - 1
+            }
+        } else {
+            (active.index + 1) % CARTRIDGES.len()
+        };
+        commands.queue(move |world: &mut World| switch_cartridge(world, next));
+    }
 }
 
 /// Clears Bevy UI keyboard focus after button clicks so `Space`/`Enter` stay routed to scripts.
@@ -1545,11 +1963,10 @@ fn refresh_hud_status_text(
     scratch.header.clear();
     let _ = write!(
         &mut scratch.header,
-        "[{:02}/{}] {} ({}) | Mods: {} [{}] | {}",
+        "[{:02}/{}] {} | Mods: {} [{}] | {}  |  R-Drag/Alt+Drag: Orbit  Scroll: Zoom  C: Reset Cam",
         active.index + 1,
         CARTRIDGES.len(),
         spec.title,
-        spec.module_name,
         mod_count,
         jit_tag,
         spec.controls_hint
@@ -1622,6 +2039,153 @@ fn format_recent_logs(ring: &LogRingBuffer, out: &mut String) {
 // ============================================================================
 // 4. Simulation Transport & Example Switching
 // ============================================================================
+
+type SceneCamera3dQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static Camera, &'static mut Transform),
+    (With<Camera3d>, Without<ArcadeHostEntity>),
+>;
+
+/// Smoothly orbits, pans, and zooms any active 3D scene camera so every 3D example is interactive.
+///
+/// - Right-drag or Alt+Left-drag: 360° orbit
+/// - Middle-drag or Shift+Right-drag: screen-plane pan
+/// - Scroll wheel: smooth zoom
+/// - `C`: reset camera to the example's initial hero framing
+#[allow(clippy::too_many_arguments)]
+fn drive_studio_orbit_camera(
+    time: Res<Time>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse_motion: Res<AccumulatedMouseMotion>,
+    mouse_scroll: Res<AccumulatedMouseScroll>,
+    mut orbit: ResMut<StudioOrbitCam>,
+    mut cams: SceneCamera3dQuery,
+) {
+    // Pick the primary active 3D camera (lowest render order).
+    let mut best: Option<(Entity, i8)> = None;
+    for (ent, cam, _) in &cams {
+        if !cam.is_active {
+            continue;
+        }
+        let ord = cam.order as i8;
+        if best.is_none_or(|(_, b_ord)| ord < b_ord) {
+            best = Some((ent, ord));
+        }
+    }
+    let Some((cam_ent, _)) = best else {
+        orbit.attached_cam = None;
+        return;
+    };
+
+    let Ok((_, _, mut tf)) = cams.get_mut(cam_ent) else {
+        return;
+    };
+
+    // Capture initial authored framing whenever a new 3D camera enters the world.
+    if orbit.attached_cam != Some(cam_ent) {
+        let forward = tf.forward().as_vec3();
+        // Intersect forward ray with y = 1.0 plane (fallback to 9m ahead) for a natural orbit pivot.
+        let dist = if forward.y.abs() > 0.08 {
+            let t = (1.0 - tf.translation.y) / forward.y;
+            if (1.5..=32.0).contains(&t) { t } else { 9.0 }
+        } else {
+            tf.translation.length().clamp(4.0, 18.0)
+        };
+        let focus = tf.translation + forward * dist;
+        let offset = tf.translation - focus;
+        let radius = offset.length().max(2.0);
+        let pitch = (offset.y / radius).clamp(-0.98, 0.98).asin();
+        let yaw = offset.x.atan2(offset.z);
+
+        orbit.attached_cam = Some(cam_ent);
+        orbit.focus = focus;
+        orbit.target_focus = focus;
+        orbit.yaw = yaw;
+        orbit.pitch = pitch;
+        orbit.radius = radius;
+        orbit.target_yaw = yaw;
+        orbit.target_pitch = pitch;
+        orbit.target_radius = radius;
+        orbit.initial_focus = focus;
+        orbit.initial_yaw = yaw;
+        orbit.initial_pitch = pitch;
+        orbit.initial_radius = radius;
+        return;
+    }
+
+    let delta = mouse_motion.delta;
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let right_down = mouse_buttons.pressed(MouseButton::Right);
+    let middle_down = mouse_buttons.pressed(MouseButton::Middle);
+    let left_down = mouse_buttons.pressed(MouseButton::Left);
+
+    let mut interacted = false;
+
+    if ((right_down && !shift) || (alt && left_down)) && delta.length_squared() > 0.0 {
+        orbit.target_yaw -= delta.x * 0.0065;
+        orbit.target_pitch = (orbit.target_pitch + delta.y * 0.0055).clamp(-1.42, 1.42);
+        interacted = true;
+    } else if (middle_down || (right_down && shift)) && delta.length_squared() > 0.0 {
+        let pan_scale = orbit.target_radius * 0.0014;
+        let right_axis = tf.right().as_vec3();
+        let up_axis = tf.up().as_vec3();
+        orbit.target_focus += (-right_axis * delta.x + up_axis * delta.y) * pan_scale;
+        interacted = true;
+    }
+
+    let scroll_y = mouse_scroll.delta.y;
+    if scroll_y.abs() > 0.001 {
+        let factor = (1.0 - scroll_y * 0.08).clamp(0.75, 1.28);
+        orbit.target_radius = (orbit.target_radius * factor).clamp(2.2, 34.0);
+        interacted = true;
+    }
+
+    if keys.just_pressed(KeyCode::KeyC) {
+        orbit.target_focus = orbit.initial_focus;
+        orbit.target_yaw = orbit.initial_yaw;
+        orbit.target_pitch = orbit.initial_pitch;
+        orbit.target_radius = orbit.initial_radius;
+        interacted = true;
+    }
+
+    let settling = (orbit.yaw - orbit.target_yaw).abs() > 1e-4
+        || (orbit.pitch - orbit.target_pitch).abs() > 1e-4
+        || (orbit.radius - orbit.target_radius).abs() > 1e-3
+        || orbit.focus.distance_squared(orbit.target_focus) > 1e-5;
+
+    if !interacted && !settling {
+        return;
+    }
+
+    let dt = time.delta_secs().min(0.05);
+    let alpha = 1.0 - (-14.0 * dt).exp();
+    orbit.yaw += (orbit.target_yaw - orbit.yaw) * alpha;
+    orbit.pitch += (orbit.target_pitch - orbit.pitch) * alpha;
+    orbit.radius += (orbit.target_radius - orbit.radius) * alpha;
+    orbit.focus = orbit.focus.lerp(orbit.target_focus, alpha);
+
+    let cp = orbit.pitch.cos();
+    let offset = Vec3::new(
+        orbit.yaw.sin() * cp * orbit.radius,
+        orbit.pitch.sin() * orbit.radius,
+        orbit.yaw.cos() * cp * orbit.radius,
+    );
+    tf.translation = orbit.focus + offset;
+    tf.look_at(orbit.focus, Vec3::Y);
+}
+
+fn animate_fallback_floor(
+    time: Res<Time>,
+    mut floors: Query<&mut ShaderUniforms, With<StudioFallbackFloor>>,
+) {
+    let t = time.elapsed_secs();
+    for mut u in &mut floors {
+        u.params[0][0] = t;
+    }
+}
 
 fn toggle_pause(transport: &mut SimTransport) {
     transport.paused = !transport.paused;
@@ -1797,7 +2361,10 @@ fn switch_cartridge(world: &mut World, index: usize) {
     despawn_game_entities(world);
 
     if spec.needs_host_3d_cam {
-        spawn_fallback_3d_stage(world);
+        spawn_fallback_3d_stage(world, spec.needs_host_floor);
+    }
+    if let Some(mut orbit) = world.get_resource_mut::<StudioOrbitCam>() {
+        orbit.attached_cam = None;
     }
 
     if let Some(mut transport) = world.get_resource_mut::<SimTransport>() {
@@ -1855,7 +2422,10 @@ fn reset_active_cartridge(world: &mut World) {
     let spec = &CARTRIDGES[active_idx.min(CARTRIDGES.len() - 1)];
     despawn_game_entities(world);
     if spec.needs_host_3d_cam {
-        spawn_fallback_3d_stage(world);
+        spawn_fallback_3d_stage(world, spec.needs_host_floor);
+    }
+    if let Some(mut orbit) = world.get_resource_mut::<StudioOrbitCam>() {
+        orbit.attached_cam = None;
     }
     if let Some(mut transport) = world.get_resource_mut::<SimTransport>() {
         transport.paused = false;

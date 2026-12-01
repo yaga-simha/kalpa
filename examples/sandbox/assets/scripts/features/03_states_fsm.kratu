@@ -10,6 +10,8 @@ module features::states_fsm;
 
 use kalpa::prelude;
 
+extern component SceneSource;
+
 state MatchFlow {
     @default Staging,
     Active,
@@ -77,14 +79,32 @@ sys on_enter_staging(ledger: &mut StateLedger) {
 sys on_enter_active(ledger: &mut StateLedger) {
     ledger.phase_timer = 0.0;
     spawn {
+        EntityName("fsm_rock_left"),
+        DespawnOnExit(MatchFlow::Active),
+        Transform { translation: vec3(-3.4, -0.32, -1.8), rotation: math::quat_from_euler(vec3(0.0, 0.9, 0.0)), scale: vec3(2.2, 1.5, 2.0) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("fsm_rock_right"),
+        DespawnOnExit(MatchFlow::Active),
+        Transform { translation: vec3(3.4, -0.32, -1.8), rotation: math::quat_from_euler(vec3(0.0, -1.3, 0.0)), scale: vec3(2.4, 1.6, 2.1) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
         EntityName("state_scoped_beacon"),
         Beacon,
         DespawnOnExit(MatchFlow::Active),
         BeaconFsm::Charging,
         BeaconEnergy { charge: 0.0 },
-        Transform { translation: vec3(0.0, 0.8, 0.0) },
+        Transform { translation: vec3(0.0, 1.0, 0.0) },
         MeshSource { kind: 1, dims: vec4(0.45, 0.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.20, 0.78, 1.0, 1.0), roughness: 0.25 },
+        SurfaceParams { base_color: vec4(0.20, 0.86, 1.0, 0.25), emissive: vec4(0.16, 0.72, 1.0, 1.0), roughness: 0.18, metallic: 0.5, alpha_mode: 2_u8 },
+        children [
+            spawn {
+                Transform { translation: vec3(0.0, -0.65, 0.0), scale: vec3(3.4, 3.4, 3.4) },
+                SceneSource { scene_index: 0_u32, path: "models/iridescence_lamp.glb" },
+            },
+        ],
     };
 }
 

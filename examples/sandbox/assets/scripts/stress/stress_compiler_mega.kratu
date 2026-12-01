@@ -1,5 +1,5 @@
 // ============================================================================
-// Stress 6: Compiler, JIT & Transpiler Torture Script (<=300 lines, 0 warnings)
+// Stress 6: Compiler, JIT & Transpiler Torture Script (0 warnings)
 // ============================================================================
 @meta(title: "Stress: Compiler Mega Torture", color: "#eab308")
 module stress::stress_compiler_mega;

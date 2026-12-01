@@ -9,10 +9,20 @@ use bevy_animation::{
     transition::AnimationTransitions,
 };
 use bevy_asset::Assets;
+#[cfg(feature = "bevy_gltf")]
+use bevy_asset::{AssetServer, Handle};
 use bevy_ecs::change_detection::ContiguousRef;
+#[cfg(feature = "bevy_gltf")]
+use bevy_ecs::hierarchy::Children;
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::SystemParam;
+#[cfg(feature = "bevy_gltf")]
+use bevy_gltf::Gltf;
+#[cfg(feature = "bevy_gltf")]
+use kalpa_abi::InlineStr;
 
+#[cfg(feature = "bevy_gltf")]
+use crate::gltf::SceneSource;
 use crate::sync_util::{mutate_contiguous_at, table_has_changes};
 
 /// Animation clip playback state (`16 B`, align `4`, zero implicit padding).
@@ -84,6 +94,21 @@ fn resolve_clip_node(
     AnimationNodeIndex::new(clip_index as usize + 1)
 }
 
+#[cfg(feature = "bevy_gltf")]
+type AnimSyncQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Ref<'static, AnimPlayback>,
+        Option<&'static mut AnimationPlayer>,
+        Option<&'static mut AnimationTransitions>,
+        Option<&'static AnimationGraphHandle>,
+    ),
+    Without<SceneSource>,
+>;
+
+#[cfg(not(feature = "bevy_gltf"))]
 type AnimSyncQuery<'w, 's> = Query<
     'w,
     's,
@@ -192,3 +217,174 @@ const _: () = {
     assert!(core::mem::size_of::<AnimPlayback>() == 16);
     assert!(core::mem::align_of::<AnimPlayback>() == 4);
 };
+
+/// Internal bookkeeping component attaching a glTF [`AnimationGraph`] to a [`SceneSource`] entity's
+/// descendant [`AnimationPlayer`] once Bevy finishes instantiating the glTF scene.
+#[cfg(feature = "bevy_gltf")]
+#[derive(Component, Clone, Debug)]
+pub(crate) struct GltfAnimBinding {
+    path: InlineStr<128>,
+    gltf: Handle<Gltf>,
+    graph: Option<Handle<AnimationGraph>>,
+    nodes: Vec<AnimationNodeIndex>,
+    bound_player: Option<Entity>,
+}
+
+#[cfg(feature = "bevy_gltf")]
+fn find_descendant_animation_player(
+    root: Entity,
+    children_q: &Query<&Children>,
+    players_q: &Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
+) -> Option<Entity> {
+    let mut stack = vec![root];
+    let mut hops = 0usize;
+    while let Some(curr) = stack.pop() {
+        hops += 1;
+        if hops > 1024 {
+            break;
+        }
+        if curr != root && players_q.contains(curr) {
+            return Some(curr);
+        }
+        if let Ok(children) = children_q.get(curr) {
+            for child in children.iter() {
+                stack.push(child);
+            }
+        }
+    }
+    None
+}
+
+/// Bridges [`SceneSource`] + [`AnimPlayback`] onto the spawned glTF scene's descendant
+/// [`AnimationPlayer`], automatically constructing an [`AnimationGraph`] from the glTF's clips.
+#[cfg(feature = "bevy_gltf")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn sync_gltf_scene_animations(
+    mut commands: Commands,
+    server: Option<Res<AssetServer>>,
+    gltfs: Option<Res<Assets<Gltf>>>,
+    mut graphs: Option<ResMut<Assets<AnimationGraph>>>,
+    mut roots: Query<(
+        Entity,
+        Ref<SceneSource>,
+        Ref<AnimPlayback>,
+        Option<&mut GltfAnimBinding>,
+    )>,
+    children_q: Query<&Children>,
+    mut players_q: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
+) {
+    let (Some(server), Some(gltfs), Some(graphs)) =
+        (server.as_deref(), gltfs.as_deref(), graphs.as_deref_mut())
+    else {
+        return;
+    };
+
+    for (root_ent, src, ap, binding_opt) in &mut roots {
+        let path_str = src.path.as_str();
+        if path_str.is_empty() {
+            continue;
+        }
+
+        let Some(mut binding) = binding_opt else {
+            let gltf_handle = server.load::<Gltf>(path_str.to_owned());
+            commands.entity(root_ent).insert(GltfAnimBinding {
+                path: src.path,
+                gltf: gltf_handle,
+                graph: None,
+                nodes: Vec::new(),
+                bound_player: None,
+            });
+            continue;
+        };
+
+        if binding.path != src.path {
+            binding.path = src.path;
+            binding.gltf = server.load::<Gltf>(path_str.to_owned());
+            binding.graph = None;
+            binding.nodes.clear();
+            binding.bound_player = None;
+            continue;
+        }
+
+        if binding.graph.is_none() {
+            let Some(gltf_asset) = gltfs.get(&binding.gltf) else {
+                continue;
+            };
+            if gltf_asset.animations.is_empty() {
+                continue;
+            }
+            let (graph, nodes) =
+                AnimationGraph::from_clips(gltf_asset.animations.iter().cloned());
+            binding.graph = Some(graphs.add(graph));
+            binding.nodes = nodes;
+        }
+
+        if binding.nodes.is_empty() {
+            continue;
+        }
+
+        let mut just_bound = false;
+        let player_ent = match binding.bound_player {
+            Some(p) if players_q.contains(p) => p,
+            _ => {
+                let Some(found) =
+                    find_descendant_animation_player(root_ent, &children_q, &players_q)
+                else {
+                    continue;
+                };
+                if let Some(ref graph_handle) = binding.graph {
+                    commands
+                        .entity(found)
+                        .insert(AnimationGraphHandle(graph_handle.clone()));
+                }
+                binding.bound_player = Some(found);
+                just_bound = true;
+                found
+            }
+        };
+
+        if !just_bound && !ap.is_changed() {
+            continue;
+        }
+
+        let clip_idx = (ap.clip_index as usize) % binding.nodes.len();
+        let node = binding.nodes[clip_idx];
+        let repeat = if ap.repeat != 0 {
+            RepeatAnimation::Forever
+        } else {
+            RepeatAnimation::Never
+        };
+        let transition_dur = if just_bound {
+            Duration::ZERO
+        } else {
+            safe_transition_duration(ap.transition_secs)
+        };
+
+        if let Ok((mut player, transitions_opt)) = players_q.get_mut(player_ent) {
+            if let Some(mut transitions) = transitions_opt {
+                let is_different = transitions.get_main_animation() != Some(node);
+                let active = if is_different {
+                    transitions.play(&mut player, node, transition_dur)
+                } else {
+                    player.play(node)
+                };
+                active.set_speed(ap.speed).set_repeat(repeat);
+                if ap.playing != 0 {
+                    active.resume();
+                } else {
+                    active.pause();
+                }
+            } else {
+                let mut transitions = AnimationTransitions::new();
+                let active = transitions.play(&mut player, node, transition_dur);
+                active.set_speed(ap.speed).set_repeat(repeat);
+                if ap.playing != 0 {
+                    active.resume();
+                } else {
+                    active.pause();
+                }
+                commands.entity(player_ent).insert(transitions);
+            }
+        }
+    }
+}

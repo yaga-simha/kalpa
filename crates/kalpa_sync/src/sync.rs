@@ -13,7 +13,9 @@ use bevy_ecs::system::SystemParam;
 #[cfg(feature = "bevy_pbr")]
 use bevy_image::Image;
 #[cfg(feature = "bevy_light")]
-use bevy_light::{DirectionalLight, GlobalAmbientLight, NotShadowCaster, PointLight, SpotLight};
+use bevy_light::{
+    DirectionalLight, GlobalAmbientLight, NotShadowCaster, PointLight, SpotLight, SunDisk,
+};
 #[cfg(feature = "bevy_pbr")]
 use bevy_math::{Affine2, Mat2, Vec2, Vec4};
 #[cfg(feature = "bevy_pbr")]
@@ -219,7 +221,16 @@ fn build_primitive_mesh(src: &MeshSource) -> Option<Mesh> {
             Some(SphereMeshBuilder::new(src.dims[0], SphereKind::default()).build())
         }
         MeshKind::Plane3d => {
-            Some(PlaneMeshBuilder::from_size(Vec2::new(src.dims[0], src.dims[2])).build())
+            let subdivs = if src.dims[1].is_finite() && src.dims[1] > 0.0 {
+                (src.dims[1].floor() as u32).min(256)
+            } else {
+                0
+            };
+            Some(
+                PlaneMeshBuilder::from_size(Vec2::new(src.dims[0], src.dims[2]))
+                    .subdivisions(subdivs)
+                    .build(),
+            )
         }
         MeshKind::Cylinder => Some(CylinderMeshBuilder::new(src.dims[0], src.dims[1], 32).build()),
         MeshKind::Capsule3d => {
@@ -668,7 +679,7 @@ pub(crate) fn sync_lights(commands: &mut Commands, query: &mut LightSyncQuery) {
     };
 
     let mut new_points = DeferredInserts::<PointLight>::default();
-    let mut new_dirs = DeferredInserts::<DirectionalLight>::default();
+    let mut new_dirs = DeferredInserts::<(DirectionalLight, SunDisk)>::default();
     let mut new_spots = DeferredInserts::<SpotLight>::default();
 
     for (entities, lp_ref, mut point_opt, mut dir_opt, mut spot_opt) in iter {
@@ -746,12 +757,15 @@ pub(crate) fn sync_lights(commands: &mut Commands, query: &mut LightSyncQuery) {
                     } else {
                         new_dirs.push(
                             entity,
-                            DirectionalLight {
-                                color,
-                                illuminance: lp.intensity,
-                                shadow_maps_enabled: shadows,
-                                ..Default::default()
-                            },
+                            (
+                                DirectionalLight {
+                                    color,
+                                    illuminance: lp.intensity,
+                                    shadow_maps_enabled: shadows,
+                                    ..Default::default()
+                                },
+                                SunDisk::EARTH,
+                            ),
                         );
                     }
                 }

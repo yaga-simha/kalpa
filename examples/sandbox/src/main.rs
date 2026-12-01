@@ -34,14 +34,15 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::prelude::*;
 use kalpa::KalpaDefaultPlugins;
 use kalpa::abi::InlineStr;
 #[cfg(feature = "kratu-jit")]
 use kalpa::runtime::KalpaModuleAsset;
 use kalpa::runtime::{
-    CameraParams, EntityName, LightParams, MeshSource, ShaderUniforms, SurfaceAssets,
-    SurfaceParams, sim_should_run,
+    AmbientParams, CameraParams, EntityName, LightParams, MeshSource, PostProcessParams,
+    SceneSource, ShaderUniforms, SurfaceAssets, SurfaceParams, sim_should_run,
 };
 
 /// Asset-relative path to the live-reloaded custom fragment shader.
@@ -198,8 +199,9 @@ fn main() {
             #[cfg(feature = "kratu-jit")]
             _handle: Handle::default(),
         })
+        .init_resource::<SandboxOrbitCam>()
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, keyboard_shortcuts);
+        .add_systems(Update, (keyboard_shortcuts, drive_sandbox_orbit_camera));
 
     #[cfg(not(feature = "kratu-jit"))]
     app.add_systems(
@@ -284,54 +286,114 @@ fn cube_bundle() -> impl Bundle {
     )
 }
 
-/// Spawns the starter floor, lights, camera (unless `bare_world`), and either the Rust fallback
-/// cube or live Kratu script.
+/// Spawns the starter floor, 3-point cinema lighting, HDR/AgX/Bloom camera (unless `bare_world`),
+/// and either the Rust fallback artifact or live Kratu script.
 fn setup_scene(
     mut commands: Commands,
+    mut ambient: Option<ResMut<AmbientParams>>,
     #[cfg(feature = "kratu-jit")] asset_server: Res<AssetServer>,
     #[cfg_attr(not(feature = "kratu-jit"), allow(unused_mut))] mut active: ResMut<ActiveKratuScript>,
 ) {
     if !active.bare_world {
+        if let Some(ref mut amb) = ambient {
+            amb.color = [0.22, 0.30, 0.48, 1.0];
+            amb.brightness = 240.0;
+        }
         commands.spawn((
             name("Floor"),
             MeshSource {
-                kind: 2, // Plane3d (12 x 12)
-                dims: [12.0, 0.0, 12.0, 0.0],
+                kind: 2, // Plane3d (28 x 28)
+                dims: [28.0, 0.0, 28.0, 0.0],
                 ..Default::default()
             },
             SurfaceParams {
-                base_color: [0.14, 0.16, 0.2, 1.0],
-                roughness: 0.85,
+                base_color: [0.06, 0.08, 0.13, 1.0],
+                metallic: 0.35,
+                roughness: 0.32,
                 ..Default::default()
             },
-            Transform::default(),
+            ShaderUniforms {
+                params: [
+                    [0.0, 1.0, 0.0, 0.032],
+                    [0.18, 0.84, 1.0, 1.0],
+                    [0.022, 0.030, 0.052, 1.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                ],
+            },
+            SurfaceAssets {
+                frag_shader: InlineStr::from_str_trunc("shaders/neon_grid.wesl"),
+                ..Default::default()
+            },
+            Transform::from_xyz(0.0, -0.02, 0.0),
+        ));
+        commands.spawn((
+            name("StudioPlinth"),
+            SceneSource {
+                scene_index: 0,
+                path: InlineStr::from_str_trunc("models/nexus_pedestal.glb"),
+            },
+            Transform::from_xyz(0.0, 0.0, 0.0),
         ));
         commands.spawn((
             name("SunLight"),
             LightParams {
                 kind: 1, // DirectionalLight
-                color: [1.0, 0.98, 0.94, 1.0],
-                intensity: 4500.0,
+                color: [1.0, 0.92, 0.80, 1.0],
+                intensity: 76_000.0,
+                shadows_enabled: 1,
                 ..Default::default()
             },
-            Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+            Transform::from_xyz(8.5, 9.5, 9.5).looking_at(Vec3::ZERO, Vec3::Y),
         ));
         commands.spawn((
             name("AccentLight"),
             LightParams {
-                kind: 0, // PointLight
-                color: [0.3, 0.8, 1.0, 1.0],
-                intensity: 14000.0,
-                range: 24.0,
+                kind: 0, // PointLight (cyan rim)
+                color: [0.22, 0.86, 1.0, 1.0],
+                intensity: 3_400_000.0,
+                range: 34.0,
                 shadows_enabled: 0,
                 ..Default::default()
             },
-            Transform::from_xyz(-2.5, 3.0, 2.5),
+            Transform::from_xyz(-5.5, 4.4, 4.5),
+        ));
+        commands.spawn((
+            name("FillLight"),
+            LightParams {
+                kind: 0, // PointLight (warm fill)
+                color: [1.0, 0.56, 0.34, 1.0],
+                intensity: 2_400_000.0,
+                range: 30.0,
+                shadows_enabled: 0,
+                ..Default::default()
+            },
+            Transform::from_xyz(5.5, 3.2, 4.0),
         ));
         commands.spawn((
             name("MainCamera"),
-            CameraParams::default(),
-            Transform::from_xyz(0.0, 3.4, 6.5).looking_at(Vec3::ZERO, Vec3::Y),
+            CameraParams {
+                clear_color: [0.018, 0.024, 0.044, 1.0],
+                fov_deg: 44.0,
+                hdr: 1,
+                ..Default::default()
+            },
+            PostProcessParams {
+                bloom_intensity: 0.22,
+                bloom_threshold: 0.90,
+                fog_color: [0.018, 0.024, 0.044, 1.0],
+                fog_start: 14.0,
+                fog_end: 42.0,
+                fog_density: 0.016,
+                tonemapping: 5, // AgX
+                bloom_enabled: 1,
+                fog_mode: 0,
+                sky_mode: 2,
+            },
+            Transform::from_xyz(0.0, 3.8, 7.6).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
         ));
     }
 
@@ -353,6 +415,101 @@ fn setup_scene(
 // ============================================================================
 // 2. Sandbox Shortcuts & FixedUpdate Simulation
 // ============================================================================
+
+/// Orbit/zoom camera state for the standalone `sandbox` binary.
+#[derive(Resource)]
+struct SandboxOrbitCam {
+    attached_cam: Option<Entity>,
+    focus: Vec3,
+    yaw: f32,
+    pitch: f32,
+    radius: f32,
+    target_yaw: f32,
+    target_pitch: f32,
+    target_radius: f32,
+}
+
+impl Default for SandboxOrbitCam {
+    fn default() -> Self {
+        Self {
+            attached_cam: None,
+            focus: Vec3::new(0.0, 1.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.36,
+            radius: 8.2,
+            target_yaw: 0.0,
+            target_pitch: 0.36,
+            target_radius: 8.2,
+        }
+    }
+}
+
+fn drive_sandbox_orbit_camera(
+    time: Res<Time>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse_motion: Res<AccumulatedMouseMotion>,
+    mouse_scroll: Res<AccumulatedMouseScroll>,
+    mut orbit: ResMut<SandboxOrbitCam>,
+    mut cams: Query<(Entity, &Camera, &mut Transform), With<Camera3d>>,
+) {
+    let Some((cam_ent, _, mut tf)) = cams.iter_mut().find(|(_, c, _)| c.is_active) else {
+        return;
+    };
+    if orbit.attached_cam != Some(cam_ent) {
+        let offset = tf.translation - orbit.focus;
+        let r = offset.length().max(2.0);
+        orbit.attached_cam = Some(cam_ent);
+        orbit.radius = r;
+        orbit.target_radius = r;
+        orbit.pitch = (offset.y / r).clamp(-0.98, 0.98).asin();
+        orbit.target_pitch = orbit.pitch;
+        orbit.yaw = offset.x.atan2(offset.z);
+        orbit.target_yaw = orbit.yaw;
+        return;
+    }
+
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let mut moved = false;
+    if (mouse_buttons.pressed(MouseButton::Right)
+        || (alt && mouse_buttons.pressed(MouseButton::Left)))
+        && mouse_motion.delta.length_squared() > 0.0
+    {
+        orbit.target_yaw -= mouse_motion.delta.x * 0.0065;
+        orbit.target_pitch = (orbit.target_pitch + mouse_motion.delta.y * 0.0055).clamp(-1.42, 1.42);
+        moved = true;
+    }
+    if mouse_scroll.delta.y.abs() > 0.001 {
+        orbit.target_radius = (orbit.target_radius * (1.0 - mouse_scroll.delta.y * 0.08).clamp(0.75, 1.28)).clamp(2.2, 32.0);
+        moved = true;
+    }
+    if keys.just_pressed(KeyCode::KeyC) {
+        orbit.target_yaw = 0.0;
+        orbit.target_pitch = 0.36;
+        orbit.target_radius = 8.2;
+        moved = true;
+    }
+
+    let settling = (orbit.yaw - orbit.target_yaw).abs() > 1e-4
+        || (orbit.pitch - orbit.target_pitch).abs() > 1e-4
+        || (orbit.radius - orbit.target_radius).abs() > 1e-3;
+    if !moved && !settling {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    let alpha = 1.0 - (-14.0 * dt).exp();
+    orbit.yaw += (orbit.target_yaw - orbit.yaw) * alpha;
+    orbit.pitch += (orbit.target_pitch - orbit.pitch) * alpha;
+    orbit.radius += (orbit.target_radius - orbit.radius) * alpha;
+    let cp = orbit.pitch.cos();
+    tf.translation = orbit.focus
+        + Vec3::new(
+            orbit.yaw.sin() * cp * orbit.radius,
+            orbit.pitch.sin() * orbit.radius,
+            orbit.yaw.cos() * cp * orbit.radius,
+        );
+    tf.look_at(orbit.focus, Vec3::Y);
+}
 
 /// Switches the target mesh between the custom `hologram.wesl` fragment shader (alpha-blended)
 /// and Bevy's default opaque PBR `StandardMaterial`.

@@ -1,19 +1,21 @@
 // ============================================================================
-// Tactical FSM Squads + Prefab Rigs + ChildOf Bubbling + Message Log + Audio
+// Tactical FSM Squads + 3D Mechs & Sentinel Boss + Shield Hologram + HUD
 // ============================================================================
 @meta(title: "Tactical FSM Squads", color: "#f97316")
 module combined::tactical_fsm_hud;
 
 use kalpa::prelude;
 
-extern struct UiVal, UiTextHandle;
+extern struct UiVal, UiRectVal, UiTextHandle;
 extern opaque resource UiPool;
+extern resource AmbientParams;
 
-extern component AudioEmitter, AudioAsset;
-extern component UiLayout, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiProgressBar, UiBadge;
-extern entity event UiActivate;
+extern component AudioEmitter, AudioAsset, SceneSource, PostProcessParams, KalpaPickable;
+extern component UiLayout, UiBoxSpacing, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiProgressBar, UiBadge;
+extern entity event UiActivate, pointer_click;
 extern message PlaySound;
 
+extern fn ui::auto() -> UiVal;
 extern fn ui::px(v: f32) -> UiVal;
 extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
 extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
@@ -21,8 +23,8 @@ extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<
 state TacticalPhase { @default Briefing, Combat, Victory }
 substate SkirmishMode of TacticalPhase::Combat { @default Advance, Clash }
 
-tag SquadUnit, EnemyNode, TurretBarrel;
-@sparse component ShieldTag { points: f32 = 30.0 }
+tag SquadUnit, EnemyNode, TurretBarrel, TacticalFloor, BossShieldShell, BriefingPreview;
+@sparse component ShieldTag { points: f32 = 35.0 }
 @sparse component AlertedTag { timer: f32 = 1.5 }
 relation TargetLink;
 
@@ -49,8 +51,8 @@ message CombatLogEntry { delta: i32, kind: u8 }
 prefab TurretRig(offset: vec3, col: vec4) {
     TurretBarrel,
     Transform { translation: offset },
-    MeshSource { kind: 3_u8, dims: vec4(0.18, 0.75, 0.0, 0.0) },
-    SurfaceParams { base_color: col, metallic: 0.65, roughness: 0.25 },
+    MeshSource { kind: 3_u8, dims: vec4(0.14, 0.65, 0.0, 0.0) },
+    SurfaceParams { base_color: col, emissive: col * 0.45, metallic: 0.72, roughness: 0.22 },
 }
 
 prefab TacticalUnit(pos: vec3, team: u8, hp: f32, col: vec4) {
@@ -58,16 +60,17 @@ prefab TacticalUnit(pos: vec3, team: u8, hp: f32, col: vec4) {
     SquadUnit,
     UnitAi::Idle,
     UnitStats { hp, max_hp: hp, team },
-    Waypoint { pos: vec3(0.0, 0.6, 0.0) },
-    Transform { translation: pos },
-    MeshSource { kind: 0_u8, dims: vec4(0.8, 0.9, 0.8, 0.0) },
-    SurfaceParams { base_color: col, metallic: 0.3, roughness: 0.35 },
+    Waypoint { pos: vec3(0.0, 0.0, 0.0) },
+    Transform { translation: pos, rotation: math::quat_from_euler(vec3(0.0, 3.14159, 0.0)) },
+    SceneSource { scene_index: 0_u32, path: "models/tactical_mech.glb" },
+    MeshSource { kind: 3_u8, dims: vec4(0.58, 0.05, 0.0, 0.0) },
+    SurfaceParams { base_color: col, emissive: col * 0.9, metallic: 0.2, roughness: 0.2 },
 }
 
 prefab TacticalLeaderRig(pos: vec3, team: u8, hp: f32, col: vec4) {
     ..TacticalUnit(pos, team, hp, col),
     children [
-        spawn { ..TurretRig(vec3(0.0, 0.55, 0.3), vec4(0.85, 0.9, 0.98, 1.0)) },
+        spawn { ..TurretRig(vec3(0.0, 1.75, 0.0), vec4(1.0, 0.78, 0.24, 1.0)) },
     ],
 }
 
@@ -83,8 +86,9 @@ fsm UnitAi(time: &FrameTime) for entity require(Transform, UnitStats)
     Advance {
         tick |(tf, st, wp, _)| {
             let d = wp.pos - tf.translation;
-            if length(d) > 0.2 {
-                tf.translation += normalize(d) * st.speed * time.fixed_dt;
+            let flat = vec3(d.x, 0.0, d.z);
+            if length(flat) > 2.3 {
+                tf.translation += normalize(flat) * st.speed * time.fixed_dt;
             }
         }
     }
@@ -105,9 +109,9 @@ fsm UnitAi(time: &FrameTime) for entity require(Transform, UnitStats)
     transition Idle -> Advance
         when |(_, st, _, _)| st.hp > 0.0;
     transition Advance -> Engage
-        when |(tf, _, wp, _)| length(wp.pos - tf.translation) < 2.2;
+        when |(tf, _, wp, _)| length(vec3(wp.pos.x - tf.translation.x, 0.0, wp.pos.z - tf.translation.z)) < 2.6;
     transition Engage -> Advance
-        when |(tf, _, wp, _)| length(wp.pos - tf.translation) >= 3.5;
+        when |(tf, _, wp, _)| length(vec3(wp.pos.x - tf.translation.x, 0.0, wp.pos.z - tf.translation.z)) >= 3.8;
 }
 
 on on_hud_root_activate(ev: UiActivate, target: Entity, hud: &mut TacticalHud) {
@@ -116,24 +120,42 @@ on on_hud_root_activate(ev: UiActivate, target: Entity, hud: &mut TacticalHud) {
     hud.parent_bubbles += 1_u32;
 }
 
-on on_deploy_btn(ev: UiActivate, target: Entity, hud: &mut TacticalHud) {
+on on_deploy_btn(ev: UiActivate, target: Entity, hud: &mut TacticalHud, pool: &mut UiPool) {
     let _s = ev.source;
     let _t = target;
     hud.stopped_bubbles += 1_u32;
     set_state(TacticalPhase::Combat);
+    ui_pool::set_text(pool, hud.log_handle, "Squad Deployed | Engaging!");
     send(PlaySound { path: "audio/deploy.ogg", volume: 0.75, speed: 1.0, spatial: 0_u8 });
     stop_propagation();
 }
 
-on on_clash_btn(ev: UiActivate, target: Entity, hud: &mut TacticalHud) {
+on on_clash_btn(ev: UiActivate, target: Entity, hud: &mut TacticalHud, pool: &mut UiPool) {
     let _s = ev.source;
     let _t = target;
     hud.events_seen += 1_u32;
     set_state(SkirmishMode::Clash);
+    ui_pool::set_text(pool, hud.log_handle, "Overdrive Clash Active!");
+    send(PlaySound { path: "audio/pulse.ogg", volume: 0.75, speed: 1.1, spatial: 0_u8 });
     stop_propagation();
 }
 
-on UnitDamaged(ev, target: Entity, hud: &mut TacticalHud) {
+on on_strike_btn(_ev: UiActivate, _target: Entity, hud: &mut TacticalHud) {
+    hud.events_seen += 1_u32;
+    if let Some(enemy) = single(e: Entity).with<EnemyNode>() {
+        trigger(enemy, UnitDamaged { amount: 28.0 });
+        send(PlaySound { path: "audio/laser.ogg", volume: 0.75, speed: 0.95, spatial: 0_u8 });
+    }
+    stop_propagation();
+}
+
+on on_boss_clicked(_ev: pointer_click, target: Entity) {
+    trigger(target, UnitDamaged { amount: 25.0 });
+    send(PlaySound { path: "audio/laser.ogg", volume: 0.75, speed: 1.0, spatial: 0_u8 });
+    stop_propagation();
+}
+
+on UnitDamaged(ev, target: Entity, hud: &mut TacticalHud, pool: &mut UiPool) {
     hud.events_seen += 1_u32;
     query(st: &mut UnitStats, sh: ?&mut ShieldTag, surf: &mut SurfaceParams)
         .entity(target)
@@ -148,9 +170,10 @@ on UnitDamaged(ev, target: Entity, hud: &mut TacticalHud) {
                 }
             }
             c.st.hp = max(0.0, c.st.hp - dmg);
-            c.surf.emissive = vec4(0.6, 0.15, 0.05, 1.0);
+            c.surf.emissive = vec4(1.6, 0.35, 0.12, 1.0);
             if c.st.hp <= 0.0 {
                 send(CombatLogEntry { delta: 50, kind: 2_u8 });
+                ui_pool::set_text(pool, hud.log_handle, "VICTORY! Press R to Reset");
                 set_state(TacticalPhase::Victory);
             }
         });
@@ -162,35 +185,166 @@ on add<AlertedTag>(unit: Entity) {
 
 on remove<ShieldTag>(unit: Entity) {
     send(CombatLogEntry { delta: 15, kind: 3_u8 });
-    send(PlaySound { path: "audio/shield_break.ogg", volume: 0.8, speed: 1.1, spatial: 1_u8 });
+    send(PlaySound { path: "audio/shield_break.ogg", volume: 0.85, speed: 1.05, spatial: 0_u8 });
+    query(e: Entity).with<BossShieldShell>().for_each(|c| {
+        despawn(c.e);
+    });
     info!("Shield broken on {}", unit);
 }
 
-sys setup_tactical(pool: &mut UiPool, hud: &mut TacticalHud) {
+sys setup_tactical(pool: &mut UiPool, hud: &mut TacticalHud, amb: &mut AmbientParams) {
+    amb.color = vec4(0.32, 0.36, 0.56, 1.0);
+    amb.brightness = 220.0;
+
     let h = ui_pool::alloc_text(pool);
-    ui_pool::set_text(pool, h, "Tactical Briefing");
+    ui_pool::set_text(pool, h, "Bastion Ready | Deploy!");
     hud.log_handle = h;
 
     spawn {
         EntityName("tactical_cam"),
-        Transform { translation: vec3(0.0, 10.0, 12.0), rotation: math::quat_from_euler(vec3(-0.68, 0.0, 0.0)) },
-        CameraParams { clear_color: vec4(0.03, 0.04, 0.07, 1.0), fov_deg: 46.0 },
+        Transform { translation: vec3(0.0, 5.2, 12.6), rotation: math::quat_from_euler(vec3(-0.30, 0.0, 0.0)) },
+        CameraParams { clear_color: vec4(0.016, 0.020, 0.038, 1.0), fov_deg: 44.0, near: 0.15, far: 620.0, hdr: 1_u8 },
+        PostProcessParams {
+            bloom_intensity: 0.26,
+            bloom_threshold: 0.88,
+            fog_color: vec4(0.016, 0.020, 0.038, 1.0),
+            fog_density: 0.010,
+            tonemapping: 5_u8,
+            bloom_enabled: 1_u8,
+            fog_mode: 0_u8,
+            sky_mode: 3_u8, // Warm Sunset Atmosphere + Live Sky IBL!
+        },
     };
     spawn {
         EntityName("tactical_sun"),
-        Transform { translation: vec3(5.0, 14.0, 5.0), rotation: math::quat_from_euler(vec3(-0.9, 0.4, 0.0)) },
-        LightParams { kind: 1_u8, intensity: 5500.0, shadows_enabled: 1_u8 },
+        Transform { translation: vec3(14.0, 10.0, -22.0), rotation: math::quat_from_euler(vec3(0.14, 2.78, 0.0)) },
+        LightParams { kind: 1_u8, color: vec4(1.0, 0.74, 0.44, 1.0), intensity: 76000.0, shadows_enabled: 1_u8 },
     };
     spawn {
-        EntityName("tactical_audio_amb"),
-        AudioEmitter { volume: 0.25, speed: 1.0, playing: 1_u8, looping: 1_u8 },
-        AudioAsset { path: "audio/tactical_bed.ogg" },
+        EntityName("tactical_rim_orange"),
+        Transform { translation: vec3(-5.2, 3.6, 4.2) },
+        LightParams { kind: 0_u8, color: vec4(1.0, 0.56, 0.20, 1.0), intensity: 5200000.0, range: 30.0, shadows_enabled: 0_u8 },
+    };
+    spawn {
+        EntityName("tactical_rim_cyan"),
+        Transform { translation: vec3(5.2, 3.8, 4.6) },
+        LightParams { kind: 0_u8, color: vec4(0.24, 0.86, 1.0, 1.0), intensity: 4600000.0, range: 30.0, shadows_enabled: 0_u8 },
+    };
+
+    // Live 4-Octave Gerstner Sunset Harbor Sea surrounding the stone sea-fort bastion
+    spawn {
+        EntityName("tactical_floor"),
+        TacticalFloor,
+        Transform { translation: vec3(0.0, -0.58, 0.0) },
+        MeshSource { kind: 2_u8, dims: vec4(540.0, 144.0, 540.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.02, 0.06, 0.14, 1.0), roughness: 0.10 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 0.28, 1.0, 0.40),
+                1: vec4(0.002, 0.014, 0.036, 1.0),
+                2: vec4(0.012, 0.11, 0.16, 1.0),
+                3: vec4(0.35, 0.14, -0.93, 3.6),
+                4: vec4(0.05, 0.09, 0.24, 1.0),
+                5: vec4(0.84, 0.36, 0.16, 1.0),
+                ..
+            ],
+        },
+        SurfaceAssets {
+            vert_shader: "shaders/ocean_water_vert.wesl",
+            frag_shader: "shaders/ocean_water_frag.wesl",
+            tex_paths: [..],
+        },
+    };
+    // Dark basalt sea-fort battle deck ringed by CC0 coastal rock cliffs, naval cannons & brass lanterns
+    spawn {
+        EntityName("tactical_bastion_deck"),
+        Transform { translation: vec3(0.0, -0.26, 1.2) },
+        MeshSource { kind: 3_u8, dims: vec4(6.2, 0.56, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.06, 0.07, 0.09, 1.0), metallic: 0.22, roughness: 0.42 },
+    };
+    spawn {
+        EntityName("tactical_bastion_trim"),
+        Transform { translation: vec3(0.0, -0.34, 1.2) },
+        MeshSource { kind: 3_u8, dims: vec4(6.42, 0.34, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.86, 0.46, 0.18, 1.0), metallic: 0.85, roughness: 0.26 },
+    };
+    spawn {
+        EntityName("tactical_cliff_west"),
+        Transform { translation: vec3(-7.4, -0.55, -2.0), rotation: math::quat_from_euler(vec3(0.04, 0.65, 0.0)), scale: vec3(4.2, 2.8, 3.8) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("tactical_cliff_east"),
+        Transform { translation: vec3(7.4, -0.55, -2.4), rotation: math::quat_from_euler(vec3(-0.04, -1.25, 0.0)), scale: vec3(4.4, 3.0, 3.9) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("tactical_cliff_far"),
+        Transform { translation: vec3(-15.5, -0.8, -19.0), rotation: math::quat_from_euler(vec3(0.0, 1.6, 0.0)), scale: vec3(9.0, 6.2, 7.2) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("tactical_cannon_west"),
+        Transform { translation: vec3(-5.0, 0.04, -0.4), rotation: math::quat_from_euler(vec3(0.0, 0.95, 0.0)), scale: vec3(0.92, 0.92, 0.92) },
+        SceneSource { scene_index: 0_u32, path: "models/naval_cannon.glb" },
+    };
+    spawn {
+        EntityName("tactical_cannon_east"),
+        Transform { translation: vec3(5.0, 0.04, -0.4), rotation: math::quat_from_euler(vec3(0.0, -0.95, 0.0)), scale: vec3(0.92, 0.92, 0.92) },
+        SceneSource { scene_index: 0_u32, path: "models/naval_cannon.glb" },
+    };
+    spawn {
+        EntityName("tactical_lantern_west"),
+        Transform { translation: vec3(-4.4, 0.04, 3.8), scale: vec3(2.4, 2.4, 2.4) },
+        SceneSource { scene_index: 0_u32, path: "models/brass_lantern.glb" },
+    };
+    spawn {
+        EntityName("tactical_lantern_east"),
+        Transform { translation: vec3(4.4, 0.04, 3.8), scale: vec3(2.4, 2.4, 2.4) },
+        SceneSource { scene_index: 0_u32, path: "models/brass_lantern.glb" },
+    };
+    spawn {
+        EntityName("tactical_citadel"),
+        Transform { translation: vec3(0.0, 0.02, 0.0), scale: vec3(1.5, 1.0, 1.5) },
+        SceneSource { scene_index: 0_u32, path: "models/nexus_pedestal.glb" },
+    };
+    // Preview hologram sentinel floating in Briefing (auto-despawns when Combat begins)
+    spawn {
+        EntityName("briefing_sentinel"),
+        BriefingPreview,
+        DespawnOnExit(TacticalPhase::Briefing),
+        Transform { translation: vec3(0.0, 1.95, 0.0), scale: vec3(1.45, 1.45, 1.45) },
+        SceneSource { scene_index: 0_u32, path: "models/sentinel_drone.glb" },
+    };
+    spawn {
+        EntityName("briefing_mech_l"),
+        BriefingPreview,
+        DespawnOnExit(TacticalPhase::Briefing),
+        Transform { translation: vec3(-2.4, 0.04, 4.1), rotation: math::quat_from_euler(vec3(0.0, 2.75, 0.0)) },
+        SceneSource { scene_index: 0_u32, path: "models/tactical_mech.glb" },
+    };
+    spawn {
+        EntityName("briefing_mech_r"),
+        BriefingPreview,
+        DespawnOnExit(TacticalPhase::Briefing),
+        Transform { translation: vec3(2.4, 0.04, 4.1), rotation: math::quat_from_euler(vec3(0.0, -2.75, 0.0)) },
+        SceneSource { scene_index: 0_u32, path: "models/tactical_mech.glb" },
     };
 
     spawn {
+        EntityName("tactical_audio_amb"),
+        AudioEmitter { volume: 0.22, speed: 1.0, playing: 1_u8, looping: 1_u8 },
+        AudioAsset { path: "audio/tactical_bed.ogg" },
+    };
+
+    // Right-anchored non-overlapping Feathers Command Deck
+    spawn {
         EntityName("tactical_hud_root"),
-        UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::px(280.0), row_gap: ui::px(6.0) },
-        UiStyle { bg_color: vec4(0.08, 0.09, 0.12, 0.90), border_radius: vec4(8.0) },
+        UiLayout { position_type: 1_u8, display: 0_u8, flex_direction: 1_u8, width: ui::px(252.0), row_gap: ui::px(6.0) },
+        UiBoxSpacing {
+            inset: UiRectVal { left: ui::auto(), right: ui::px(14.0), top: ui::px(56.0), bottom: ui::auto() },
+        },
+        UiStyle { bg_color: vec4(0.05, 0.06, 0.10, 0.90), border_color: vec4(0.95, 0.48, 0.16, 0.8), border_radius: vec4(10.0) },
         children [
             spawn {
                 EntityName("tactical_pane"),
@@ -199,8 +353,10 @@ sys setup_tactical(pool: &mut UiPool, hud: &mut TacticalHud) {
                 children [
                     spawn { EntityName("tactical_status"), UiSlot { slot: 1_u8 }, UiLabel { pool_handle: h } },
                     spawn { EntityName("tactical_badge"), UiSlot { slot: 1_u8 }, UiBadge { text: "SQUAD", variant: 1_u8 } },
-                    spawn { EntityName("btn_deploy"), UiSlot { slot: 3_u8 }, UiButton { label: "Deploy Squad", variant: 1_u8 }, observe(on_deploy_btn) },
+                    spawn { EntityName("btn_deploy"), UiSlot { slot: 3_u8 }, UiButton { label: "Deploy Squad [Enter]", variant: 1_u8 }, observe(on_deploy_btn) },
                     spawn { EntityName("btn_clash"), UiSlot { slot: 3_u8 }, UiButton { label: "Force Clash", variant: 0_u8 }, observe(on_clash_btn) },
+                    spawn { EntityName("btn_strike"), UiSlot { slot: 3_u8 }, UiButton { label: "Orbital Strike [Click]", variant: 2_u8 }, observe(on_strike_btn) },
+                    spawn { EntityName("lbl_boss_hp"), UiSlot { slot: 3_u8 }, UiLabel { text: "Sentinel Boss Hull", variant: 2_u8 } },
                     spawn { EntityName("hp_bar"), UiSlot { slot: 3_u8 }, UiProgressBar { value: 1.0, min: 0.0, max: 1.0 } },
                 ],
             },
@@ -213,19 +369,36 @@ sys spawn_combat_wave {
         EntityName("enemy_core"),
         DespawnOnExit(TacticalPhase::Combat),
         EnemyNode,
-        ShieldTag { points: 35.0 },
-        UnitStats { hp: 180.0, max_hp: 180.0, speed: 0.0, team: 1_u8 },
-        Transform { translation: vec3(0.0, 0.8, 0.0) },
-        MeshSource { kind: 1_u8, dims: vec4(0.95, 0.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(1.0, 0.32, 0.22, 1.0), roughness: 0.25 },
+        KalpaPickable,
+        ShieldTag { points: 45.0 },
+        UnitStats { hp: 220.0, max_hp: 220.0, speed: 0.0, team: 1_u8 },
+        Transform { translation: vec3(0.0, 1.65, 0.0) },
+        MeshSource { kind: 1_u8, dims: vec4(1.05, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(1.0, 0.34, 0.16, 0.18), roughness: 0.2, alpha_mode: 2_u8 },
+        observe(on_boss_clicked),
+        children [
+            spawn {
+                Transform { translation: vec3::ZERO, scale: vec3(1.45, 1.45, 1.45) },
+                SceneSource { scene_index: 0_u32, path: "models/sentinel_drone.glb" },
+            },
+            spawn {
+                EntityName("boss_shield_shell"),
+                BossShieldShell,
+                Transform { translation: vec3::ZERO },
+                MeshSource { kind: 1_u8, dims: vec4(1.42, 0.0, 0.0, 0.0) },
+                SurfaceParams { base_color: vec4(0.22, 0.88, 1.0, 0.72), alpha_mode: 2_u8 },
+                ShaderUniforms { params: [0: vec4(0.0, 42.0, 1.85, 0.0), 1: vec4(0.22, 0.88, 1.0, 0.78), ..] },
+                SurfaceAssets { frag_shader: "shaders/hologram.wesl", tex_paths: [..] },
+            },
+        ],
     };
     spawn {
         EntityName("squad_leader"),
-        ..TacticalLeaderRig(vec3(-3.3, 0.6, 5.0), 0_u8, 120.0, vec4(0.32, 0.92, 1.0, 1.0)),
+        ..TacticalLeaderRig(vec3(-3.6, 0.0, 5.2), 0_u8, 120.0, vec4(0.24, 0.92, 1.0, 1.0)),
         AlertedTag { timer: 1.5 },
     };
     spawn_batch(0..3, |i| {
-        ..TacticalUnit(vec3((i as f32 - 0.5) * 2.2, 0.6, 5.0), 0_u8, 100.0, vec4(0.22, 0.82, 1.0, 1.0)),
+        ..TacticalUnit(vec3((i as f32 - 0.5) * 2.5, 0.0, 5.4), 0_u8, 100.0, vec4(0.22, 0.82, 1.0, 1.0)),
         AlertedTag { timer: 1.5 },
     });
 }
@@ -234,6 +407,24 @@ sys bind_unit_targets {
     let Some(enemy) = single(e: Entity).with<EnemyNode>() else { return; };
     query(u: Entity).with<SquadUnit>().for_each(|c| {
         add_relation<TargetLink>(c.u, enemy);
+    });
+}
+
+sys animate_tactical_stage(time: &FrameTime) {
+    let t = time.elapsed as f32;
+    query(uni: &mut ShaderUniforms).with<TacticalFloor>().update(|c| {
+        c.uni.params[0].x = t;
+    });
+    query(tf: &mut Transform).named("briefing_sentinel").update(|c| {
+        c.tf.translation.y = 1.85 + sin(t * 2.2) * 0.22;
+        c.tf.rotation = math::quat_from_euler(vec3(0.0, t * 0.55, sin(t * 1.4) * 0.08));
+    });
+    query(tf: &mut Transform).with<EnemyNode>().update(|c| {
+        c.tf.translation.y = 1.65 + sin(t * 2.6) * 0.22;
+        c.tf.rotation = math::quat_from_euler(vec3(0.0, sin(t * 0.9) * 0.65, 0.0));
+    });
+    query(uni: &mut ShaderUniforms).with<BossShieldShell>().update(|c| {
+        c.uni.params[0].x = t;
     });
 }
 
@@ -263,18 +454,27 @@ sys tick_tactical(time: &FrameTime, hud: &mut TacticalHud, pool: &mut UiPool) {
     }
 }
 
-sys input_phase_ctrl(input: &InputSnapshot) {
+sys input_phase_ctrl(input: &InputSnapshot, pool: &mut UiPool, hud: &TacticalHud) {
     if input.just_pressed(Key::Enter) && in_state(TacticalPhase::Briefing) {
         set_state(TacticalPhase::Combat);
+        ui_pool::set_text(pool, hud.log_handle, "Squad Deployed | Engaging!");
+        send(PlaySound { path: "audio/deploy.ogg", volume: 0.75, speed: 1.0, spatial: 0_u8 });
+    }
+    if input.just_pressed(Key::Space) && in_state(TacticalPhase::Combat) {
+        if let Some(enemy) = single(e: Entity).with<EnemyNode>() {
+            trigger(enemy, UnitDamaged { amount: 25.0 });
+            send(PlaySound { path: "audio/laser.ogg", volume: 0.75, speed: 1.0, spatial: 0_u8 });
+        }
     }
     if input.just_pressed(Key::R) && in_state(TacticalPhase::Victory) {
         set_state(TacticalPhase::Briefing);
+        ui_pool::set_text(pool, hud.log_handle, "Bastion Ready | Deploy!");
     }
 }
 
 schedule Startup { setup_tactical }
 schedule OnEnter(TacticalPhase::Combat) { spawn_combat_wave }
-schedule Update { input_phase_ctrl }
+schedule Update { input_phase_ctrl, animate_tactical_stage }
 schedule FixedUpdate when in_state(TacticalPhase::Combat) {
     once(pre) bind_unit_targets,
     chain CombatLoop { UnitAi, tick_tactical }

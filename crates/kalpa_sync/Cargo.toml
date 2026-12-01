@@ -23,7 +23,7 @@ bevy_pbr = [
 ]
 bevy_post_process = ["dep:bevy_post_process", "dep:bevy_core_pipeline"]
 bevy_gltf = ["dep:bevy_gltf", "dep:bevy_world_serialization", "bevy_camera"]
-bevy_animation = ["dep:bevy_animation"]
+bevy_animation = ["dep:bevy_animation", "bevy_gltf?/bevy_animation"]
 bevy_sprite = ["dep:bevy_sprite", "dep:bevy_image", "bevy_camera"]
 bevy_text = ["dep:bevy_text", "bevy_sprite", "bevy_sprite/bevy_text"]
 bevy_audio = ["dep:bevy_audio"]

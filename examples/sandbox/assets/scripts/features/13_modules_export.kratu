@@ -15,17 +15,40 @@ module features::modules_export;
 
 use kalpa::prelude;
 
+extern component SceneSource;
+
 tag SharedBeacon;
 
 sys spawn_shared_beacon {
     spawn {
+        EntityName("shared_dag_plinth"),
+        Transform { translation: vec3(0.0, 0.0, 0.0), scale: vec3(1.2, 1.0, 1.2) },
+        SceneSource { scene_index: 0_u32, path: "models/nexus_pedestal.glb" },
+    };
+    spawn {
+        EntityName("shared_dag_rock_l"),
+        Transform { translation: vec3(-3.8, -0.35, -2.0), rotation: math::quat_from_euler(vec3(0.0, 0.8, 0.0)), scale: vec3(2.4, 1.7, 2.2) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("shared_dag_rock_r"),
+        Transform { translation: vec3(3.8, -0.35, -2.0), rotation: math::quat_from_euler(vec3(0.0, -1.5, 0.0)), scale: vec3(2.5, 1.8, 2.2) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
         EntityName("shared_dag_beacon"),
         SharedBeacon,
-        Transform { translation: vec3(0.0, 1.3, 0.0) },
-        MeshSource { kind: 1_u8, dims: vec4(0.6, 0.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.25, 0.85, 1.0, 1.0), metallic: 0.4, roughness: 0.2 },
-        ShaderUniforms { params: [0: vec4(0.0, 36.0, 1.6, 0.0), ..] },
+        Transform { translation: vec3(0.0, 1.25, 0.0) },
+        MeshSource { kind: 1_u8, dims: vec4(0.92, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.25, 0.88, 1.0, 0.65), metallic: 0.4, roughness: 0.2, alpha_mode: 2_u8 },
+        ShaderUniforms { params: [0: vec4(0.0, 42.0, 1.65, 0.0), ..] },
         SurfaceAssets { frag_shader: "shaders/hologram.wesl", tex_paths: [..] },
+        children [
+            spawn {
+                Transform { translation: vec3(0.0, -0.72, 0.0), scale: vec3(18.0, 18.0, 18.0) },
+                SceneSource { scene_index: 0_u32, path: "models/shader_ball.glb" },
+            },
+        ],
     };
 }
 

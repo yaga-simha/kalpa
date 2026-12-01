@@ -1,5 +1,5 @@
 // ============================================================================
-// Multi-Module World DAG (2/3): Reactive Lighting, PostProcess & .wesl FX
+// Multi-Module World DAG (2/3): Aurora Sky, Reactive Lighting & .wesl FX
 // ============================================================================
 @meta(title: "Multi-Module World FX", color: "#a855f7")
 module combined::multi_module_world_fx;
@@ -10,7 +10,7 @@ use multi_module_world_core;
 extern resource AmbientParams;
 extern component PostProcessParams, LinearVelocity;
 
-tag FxKeyLight, FxAccentLight;
+tag FxKeyLight, FxAccentLight, FxAurora;
 
 resource FxPalette {
     hue_phase: f32 = 0.0,
@@ -19,29 +19,61 @@ resource FxPalette {
 }
 
 sys fx_setup_lights(amb: &mut AmbientParams) {
-    amb.color = vec4(0.72, 0.85, 1.0, 1.0);
-    amb.brightness = 120.0;
+    amb.color = vec4(0.32, 0.44, 0.72, 1.0);
+    amb.brightness = 210.0;
 
+    // Low twilight sun just above the ocean horizon (+pitch with yaw=2.88 in XYZ Euler!)
     spawn {
         EntityName("dag_sun"),
         FxKeyLight,
-        Transform { translation: vec3(8.0, 15.0, 7.0), rotation: math::quat_from_euler(vec3(-0.92, 0.6, 0.0)) },
-        LightParams { kind: 1_u8, color: vec4(0.96, 0.98, 1.0, 1.0), intensity: 6000.0, shadows_enabled: 1_u8 },
+        Transform { translation: vec3(8.0, 10.0, -20.0), rotation: math::quat_from_euler(vec3(0.09, 2.88, 0.0)) },
+        LightParams { kind: 1_u8, color: vec4(1.0, 0.66, 0.42, 1.0), intensity: 52000.0, shadows_enabled: 1_u8 },
     };
 
+    // Orbiting observatory key lights illuminating the glass shader ball, iridescent lamp & bronze whale
     spawn {
         EntityName("dag_rim_point"),
         FxAccentLight,
-        Transform { translation: vec3(-6.0, 4.5, -6.0) },
-        LightParams { kind: 0_u8, color: vec4(0.82, 0.35, 1.0, 1.0), intensity: 420000.0, range: 35.0, shadows_enabled: 0_u8 },
+        Transform { translation: vec3(-5.0, 4.2, 4.5) },
+        LightParams { kind: 0_u8, color: vec4(0.82, 0.42, 1.0, 1.0), intensity: 4800000.0, range: 36.0, shadows_enabled: 0_u8 },
+    };
+    spawn {
+        EntityName("dag_front_fill"),
+        Transform { translation: vec3(4.5, 3.6, 5.2) },
+        LightParams { kind: 0_u8, color: vec4(0.36, 0.86, 1.0, 1.0), intensity: 4200000.0, range: 32.0, shadows_enabled: 0_u8 },
+    };
+
+    // Additive Northern Lights Aurora sweeping across the twilight sky!
+    spawn {
+        EntityName("dag_aurora"),
+        FxAurora,
+        Transform {
+            translation: vec3(0.0, 10.8, -38.0),
+            rotation: math::quat_from_euler(vec3(1.5708, 0.0, 0.0)),
+        },
+        MeshSource { kind: 2_u8, dims: vec4(104.0, 48.0, 20.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.08, 1.15, 0.78, 1.0), alpha_mode: 3_u8, cull_mode: 2_u8 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 3.0, 1.75, 0.15),
+                1: vec4(0.05, 1.15, 0.78, 1.0),
+                2: vec4(0.66, 0.18, 1.25, 1.0),
+                ..
+            ],
+        },
+        SurfaceAssets {
+            vert_shader: "shaders/aurora_vert.wesl",
+            frag_shader: "shaders/aurora_frag.wesl",
+            tex_paths: [..],
+        },
     };
 
     query(pp: &mut PostProcessParams).named("dag_cam").update(|c| {
         c.pp.bloom_intensity = 0.28;
         c.pp.bloom_threshold = 0.85;
         c.pp.bloom_enabled = 1_u8;
-        c.pp.fog_mode = 2_u8;
-        c.pp.fog_density = 0.015;
+        c.pp.fog_mode = 0_u8;
+        c.pp.sky_mode = 2_u8;
     });
 }
 
@@ -49,8 +81,8 @@ sys fx_setup_lights(amb: &mut AmbientParams) {
 sys fx_drive_shaders(time: &FrameTime, pal: &FxPalette) {
     let t = time.elapsed as f32;
     let p = 0.5 + 0.5 * sin(t * pal.pulse_freq + pal.hue_phase);
-    let col_a = vec4(0.18, 0.82, 1.0, 1.0);
-    let col_b = vec4(0.95, 0.36, 0.84, 1.0);
+    let col_a = vec4(0.06, 0.58, 1.0, 1.0);
+    let col_b = vec4(0.92, 0.22, 0.82, 1.0);
     let tint = mix(col_a, col_b, p);
     let boost = pal.glow_boost;
 
@@ -59,7 +91,7 @@ sys fx_drive_shaders(time: &FrameTime, pal: &FxPalette) {
             let spd = length(c.vel.value);
             c.surf.base_color = tint;
             c.surf.emissive = tint * (0.25 + min(spd * 0.15, 1.2) * boost);
-            c.uni.params[0] = vec4(t, 1.8 + spd * 0.3, boost, 0.0);
+            c.uni.params[0] = vec4(t, 2.4 + spd * 0.22, boost, 0.0);
             c.uni.params[1] = tint;
         });
 }
@@ -71,11 +103,14 @@ sys fx_update_backdrop(time: &FrameTime, pal: &mut FxPalette) {
     query(uni: &mut ShaderUniforms).named("dag_floor").update(|c| {
         c.uni.params[0].x = t;
     });
+    query(uni: &mut ShaderUniforms).with<FxAurora>().update(|c| {
+        c.uni.params[0].x = t;
+    });
 
     query(lp: &mut LightParams, tf: &mut Transform).with<FxAccentLight>().update(|c| {
-        c.tf.translation.x = cos(t * 0.7) * 6.5;
-        c.tf.translation.z = sin(t * 0.7) * 6.5;
-        c.lp.intensity = 380000.0 + sin(t * 2.5) * 80000.0;
+        c.tf.translation.x = cos(t * 0.7) * 6.0;
+        c.tf.translation.z = 3.2 + sin(t * 0.7) * 3.5;
+        c.lp.intensity = 4600000.0 + sin(t * 2.5) * 900000.0;
     });
 }
 

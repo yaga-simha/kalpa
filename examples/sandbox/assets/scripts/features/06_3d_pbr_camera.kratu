@@ -1,43 +1,43 @@
 // ============================================================================
-// Feature 06: 3D PBR, Cameras, Lights & Post-Processing
+// Feature 06: 3D PBR Atelier — Real-Time Sky IBL, Clearcoat, Glass & Cameras
 // ============================================================================
-// Demonstrates `bevy_pbr` (`SurfaceParams`, `SurfaceAssets`, `MeshSource`),
-// `bevy_light` (`LightParams`, `KalpaNotShadowCaster`, `AmbientParams`),
-// `bevy_camera` (`CameraParams`, `KalpaHidden`), and `bevy_post_process`
-// (`PostProcessParams`: Bloom, Tonemapping, DistanceFog).
-//
-// Note: `bevy_camera_controller` (`FlyCamParams`, `PanOrbitParams`) is an
-// opt-in `kalpa/bevy_camera_controller` feature currently listed in
-// `.kalpa/schema_manifest.json`'s `disabled_catalog` under default sandbox features.
+// Showcases physically-based rendering with real open-source CC0/CC-BY glTF
+// assets (`ToyCar` clearcoat + glass, `USDShaderBall` transmission, `IridescenceLamp`,
+// `Camera_01` chrome/leather) under live Earth Atmosphere + Sky IBL + SunDisk,
+// orbiting spotlights (`L`), and dual perspective/orthographic camera switching (`V`).
 
-@meta(title: "06 - 3D PBR, Lights & Camera", color: "#f59e0b")
+@meta(title: "06 - PBR & Sky IBL Atelier", color: "#f59e0b")
 module features::pbr_camera_3d;
 
 use kalpa::prelude;
 
-extern component KalpaNotShadowCaster, KalpaHidden, PostProcessParams;
+extern component KalpaNotShadowCaster, KalpaHidden, PostProcessParams, SceneSource;
 extern resource AmbientParams;
 
-tag HeroMesh, AuxCamera;
+tag HeroTurntable, AuxCamera, OrbitLight, StudioWater, FloatingAccent;
 
 component OrbitSpin require(Transform) {
-    speed: f32 = 0.85,
+    speed: f32 = 0.55,
+}
+
+resource StudioControl {
+    orbit_lights: bool = true,
 }
 
 sys setup_3d_pbr_stage(ambient: &mut AmbientParams) {
-    ambient.color = vec4(0.18, 0.22, 0.34, 1.0);
-    ambient.brightness = 280.0;
+    ambient.color = vec4(0.38, 0.48, 0.68, 1.0);
+    ambient.brightness = 220.0;
 
-    // Primary HDR perspective camera with Bloom, AgX tonemapping, and exponential fog.
+    // Primary HDR perspective camera with Earth Atmosphere, Live Sky IBL, AgX & Bloom
     spawn {
         EntityName("main_3d_camera"),
         Transform {
-            translation: vec3(0.0, 4.0, 9.0),
-            rotation: math::quat_from_euler(vec3(-0.36, 0.0, 0.0)),
+            translation: vec3(0.0, 2.8, 7.6),
+            rotation: math::quat_from_euler(vec3(-0.22, 0.0, 0.0)),
         },
         CameraParams {
-            clear_color: vec4(0.03, 0.04, 0.08, 1.0),
-            fov_deg: 48.0,
+            clear_color: vec4(0.02, 0.03, 0.06, 1.0),
+            fov_deg: 40.0,
             near: 0.1,
             far: 400.0,
             active: 1_u8,
@@ -46,110 +46,219 @@ sys setup_3d_pbr_stage(ambient: &mut AmbientParams) {
             order: 0_i8,
         },
         PostProcessParams {
-            bloom_intensity: 0.24,
-            bloom_threshold: 0.95,
-            fog_color: vec4(0.04, 0.06, 0.12, 1.0),
-            fog_start: 12.0,
-            fog_end: 64.0,
-            fog_density: 0.015,
+            bloom_intensity: 0.22,
+            bloom_threshold: 0.96,
+            fog_color: vec4(0.28, 0.34, 0.44, 1.0),
+            fog_start: 28.0,
+            fog_end: 160.0,
+            fog_density: 0.005,
             tonemapping: 5_u8,
             bloom_enabled: 1_u8,
-            fog_mode: 2_u8,
+            fog_mode: 0_u8,
+            sky_mode: 1_u8, // Real-Time Physical Earth Atmosphere + Live Sky IBL!
         },
     };
 
-    // Secondary camera initially hidden via `KalpaHidden` (toggled with `V`).
+    // Secondary top-down orthographic blueprint camera initially hidden (`V` toggles)
     spawn {
         EntityName("aux_ortho_camera"),
         AuxCamera,
         KalpaHidden,
         Transform {
-            translation: vec3(0.0, 10.0, 0.0),
+            translation: vec3(0.0, 12.0, 0.0),
             rotation: math::quat_from_euler(vec3(-1.5708, 0.0, 0.0)),
         },
         CameraParams {
-            clear_color: vec4(0.02, 0.02, 0.05, 1.0),
+            clear_color: vec4(0.02, 0.03, 0.06, 1.0),
             active: 0_u8,
             projection_mode: 1_u8,
-            ortho_scale: 0.02,
+            ortho_scale: 0.014,
             order: 1_i8,
         },
     };
 
-    // Directional sun + dynamic spotlight.
+    // Crisp 3/4 golden-hour directional sun illuminating ToyCar, ShaderBall, Leica & Lamp + Sky IBL!
     spawn {
         EntityName("sun_directional"),
         Transform {
-            translation: vec3(6.0, 12.0, 6.0),
-            rotation: math::quat_from_euler(vec3(-0.85, 0.65, 0.0)),
+            translation: vec3(12.0, 8.0, -16.0),
+            rotation: math::quat_from_euler(vec3(-0.26, 0.58, 0.0)),
         },
         LightParams {
             kind: 1_u8,
-            color: vec4(1.0, 0.95, 0.88, 1.0),
-            intensity: 6500.0,
+            color: vec4(1.0, 0.94, 0.84, 1.0),
+            intensity: 98000.0,
             shadows_enabled: 1_u8,
         },
     };
 
+    // Orbiting studio warm key spotlight + cool cyan rim light
     spawn {
         EntityName("accent_spot"),
+        OrbitLight,
         Transform {
-            translation: vec3(-3.5, 4.5, 3.0),
-            rotation: math::quat_from_euler(vec3(-0.75, -0.65, 0.0)),
+            translation: vec3(-4.5, 4.2, 4.5),
+            rotation: math::quat_from_euler(vec3(-0.65, -0.65, 0.0)),
         },
         LightParams {
             kind: 2_u8,
-            color: vec4(0.25, 0.82, 1.0, 1.0),
-            intensity: 420000.0,
-            range: 24.0,
-            shadows_enabled: 1_u8,
-            inner_angle: 0.25,
-            outer_angle: 0.55,
+            color: vec4(1.0, 0.90, 0.76, 1.0),
+            intensity: 6800000.0,
+            range: 30.0,
+            shadows_enabled: 0_u8,
+            inner_angle: 0.28,
+            outer_angle: 0.68,
+        },
+    };
+    spawn {
+        EntityName("accent_fill"),
+        Transform { translation: vec3(4.5, 3.2, 4.2) },
+        LightParams {
+            kind: 0_u8,
+            color: vec4(0.42, 0.82, 1.0, 1.0),
+            intensity: 3800000.0,
+            range: 26.0,
+            shadows_enabled: 0_u8,
         },
     };
 
-    // Metallic textured PBR hero sphere + non-shadow-casting unlit floor plane.
+    // Architectural dark obsidian marble gallery stage with brushed brass trim ring
     spawn {
-        EntityName("pbr_hero_sphere"),
-        HeroMesh,
-        OrbitSpin { speed: 1.1 },
-        Transform { translation: vec3(0.0, 1.4, 0.0) },
-        MeshSource { kind: 1_u8, dims: vec4(0.85, 0.0, 0.0, 0.0) },
+        EntityName("pbr_stage_deck"),
+        Transform { translation: vec3(0.0, -0.05, 0.0) },
+        MeshSource { kind: 3_u8, dims: vec4(4.4, 0.36, 0.0, 0.0) },
         SurfaceParams {
-            base_color: vec4(0.92, 0.96, 1.0, 1.0),
-            emissive: vec4(0.04, 0.14, 0.24, 1.0),
-            metallic: 0.85,
-            roughness: 0.18,
-            uv_scale: vec2(2.0, 2.0),
+            base_color: vec4(0.045, 0.052, 0.068, 1.0),
+            metallic: 0.35,
+            roughness: 0.14,
         },
-        SurfaceAssets { tex_paths: [0: "textures/mrb_chrome.png", ..] },
+    };
+    spawn {
+        EntityName("pbr_stage_brass_trim"),
+        Transform { translation: vec3(0.0, -0.10, 0.0) },
+        MeshSource { kind: 3_u8, dims: vec4(4.56, 0.22, 0.0, 0.0) },
+        SurfaceParams {
+            base_color: vec4(0.82, 0.64, 0.32, 1.0),
+            metallic: 0.92,
+            roughness: 0.24,
+        },
     };
 
+    // Calm shimmering reflecting pool reaching the true horizon (540m x 540m!)
     spawn {
-        EntityName("pbr_ground"),
+        EntityName("pbr_reflecting_pool"),
+        StudioWater,
         KalpaNotShadowCaster,
-        Transform { translation: vec3::ZERO },
-        MeshSource { kind: 2_u8, dims: vec4(18.0, 0.0, 18.0, 0.0) },
-        SurfaceParams {
-            base_color: vec4(0.16, 0.19, 0.25, 1.0),
-            metallic: 0.1,
-            roughness: 0.72,
-            cull_mode: 2_u8,
+        Transform { translation: vec3(0.0, -0.18, 0.0) },
+        MeshSource { kind: 2_u8, dims: vec4(540.0, 128.0, 540.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.02, 0.08, 0.16, 1.0), metallic: 0.1, roughness: 0.08, cull_mode: 2_u8 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 0.09, 0.75, 0.24),
+                1: vec4(0.002, 0.016, 0.044, 1.0),
+                2: vec4(0.008, 0.12, 0.16, 1.0),
+                3: vec4(0.39, 0.12, -0.91, 3.8),
+                4: vec4(0.04, 0.12, 0.34, 1.0),
+                5: vec4(0.75, 0.38, 0.18, 1.0),
+                ..
+            ],
         },
+        SurfaceAssets {
+            vert_shader: "shaders/ocean_water_vert.wesl",
+            frag_shader: "shaders/ocean_water_frag.wesl",
+            tex_paths: [..],
+        },
+    };
+
+    // Centerpiece: CC0 Khronos ToyCar (clearcoat paint, chrome trim, glass, velvet mat!)
+    spawn {
+        EntityName("pbr_toy_car_hero"),
+        HeroTurntable,
+        OrbitSpin { speed: 0.36 },
+        Transform {
+            translation: vec3(0.0, 0.16, 0.55),
+            rotation: math::quat_from_euler(vec3(0.0, 0.52, 0.0)),
+            scale: vec3(32.0, 32.0, 32.0),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/toy_car.glb" },
+    };
+
+    // Left: Pixar/Khronos USD Shader Ball (transmission glass + dielectric/metal calibration! Internal cm matrix -> 16x scale)
+    spawn {
+        EntityName("pbr_usd_shader_ball"),
+        HeroTurntable,
+        OrbitSpin { speed: -0.45 },
+        Transform {
+            translation: vec3(-2.15, 0.14, 0.70),
+            scale: vec3(16.0, 16.0, 16.0),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/shader_ball.glb" },
+    };
+
+    // Right: Khronos Iridescence Lamp (thin-film iridescent glass + brushed brass!)
+    spawn {
+        EntityName("pbr_iridescence_lamp"),
+        HeroTurntable,
+        OrbitSpin { speed: 0.42 },
+        Transform {
+            translation: vec3(2.65, 0.14, 0.55),
+            scale: vec3(3.4, 3.4, 3.4),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/iridescence_lamp.glb" },
+    };
+
+    // Rear Center: Poly Haven CC0 Vintage Rangefinder Camera (leather + brushed chrome + glass lens!)
+    spawn {
+        EntityName("pbr_vintage_camera"),
+        FloatingAccent,
+        Transform {
+            translation: vec3(0.0, 0.16, -2.35),
+            rotation: math::quat_from_euler(vec3(0.0, 0.35, 0.0)),
+            scale: vec3(6.8, 6.8, 6.8),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/vintage_camera.glb" },
+    };
+
+    // Distant framing sea-boulders anchoring the horizon
+    spawn {
+        EntityName("pbr_horizon_rock_left"),
+        Transform { translation: vec3(-16.0, -0.5, -18.0), scale: vec3(8.0, 5.2, 6.8) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("pbr_horizon_rock_right"),
+        Transform { translation: vec3(18.0, -0.5, -22.0), rotation: math::quat_from_euler(vec3(0.0, 1.8, 0.0)), scale: vec3(9.5, 6.4, 7.2) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
     };
 }
 
-sys animate_3d_pbr(time: &FrameTime, input: &InputSnapshot) {
-    let dt = time.fixed_dt;
+sys animate_3d_pbr(time: &FrameTime, input: &InputSnapshot, ctrl: &mut StudioControl) {
     let t = time.elapsed as f32;
 
-    query(spin: &OrbitSpin, tf: &mut Transform, surf: &mut SurfaceParams)
-        .with<HeroMesh>()
-        .update(|(spin, tf, surf)| {
-            tf.rotation = math::quat_from_euler(vec3(0.25 * t, spin.speed * t, 0.0));
-            surf.uv_offset = vec2(t * 0.08, 0.0);
-            surf.roughness = 0.15 + 0.15 * (0.5 + 0.5 * sin(t * 1.4));
+    if input.just_pressed(Key::L) {
+        ctrl.orbit_lights = !ctrl.orbit_lights;
+    }
+
+    query(spin: &OrbitSpin, tf: &mut Transform)
+        .with<HeroTurntable>()
+        .update(|(spin, tf)| {
+            tf.rotation = math::quat_from_euler(vec3(0.0, t * spin.speed + 0.52, 0.0));
         });
+
+    query(tf: &mut Transform).with<FloatingAccent>().update(|(tf)| {
+        tf.rotation = math::quat_from_euler(vec3(0.0, sin(t * 0.6) * 0.45 + 0.3, 0.0));
+    });
+
+    if ctrl.orbit_lights {
+        query(tf: &mut Transform).with<OrbitLight>().update(|(tf)| {
+            tf.translation = vec3(cos(t * 0.65) * 5.2, 4.4, sin(t * 0.65) * 5.2);
+            tf.rotation = math::quat_from_euler(vec3(-0.68, -t * 0.65 + 1.57, 0.0));
+        });
+    }
+
+    query(uni: &mut ShaderUniforms).with<StudioWater>().update(|(uni)| {
+        uni.params[0].x = t;
+    });
 
     if input.just_pressed(Key::V) {
         query(cam: &mut CameraParams)
@@ -158,8 +267,6 @@ sys animate_3d_pbr(time: &FrameTime, input: &InputSnapshot) {
                 cam.active = if cam.active == 0_u8 { 1_u8 } else { 0_u8 };
             });
     }
-
-    let _keep_dt = dt;
 }
 
 schedule Startup { setup_3d_pbr_stage }

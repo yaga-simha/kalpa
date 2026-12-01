@@ -384,13 +384,23 @@ pub(crate) struct UiSplitterPane;
 #[allow(clippy::type_complexity)]
 pub(crate) fn sync_ui_pane(
     mut commands: Commands,
-    q: Query<(Entity, Ref<UiPane>, Option<&UiSlotTargets>), Changed<UiPane>>,
+    q: Query<
+        (
+            Entity,
+            Ref<UiPane>,
+            Option<&UiSlotTargets>,
+            Has<Node>,
+            Has<crate::ui::UiLayout>,
+            Has<crate::ui::UiBoxSpacing>,
+        ),
+        Changed<UiPane>,
+    >,
     children_q: Query<&Children>,
     slot_q: Query<&UiSlot>,
     internal_q: Query<(), With<UiInternalChild>>,
     mut body_vis: Query<&mut Visibility, With<UiPaneBodyMarker>>,
 ) {
-    for (ent, pane, targets_opt) in &q {
+    for (ent, pane, targets_opt, has_node, has_layout, has_spacing) in &q {
         if let Some(targets) = targets_opt {
             if let Some(body) = targets.body
                 && let Ok(mut vis) = body_vis.get_mut(body)
@@ -481,6 +491,8 @@ pub(crate) fn sync_ui_pane(
                 Node {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    min_height: px(0),
                     row_gap: px(gap),
                     padding: UiRect::all(px(pad)),
                     border_radius: RoundedCorners::Bottom.to_border_radius(4.0),
@@ -500,15 +512,19 @@ pub(crate) fn sync_ui_pane(
             body: Some(body),
             ..Default::default()
         };
-        commands.entity(ent).insert((
-            Node {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Stretch,
-                ..Default::default()
-            },
-            targets.clone(),
-        ));
+        if has_node || has_layout || has_spacing {
+            commands.entity(ent).insert(targets.clone());
+        } else {
+            commands.entity(ent).insert((
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Stretch,
+                    ..Default::default()
+                },
+                targets.clone(),
+            ));
+        }
         attach_slotted_children(ent, &targets, &user_children, &mut commands);
     }
 }

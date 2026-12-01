@@ -1,23 +1,32 @@
 // ============================================================================
-// Physics + 3D PBR + Raycast/Shapecast Picking + Live Feathers Inspector HUD
+// Flagship 01: Solstice Cove — Live Gerstner Ocean, Physical Sky & Physics
 // ============================================================================
-@meta(title: "Physics UI Sandbox", color: "#38bdf8")
+// Showcases Kalpa + Kratu as a 2026 live-scripted 3D engine:
+//   - Real-time Hillaire 2020 Atmospheric Scattering + SunDisk + live Sky IBL
+//   - Subdivided 4-octave Gerstner wave GPU vertex+fragment .wesl ocean
+//   - CC0 Poly Haven photogrammetry tall ship, coastal cliffs, cannon, lanterns,
+//     and bronze whale sculpture synchronized with buoyant wave math in Kratu
+//   - Undulating twilight Aurora Borealis .wesl ribbons fading in at dusk
+//   - Interactive Avian3D cannon buoys, pointer picking splashes, & Feathers HUD
+
+@meta(title: "Solstice Cove", color: "#38bdf8")
 module combined::physics_ui_sandbox;
 
 use kalpa::prelude;
 
-extern struct UiVal, UiTextHandle;
+extern struct UiVal, UiRectVal, UiTextHandle;
 extern opaque resource SpatialWorld, UiPool, UiTheme;
 extern resource AmbientParams, FeathersTheme;
 
-extern component PostProcessParams, KalpaPickable;
+extern component PostProcessParams, KalpaPickable, SceneSource;
 extern component BodyCollider, LinearVelocity, AngularVelocity, GravityScale, ExternalImpulse, RayProbe, RayProbeHit;
-extern component UiLayout, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiSlider, UiToggleSwitch, UiProgressBar;
+extern component UiLayout, UiBoxSpacing, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiSlider, UiToggleSwitch, UiProgressBar;
 
 extern entity event UiActivate, UiValueChange, UiCheckedChange, CollisionHit, pointer_click, pointer_over, pointer_out;
+extern message PlaySound;
 
+extern fn ui::auto() -> UiVal;
 extern fn ui::px(v: f32) -> UiVal;
-extern fn ui::pct(v: f32) -> UiVal;
 extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
 extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
 extern fn feathers_theme::set_token(theme: &mut UiTheme, token: InlineStr<48>, color: vec4);
@@ -25,248 +34,741 @@ extern fn avian::raycast(world: &SpatialWorld, origin: vec3, dir: vec3, max_toi:
 extern fn avian::shapecast(world: &SpatialWorld, shape_kind: u8, dims: vec4, origin: vec3, rot: quat, dir: vec3, max_toi: f32, exclude: Option<Entity>) -> RayProbeHit;
 
 const ACCENT_CYAN: vec4 = vec4(0.18, 0.84, 1.0, 1.0);
-const ACCENT_AMBER: vec4 = vec4(1.0, 0.56, 0.16, 1.0);
+const ACCENT_GOLD: vec4 = vec4(1.0, 0.72, 0.24, 1.0);
 
-tag PhysicsCrate, SelectedCrate;
+tag OceanSurface, HeroShip, CoveSun, CoveLanternLight, AuroraRibbon;
+tag PhysicsCrate, SelectedCrate, ArenaScanner;
 
 component CrateState require(Transform, SurfaceParams, BodyCollider) {
     hovered: bool = false,
     selected: bool = false,
     hit_flash: f32 = 0.0,
+    buoy_phase: f32 = 0.0,
+}
+
+component LanternFlicker require(LightParams) {
+    base_intensity: f32 = 2200000.0,
+    phase: f32 = 0.0,
+}
+
+prefab CoveBuoy(pos: vec3, phase: f32) {
+    EntityName("cove_buoy"),
+    PhysicsCrate,
+    KalpaPickable,
+    CrateState { buoy_phase: phase },
+    Transform { translation: pos },
+    MeshSource { kind: 1_u8, dims: vec4(0.34, 0.0, 0.0, 0.0) },
+    SurfaceParams { base_color: ACCENT_CYAN, emissive: vec4(0.18, 0.95, 1.4, 1.0), metallic: 0.45, roughness: 0.16 },
+    ShaderUniforms { params: [0: vec4(phase, 3.2, 1.45, 0.0), 1: vec4(0.02, 0.28, 0.72, 1.0), 2: vec4(0.18, 0.96, 1.0, 1.0), ..] },
+    SurfaceAssets { frag_shader: "shaders/plasma_core.wesl", tex_paths: [..] },
+    BodyCollider { body_kind: 0_u8, shape_kind: 1_u8, friction: 0.3, restitution: 0.72, dims: vec4(0.34, 0.0, 0.0, 0.0) },
+    LinearVelocity { value: vec3::ZERO },
+    AngularVelocity { value: vec3(0.0, 0.9, 0.0) },
+    GravityScale { value: 1.0 },
+    ExternalImpulse { impulse: vec3::ZERO },
 }
 
 resource SandboxHudState {
+    sun_elevation: f32 = 0.11,
+    sun_azimuth: f32 = 2.84,
+    auto_cycle_sky: bool = false,
+    wave_amp: f32 = 0.36,
     gravity_scale: f32 = 1.0,
-    roughness: f32 = 0.28,
-    metallic: f32 = 0.35,
     bloom_enabled: bool = true,
-    dark_theme: bool = true,
     selected_entity: Option<Entity> = None,
     ray_hits: u32 = 0,
     shape_hits: u32 = 0,
     collisions: u32 = 0,
     clicks: u32 = 0,
+    spawned_extra: u32 = 0,
+    pulse_x: f32 = 0.0,
+    pulse_z: f32 = 0.0,
+    pulse_r: f32 = 0.0,
+    pulse_amp: f32 = 0.0,
     status_handle: UiTextHandle,
     parent_bubbles: u32 = 0,
+}
+
+fn eval_ocean_height(x: f32, z: f32, t: f32, amp: f32) -> f32 {
+    let k1 = 6.2831853 / 16.5;
+    let c1 = 5.072;
+    let h1 = sin(k1 * (0.88 * x + 0.47 * z - c1 * t)) * (amp * 0.52);
+
+    let k2 = 6.2831853 / 10.2;
+    let c2 = 3.988;
+    let h2 = sin(k2 * (-0.42 * x + 0.91 * z - c2 * t * 1.12)) * (amp * 0.28);
+
+    let k3 = 6.2831853 / 6.4;
+    let c3 = 3.160;
+    let h3 = sin(k3 * (0.26 * x - 0.96 * z - c3 * t * 1.28)) * (amp * 0.14);
+
+    h1 + h2 + h3
 }
 
 on on_crate_click(ev: pointer_click, target: Entity, hud: &mut SandboxHudState) {
     hud.clicks += 1_u32;
     hud.selected_entity = Some(target);
+    hud.pulse_x = ev.world_pos.x;
+    hud.pulse_z = ev.world_pos.z;
+    hud.pulse_r = 0.35;
+    hud.pulse_amp = 1.1;
     insert(target, { SelectedCrate });
-    query(cs: &mut CrateState, imp: &mut ExternalImpulse, surf: &mut SurfaceParams)
+    send(PlaySound { path: "audio/click.ogg", volume: 0.72, speed: 1.05, spatial: 0_u8 });
+    query(cs: &mut CrateState, imp: &mut ExternalImpulse, av: &mut AngularVelocity, surf: &mut SurfaceParams)
         .entity(target)
         .update(|c| {
             c.cs.selected = true;
             c.cs.hit_flash = 1.0;
-            c.imp.impulse = vec3(0.0, 6.5, 0.0);
-            c.surf.base_color = ACCENT_AMBER;
-            c.surf.emissive = vec4(0.35, 0.18, 0.04, 1.0);
+            c.imp.impulse = vec3(0.0, 9.2, 0.0);
+            c.av.value = vec3(1.8, 2.6, -1.4);
+            c.surf.base_color = ACCENT_GOLD;
+            c.surf.emissive = vec4(2.4, 1.1, 0.25, 1.0);
         });
-    if ev.count > 1_u8 {
-        info!("Double-clicked crate {} at {}", target, ev.world_pos);
-    }
 }
 
-on on_crate_over(ev: pointer_over, target: Entity) {
-    let _p = ev.position;
+on on_crate_over(_ev: pointer_over, target: Entity) {
     query(cs: &mut CrateState).entity(target).update(|c| { c.cs.hovered = true; });
 }
 
-on on_crate_out(ev: pointer_out, target: Entity) {
-    let _p = ev.position;
+on on_crate_out(_ev: pointer_out, target: Entity) {
     query(cs: &mut CrateState).entity(target).update(|c| { c.cs.hovered = false; });
 }
 
 on on_crate_collision(ev: CollisionHit, target: Entity, hud: &mut SandboxHudState) {
-    if ev.impulse > 0.25 {
+    if ev.impulse > 0.35 {
         hud.collisions += 1_u32;
-        query(cs: &mut CrateState).entity(target).update(|c| { c.cs.hit_flash = 0.85; });
+        query(cs: &mut CrateState).entity(target).update(|c| { c.cs.hit_flash = 0.9; });
     }
 }
 
-on on_hud_parent_activate(ev: UiActivate, target: Entity, hud: &mut SandboxHudState) {
-    let _src = ev.source;
-    let _t = target;
+on on_hud_parent_activate(_ev: UiActivate, _target: Entity, hud: &mut SandboxHudState) {
     hud.parent_bubbles += 1_u32;
 }
 
-on on_impulse_burst_btn(ev: UiActivate, target: Entity, hud: &mut SandboxHudState) {
-    let _s = ev.source;
-    let _t = target;
-    let _prev = hud.collisions;
-    query(imp: &mut ExternalImpulse, av: &mut AngularVelocity)
+on on_impulse_burst_btn(_ev: UiActivate, _target: Entity, hud: &mut SandboxHudState) {
+    hud.pulse_x = 0.0;
+    hud.pulse_z = 0.0;
+    hud.pulse_r = 0.5;
+    hud.pulse_amp = 1.45;
+    send(PlaySound { path: "audio/pulse.ogg", volume: 0.80, speed: 0.92, spatial: 0_u8 });
+    query(tf: &Transform, imp: &mut ExternalImpulse, av: &mut AngularVelocity)
         .with<PhysicsCrate>()
         .update(|c| {
-            c.imp.impulse = vec3(0.0, 7.5, 0.0);
-            c.av.value = vec3(0.4, 1.8, -0.3);
+            let radial = normalize(vec3(c.tf.translation.x, 0.0, c.tf.translation.z) + vec3(0.05, 0.0, 0.05));
+            c.imp.impulse = vec3(radial.x * 3.4, 9.5, radial.z * 3.4);
+            c.av.value = vec3(2.2, 3.0, -1.6);
         });
     stop_propagation();
 }
 
-on on_theme_btn(ev: UiActivate, target: Entity, hud: &mut SandboxHudState, ft: &mut FeathersTheme, ut: &mut UiTheme) {
-    let _s = ev.source;
-    let _t = target;
-    hud.dark_theme = !hud.dark_theme;
-    ft.preset = if hud.dark_theme { 0_u8 } else { 1_u8 };
-    let tok = if hud.dark_theme { ACCENT_CYAN } else { ACCENT_AMBER };
-    feathers_theme::set_token(ut, "feathers.text.main", tok);
+on on_spawn_pod_btn(_ev: UiActivate, _target: Entity, hud: &mut SandboxHudState, pool: &mut UiPool) {
+    hud.spawned_extra += 1_u32;
+    let idx = hud.spawned_extra;
+    let spread = ((idx % 5_u32) as f32 - 2.0) * 0.65;
+    hud.pulse_x = -6.8;
+    hud.pulse_z = 3.2;
+    hud.pulse_r = 0.3;
+    hud.pulse_amp = 0.95;
+    spawn {
+        EntityName("cannon_buoy"),
+        PhysicsCrate,
+        KalpaPickable,
+        CrateState { buoy_phase: (idx as f32) * 0.9 },
+        Transform { translation: vec3(-6.2, 2.35, 3.0) },
+        MeshSource { kind: 1_u8, dims: vec4(0.42, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: ACCENT_GOLD, emissive: vec4(2.2, 0.85, 0.18, 1.0), metallic: 0.35, roughness: 0.18 },
+        ShaderUniforms { params: [0: vec4(0.0, 3.2, 2.4, 0.0), 1: vec4(1.0, 0.32, 0.06, 1.0), 2: vec4(1.0, 0.92, 0.32, 1.0), ..] },
+        SurfaceAssets { frag_shader: "shaders/plasma_core.wesl", tex_paths: [..] },
+        BodyCollider { body_kind: 0_u8, shape_kind: 1_u8, friction: 0.35, restitution: 0.72, dims: vec4(0.42, 0.0, 0.0, 0.0) },
+        LinearVelocity { value: vec3(6.8, 5.2, -2.4 + spread) },
+        AngularVelocity { value: vec3(2.4, -1.8, 3.2) },
+        GravityScale { value: hud.gravity_scale },
+        ExternalImpulse { impulse: vec3::ZERO },
+        observe(on_crate_click),
+        observe(on_crate_over),
+        observe(on_crate_out),
+        observe(on_crate_collision),
+    };
+    ui_pool::set_text(pool, hud.status_handle, "Cannon Fired | Click Buoys!");
+    send(PlaySound { path: "audio/deploy.ogg", volume: 0.78, speed: 0.75, spatial: 0_u8 });
     stop_propagation();
 }
 
-on on_gravity_slider(ev: UiValueChange, target: Entity, hud: &mut SandboxHudState) {
-    let _t = target;
-    hud.gravity_scale = ev.value;
-    query(gs: &mut GravityScale).with<PhysicsCrate>().update(|c| { c.gs.value = ev.value; });
+on on_cycle_sky_btn(_ev: UiActivate, _target: Entity, hud: &mut SandboxHudState, pool: &mut UiPool) {
+    hud.auto_cycle_sky = !hud.auto_cycle_sky;
+    if hud.auto_cycle_sky {
+        ui_pool::set_text(pool, hud.status_handle, "Solar Cycle: Live Orbit");
+    } else {
+        ui_pool::set_text(pool, hud.status_handle, "Solar Cycle: Manual");
+    }
+    send(PlaySound { path: "audio/click.ogg", volume: 0.6, speed: 1.2, spatial: 0_u8 });
+    stop_propagation();
 }
 
-on on_roughness_slider(ev: UiValueChange, target: Entity, hud: &mut SandboxHudState) {
-    let _t = target;
-    hud.roughness = ev.value;
-    hud.metallic = clamp(1.0 - ev.value * 0.65, 0.05, 0.95);
-    query(surf: &mut SurfaceParams).with<PhysicsCrate>().update(|c| {
-        c.surf.roughness = hud.roughness;
-        c.surf.metallic = hud.metallic;
-    });
+on on_sun_slider(ev: UiValueChange, _target: Entity, hud: &mut SandboxHudState) {
+    hud.sun_elevation = clamp(ev.value, -0.06, 0.95);
+    hud.auto_cycle_sky = false;
 }
 
-on on_bloom_toggle(ev: UiCheckedChange, target: Entity, hud: &mut SandboxHudState) {
-    let _t = target;
+on on_wave_slider(ev: UiValueChange, _target: Entity, hud: &mut SandboxHudState) {
+    hud.wave_amp = clamp(ev.value, 0.06, 0.85);
+}
+
+on on_gravity_slider(ev: UiValueChange, _target: Entity, hud: &mut SandboxHudState) {
+    hud.gravity_scale = clamp(ev.value, 0.1, 2.4);
+    query(g: &mut GravityScale).with<PhysicsCrate>().update(|c| { c.g.value = hud.gravity_scale; });
+}
+
+on on_bloom_toggle(ev: UiCheckedChange, _target: Entity, hud: &mut SandboxHudState) {
     hud.bloom_enabled = ev.checked != 0_u8;
     query(pp: &mut PostProcessParams).update(|c| {
         c.pp.bloom_enabled = if hud.bloom_enabled { 1_u8 } else { 0_u8 };
     });
 }
 
-sys setup_sandbox(pool: &mut UiPool, hud: &mut SandboxHudState, amb: &mut AmbientParams) {
-    amb.color = vec4(0.85, 0.92, 1.0, 1.0);
-    amb.brightness = 140.0;
+sys setup_sandbox_world(hud: &mut SandboxHudState, pool: &mut UiPool, amb: &mut AmbientParams) {
+    amb.color = vec4(0.32, 0.44, 0.68, 1.0);
+    amb.brightness = 180.0;
 
-    let st_h = ui_pool::alloc_text(pool);
-    ui_pool::set_text(pool, st_h, "Physics UI Inspector Ready");
-    hud.status_handle = st_h;
+    let sh = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, sh, "Solstice Cove | Live Kratu");
+    hud.status_handle = sh;
 
+    // 1. Hero 3D HDR Camera with Physical Earth Atmosphere + Live Sky IBL + AgX Bloom
     spawn {
-        EntityName("phys_cam"),
-        Transform { translation: vec3(0.0, 5.5, 11.5), rotation: math::quat_from_euler(vec3(-0.38, 0.0, 0.0)) },
-        CameraParams { clear_color: vec4(0.03, 0.04, 0.08, 1.0), fov_deg: 48.0, hdr: 1_u8 },
-        PostProcessParams { bloom_intensity: 0.24, bloom_threshold: 0.9, bloom_enabled: 1_u8, fog_mode: 1_u8, fog_start: 16.0, fog_end: 55.0 },
+        EntityName("sandbox_cam"),
+        Transform {
+            translation: vec3(-1.4, 3.8, 14.2),
+            rotation: math::quat_from_euler(vec3(-0.14, -0.08, 0.0)),
+        },
+        CameraParams {
+            clear_color: vec4(0.02, 0.04, 0.08, 1.0),
+            fov_deg: 46.0,
+            near: 0.15,
+            far: 620.0,
+            hdr: 1_u8,
+            order: 0_i8,
+        },
+        PostProcessParams {
+            bloom_intensity: 0.26,
+            bloom_threshold: 0.92,
+            fog_color: vec4(0.38, 0.32, 0.36, 1.0),
+            fog_start: 35.0,
+            fog_end: 180.0,
+            fog_density: 0.004,
+            tonemapping: 5_u8, // AgX
+            bloom_enabled: 1_u8,
+            fog_mode: 0_u8,    // Atmosphere handles aerial perspective natively
+            sky_mode: 1_u8,    // Physical Earth Atmosphere + Real-Time Sky IBL!
+        },
     };
 
+    // 2. Physical Sun Directional Light low over the distant sea (+pitch with yaw=2.84 in XYZ -> SunDisk rises above the horizon!)
     spawn {
-        EntityName("phys_key_light"),
-        Transform { translation: vec3(6.0, 12.0, 6.0), rotation: math::quat_from_euler(vec3(-0.9, 0.55, 0.0)) },
-        LightParams { kind: 1_u8, color: vec4(1.0, 0.97, 0.92, 1.0), intensity: 6200.0, shadows_enabled: 1_u8 },
+        EntityName("cove_sun"),
+        CoveSun,
+        Transform {
+            translation: vec3(18.0, 12.0, -28.0),
+            rotation: math::quat_from_euler(vec3(0.11, 2.84, 0.0)),
+        },
+        LightParams {
+            kind: 1_u8,
+            color: vec4(1.0, 0.86, 0.68, 1.0),
+            intensity: 88000.0,
+            shadows_enabled: 1_u8,
+        },
     };
 
+    // 3. Subdivided 4-Octave Gerstner Wave Ocean Surface reaching the full horizon (540m x 540m!)
     spawn {
-        EntityName("phys_floor"),
-        Transform { translation: vec3(0.0, -0.5, 0.0) },
-        MeshSource { kind: 2_u8, dims: vec4(24.0, 0.0, 24.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.14, 0.18, 0.26, 1.0), roughness: 0.45 },
-        ShaderUniforms { params: [0: vec4(0.0, 1.0, 0.0, 0.05), 1: ACCENT_CYAN, ..] },
-        SurfaceAssets { frag_shader: "shaders/neon_grid.wesl", tex_paths: [..] },
-        BodyCollider { body_kind: 1_u8, shape_kind: 0_u8, dims: vec4(24.0, 1.0, 24.0, 0.0), friction: 0.7 },
+        EntityName("solstice_ocean"),
+        OceanSurface,
+        Transform { translation: vec3(0.0, 0.0, 0.0) },
+        MeshSource { kind: 2_u8, dims: vec4(540.0, 160.0, 540.0, 0.0) },
+        SurfaceParams { base_color: ACCENT_CYAN, metallic: 0.08, roughness: 0.08 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 0.36, 1.0, 0.42),
+                1: vec4(0.002, 0.016, 0.044, 1.0),
+                2: vec4(0.008, 0.14, 0.18, 1.0),
+                3: vec4(0.30, 0.11, -0.95, 3.6),
+                4: vec4(0.04, 0.12, 0.34, 1.0),
+                5: vec4(0.75, 0.38, 0.18, 1.0),
+                6: vec4(0.0, 0.0, 0.0, 0.0),
+                ..
+            ],
+        },
+        SurfaceAssets {
+            vert_shader: "shaders/ocean_water_vert.wesl",
+            frag_shader: "shaders/ocean_water_frag.wesl",
+            tex_paths: [..],
+        },
     };
 
+    // 4. Invisible Buoyancy Sea-Floor Collider (keeps interactive physics buoys bouncing on the cove surface)
     spawn {
-        EntityName("overhead_scanner"),
-        Transform { translation: vec3(0.0, 7.0, 0.0) },
-        RayProbe { origin_offset: vec3::ZERO, dir: vec3(0.0, -1.0, 0.0), max_toi: 12.0, solid: 1_u8 },
+        EntityName("ocean_buoyancy_collider"),
+        Transform { translation: vec3(0.0, -0.45, 0.0) },
+        BodyCollider {
+            body_kind: 1_u8,
+            shape_kind: 0_u8,
+            friction: 0.25,
+            restitution: 0.68,
+            dims: vec4(80.0, 0.8, 80.0, 0.0),
+        },
     };
 
-    spawn_batch(0..8, |i| {
-        PhysicsCrate,
-        CrateState {},
-        KalpaPickable,
-        Transform { translation: vec3(((i % 4) as f32 - 1.5) * 1.9, 2.5 + (i / 4) as f32 * 1.8, ((i / 4) as f32 - 0.5) * 2.0) },
-        MeshSource { kind: if i % 2 == 0 { 0_u8 } else { 1_u8 }, dims: vec4(0.9, 0.9, 0.9, 0.0) },
-        SurfaceParams { base_color: ACCENT_CYAN, metallic: 0.35, roughness: 0.28 },
-        ShaderUniforms { params: [0: vec4(0.0, 2.2, 0.0, 0.0), 1: ACCENT_CYAN, 2: vec4(0.2, 0.9, 1.0, 1.0), ..] },
-        SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: [0: "textures/clm_aether.png", ..] },
-        BodyCollider { body_kind: 0_u8, shape_kind: if i % 2 == 0 { 0_u8 } else { 1_u8 }, dims: vec4(0.9, 0.9, 0.9, 0.0), restitution: 0.45 },
-        LinearVelocity { value: vec3::ZERO },
-        AngularVelocity { value: vec3::ZERO },
-        GravityScale { value: 1.0 },
-        ExternalImpulse { impulse: vec3::ZERO },
-    });
-
+    // 5. Undulating Additive Aurora Borealis Ribbon Curtain sweeping across the upper sky
     spawn {
-        EntityName("inspector_root"),
-        UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::px(290.0), height: ui::pct(75.0), row_gap: ui::px(8.0) },
-        UiStyle { bg_color: vec4(0.06, 0.08, 0.12, 0.90), border_color: vec4(0.20, 0.45, 0.65, 0.9), border_radius: vec4(8.0) },
+        EntityName("cove_aurora"),
+        AuroraRibbon,
+        Transform {
+            translation: vec3(-6.0, 13.0, -44.0),
+            rotation: math::quat_from_euler(vec3(1.5708, 0.08, 0.0)),
+        },
+        MeshSource { kind: 2_u8, dims: vec4(110.0, 48.0, 22.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.08, 1.15, 0.68, 1.0), alpha_mode: 3_u8, cull_mode: 2_u8 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 3.2, 0.65, 0.14),
+                1: vec4(0.05, 1.15, 0.68, 1.0),
+                2: vec4(0.55, 0.16, 1.15, 1.0),
+                ..
+            ],
+        },
+        SurfaceAssets {
+            vert_shader: "shaders/aurora_vert.wesl",
+            frag_shader: "shaders/aurora_frag.wesl",
+            tex_paths: [..],
+        },
+    };
+
+    // 6. Centerpiece CC0 Tall Ship (Poly Haven dutch_ship_medium) rocking live on the waves!
+    spawn {
+        EntityName("hero_tall_ship"),
+        HeroShip,
+        Transform {
+            translation: vec3(0.4, 0.25, -2.6),
+            rotation: math::quat_from_euler(vec3(0.0, -0.48, 0.0)),
+            scale: vec3(0.32, 0.32, 0.32),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/dutch_ship.glb" },
+    };
+
+    // 7. Dramatic Coastal Headland Archipelago (CC0 Poly Haven photogrammetry coastal boulders)
+    spawn {
+        EntityName("headland_west_main"),
+        Transform {
+            translation: vec3(-8.8, -0.55, 2.2),
+            rotation: math::quat_from_euler(vec3(0.05, 0.72, -0.04)),
+            scale: vec3(4.8, 3.2, 4.4),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("headland_west_spire"),
+        Transform {
+            translation: vec3(-12.5, -0.4, -4.8),
+            rotation: math::quat_from_euler(vec3(-0.08, 2.15, 0.12)),
+            scale: vec3(6.2, 5.2, 5.4),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("headland_east_reef"),
+        Transform {
+            translation: vec3(6.8, -0.58, 3.6),
+            rotation: math::quat_from_euler(vec3(0.06, -1.15, 0.05)),
+            scale: vec3(4.0, 2.5, 3.6),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("headland_far_island"),
+        Transform {
+            translation: vec3(15.5, -0.6, -16.0),
+            rotation: math::quat_from_euler(vec3(0.0, 1.4, -0.06)),
+            scale: vec3(9.5, 6.8, 7.6),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("headland_far_west_peak"),
+        Transform {
+            translation: vec3(-20.0, -0.8, -22.0),
+            rotation: math::quat_from_euler(vec3(0.04, 0.35, 0.08)),
+            scale: vec3(11.0, 8.0, 9.2),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+
+    // 8. Coastal Battery Naval Cannon aimed over the cove + Patinated Bronze Whale Monument
+    spawn {
+        EntityName("coastal_cannon"),
+        Transform {
+            translation: vec3(-7.4, 1.65, 3.1),
+            rotation: math::quat_from_euler(vec3(0.0, 1.15, 0.0)),
+            scale: vec3(0.95, 0.95, 0.95),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/naval_cannon.glb" },
+    };
+    spawn {
+        EntityName("bronze_whale_monument"),
+        Transform {
+            translation: vec3(5.8, 1.24, 3.8),
+            rotation: math::quat_from_euler(vec3(0.0, -0.92, 0.0)),
+            scale: vec3(1.55, 1.55, 1.55),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/bronze_whale.glb" },
+    };
+
+    // 9. Glowing Brass Harbor Lanterns + Warm Flickering Point Lights (brighten at sunset/twilight!)
+    spawn {
+        EntityName("harbor_lantern_west"),
+        Transform { translation: vec3(-6.1, 1.85, 4.1), scale: vec3(2.8, 2.8, 2.8) },
+        SceneSource { scene_index: 0_u32, path: "models/brass_lantern.glb" },
+    };
+    spawn {
+        EntityName("harbor_light_west"),
+        CoveLanternLight,
+        LanternFlicker { base_intensity: 4200000.0, phase: 0.4 },
+        Transform { translation: vec3(-6.1, 2.55, 4.1) },
+        LightParams {
+            kind: 0_u8,
+            color: vec4(1.0, 0.68, 0.28, 1.0),
+            intensity: 4200000.0,
+            range: 28.0,
+            shadows_enabled: 0_u8,
+        },
+    };
+    spawn {
+        EntityName("harbor_lantern_east"),
+        Transform { translation: vec3(4.9, 1.28, 4.6), scale: vec3(2.6, 2.6, 2.6) },
+        SceneSource { scene_index: 0_u32, path: "models/brass_lantern.glb" },
+    };
+    spawn {
+        EntityName("harbor_light_east"),
+        CoveLanternLight,
+        LanternFlicker { base_intensity: 3800000.0, phase: 2.1 },
+        Transform { translation: vec3(4.9, 1.95, 4.6) },
+        LightParams {
+            kind: 0_u8,
+            color: vec4(1.0, 0.72, 0.34, 1.0),
+            intensity: 3800000.0,
+            range: 26.0,
+            shadows_enabled: 0_u8,
+        },
+    };
+    spawn {
+        EntityName("ship_stern_light"),
+        CoveLanternLight,
+        LanternFlicker { base_intensity: 5200000.0, phase: 1.2 },
+        Transform { translation: vec3(1.2, 2.8, 2.2) },
+        LightParams {
+            kind: 0_u8,
+            color: vec4(1.0, 0.70, 0.32, 1.0),
+            intensity: 5200000.0,
+            range: 34.0,
+            shadows_enabled: 0_u8,
+        },
+    };
+
+    // 10. Interactive Floating Avian3D Physics Buoys bobbing naturally across the cove (click to splash!)
+    spawn { ..CoveBuoy(vec3(-3.6, 0.9, 4.6), 0.0), observe(on_crate_click), observe(on_crate_over), observe(on_crate_out), observe(on_crate_collision) };
+    spawn { ..CoveBuoy(vec3(-1.4, 1.1, 6.4), 1.3), observe(on_crate_click), observe(on_crate_over), observe(on_crate_out), observe(on_crate_collision) };
+    spawn { ..CoveBuoy(vec3(1.1, 0.95, 5.2), 2.6), observe(on_crate_click), observe(on_crate_over), observe(on_crate_out), observe(on_crate_collision) };
+    spawn { ..CoveBuoy(vec3(3.1, 1.05, 6.6), 3.9), observe(on_crate_click), observe(on_crate_over), observe(on_crate_out), observe(on_crate_collision) };
+    spawn { ..CoveBuoy(vec3(2.8, 0.85, 1.8), 5.2), observe(on_crate_click), observe(on_crate_over), observe(on_crate_out), observe(on_crate_collision) };
+
+    // Overhead spatial scanner demonstrating avian::raycast + avian::shapecast
+    spawn {
+        EntityName("arena_scanner"),
+        ArenaScanner,
+        Transform { translation: vec3(0.0, 9.0, 4.5) },
+        RayProbe { origin_offset: vec3::ZERO, dir: vec3(0.0, -1.0, 0.0), max_toi: 18.0, solid: 1_u8 },
+        RayProbeHit {},
+    };
+
+    // 11. Sleek Right-Docked Feathers Studio Inspector (pure ASCII, zero overlap!)
+    spawn {
+        EntityName("sandbox_hud_root"),
+        UiLayout {
+            position_type: 1_u8,
+            flex_direction: 1_u8,
+            width: ui::px(248.0),
+        },
+        UiBoxSpacing {
+            inset: UiRectVal {
+                left: ui::auto(),
+                right: ui::px(12.0),
+                top: ui::px(56.0),
+                bottom: ui::auto(),
+            },
+        },
+        observe(on_hud_parent_activate),
         children [
             spawn {
-                EntityName("inspector_pane"),
-                UiPane { collapsible: 1_u8, bordered: 1_u8, padding: 10.0, gap: 6.0 },
-                observe(on_hud_parent_activate),
+                EntityName("sandbox_hud_pane"),
+                UiPane { bordered: 1_u8, padding: 10.0, gap: 6.0, surface_level: 2_u8 },
                 children [
-                    spawn { EntityName("hud_title"), UiSlot { slot: 1_u8 }, UiLabel { pool_handle: st_h, variant: 0_u8 } },
-                    spawn { EntityName("btn_impulse"), UiSlot { slot: 3_u8 }, UiButton { label: "Impulse Wave", variant: 1_u8 }, observe(on_impulse_burst_btn) },
-                    spawn { EntityName("btn_theme"), UiSlot { slot: 3_u8 }, UiButton { label: "Toggle Theme", variant: 0_u8 }, observe(on_theme_btn) },
-                    spawn { EntityName("sld_grav"), UiSlot { slot: 3_u8 }, UiSlider { value: 1.0, min: 0.0, max: 2.5, step: 0.1, precision: 1_i32 }, observe(on_gravity_slider) },
-                    spawn { EntityName("sld_rough"), UiSlot { slot: 3_u8 }, UiSlider { value: 0.28, min: 0.05, max: 1.0, step: 0.05, precision: 2_i32 }, observe(on_roughness_slider) },
-                    spawn { EntityName("tgl_bloom"), UiSlot { slot: 3_u8 }, UiToggleSwitch { checked: 1_u8 }, observe(on_bloom_toggle) },
-                    spawn { EntityName("bar_energy"), UiSlot { slot: 3_u8 }, UiProgressBar { value: 0.25, min: 0.0, max: 1.0 } },
+                    spawn { UiSlot { slot: 1_u8 }, UiLabel { pool_handle: sh, variant: 0_u8 } },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        UiButton { label: "Tsunami Wave [Space]", variant: 1_u8 },
+                        observe(on_impulse_burst_btn),
+                    },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        UiButton { label: "Fire Cannon Buoy [E]", variant: 0_u8 },
+                        observe(on_spawn_pod_btn),
+                    },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        UiButton { label: "Toggle Solar Orbit [T]", variant: 0_u8 },
+                        observe(on_cycle_sky_btn),
+                    },
+                    spawn { UiSlot { slot: 3_u8 }, UiLabel { text: "Sun Elevation (Dawn -> Noon)", variant: 2_u8 } },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        UiSlider { value: 0.11, min: -0.05, max: 0.90, step: 0.01, precision: 2_i32 },
+                        observe(on_sun_slider),
+                    },
+                    spawn { UiSlot { slot: 3_u8 }, UiLabel { text: "Ocean Swell Height", variant: 2_u8 } },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        UiSlider { value: 0.36, min: 0.08, max: 0.80, step: 0.02, precision: 2_i32 },
+                        observe(on_wave_slider),
+                    },
+                    spawn { UiSlot { slot: 3_u8 }, UiLabel { text: "Buoy Gravity Scale", variant: 2_u8 } },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        UiSlider { value: 1.0, min: 0.15, max: 2.2, step: 0.05, precision: 2_i32 },
+                        observe(on_gravity_slider),
+                    },
+                    spawn { UiSlot { slot: 3_u8 }, UiLabel { text: "HDR Bloom", variant: 2_u8 } },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        UiToggleSwitch { checked: 1_u8 },
+                        observe(on_bloom_toggle),
+                    },
+                    spawn { UiSlot { slot: 3_u8 }, UiLabel { text: "Wave Kinetic Energy", variant: 2_u8 } },
+                    spawn {
+                        UiSlot { slot: 3_u8 },
+                        EntityName("energy_bar"),
+                        UiProgressBar { value: 0.35, min: 0.0, max: 1.0 },
+                    },
                 ],
             },
         ],
     };
 }
 
-sys step_physics_fx(time: &FrameTime, world: &SpatialWorld, hud: &mut SandboxHudState, pool: &mut UiPool) {
+sys drive_cove_environment_and_input(
+    time: &FrameTime,
+    input: &InputSnapshot,
+    hud: &mut SandboxHudState,
+    pool: &mut UiPool,
+    amb: &mut AmbientParams,
+) {
     let t = time.elapsed as f32;
-    let dt = time.fixed_dt;
+    let dt = time.dt;
 
-    let mut rays: u32 = 0;
-    let mut shapes: u32 = 0;
-    let mut ke: f32 = 0.0;
-
-    query(e: Entity, tf: &Transform, vel: &LinearVelocity, cs: &mut CrateState, surf: &mut SurfaceParams, uni: &mut ShaderUniforms)
-        .with<PhysicsCrate>()
-        .update(|c| {
-            c.cs.hit_flash = max(0.0, c.cs.hit_flash - dt * 2.5);
-            c.uni.params[0] = vec4(t, 2.5, c.cs.hit_flash, 0.0);
-            if c.cs.hovered && !c.cs.selected {
-                c.surf.emissive = vec4(0.12, 0.35, 0.45, 1.0);
-            } else if !c.cs.selected {
-                c.surf.emissive = vec4(c.cs.hit_flash * 0.4, c.cs.hit_flash * 0.2, 0.05, 1.0);
-            }
-            let rhit = avian::raycast(world, c.tf.translation, vec3(0.0, -1.0, 0.0), 4.0, Some(c.e));
-            if rhit.entity != 0_u64 { rays += 1_u32; }
-            let shit = avian::shapecast(world, 1_u8, vec4(0.35, 0.0, 0.0, 0.0), c.tf.translation + vec3(0.0, 1.2, 0.0), quat::IDENTITY, vec3(0.0, -1.0, 0.0), 3.0, Some(c.e));
-            if shit.entity != 0_u64 { shapes += 1_u32; }
-            ke += dot(c.vel.value, c.vel.value);
-        });
-
-    let probe_hits = query(hit: &RayProbeHit).filter(|c| c.hit.entity != 0_u64).count() as u32;
-    hud.ray_hits = rays + probe_hits;
-    hud.shape_hits = shapes;
-
-    if let Some(sel) = hud.selected_entity {
-        let _active = query(tf: &Transform).entity(sel).count();
+    if input.just_pressed(Key::Space) {
+        hud.pulse_x = 0.0;
+        hud.pulse_z = 0.0;
+        hud.pulse_r = 0.5;
+        hud.pulse_amp = 1.45;
+        send(PlaySound { path: "audio/pulse.ogg", volume: 0.80, speed: 0.92, spatial: 0_u8 });
+        query(tf: &Transform, imp: &mut ExternalImpulse, av: &mut AngularVelocity)
+            .with<PhysicsCrate>()
+            .update(|c| {
+                let radial = normalize(vec3(c.tf.translation.x, 0.0, c.tf.translation.z) + vec3(0.05, 0.0, 0.05));
+                c.imp.impulse = vec3(radial.x * 3.4, 9.5, radial.z * 3.4);
+                c.av.value = vec3(2.2, 3.0, -1.6);
+            });
     }
 
-    let norm_ke = clamp(ke * 0.02, 0.0, 1.0);
-    query(bar: &mut UiProgressBar).named("bar_energy").update(|c| { c.bar.value = norm_ke; });
-    if hud.ray_hits > 0_u32 {
-        ui_pool::set_text(pool, hud.status_handle, "Ray/Shape Active");
+    if input.just_pressed(Key::T) {
+        hud.auto_cycle_sky = !hud.auto_cycle_sky;
+        ui_pool::set_text(
+            pool,
+            hud.status_handle,
+            if hud.auto_cycle_sky { "Solar Cycle: Live Orbit" } else { "Solar Cycle: Manual" },
+        );
     }
-}
 
-sys attach_crate_observers {
-    query(e: Entity).with<PhysicsCrate>().for_each(|c| {
-        insert(c.e, {
+    if input.just_pressed(Key::E) {
+        hud.spawned_extra += 1_u32;
+        let idx = hud.spawned_extra;
+        let spread = ((idx % 5_u32) as f32 - 2.0) * 0.65;
+        hud.pulse_x = -6.8;
+        hud.pulse_z = 3.2;
+        hud.pulse_r = 0.3;
+        hud.pulse_amp = 0.95;
+        spawn {
+            EntityName("cannon_buoy"),
+            PhysicsCrate,
+            KalpaPickable,
+            CrateState { buoy_phase: (idx as f32) * 0.9 },
+            Transform { translation: vec3(-6.2, 2.35, 3.0) },
+            MeshSource { kind: 1_u8, dims: vec4(0.42, 0.0, 0.0, 0.0) },
+            SurfaceParams { base_color: ACCENT_GOLD, emissive: vec4(2.2, 0.85, 0.18, 1.0), metallic: 0.35, roughness: 0.18 },
+            ShaderUniforms { params: [0: vec4(0.0, 3.2, 2.4, 0.0), 1: vec4(1.0, 0.32, 0.06, 1.0), 2: vec4(1.0, 0.92, 0.32, 1.0), ..] },
+            SurfaceAssets { frag_shader: "shaders/plasma_core.wesl", tex_paths: [..] },
+            BodyCollider { body_kind: 0_u8, shape_kind: 1_u8, friction: 0.35, restitution: 0.72, dims: vec4(0.42, 0.0, 0.0, 0.0) },
+            LinearVelocity { value: vec3(6.8, 5.2, -2.4 + spread) },
+            AngularVelocity { value: vec3(2.4, -1.8, 3.2) },
+            GravityScale { value: hud.gravity_scale },
+            ExternalImpulse { impulse: vec3::ZERO },
             observe(on_crate_click),
             observe(on_crate_over),
             observe(on_crate_out),
             observe(on_crate_collision),
+        };
+        send(PlaySound { path: "audio/deploy.ogg", volume: 0.78, speed: 0.75, spatial: 0_u8 });
+    }
+
+    if hud.auto_cycle_sky {
+        hud.sun_elevation = 0.24 + 0.34 * sin(t * 0.28);
+        hud.sun_azimuth = 2.84 + 0.32 * cos(t * 0.16);
+    }
+
+    // Advance expanding bioluminescent ocean shockwave ripple
+    if hud.pulse_amp > 0.005 {
+        hud.pulse_r += dt * 11.5;
+        hud.pulse_amp = max(0.0, hud.pulse_amp - dt * 0.68);
+    }
+
+    let elev = hud.sun_elevation;
+    let az = hud.sun_azimuth;
+    // Direction pointing toward the sun disk (opposite of DirectionalLight -Z forward ray)
+    let sun_dir = normalize(vec3(sin(az) * cos(elev), sin(elev), cos(az) * cos(elev)));
+    let day_factor = clamp((elev + 0.04) / 0.55, 0.0, 1.0);
+    let dusk_factor = 1.0 - clamp((elev + 0.02) / 0.32, 0.0, 1.0);
+
+    // Synchronize physical sun directional light with Atmosphere scattering (XYZ Euler: +elev when cos(az) < 0 puts SunDisk above horizon!)
+    let sun_col = mix(vec4(1.0, 0.48, 0.18, 1.0), vec4(1.0, 0.96, 0.90, 1.0), clamp(elev * 2.5, 0.0, 1.0));
+    let sun_lux = mix(12000.0, 115000.0, day_factor);
+    query(tf: &mut Transform, lp: &mut LightParams)
+        .with<CoveSun>()
+        .update(|c| {
+            c.tf.rotation = math::quat_from_euler(vec3(elev, az, 0.0));
+            c.lp.color = sun_col;
+            c.lp.intensity = sun_lux;
         });
-    });
+
+    amb.color = mix(vec4(0.14, 0.22, 0.42, 1.0), vec4(0.42, 0.54, 0.72, 1.0), day_factor);
+    amb.brightness = mix(140.0, 260.0, day_factor);
+
+    // Synchronize ocean shader uniforms with live sun direction, sky colors & shockwave ripple
+    let sky_zenith = mix(vec4(0.015, 0.035, 0.12, 1.0), vec4(0.05, 0.18, 0.48, 1.0), day_factor);
+    let sky_horizon = mix(
+        vec4(0.16, 0.10, 0.24, 1.0),
+        mix(vec4(0.88, 0.42, 0.18, 1.0), vec4(0.46, 0.62, 0.84, 1.0), clamp((elev - 0.12) * 2.2, 0.0, 1.0)),
+        clamp((elev + 0.04) * 4.5, 0.0, 1.0),
+    );
+    let wave_amp = hud.wave_amp;
+    let px = hud.pulse_x;
+    let pz = hud.pulse_z;
+    let pr = hud.pulse_r;
+    let pa = hud.pulse_amp;
+
+    query(u: &mut ShaderUniforms)
+        .with<OceanSurface>()
+        .update(|c| {
+            c.u.params[0] = vec4(t, wave_amp, 1.0, 0.42);
+            c.u.params[3] = vec4(sun_dir.x, sun_dir.y, sun_dir.z, mix(1.4, 4.4, day_factor));
+            c.u.params[4] = sky_zenith;
+            c.u.params[5] = sky_horizon;
+            c.u.params[6] = vec4(px, pz, pr, pa);
+        });
+
+    // Buoyant tall ship pitching & rolling with the exact Gerstner wave height + slope!
+    let sx = 0.4;
+    let sz = -2.6;
+    let h_c = eval_ocean_height(sx, sz, t, wave_amp);
+    let h_fwd = eval_ocean_height(sx + 1.8, sz - 1.1, t, wave_amp);
+    let h_side = eval_ocean_height(sx + 1.1, sz + 1.8, t, wave_amp);
+    let pitch = clamp((h_fwd - h_c) * 0.22, -0.14, 0.14);
+    let roll = clamp((h_side - h_c) * 0.28, -0.18, 0.18);
+    query(tf: &mut Transform)
+        .with<HeroShip>()
+        .update(|c| {
+            c.tf.translation.y = 0.20 + h_c * 0.85;
+            c.tf.rotation = math::quat_from_euler(vec3(pitch, -0.48 + sin(t * 0.22) * 0.04, roll));
+        });
+
+    // Flickering warm brass harbor lanterns glow brightly as dusk approaches
+    let lamp_boost = 0.72 + 1.45 * dusk_factor;
+    query(fl: &LanternFlicker, lp: &mut LightParams)
+        .with<CoveLanternLight>()
+        .update(|c| {
+            let flick = 0.90 + 0.10 * sin(t * 7.5 + c.fl.phase) * cos(t * 3.3 + c.fl.phase);
+            c.lp.intensity = c.fl.base_intensity * lamp_boost * flick;
+        });
+
+    // Undulating Additive Aurora Borealis shimmers softly at golden hour and blazes at twilight
+    let aurora_vis = clamp(0.32 + dusk_factor * 1.45, 0.32, 1.85);
+    query(u: &mut ShaderUniforms)
+        .with<AuroraRibbon>()
+        .update(|c| {
+            c.u.params[0] = vec4(t, 3.2, aurora_vis, 0.14);
+        });
 }
 
-schedule Startup { setup_sandbox }
-schedule FixedUpdate {
-    once(pre) attach_crate_observers,
-    step_physics_fx,
+sys animate_buoys_and_spatial_scan(
+    time: &FrameTime,
+    spatial: &SpatialWorld,
+    hud: &mut SandboxHudState,
+) {
+    let dt = time.fixed_dt;
+    let t = time.elapsed as f32;
+    let wave_amp = hud.wave_amp;
+
+    // Gentle ocean bobbing buoyancy + plasma pulse on interactive buoys
+    query(cs: &mut CrateState, tf: &Transform, vel: &mut LinearVelocity, surf: &mut SurfaceParams, u: &mut ShaderUniforms)
+        .with<PhysicsCrate>()
+        .update(|c| {
+            if c.cs.hit_flash > 0.0 {
+                c.cs.hit_flash = max(0.0, c.cs.hit_flash - dt * 2.4);
+            }
+            let wh = eval_ocean_height(c.tf.translation.x, c.tf.translation.z, t, wave_amp) + 0.24;
+            if c.tf.translation.y < wh {
+                c.vel.value.y += (wh - c.tf.translation.y) * 16.0 * dt;
+                c.vel.value.x *= 0.96;
+                c.vel.value.z *= 0.96;
+            }
+            let base = if c.cs.selected { ACCENT_GOLD } else { ACCENT_CYAN };
+            c.surf.base_color = base;
+            c.u.params[0].x = t + c.cs.buoy_phase;
+            c.u.params[0].z = 1.4 + c.cs.hit_flash * 1.4;
+        });
+
+    let ray = avian::raycast(spatial, vec3(0.0, 9.0, 4.5), vec3(0.0, -1.0, 0.0), 18.0, None);
+    if ray.toi > 0.0 {
+        hud.ray_hits += 1_u32;
+    }
+    let shape = avian::shapecast(
+        spatial,
+        1_u8,
+        vec4(0.65, 0.0, 0.0, 0.0),
+        vec3(0.0, 8.0, 4.5),
+        quat::IDENTITY,
+        vec3(0.0, -1.0, 0.0),
+        16.0,
+        None,
+    );
+    if shape.toi > 0.0 {
+        hud.shape_hits += 1_u32;
+    }
+
+    let kinetic = query(vel: &LinearVelocity)
+        .with<PhysicsCrate>()
+        .reduce(0.0_f32, |acc, (vel)| acc + length(vel.value));
+    let ratio = clamp(kinetic * 0.045, 0.08, 1.0);
+    query(bar: &mut UiProgressBar).update(|c| { c.bar.value = ratio; });
 }
+
+schedule Startup { setup_sandbox_world }
+schedule Update { drive_cove_environment_and_input }
+schedule FixedUpdate { animate_buoys_and_spatial_scan }

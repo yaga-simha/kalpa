@@ -11,6 +11,8 @@ module features::prefabs_hierarchy;
 
 use kalpa::prelude;
 
+extern component SceneSource;
+
 tag RigHub, Satellite, OrbitNode;
 relation OrbitTarget;
 
@@ -49,24 +51,45 @@ prefab HubAssembly(center: vec3, accent: vec4) {
     RigHub,
     PaletteRack {},
     Transform { translation: center },
-    MeshSource { kind: 1, dims: vec4(0.55, 0.0, 0.0, 0.0) },
-    SurfaceParams { base_color: accent, metallic: 0.5, roughness: 0.2 },
+    MeshSource { kind: 1, dims: vec4(0.32, 0.0, 0.0, 0.0) },
+    SurfaceParams { base_color: accent, emissive: vec4(0.12, 0.45, 0.78, 1.0), metallic: 0.65, roughness: 0.18 },
     children [
         spawn {
+            Transform { translation: vec3(0.0, -0.65, 0.0), scale: vec3(15.0, 15.0, 15.0) },
+            SceneSource { scene_index: 0_u32, path: "models/shader_ball.glb" },
+        },
+        spawn {
             EntityName("hub_arm_left"),
-            ..RigSegment(vec3(-1.1, 0.35, 0.0), vec4(0.30, 0.90, 0.65, 1.0)),
+            ..RigSegment(vec3(-1.75, 0.15, 0.0), vec4(0.24, 0.94, 0.72, 1.0)),
+            children [
+                spawn {
+                    Transform { translation: vec3(0.0, -0.35, 0.0), scale: vec3(2.4, 2.4, 2.4) },
+                    SceneSource { scene_index: 0_u32, path: "models/brass_lantern.glb" },
+                },
+            ],
         },
         spawn {
             EntityName("hub_arm_right"),
-            ..RigSegment(vec3(1.1, 0.35, 0.0), vec4(0.95, 0.62, 0.25, 1.0)),
+            ..RigSegment(vec3(1.75, 0.15, 0.0), vec4(0.98, 0.62, 0.22, 1.0)),
             SurfaceParams { roughness: 0.1 },
+            children [
+                spawn {
+                    Transform { translation: vec3(0.0, -0.35, 0.0), scale: vec3(2.2, 2.2, 2.2) },
+                    SceneSource { scene_index: 0_u32, path: "models/iridescence_lamp.glb" },
+                },
+            ],
         },
     ],
 }
 
 sys spawn_prefabs_and_relations {
     spawn {
-        ..HubAssembly(vec3(0.0, 1.2, 0.0), vec4(0.35, 0.72, 1.0, 1.0)),
+        EntityName("hierarchy_plinth"),
+        Transform { translation: vec3(0.0, 0.0, 0.0), scale: vec3(1.25, 1.0, 1.25) },
+        SceneSource { scene_index: 0_u32, path: "models/nexus_pedestal.glb" },
+    };
+    spawn {
+        ..HubAssembly(vec3(0.0, 1.65, 0.0), vec4(0.35, 0.72, 1.0, 1.0)),
     };
 
     spawn_batch(0_u32..5_u32, |i| {

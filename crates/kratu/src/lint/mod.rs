@@ -2,7 +2,7 @@
 //!
 //! # Intent
 //! Provide a zero-Bevy, `#![forbid(unsafe_code)]`, panic-free linter that combines Kratu's
-//! built-in semantic warnings (`W0101`–`W0104`) with Clippy-style code quality, naming,
+//! built-in semantic warnings (`W0102`–`W0104`) with Clippy-style code quality, naming,
 //! dead-code, and ECS-ergonomics lints (`W0201`–`W0210`), with configurable `Allow`/`Warn`/`Deny`
 //! levels.
 //!
@@ -44,14 +44,8 @@ pub struct LintRule {
     pub description: &'static str,
 }
 
-/// Registry of all built-in semantic warnings (`W0101`–`W0104`) and Clippy-style lints (`W0201`–`W0210`).
+/// Registry of all built-in semantic warnings (`W0102`–`W0104`) and Clippy-style lints (`W0201`–`W0210`).
 pub const ALL_LINTS: &[LintRule] = &[
-    LintRule {
-        code: "W0101",
-        name: "script_length",
-        default_level: LintLevel::Warn,
-        description: "script exceeds 300 lines; consider splitting into smaller modules",
-    },
     LintRule {
         code: "W0102",
         name: "unused_declaration",

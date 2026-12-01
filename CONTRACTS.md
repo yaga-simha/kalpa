@@ -614,7 +614,7 @@ pub enum Severity {
 /// and Slice 5 `kratu-lsp`. Rendered in Rustc snippet style via pure-Rust `render()` (~70 LOC, ZERO extra crates!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-    pub code: &'static str,                                // e.g. "E0102", "E0205", "W0101"
+    pub code: &'static str,                                // e.g. "E0102", "E0205", "W0104"
     pub severity: Severity,
     pub span: core::ops::Range<usize>,                     // Primary UTF-8 byte span into source
     pub message: String,                                   // Short primary headline

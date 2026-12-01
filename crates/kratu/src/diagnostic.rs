@@ -73,7 +73,7 @@ use core::ops::Range;
 pub enum Severity {
     /// Fatal compilation error (prevents module swap/execution; live hot-reload rolls back).
     Error,
-    /// Non-fatal advisory lint or budget warning (e.g. `W0101` script-length lint, `W0104` >64 B component).
+    /// Non-fatal advisory lint or budget warning (e.g. `W0102` unused declaration, `W0104` >64 B component).
     Warning,
 }
 
@@ -86,7 +86,7 @@ pub enum Severity {
 /// editor squiggles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// Stable diagnostic code from `KRATU_SPEC.md §7.5` (e.g. `"E0205"`, `"W0101"`).
+    /// Stable diagnostic code from `KRATU_SPEC.md §7.5` (e.g. `"E0205"`, `"W0104"`).
     pub code: &'static str,
     /// Error or warning severity.
     pub severity: Severity,
@@ -428,16 +428,16 @@ mod tests {
         assert!(rendered.contains("first immutable borrow declared here"));
 
         let warn_diag = make_diag(
-            "W0101",
+            "W0104",
             Severity::Warning,
             0..3,
-            "script exceeds 300 lines",
-            "consider splitting module",
+            "dense component exceeds 64-byte cache-line budget",
+            "consider splitting cold fields",
         );
         assert!(
             warn_diag
                 .render("arena.kratu", src)
-                .starts_with("warning[W0101]:")
+                .starts_with("warning[W0104]:")
         );
     }
 

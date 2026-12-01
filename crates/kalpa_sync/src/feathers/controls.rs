@@ -2,22 +2,24 @@
 //! anti-ping-pong two-way state binding and custom `NumberInput` unit formats.
 #![forbid(unsafe_code)]
 
+use bevy_asset::Handle;
 use bevy_camera::visibility::Visibility;
 use bevy_ecs::hierarchy::{ChildOf, Children};
 use bevy_ecs::prelude::*;
 use bevy_feathers::constants::size;
 use bevy_feathers::controls::{
-    ButtonVariant, ColorChannel, ColorPlaneValue, ColorSwatchValue, HardLimit,
-    NumberInputPrecision, NumberInputRange, NumberInputStep, NumberInputUnits, NumberInputValue,
-    OptionIndex, SliderBaseColor, StandardUnitItem, StandardUnitKind, UnitsRegistry,
+    ButtonVariant, ColorChannel, ColorPlaneValue, ColorSwatchValue, HardLimit, NumberInputPrecision,
+    NumberInputRange, NumberInputStep, NumberInputUnits, NumberInputValue, OptionIndex,
+    SliderBaseColor, StandardUnitItem, StandardUnitKind, UnitsRegistry,
 };
 use bevy_feathers::focus::FocusIndicator;
+use bevy_feathers::font_styles::InheritableFont;
 use bevy_feathers::rounded_corners::RoundedCorners;
 use bevy_feathers::theme::{InheritableThemeTextColor, ThemeBackgroundColor, ThemeBorderColor};
 use bevy_feathers::tokens;
 use bevy_input_focus::tab_navigation::{TabGroup, TabIndex};
 use bevy_picking::hover::Hovered;
-use bevy_text::{EditableText, TextReadWriteMode};
+use bevy_text::{EditableText, FontWeight, TextLayout, TextReadWriteMode};
 use bevy_ui::widget::Text;
 use bevy_ui::{
     AlignItems, Checked, Display, FlexDirection, InteractionDisabled, JustifyContent, Node,
@@ -769,6 +771,7 @@ pub(crate) fn sync_ui_button(
                 ChildOf(ent),
                 UiInternalChild,
                 Text::new(label),
+                TextLayout::no_wrap(),
                 bevy_feathers::theme::ThemedText,
             ))
             .id();
@@ -793,6 +796,11 @@ pub(crate) fn sync_ui_button(
             FocusIndicator,
             ThemeBackgroundColor(tokens::BUTTON_BG),
             InheritableThemeTextColor(tokens::BUTTON_TEXT),
+            InheritableFont {
+                font: Handle::default(),
+                font_size: size::MEDIUM_FONT,
+                weight: FontWeight::NORMAL,
+            },
             targets.clone(),
         ));
         apply_disabled(&mut commands, ent, btn.disabled != 0);
@@ -896,6 +904,11 @@ pub(crate) fn sync_ui_checkboxes_and_toggles(
             Hovered::default(),
             TabIndex(0),
             InheritableThemeTextColor(tokens::CHECKBOX_TEXT),
+            InheritableFont {
+                font: Handle::default(),
+                font_size: size::MEDIUM_FONT,
+                weight: FontWeight::NORMAL,
+            },
             UiLastSyncedBool(want_checked),
             targets.clone(),
         ));
@@ -1025,6 +1038,11 @@ pub(crate) fn sync_ui_radios(
             Hovered::default(),
             TabIndex(0),
             InheritableThemeTextColor(tokens::RADIO_TEXT),
+            InheritableFont {
+                font: Handle::default(),
+                font_size: size::MEDIUM_FONT,
+                weight: FontWeight::NORMAL,
+            },
             targets.clone(),
         ));
         if rb.checked != 0 {
@@ -1066,12 +1084,27 @@ pub(crate) fn sync_ui_radios(
     }
 }
 
+fn format_slider_readout(value: f32, precision: i32) -> String {
+    if precision < 0 {
+        format!("{value:.2}")
+    } else {
+        let p = (precision as usize).min(4);
+        format!("{value:.p$}")
+    }
+}
+
 /// Synchronizes [`UiSlider`], [`UiColorSlider`], and [`UiColorPlane`] (with anti-ping-pong guards).
 #[allow(clippy::type_complexity)]
 pub(crate) fn sync_ui_sliders_and_color_pickers(
     mut commands: Commands,
     mut sliders: Query<
-        (Entity, Ref<UiSlider>, Has<Slider>, Option<&mut UiLastSyncedF32>),
+        (
+            Entity,
+            Ref<UiSlider>,
+            Has<Slider>,
+            Option<&mut UiLastSyncedF32>,
+            Option<&UiSlotTargets>,
+        ),
         Changed<UiSlider>,
     >,
     mut color_sliders: Query<
@@ -1082,46 +1115,118 @@ pub(crate) fn sync_ui_sliders_and_color_pickers(
         (Entity, Ref<UiColorPlane>, Option<&mut ColorPlaneValue>),
         Changed<UiColorPlane>,
     >,
+    mut texts: Query<&mut Text>,
+    mut nodes: Query<&mut Node>,
 ) {
-    for (ent, sl, has_slider, last_opt) in &mut sliders {
+    for (ent, sl, has_slider, last_opt, targets_opt) in &mut sliders {
+        let lo = sl.min.min(sl.max);
+        let hi = sl.max.max(sl.min);
         let clamped = if sl.value.is_finite() {
-            sl.value.clamp(sl.min.min(sl.max), sl.max.max(sl.min))
+            sl.value.clamp(lo, hi)
         } else {
-            sl.min
+            lo
         };
+        let fill_pct = if (hi - lo).abs() > f32::EPSILON {
+            ((clamped - lo) / (hi - lo)).clamp(0.0, 1.0) * 100.0
+        } else {
+            0.0
+        };
+        let readout = format_slider_readout(clamped, sl.precision);
         if !has_slider {
+            let fill = commands
+                .spawn((
+                    ChildOf(ent),
+                    UiInternalChild,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: px(0),
+                        bottom: px(0),
+                        width: percent(fill_pct),
+                        border_radius: RoundedCorners::All.to_border_radius(5.0),
+                        ..Default::default()
+                    },
+                    ThemeBackgroundColor(tokens::SLIDER_BAR),
+                ))
+                .id();
+            let lbl = commands
+                .spawn((
+                    ChildOf(ent),
+                    UiInternalChild,
+                    Text::new(readout),
+                    TextLayout::no_wrap(),
+                    bevy_feathers::theme::ThemedText,
+                ))
+                .id();
+            let targets = UiSlotTargets {
+                title: Some(lbl),
+                body: Some(fill),
+                ..Default::default()
+            };
             commands.entity(ent).insert((
                 Node {
                     height: size::ROW_HEIGHT,
+                    min_height: size::ROW_HEIGHT,
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                     padding: UiRect::horizontal(px(8)),
+                    border: UiRect::all(px(1)),
                     flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    border_radius: RoundedCorners::All.to_border_radius(6.0),
                     ..Default::default()
                 },
+                Hovered::default(),
                 Slider {
                     orientation: SliderOrientation::Horizontal,
                     track_click: TrackClick::Drag,
                 },
                 SliderValue(clamped),
-                SliderRange::new(sl.min, sl.max),
+                SliderRange::new(lo, hi),
                 SliderStep(sl.step.max(f32::EPSILON)),
                 SliderPrecision(sl.precision),
                 TabIndex(0),
                 FocusIndicator,
+                ThemeBackgroundColor(tokens::SLIDER_BG),
+                ThemeBorderColor(tokens::CHECKBOX_BORDER),
+                InheritableThemeTextColor(tokens::SLIDER_TEXT),
+                InheritableFont {
+                    font: Handle::default(),
+                    font_size: size::SMALL_FONT,
+                    weight: FontWeight::NORMAL,
+                },
                 UiLastSyncedF32(clamped),
+                targets,
             ));
-        } else if last_opt.as_ref().is_none_or(|l| (l.0 - clamped).abs() > f32::EPSILON) {
-            commands.entity(ent).insert((
-                SliderValue(clamped),
-                SliderRange::new(sl.min, sl.max),
-                SliderStep(sl.step.max(f32::EPSILON)),
-                SliderPrecision(sl.precision),
-            ));
-            if let Some(mut last) = last_opt {
-                last.0 = clamped;
-            } else {
-                commands.entity(ent).insert(UiLastSyncedF32(clamped));
+        } else {
+            if let Some(targets) = targets_opt {
+                if let Some(lbl) = targets.title
+                    && let Ok(mut txt) = texts.get_mut(lbl)
+                    && txt.0 != readout
+                {
+                    txt.0 = readout;
+                }
+                if let Some(fill) = targets.body
+                    && let Ok(mut fill_node) = nodes.get_mut(fill)
+                {
+                    let target_w = percent(fill_pct);
+                    if fill_node.width != target_w {
+                        fill_node.width = target_w;
+                    }
+                }
+            }
+            if last_opt.as_ref().is_none_or(|l| (l.0 - clamped).abs() > f32::EPSILON) {
+                commands.entity(ent).insert((
+                    SliderValue(clamped),
+                    SliderRange::new(lo, hi),
+                    SliderStep(sl.step.max(f32::EPSILON)),
+                    SliderPrecision(sl.precision),
+                ));
+                if let Some(mut last) = last_opt {
+                    last.0 = clamped;
+                } else {
+                    commands.entity(ent).insert(UiLastSyncedF32(clamped));
+                }
             }
         }
         apply_disabled(&mut commands, ent, sl.disabled != 0);

@@ -6,7 +6,7 @@ It ships both:
 - **`kratu` (library)**: Lossless `logos` + `rowan` CST parser, semantic analyzer, 4 ECS-native MIR optimization passes, in-memory `cranelift-jit` backend (`compile_jit`), Bevy `0.20.1` Rust code generator (`transpile_rust`), lossless CST formatter (`format_kratu`), and Clippy-style static linter (`lint_kratu`).
 - **`kratu-transpile` (CLI binary)**: Compiles `.kratu` scripts directly into standalone, `#![forbid(unsafe_code)]` Bevy `0.20.1` Rust `Plugin` modules—with **zero `kalpa_runtime`**, **zero `CmdBuf`**, **zero `unsafe`**, and **zero `bevy*` compile-time dependencies**.
 - **`kratu-fmt` (CLI binary)**: Rustfmt-style lossless CST formatter for `.kratu` files, directories, and stdin (`-`), preserving comments and `@meta(...)` attributes verbatim.
-- **`kratu-lint` (CLI binary)**: Clippy-style static linter combining Kratu's built-in semantic warnings (`W0101`–`W0104`) with code-quality and ECS-ergonomics lints (`W0201`–`W0210`).
+- **`kratu-lint` (CLI binary)**: Clippy-style static linter combining Kratu's built-in semantic warnings (`W0102`–`W0104`) with code-quality and ECS-ergonomics lints (`W0201`–`W0210`).
 
 ---
 
@@ -158,11 +158,10 @@ EXIT CODES:
     2    CLI usage error
 ```
 
-### Lint Rules (`W0101`–`W0104`, `W0201`–`W0210`)
+### Lint Rules (`W0102`–`W0104`, `W0201`–`W0210`)
 
 | Code | Name | Default | Description |
 | --- | --- | --- | --- |
-| `W0101` | `script_length` | `warn` | Script exceeds 300 lines; consider splitting into smaller modules. |
 | `W0102` | `unused_declaration` | `warn` | Declared local component, resource, struct, enum, or helper `fn` is never used. |
 | `W0103` | `large_inline_array` | `warn` | Inline array or POD layout advisory. |
 | `W0104` | `large_component` | `warn` | Dense component exceeds 64 bytes (1 cache line); consider `@sparse`. |
@@ -309,8 +308,7 @@ For automated compile-time graduation inside `build.rs` using the `kratu` librar
 ## Suggestions & Best Practices
 
 1. **Prototype in JIT, graduate with `kratu-transpile`:** Iterate rapidly with live hot-reload in `examples/sandbox` (`cranelift-jit`), then graduate stabilized gameplay modules to standalone native Rust with `kratu-transpile` for zero runtime/JIT overhead.
-2. **Gate CI with `--check --deny-warnings`:** Catch script bloat and semantic warnings early in pull requests:
-   - `W0101` warns when a `.kratu` script exceeds 300 lines (split large scripts into focused modules).
+2. **Gate CI with `--check --deny-warnings`:** Catch semantic warnings early in pull requests:
    - `W0104` warns when a dense component exceeds `64 B` (split cold asset/string fields out of hot components so parallel queries stay cache-friendly).
 3. **Formatted with `rustfmt` by default:** `kratu::transpile_rust` and `kratu-transpile` automatically format generated output with `rustfmt --edition 2024` (falling back cleanly if `rustfmt` is not on `$PATH`). Pass `--no-fmt` on the CLI to skip invoking `rustfmt`.
 4. **Use `--no-std-schema` for self-contained scripts:** Pass `--no-std-schema` if your script intentionally defines everything from scratch and you want to verify it has zero reliance on Kalpa's built-in `HostSchema::standard()`.

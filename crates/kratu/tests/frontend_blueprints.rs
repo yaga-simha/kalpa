@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Frontend integration tests: lexer, lossless CST parser, semantic analysis,
-//! POD layout & `Option<T>` niches, diagnostics (`E0001`–`E0405`, `W0101`–`W0104`),
+//! POD layout & `Option<T>` niches, diagnostics (`E0001`–`E0405`, `W0102`–`W0104`),
 //! the 4 ECS MIR optimization passes, and DoS/regression guards.
 //!
 //! # Intent
@@ -423,10 +423,10 @@ mod pod_layout {
 }
 
 // ============================================================================
-// Section 3: Diagnostics Catalog (`E0001`–`E0405`, `W0101`–`W0104`)
+// Section 3: Diagnostics Catalog (`E0001`–`E0405`, `W0102`–`W0104`)
 // ============================================================================
 
-/// Tests verifying Kratu's full error and warning catalog (`E0001`–`E0403`, `W0101`–`W0104`).
+/// Tests verifying Kratu's full error and warning catalog (`E0001`–`E0403`, `W0102`–`W0104`).
 mod diagnostics {
     use super::*;
 
@@ -614,17 +614,18 @@ mod diagnostics {
         );
     }
 
-    /// **What:** Non-fatal compiler lints `W0101` (advisory script-length lint), `W0102`
-    /// (unused tag), `W0103` (`spawn` inside `for` loop), and `W0104` (dense
-    /// component >64 B) are emitted without failing compilation.
+    /// **What:** Non-fatal compiler lints `W0102` (unused tag), `W0103` (`spawn`
+    /// inside `for` loop), and `W0104` (dense component >64 B) are emitted without
+    /// failing compilation, and long scripts (>300 lines) emit no script-length warning.
     ///
-    /// **Why:** Guides authors toward cache-friendly ECS components, coalesced
-    /// `spawn_batch`, and focused, modular scripts.
+    /// **Why:** Guides authors toward cache-friendly ECS components and coalesced
+    /// `spawn_batch`, without imposing any line-count ceiling on `.kratu` files.
     ///
-    /// **How:** Constructs a long script triggering all four lints,
-    /// analyzes it with `analyze_ok_with_warnings`, and asserts `W0101`–`W0104`.
+    /// **How:** Constructs a >300-line script triggering `W0102`–`W0104`,
+    /// analyzes it with `analyze_ok_with_warnings`, asserts `W0102`–`W0104` are
+    /// present, and asserts no `W0101` is emitted.
     #[test]
-    fn lint_warnings_w0101_through_w0104() {
+    fn lint_warnings_w0102_through_w0104_and_no_line_limit() {
         let mut long_src = String::from(
             "module t;\ntag Unused;\ncomponent Big { a: [vec4; 5] }\nsys s {\n    for _i in 0..4 {\n        spawn { Big {} };\n    }\n}\nschedule Update { s }\n",
         );
@@ -632,7 +633,8 @@ mod diagnostics {
             long_src.push_str("// pad line\n");
         }
         let (_, warns) = analyze_ok_with_warnings(&long_src);
-        assert_has_all_diag_codes!(warns, ["W0101", "W0102", "W0103", "W0104"]);
+        assert_has_all_diag_codes!(warns, ["W0102", "W0103", "W0104"]);
+        assert!(warns.iter().all(|w| w.code != "W0101"));
     }
 }
 

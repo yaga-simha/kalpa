@@ -10,6 +10,8 @@ module features::ecs_queries;
 
 use kalpa::prelude;
 
+extern component SceneSource;
+
 const BASE_SPEED: f32 = 1.6;
 const BOUND_LIMIT: f32 = 4.0;
 
@@ -57,10 +59,22 @@ fn clamp_lane_speed(raw: f32, mult: f32) -> f32 {
 
 sys spawn_ecs_demo {
     spawn {
+        EntityName("ecs_stage_plinth"),
+        Transform { translation: vec3(0.0, 0.0, 0.0), scale: vec3(1.2, 1.0, 1.2) },
+        SceneSource { scene_index: 0_u32, path: "models/nexus_pedestal.glb" },
+    };
+
+    spawn {
         EntityName("ecs_anchor"),
         Transform { translation: vec3(0.0, 1.2, 0.0) },
         MeshSource { kind: 1, dims: vec4(0.35, 0.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.95, 0.78, 0.22, 1.0), metallic: 0.4, roughness: 0.25 },
+        SurfaceParams { base_color: vec4(0.95, 0.78, 0.22, 1.0), metallic: 0.75, roughness: 0.18 },
+        children [
+            spawn {
+                Transform { translation: vec3::ZERO, scale: vec3(0.92, 0.92, 0.92) },
+                SceneSource { scene_index: 0_u32, path: "models/relic_crystal.glb" },
+            },
+        ],
     };
 
     spawn_batch(0_u32..4_u32, |i| {
@@ -75,8 +89,9 @@ sys spawn_ecs_demo {
                 speed: BASE_SPEED + (i as f32) * 0.25,
             },
             Transform { translation: vec3((i as f32 - 1.5) * 1.4, 1.0, 0.0) },
+            SceneSource { scene_index: 0_u32, path: "models/cyber_crate.glb" },
             MeshSource { kind: 0, dims: vec4(0.55, 0.55, 0.55, 0.0) },
-            SurfaceParams { base_color: vec4(0.22, 0.78, 1.0, 1.0), roughness: 0.3 },
+            SurfaceParams { base_color: vec4(0.18, 0.86, 1.0, 1.0), emissive: vec4(0.08, 0.35, 0.52, 1.0), metallic: 0.65, roughness: 0.22 },
         });
 }
 

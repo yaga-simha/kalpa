@@ -1,45 +1,261 @@
 // ============================================================================
-// Feature 14: glTF Scene Loading, Animation Playback & Gamepad Control
+// Feature 14: Living Sanctuary — Multi-Character Skeletal glTF & Atmosphere
 // ============================================================================
 // Demonstrates `kalpa/bevy_gltf` (`SceneSource`) and `kalpa/bevy_animation`
-// (`AnimPlayback`), driven via keyboard + `bevy_gilrs` gamepad inputs on
-// `InputSnapshot` (`gamepad_pressed`, `gamepad_just_pressed`, `gamepad_left_trigger`).
-//
-// Note: `bevy_gilrs` has no separate sync component/resource; its controller
-// axes/triggers/buttons are exposed directly on `InputSnapshot`.
+// (`AnimPlayback`) with live 3-clip skeletal cross-fading (`Survey`, `Walk`, `Run`)
+// on the Khronos Fox alongside an animated walking CesiumMan explorer on a sunlit
+// golden-hour coastal island surrounded by Gerstner ocean waves and Sky IBL.
 
-@meta(title: "14 - glTF & Animation", color: "#eab308")
+@meta(title: "14 - Living glTF Sanctuary", color: "#eab308")
 module features::gltf_animation;
 
 use kalpa::prelude;
 
-extern component SceneSource, AnimPlayback;
+extern struct UiVal, UiRectVal, UiTextHandle;
+extern opaque resource UiPool;
+extern resource AmbientParams;
+extern component SceneSource, AnimPlayback, PostProcessParams;
+extern component UiLayout, UiBoxSpacing, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiSlider;
+extern entity event UiActivate, UiValueChange;
 
-tag AnimatedRig;
+extern fn ui::auto() -> UiVal;
+extern fn ui::px(v: f32) -> UiVal;
+extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
+extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
+
+tag AnimatedRig, PatrolExplorer, SanctuaryOcean;
 
 resource AnimDemoState {
-    active_clip: u32 = 0,
+    active_clip: u32 = 1,
     paused: bool = false,
+    speed: f32 = 1.0,
+    yaw: f32 = 0.55,
+    auto_spin: bool = true,
+    dirty_ui: bool = true,
+    status_h: UiTextHandle,
 }
 
-sys spawn_gltf_actor {
+on on_clip_survey(_ev: UiActivate, _t: Entity, st: &mut AnimDemoState, pool: &mut UiPool) {
+    st.active_clip = 0_u32;
+    st.paused = false;
+    st.dirty_ui = true;
+    ui_pool::set_text(pool, st.status_h, "Clip 0: Survey");
+    stop_propagation();
+}
+
+on on_clip_walk(_ev: UiActivate, _t: Entity, st: &mut AnimDemoState, pool: &mut UiPool) {
+    st.active_clip = 1_u32;
+    st.paused = false;
+    st.dirty_ui = true;
+    ui_pool::set_text(pool, st.status_h, "Clip 1: Walk");
+    stop_propagation();
+}
+
+on on_clip_run(_ev: UiActivate, _t: Entity, st: &mut AnimDemoState, pool: &mut UiPool) {
+    st.active_clip = 2_u32;
+    st.paused = false;
+    st.dirty_ui = true;
+    ui_pool::set_text(pool, st.status_h, "Clip 2: Run");
+    stop_propagation();
+}
+
+on on_toggle_pause(_ev: UiActivate, _t: Entity, st: &mut AnimDemoState, pool: &mut UiPool) {
+    st.paused = !st.paused;
+    st.dirty_ui = true;
+    ui_pool::set_text(pool, st.status_h, if st.paused { "Animation Paused" } else { "Animation Playing" });
+    stop_propagation();
+}
+
+on on_speed_slider(ev: UiValueChange, _t: Entity, st: &mut AnimDemoState) {
+    st.speed = ev.value;
+    st.dirty_ui = true;
+}
+
+sys spawn_gltf_actor(pool: &mut UiPool, st: &mut AnimDemoState, amb: &mut AmbientParams) {
+    amb.color = vec4(0.38, 0.50, 0.70, 1.0);
+    amb.brightness = 240.0;
+
+    let sh = ui_pool::alloc_text(pool);
+    ui_pool::set_text(pool, sh, "Fox glTF | Clip 1: Walk");
+    st.status_h = sh;
+
+    // 1. Golden-hour HDR Camera with Earth Atmosphere + Real-Time Sky IBL
     spawn {
-        EntityName("gltf_animated_rig"),
-        AnimatedRig,
-        Transform { translation: vec3(0.0, 0.0, 0.0) },
-        SceneSource { scene_index: 0_u32, path: "models/character.glb" },
-        AnimPlayback {
-            clip_index: 0_u32,
-            speed: 1.0,
-            transition_secs: 0.25,
-            playing: 1_u8,
-            repeat: 1_u8,
+        EntityName("gltf_showcase_cam"),
+        Transform {
+            translation: vec3(0.0, 2.6, 6.8),
+            rotation: math::quat_from_euler(vec3(-0.20, 0.0, 0.0)),
         },
+        CameraParams {
+            clear_color: vec4(0.02, 0.04, 0.08, 1.0),
+            fov_deg: 42.0,
+            near: 0.1,
+            far: 420.0,
+            hdr: 1_u8,
+            order: 0_i8,
+        },
+        PostProcessParams {
+            bloom_intensity: 0.20,
+            bloom_threshold: 0.96,
+            tonemapping: 5_u8,
+            bloom_enabled: 1_u8,
+            fog_mode: 0_u8,
+            sky_mode: 1_u8, // Earth Atmosphere + Live Sky IBL!
+        },
+    };
+
+    // 2. Warm 3/4 golden-hour directional sun illuminating Fox, CesiumMan, Lantern & cliffs
+    spawn {
+        EntityName("gltf_sun"),
+        Transform {
+            translation: vec3(14.0, 9.0, -18.0),
+            rotation: math::quat_from_euler(vec3(-0.24, 0.54, 0.0)),
+        },
+        LightParams {
+            kind: 1_u8,
+            color: vec4(1.0, 0.93, 0.82, 1.0),
+            intensity: 96000.0,
+            shadows_enabled: 1_u8,
+        },
+    };
+    spawn {
+        EntityName("gltf_lantern_light"),
+        Transform { translation: vec3(-2.1, 1.4, 1.6) },
+        LightParams {
+            kind: 0_u8,
+            color: vec4(1.0, 0.70, 0.30, 1.0),
+            intensity: 4400000.0,
+            range: 24.0,
+            shadows_enabled: 0_u8,
+        },
+    };
+
+    // 3. Natural coastal stone promontory ringed by sculpted CC0 coastal boulders over live Gerstner waves
+    spawn {
+        EntityName("sanctuary_clearing"),
+        Transform { translation: vec3(0.0, -0.18, 0.0) },
+        MeshSource { kind: 3_u8, dims: vec4(3.2, 0.40, 0.0, 0.0) },
+        SurfaceParams {
+            base_color: vec4(0.11, 0.12, 0.11, 1.0),
+            metallic: 0.06,
+            roughness: 0.76,
+        },
+    };
+    spawn {
+        EntityName("sanctuary_rock_back"),
+        Transform { translation: vec3(-2.8, -0.42, -2.2), rotation: math::quat_from_euler(vec3(0.0, 0.8, 0.0)), scale: vec3(3.0, 2.3, 2.5) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("sanctuary_rock_right"),
+        Transform { translation: vec3(3.2, -0.48, -1.7), rotation: math::quat_from_euler(vec3(0.0, -1.4, 0.0)), scale: vec3(2.8, 1.8, 2.3) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("sanctuary_rock_rim_left"),
+        Transform { translation: vec3(-3.3, -0.68, 1.3), rotation: math::quat_from_euler(vec3(0.08, 2.3, 0.0)), scale: vec3(2.4, 1.2, 2.2) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("sanctuary_rock_rim_right"),
+        Transform { translation: vec3(3.3, -0.70, 1.5), rotation: math::quat_from_euler(vec3(-0.05, 0.4, 0.0)), scale: vec3(2.2, 1.1, 2.0) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("sanctuary_lantern"),
+        Transform { translation: vec3(-2.15, 0.02, 1.25), scale: vec3(2.4, 2.4, 2.4) },
+        SceneSource { scene_index: 0_u32, path: "models/brass_lantern.glb" },
+    };
+    spawn {
+        EntityName("sanctuary_ocean"),
+        SanctuaryOcean,
+        Transform { translation: vec3(0.0, -0.32, 0.0) },
+        MeshSource { kind: 2_u8, dims: vec4(540.0, 128.0, 540.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.02, 0.08, 0.16, 1.0), roughness: 0.1 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 0.20, 0.9, 0.34),
+                1: vec4(0.002, 0.016, 0.044, 1.0),
+                2: vec4(0.008, 0.14, 0.18, 1.0),
+                3: vec4(0.39, 0.13, -0.91, 3.6),
+                4: vec4(0.04, 0.12, 0.34, 1.0),
+                5: vec4(0.75, 0.38, 0.18, 1.0),
+                ..
+            ],
+        },
+        SurfaceAssets {
+            vert_shader: "shaders/ocean_water_vert.wesl",
+            frag_shader: "shaders/ocean_water_frag.wesl",
+            tex_paths: [..],
+        },
+    };
+
+    // 4. Hero Rigged Khronos Fox (3 clips: 0=Survey, 1=Walk, 2=Run)
+    spawn {
+        EntityName("gltf_animated_character"),
+        AnimatedRig,
+        Transform {
+            translation: vec3(-0.45, 0.02, 0.25),
+            rotation: math::quat_from_euler(vec3(0.0, 0.58, 0.0)),
+            scale: vec3(0.017, 0.017, 0.017),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/character.glb" },
+        AnimPlayback { clip_index: 1_u32, speed: 1.0, transition_secs: 0.25, playing: 1_u8 },
+    };
+
+    // 5. Companion Animated Walking Explorer (`models/cesium_man.glb`, skeletal clip 0)
+    spawn {
+        EntityName("gltf_patrol_explorer"),
+        PatrolExplorer,
+        Transform {
+            translation: vec3(1.85, 0.03, -0.4),
+            rotation: math::quat_from_euler(vec3(0.0, -0.75, 0.0)),
+            scale: vec3(1.15, 1.15, 1.15),
+        },
+        SceneSource { scene_index: 0_u32, path: "models/cesium_man.glb" },
+        AnimPlayback { clip_index: 0_u32, speed: 1.0, transition_secs: 0.2, playing: 1_u8 },
+    };
+
+    // 6. Clean Right-Side Feathers Animation Control Deck
+    spawn {
+        EntityName("gltf_anim_hud"),
+        UiLayout {
+            position_type: 1_u8,
+            flex_direction: 1_u8,
+            width: ui::px(236.0),
+        },
+        UiBoxSpacing {
+            inset: UiRectVal {
+                left: ui::auto(),
+                right: ui::px(12.0),
+                top: ui::px(56.0),
+                bottom: ui::auto(),
+            },
+        },
+        children [
+            spawn {
+                EntityName("gltf_anim_pane"),
+                UiPane { bordered: 1_u8, padding: 10.0, gap: 6.0 },
+                children [
+                    spawn { UiSlot { slot: 1_u8 }, UiLabel { pool_handle: sh, variant: 0_u8 } },
+                    spawn { UiSlot { slot: 3_u8 }, UiButton { label: "1: Survey", variant: 0_u8 }, observe(on_clip_survey) },
+                    spawn { UiSlot { slot: 3_u8 }, UiButton { label: "2: Walk", variant: 1_u8 }, observe(on_clip_walk) },
+                    spawn { UiSlot { slot: 3_u8 }, UiButton { label: "3: Run", variant: 0_u8 }, observe(on_clip_run) },
+                    spawn { UiSlot { slot: 3_u8 }, UiButton { label: "Play / Pause [Space]", variant: 0_u8 }, observe(on_toggle_pause) },
+                    spawn { UiSlot { slot: 3_u8 }, UiLabel { text: "Playback Speed", variant: 2_u8 } },
+                    spawn { UiSlot { slot: 3_u8 }, UiSlider { value: 1.0, min: 0.2, max: 2.5, step: 0.1, precision: 1_i32 }, observe(on_speed_slider) },
+                ],
+            },
+        ],
     };
 }
 
-sys control_gltf_animation(input: &InputSnapshot, st: &mut AnimDemoState) {
-    let mut dirty = false;
+sys control_gltf_animation(time: &FrameTime, input: &InputSnapshot, st: &mut AnimDemoState, pool: &mut UiPool) {
+    let dt = time.dt;
+    let t = time.elapsed as f32;
+    let mut dirty = st.dirty_ui;
+    st.dirty_ui = false;
+
     if input.just_pressed(Key::Space) || input.gamepad_just_pressed(GamepadButton::South) {
         st.paused = !st.paused;
         dirty = true;
@@ -48,20 +264,81 @@ sys control_gltf_animation(input: &InputSnapshot, st: &mut AnimDemoState) {
         st.active_clip = (st.active_clip + 1_u32) % 3_u32;
         dirty = true;
     }
+    if input.just_pressed(Key::Digit1) {
+        st.active_clip = 0_u32;
+        st.paused = false;
+        dirty = true;
+    }
+    if input.just_pressed(Key::Digit2) {
+        st.active_clip = 1_u32;
+        st.paused = false;
+        dirty = true;
+    }
+    if input.just_pressed(Key::Digit3) {
+        st.active_clip = 2_u32;
+        st.paused = false;
+        dirty = true;
+    }
+
+    if dirty {
+        if st.paused {
+            ui_pool::set_text(pool, st.status_h, "Animation Paused");
+        } else if st.active_clip == 0_u32 {
+            ui_pool::set_text(pool, st.status_h, "Fox glTF | Clip 0: Survey");
+        } else if st.active_clip == 1_u32 {
+            ui_pool::set_text(pool, st.status_h, "Fox glTF | Clip 1: Walk");
+        } else {
+            ui_pool::set_text(pool, st.status_h, "Fox glTF | Clip 2: Run");
+        }
+    }
+
+    let mut turn = 0.0;
+    if input.is_pressed(Key::A) || input.is_pressed(Key::ArrowLeft) {
+        turn -= 1.6;
+        st.auto_spin = false;
+    }
+    if input.is_pressed(Key::D) || input.is_pressed(Key::ArrowRight) {
+        turn += 1.6;
+        st.auto_spin = false;
+    }
+    if st.auto_spin && !st.paused {
+        turn = 0.22;
+    }
+    st.yaw += turn * dt;
 
     let boost = input.gamepad_left_trigger();
-    let target_speed = 1.0 + boost * 1.5;
+    let target_speed = st.speed + boost * 1.5;
     let target_clip = st.active_clip;
     let target_playing = if st.paused { 0_u8 } else { 1_u8 };
+    let yaw = st.yaw;
 
-    query(anim: &mut AnimPlayback)
+    query(tf: &mut Transform, anim: &mut AnimPlayback)
         .with<AnimatedRig>()
-        .filter(|(anim)| dirty || abs(anim.speed - target_speed) > 0.05)
-        .update(|(anim)| {
-            anim.clip_index = target_clip;
-            anim.playing = target_playing;
-            anim.speed = target_speed;
+        .update(|(tf, anim)| {
+            tf.rotation = math::quat_from_euler(vec3(0.0, yaw, 0.0));
+            if dirty || abs(anim.speed - target_speed) > 0.05 {
+                anim.clip_index = target_clip;
+                anim.playing = target_playing;
+                anim.speed = target_speed;
+            }
         });
+
+    query(tf: &mut Transform, anim: &mut AnimPlayback)
+        .with<PatrolExplorer>()
+        .update(|(tf, anim)| {
+            let ang = t * 0.42 * target_speed;
+            tf.translation.x = cos(ang) * 2.15;
+            tf.translation.z = sin(ang) * 2.15;
+            tf.rotation = math::quat_from_euler(vec3(0.0, -ang, 0.0));
+            if dirty || abs(anim.speed - target_speed) > 0.05 {
+                anim.playing = target_playing;
+                anim.speed = target_speed;
+            }
+        });
+
+    query(uni: &mut ShaderUniforms).with<SanctuaryOcean>().update(|(uni)| {
+        uni.params[0].x = t;
+    });
 }
 
 schedule Startup { spawn_gltf_actor }

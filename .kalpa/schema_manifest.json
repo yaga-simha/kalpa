@@ -2039,6 +2039,14 @@
           "size": 1,
           "align": 1,
           "readonly": false
+        },
+        {
+          "name": "sky_mode",
+          "ty": "U8",
+          "offset": 39,
+          "size": 1,
+          "align": 1,
+          "readonly": false
         }
       ],
       "default_bytes": [

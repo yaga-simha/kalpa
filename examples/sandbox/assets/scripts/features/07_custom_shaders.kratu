@@ -1,136 +1,274 @@
 // ============================================================================
-// Feature 07: Hot-Reloadable .wesl Shaders, ShaderUniforms & Easing
+// Feature 07: 2026 .wesl Vertex + Fragment Shader Lab (Live F11 Hot-Swap!)
 // ============================================================================
-// Demonstrates all 3D fragment `.wesl` shaders in `examples/sandbox/assets/shaders/`
-// (`hologram.wesl`, `neon_grid.wesl`, `plasma_core.wesl`, `toon_rim.wesl`,
-// `live_fx.wesl`), hot `128 B ShaderUniforms` (`kalpa_params`), cold
-// `SurfaceAssets` texture bindings, and `ease::*` direct-linked curve functions.
+// Showcases live Bevy 0.20.1 custom vertex & fragment .wesl shaders driven by
+// 128 B hot `ShaderUniforms`:
+//   1. `ocean_water_vert/frag.wesl` (subdivided 4-octave Gerstner wave ocean)
+//   2. `aurora_vert/frag.wesl` (volumetric undulating aurora sky curtain)
+//   3. `hologram.wesl` (chromatic Fresnel hologram)
+//   4. `plasma_core.wesl` (3-octave domain-warped incandescent plasma)
+//   5. `toon_rim.wesl` (stylized cel + hemisphere bounce + specular rim)
+//   6. `live_fx.wesl` (press F11 to rewrite shader + texture live on disk!)
 
-@meta(title: "07 - Custom .wesl Shaders", color: "#c084fc")
+@meta(title: "07 - .wesl Shader Lab", color: "#c084fc")
 module features::custom_shaders;
 
 use kalpa::prelude;
 
+extern component SceneSource, PostProcessParams;
+extern resource AmbientParams;
 extern fn ease::cubic_in_out(t: f32) -> f32;
 extern fn ease::sine_in_out(t: f32) -> f32;
 
-tag ShaderSample;
+tag ShaderSample, ShaderOcean, ShaderAurora, ShaderHeroBall;
 
 component ShaderSlot require(Transform, SurfaceParams, ShaderUniforms) {
     kind_idx: u32 = 0,
     phase: f32 = 0.0,
 }
 
-sys spawn_shader_gallery {
-    // 1. Floor with `shaders/neon_grid.wesl`
+resource ShaderGalleryState {
+    pulse_r: f32 = 0.0,
+    pulse_amp: f32 = 0.0,
+}
+
+sys spawn_shader_gallery(amb: &mut AmbientParams) {
+    amb.color = vec4(0.24, 0.34, 0.56, 1.0);
+    amb.brightness = 220.0;
+
+    // 1. Twilight HDR Camera with Physical Twilight Atmosphere + Live Sky IBL
     spawn {
-        EntityName("shader_neon_grid_floor"),
-        ShaderSlot { kind_idx: 0_u32, phase: 0.0 },
-        Transform { translation: vec3::ZERO },
-        MeshSource { kind: 2_u8, dims: vec4(16.0, 0.0, 16.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.15, 0.85, 1.0, 1.0), roughness: 0.35 },
+        EntityName("shader_lab_cam"),
+        Transform {
+            translation: vec3(0.0, 3.2, 9.6),
+            rotation: math::quat_from_euler(vec3(-0.20, 0.0, 0.0)),
+        },
+        CameraParams {
+            clear_color: vec4(0.015, 0.022, 0.048, 1.0),
+            fov_deg: 44.0,
+            near: 0.1,
+            far: 420.0,
+            hdr: 1_u8,
+            order: 0_i8,
+        },
+        PostProcessParams {
+            bloom_intensity: 0.28,
+            bloom_threshold: 0.88,
+            tonemapping: 5_u8,
+            bloom_enabled: 1_u8,
+            fog_mode: 0_u8,
+            sky_mode: 2_u8, // Deep Twilight Atmospheric Scattering + Live Sky IBL!
+        },
+    };
+
+    // Low dusk directional sun sitting just above the ocean horizon (+pitch in XYZ Euler!)
+    spawn {
+        EntityName("shader_lab_sun"),
+        Transform {
+            translation: vec3(12.0, 4.0, -24.0),
+            rotation: math::quat_from_euler(vec3(0.08, 2.90, 0.0)),
+        },
+        LightParams {
+            kind: 1_u8,
+            color: vec4(1.0, 0.62, 0.36, 1.0),
+            intensity: 52000.0,
+            shadows_enabled: 1_u8,
+        },
+    };
+    spawn {
+        EntityName("shader_lab_fill"),
+        Transform { translation: vec3(0.0, 4.2, 5.8) },
+        LightParams {
+            kind: 0_u8,
+            color: vec4(0.68, 0.86, 1.0, 1.0),
+            intensity: 4400000.0,
+            range: 30.0,
+            shadows_enabled: 0_u8,
+        },
+    };
+
+    // 2. Live Subdivided Gerstner Ocean Basin reaching the full horizon (540m x 540m!) — Space triggers shockwave!
+    spawn {
+        EntityName("shader_ocean_floor"),
+        ShaderOcean,
+        Transform { translation: vec3(0.0, -0.45, 0.0) },
+        MeshSource { kind: 2_u8, dims: vec4(540.0, 144.0, 540.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.02, 0.08, 0.18, 1.0), roughness: 0.08 },
         ShaderUniforms {
             params: [
-                0: vec4(0.0, 1.2, 0.25, 0.05),
-                1: vec4(0.15, 0.85, 1.0, 1.0),
-                2: vec4(0.03, 0.04, 0.09, 1.0),
-                3: vec4(0.0, 0.0, 3.0, 1.2),
+                0: vec4(0.0, 0.24, 1.05, 0.38),
+                1: vec4(0.002, 0.012, 0.036, 1.0),
+                2: vec4(0.008, 0.12, 0.20, 1.0),
+                3: vec4(0.24, 0.08, -0.96, 3.2),
+                4: vec4(0.02, 0.05, 0.18, 1.0),
+                5: vec4(0.50, 0.22, 0.28, 1.0),
+                6: vec4(0.0, 0.0, 0.0, 0.0),
                 ..
             ],
         },
-        SurfaceAssets { frag_shader: "shaders/neon_grid.wesl", tex_paths: [..] },
+        SurfaceAssets {
+            vert_shader: "shaders/ocean_water_vert.wesl",
+            frag_shader: "shaders/ocean_water_frag.wesl",
+            tex_paths: [..],
+        },
     };
 
-    // 2. Translucent Fresnel scanline sphere (`shaders/hologram.wesl`)
+    // 3. Overhead Undulating Additive Volumetric Aurora Curtain (`aurora_vert/frag.wesl`)
+    spawn {
+        EntityName("shader_aurora_sky"),
+        ShaderAurora,
+        Transform {
+            translation: vec3(0.0, 9.2, -34.0),
+            rotation: math::quat_from_euler(vec3(1.5708, 0.0, 0.0)),
+        },
+        MeshSource { kind: 2_u8, dims: vec4(96.0, 48.0, 18.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.06, 1.18, 0.72, 1.0), alpha_mode: 3_u8, cull_mode: 2_u8 },
+        ShaderUniforms {
+            params: [
+                0: vec4(0.0, 2.8, 1.75, 0.16),
+                1: vec4(0.05, 1.18, 0.72, 1.0),
+                2: vec4(0.62, 0.18, 1.25, 1.0),
+                ..
+            ],
+        },
+        SurfaceAssets {
+            vert_shader: "shaders/aurora_vert.wesl",
+            frag_shader: "shaders/aurora_frag.wesl",
+            tex_paths: [..],
+        },
+    };
+
+    // 4. Flanking coastal rock outcrops & monumental Pixar USD Shader Ball behind the 4 live shader specimens
+    spawn {
+        EntityName("shader_rock_left"),
+        Transform { translation: vec3(-6.8, -0.55, -4.4), scale: vec3(3.8, 2.6, 3.2) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("shader_rock_right"),
+        Transform { translation: vec3(6.8, -0.55, -4.4), rotation: math::quat_from_euler(vec3(0.0, 2.1, 0.0)), scale: vec3(4.0, 2.8, 3.4) },
+        SceneSource { scene_index: 0_u32, path: "models/coastal_boulder.glb" },
+    };
+    spawn {
+        EntityName("shader_usd_ball"),
+        ShaderHeroBall,
+        Transform { translation: vec3(0.0, 0.15, -3.2), scale: vec3(24.0, 24.0, 24.0) },
+        SceneSource { scene_index: 0_u32, path: "models/shader_ball.glb" },
+    };
+
+    // 5. Four Signature Live .wesl Shader Specimens (floating cleanly above the waves)
+    // A. Chromatic Volumetric Hologram (`shaders/hologram.wesl`)
     spawn {
         EntityName("shader_hologram"),
         ShaderSample,
         ShaderSlot { kind_idx: 1_u32, phase: 0.0 },
-        Transform { translation: vec3(-3.0, 1.3, 0.0) },
-        MeshSource { kind: 1_u8, dims: vec4(0.75, 0.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.18, 0.85, 1.0, 0.9), alpha_mode: 2_u8 },
-        ShaderUniforms { params: [0: vec4(0.0, 42.0, 1.8, 0.0), 1: vec4(0.18, 0.85, 1.0, 0.9), ..] },
+        Transform { translation: vec3(-3.3, 1.85, 1.35) },
+        MeshSource { kind: 1_u8, dims: vec4(0.76, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.18, 0.88, 1.0, 0.92), alpha_mode: 2_u8 },
+        ShaderUniforms { params: [0: vec4(0.0, 44.0, 2.2, 0.0), 1: vec4(0.18, 0.88, 1.0, 0.92), ..] },
         SurfaceAssets { frag_shader: "shaders/hologram.wesl", tex_paths: [0: "textures/clm_aether.png", ..] },
     };
 
-    // 3. Domain-warped plasma core (`shaders/plasma_core.wesl`)
+    // B. Incandescent Domain-Warped Plasma Core (`shaders/plasma_core.wesl`)
     spawn {
         EntityName("shader_plasma_core"),
         ShaderSample,
         ShaderSlot { kind_idx: 2_u32, phase: 1.5 },
-        Transform { translation: vec3(-1.0, 1.3, 0.0) },
-        MeshSource { kind: 1_u8, dims: vec4(0.75, 0.0, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(1.0, 0.42, 0.12, 1.0) },
+        Transform { translation: vec3(-1.1, 1.75, 1.85) },
+        MeshSource { kind: 1_u8, dims: vec4(0.76, 0.0, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(1.0, 0.35, 0.08, 1.0) },
         ShaderUniforms {
             params: [
-                0: vec4(0.0, 2.8, 1.6, 0.0),
-                1: vec4(1.0, 0.35, 0.08, 1.0),
-                2: vec4(1.0, 0.88, 0.25, 1.0),
+                0: vec4(0.0, 3.0, 1.55, 0.0),
+                1: vec4(0.95, 0.16, 0.04, 1.0),
+                2: vec4(1.0, 0.78, 0.18, 1.0),
                 ..
             ],
         },
         SurfaceAssets { frag_shader: "shaders/plasma_core.wesl", tex_paths: [..] },
     };
 
-    // 4. Cel-shaded Fresnel rim (`shaders/toon_rim.wesl`)
+    // C. Stylized Cel + Hemisphere Rim Capsule (`shaders/toon_rim.wesl`)
     spawn {
         EntityName("shader_toon_rim"),
         ShaderSample,
         ShaderSlot { kind_idx: 3_u32, phase: 3.0 },
-        Transform { translation: vec3(1.0, 1.3, 0.0) },
-        MeshSource { kind: 3_u8, dims: vec4(0.55, 1.2, 0.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.95, 0.45, 0.35, 1.0) },
+        Transform { translation: vec3(1.1, 1.75, 1.85) },
+        MeshSource { kind: 5_u8, dims: vec4(0.50, 0.92, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.96, 0.32, 0.16, 1.0) },
         ShaderUniforms {
             params: [
-                0: vec4(0.0, 2.5, 0.0, 0.0),
-                1: vec4(0.95, 0.45, 0.35, 1.0),
-                2: vec4(0.25, 0.90, 1.0, 1.0),
+                0: vec4(0.0, 3.6, 0.0, 0.0),
+                1: vec4(0.95, 0.34, 0.14, 1.0),
+                2: vec4(0.18, 0.92, 1.0, 1.0),
                 ..
             ],
         },
         SurfaceAssets { frag_shader: "shaders/toon_rim.wesl", tex_paths: [0: "textures/clm_solar.png", ..] },
     };
 
-    // 5. Electric weave obelisk (`shaders/live_fx.wesl`)
+    // D. Live-Swappable Circuitry Monolith (`shaders/live_fx.wesl` — press F11!)
     spawn {
         EntityName("shader_live_fx"),
         ShaderSample,
         ShaderSlot { kind_idx: 4_u32, phase: 4.5 },
-        Transform { translation: vec3(3.0, 1.3, 0.0) },
-        MeshSource { kind: 0_u8, dims: vec4(0.9, 1.5, 0.9, 0.0) },
-        SurfaceParams { base_color: vec4(0.20, 0.85, 1.0, 1.0) },
+        Transform { translation: vec3(3.3, 1.85, 1.35) },
+        MeshSource { kind: 0_u8, dims: vec4(0.96, 1.48, 0.96, 0.0) },
+        SurfaceParams { base_color: vec4(0.20, 0.88, 1.0, 1.0) },
         ShaderUniforms {
             params: [
-                0: vec4(0.0, 5.0, 1.4, 0.0),
-                1: vec4(0.20, 0.85, 1.0, 1.0),
+                0: vec4(0.0, 5.2, 2.0, 0.0),
+                1: vec4(0.20, 0.88, 1.0, 1.0),
                 ..
             ],
         },
-        SurfaceAssets { frag_shader: "shaders/live_fx.wesl", tex_paths: [0: "textures/clm_void.png", ..] },
+        SurfaceAssets { frag_shader: "shaders/live_fx.wesl", tex_paths: [0: "textures/clm_aether.png", ..] },
     };
 }
 
-@par
-sys animate_shader_uniforms(time: &FrameTime) {
+sys animate_shader_gallery(time: &FrameTime, input: &InputSnapshot, st: &mut ShaderGalleryState) {
     let t = time.elapsed as f32;
-    let u = time.wrapped_secs(2.4) / 2.4;
-    let smooth_u = ease::cubic_in_out(u);
-    let pulse = ease::sine_in_out(0.5 + 0.5 * sin(t * 2.0));
+    let dt = time.fixed_dt;
+
+    if input.just_pressed(Key::Space) {
+        st.pulse_r = 0.4;
+        st.pulse_amp = 1.6;
+    }
+    if st.pulse_amp > 0.005 {
+        st.pulse_r += dt * 10.0;
+        st.pulse_amp = max(0.0, st.pulse_amp - dt * 0.72);
+    }
+
+    let pr = st.pulse_r;
+    let pa = st.pulse_amp;
+
+    query(u: &mut ShaderUniforms).with<ShaderOcean>().update(|(u)| {
+        u.params[0].x = t;
+        u.params[6] = vec4(0.0, 0.8, pr, pa);
+    });
+
+    query(u: &mut ShaderUniforms).with<ShaderAurora>().update(|(u)| {
+        u.params[0].x = t;
+    });
+
+    query(tf: &mut Transform).with<ShaderHeroBall>().update(|(tf)| {
+        tf.rotation = math::quat_from_euler(vec3(0.0, t * 0.45, 0.0));
+    });
 
     query(slot: &ShaderSlot, tf: &mut Transform, uni: &mut ShaderUniforms)
+        .with<ShaderSample>()
         .update(|(slot, tf, uni)| {
+            let cyc = 0.5 + 0.5 * sin(t * 2.2 + slot.phase);
+            let bob = ease::sine_in_out(cyc);
+
             uni.params[0].x = t;
-            if slot.kind_idx == 0_u32 {
-                uni.params[3].z = 1.5 + smooth_u * 6.5;
-            } else {
-                tf.translation.y = 1.2 + pulse * 0.35 + sin(t + slot.phase) * 0.1;
-                tf.rotation = math::quat_from_euler(vec3(0.0, t * 0.6 + slot.phase, 0.0));
-                if slot.kind_idx == 3_u32 {
-                    uni.params[0].z = if pulse > 0.85 { 0.45 } else { 0.0 };
-                }
+            tf.translation.y = 1.55 + (bob - 0.5) * 0.42;
+            tf.rotation = math::quat_from_euler(vec3(0.22 * sin(t + slot.phase), t * 0.72 + slot.phase, 0.0));
+            if slot.kind_idx == 3_u32 {
+                uni.params[0].z = pa * 0.45;
             }
         });
 }
 
 schedule Startup { spawn_shader_gallery }
-schedule FixedUpdate { animate_shader_uniforms }
+schedule FixedUpdate { animate_shader_gallery }

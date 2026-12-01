@@ -33,6 +33,7 @@ bevy = { workspace = true, features = [
     "bevy_mesh",
     "bevy_shader",
     "png",
+    "jpeg",
     "tonemapping_luts",
     "zstd_rust",
     "bevy_feathers",

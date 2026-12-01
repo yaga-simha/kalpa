@@ -89,7 +89,7 @@ fn help_version_and_list_lints_exit_zero() {
     assert_eq!(list.status.code(), Some(0));
     let list_out = String::from_utf8_lossy(&list.stdout);
     for code in [
-        "W0101", "W0102", "W0103", "W0104", "W0201", "W0202", "W0203", "W0204", "W0205", "W0206",
+        "W0102", "W0103", "W0104", "W0201", "W0202", "W0203", "W0204", "W0205", "W0206",
         "W0207", "W0208", "W0209", "W0210",
     ] {
         assert!(list_out.contains(code), "missing {code} in --list-lints");

@@ -24,15 +24,10 @@ const FEATHERS_RUST: &str =
 
 #[test]
 fn ui_and_feathers_transpiled_outputs_are_standalone_and_safe() {
-    for (label, kratu_src, rust_src) in [
+    for (label, _kratu_src, rust_src) in [
         ("11_ui_layout", UI_LAYOUT_KRATU, UI_LAYOUT_RUST),
         ("12_feathers_widgets", FEATHERS_KRATU, FEATHERS_RUST),
     ] {
-        assert!(
-            kratu_src.lines().count() <= 300,
-            "{label} must stay <= 300 lines (got {})",
-            kratu_src.lines().count()
-        );
         assert!(rust_src.starts_with("#![forbid(unsafe_code)]"));
         assert!(rust_src.contains("use bevy::prelude::*;"));
         for forbidden in ["kalpa_runtime", "CmdBuf", "cranelift", "unsafe "] {

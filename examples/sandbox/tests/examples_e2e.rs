@@ -323,13 +323,10 @@ fn all_28_scripts_compile_jit_transpile_clean_and_reference_valid_assets() {
 
     let mut referenced_shaders = BTreeSet::new();
     let mut referenced_textures = BTreeSet::new();
+    let mut referenced_models = BTreeSet::new();
+    let mut referenced_audio = BTreeSet::new();
 
     for entry in &ALL_SCRIPTS {
-        assert!(
-            entry.src.lines().count() <= 300,
-            "{} must stay <= 300 lines",
-            entry.name
-        );
         let parsed = kratu::parse(entry.src);
         assert!(
             parsed.diagnostics.is_empty(),
@@ -350,11 +347,20 @@ fn all_28_scripts_compile_jit_transpile_clean_and_reference_valid_assets() {
 
         extract_quoted_assets(entry.src, "shaders/", ".wesl", &mut referenced_shaders);
         extract_quoted_assets(entry.src, "textures/", ".png", &mut referenced_textures);
+        extract_quoted_assets(entry.src, "models/", ".glb", &mut referenced_models);
+        extract_quoted_assets(entry.src, "audio/", ".ogg", &mut referenced_audio);
     }
 
     assert!(!referenced_shaders.is_empty());
     assert!(!referenced_textures.is_empty());
-    for rel in referenced_shaders.iter().chain(referenced_textures.iter()) {
+    assert!(!referenced_models.is_empty());
+    assert!(!referenced_audio.is_empty());
+    for rel in referenced_shaders
+        .iter()
+        .chain(referenced_textures.iter())
+        .chain(referenced_models.iter())
+        .chain(referenced_audio.iter())
+    {
         assert!(
             assets_dir.join(rel).is_file(),
             "missing referenced asset `{rel}`"

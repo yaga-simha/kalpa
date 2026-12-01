@@ -17,6 +17,7 @@ default_app = [
     "bevy/bevy_core_pipeline",
     "bevy/bevy_image",
     "bevy/png",
+    "bevy/jpeg",
     "bevy/tonemapping_luts",
     "bevy/zstd_rust",
 ]

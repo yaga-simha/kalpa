@@ -1,17 +1,12 @@
 // ============================================================================
-// Feature 09: Audio, Keyboard/Mouse/Gamepad Input & Pointer Picking
+// Feature 09: Audio, Keyboard/Mouse/Gamepad Input & 3D Pointer Picking Studio
 // ============================================================================
-// Demonstrates `bevy_audio` (`AudioEmitter`, `AudioAsset`, `PlaySound` message),
-// `InputSnapshot` (keyboard, mouse, and `bevy_gilrs` gamepad inputs), and
-// `bevy_picking` (`KalpaPickable` + `pointer_press`/`pointer_release`/
-// `pointer_click`/`pointer_over`/`pointer_out` via `on` + `observe` + `stop_propagation`).
-
 @meta(title: "09 - Audio, Input & Picking", color: "#10b981")
 module features::audio_input_picking;
 
 use kalpa::prelude;
 
-extern component AudioEmitter, AudioAsset, KalpaPickable;
+extern component AudioEmitter, AudioAsset, KalpaPickable, SceneSource;
 extern message PlaySound;
 extern entity event pointer_press, pointer_release, pointer_click, pointer_over, pointer_out;
 
@@ -34,24 +29,24 @@ on on_target_press(ev: pointer_press, target: Entity, st: &mut InteractionState)
     st.press_count += 1_u32;
     let _pos = ev.position;
     query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
-            surf.emissive = vec4(0.45, 0.35, 0.08, 1.0);
+            surf.emissive = vec4(1.4, 0.72, 0.14, 1.0);
         });
 }
 
 on on_target_release(_ev: pointer_release, target: Entity, st: &mut InteractionState) {
     st.release_count += 1_u32;
     query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
-            surf.emissive = vec4::ZERO;
+            surf.emissive = vec4(0.08, 0.32, 0.44, 1.0);
         });
 }
 
 on on_target_click(ev: pointer_click, target: Entity, st: &mut InteractionState) {
     st.click_count += 1_u32;
     if ev.button == 0_u8 {
-        send(PlaySound { path: "audio/click.ogg", volume: 0.75, speed: 1.0, spatial: 1_u8 });
+        send(PlaySound { path: "audio/click.ogg", volume: 0.78, speed: 1.0, spatial: 1_u8 });
     }
     query(tf: &mut Transform).entity(target).update(|(tf)| {
-            tf.translation.y += 0.15;
+            tf.translation.y = min(tf.translation.y + 0.35, 3.2);
         });
     stop_propagation();
 }
@@ -59,7 +54,8 @@ on on_target_click(ev: pointer_click, target: Entity, st: &mut InteractionState)
 on on_target_over(_ev: pointer_over, target: Entity, st: &mut InteractionState) {
     st.hovered_count += 1_u32;
     query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
-            surf.base_color = vec4(0.35, 0.96, 0.75, 1.0);
+            surf.base_color = vec4(0.28, 0.98, 0.72, 1.0);
+            surf.emissive = vec4(0.18, 0.82, 0.58, 1.0);
         });
 }
 
@@ -68,7 +64,8 @@ on on_target_out(_ev: pointer_out, target: Entity, st: &mut InteractionState) {
         st.hovered_count -= 1_u32;
     }
     query(surf: &mut SurfaceParams).entity(target).update(|(surf)| {
-            surf.base_color = vec4(0.20, 0.70, 0.95, 1.0);
+            surf.base_color = vec4(0.20, 0.78, 0.98, 1.0);
+            surf.emissive = vec4(0.05, 0.20, 0.30, 1.0);
         });
 }
 
@@ -76,31 +73,81 @@ sys spawn_audio_and_pickables {
     spawn {
         EntityName("ambient_emitter"),
         Transform { translation: vec3(0.0, 1.0, 0.0) },
-        AudioEmitter { volume: 0.45, speed: 1.0, playing: 1_u8, looping: 1_u8, spatial: 1_u8, muted: 0_u8 },
+        AudioEmitter { volume: 0.38, speed: 1.0, playing: 1_u8, looping: 1_u8, spatial: 1_u8, muted: 0_u8 },
         AudioAsset { path: "audio/ambient_loop.ogg" },
+    };
+
+    spawn {
+        EntityName("pick_pedestal"),
+        Transform { translation: vec3(0.0, 0.02, 0.0), scale: vec3(1.35, 1.0, 1.35) },
+        SceneSource { scene_index: 0_u32, path: "models/nexus_pedestal.glb" },
     };
 
     spawn {
         EntityName("pick_stage"),
         PickStage,
         KalpaPickable,
-        Transform { translation: vec3(0.0, 0.0, 0.0) },
-        MeshSource { kind: 2_u8, dims: vec4(10.0, 0.0, 10.0, 0.0) },
-        SurfaceParams { base_color: vec4(0.14, 0.17, 0.22, 1.0), roughness: 0.7 },
+        Transform { translation: vec3(0.0, -0.18, 0.0) },
+        MeshSource { kind: 3_u8, dims: vec4(4.4, 0.36, 0.0, 0.0) },
+        SurfaceParams { base_color: vec4(0.045, 0.055, 0.075, 1.0), metallic: 0.32, roughness: 0.18 },
         observe(on_stage_click),
         children [
             spawn {
                 EntityName("pick_cube"),
                 PickTarget,
                 KalpaPickable,
-                Transform { translation: vec3(0.0, 1.0, 0.0) },
-                MeshSource { kind: 0_u8, dims: vec4(1.0, 1.0, 1.0, 0.0) },
-                SurfaceParams { base_color: vec4(0.20, 0.70, 0.95, 1.0), roughness: 0.25 },
+                Transform { translation: vec3(0.0, 0.95, 0.35) },
+                MeshSource { kind: 1_u8, dims: vec4(0.85, 0.0, 0.0, 0.0) },
+                SurfaceParams { base_color: vec4(0.20, 0.78, 0.98, 0.14), emissive: vec4(0.06, 0.25, 0.36, 1.0), roughness: 0.22, alpha_mode: 2_u8 },
                 observe(on_target_press),
                 observe(on_target_release),
                 observe(on_target_click),
                 observe(on_target_over),
                 observe(on_target_out),
+                children [
+                    spawn {
+                        Transform { translation: vec3(0.0, -0.55, 0.0), scale: vec3(7.2, 7.2, 7.2) },
+                        SceneSource { scene_index: 0_u32, path: "models/vintage_camera.glb" },
+                    },
+                ],
+            },
+            spawn {
+                EntityName("pick_sentinel"),
+                PickTarget,
+                KalpaPickable,
+                Transform { translation: vec3(-2.35, 1.05, 0.1) },
+                MeshSource { kind: 1_u8, dims: vec4(0.75, 0.0, 0.0, 0.0) },
+                SurfaceParams { base_color: vec4(0.20, 0.78, 0.98, 0.14), emissive: vec4(0.06, 0.22, 0.32, 1.0), roughness: 0.2, alpha_mode: 2_u8 },
+                observe(on_target_press),
+                observe(on_target_release),
+                observe(on_target_click),
+                observe(on_target_over),
+                observe(on_target_out),
+                children [
+                    spawn {
+                        Transform { translation: vec3(0.0, -0.75, 0.0), scale: vec3(3.0, 3.0, 3.0) },
+                        SceneSource { scene_index: 0_u32, path: "models/brass_lantern.glb" },
+                    },
+                ],
+            },
+            spawn {
+                EntityName("pick_relic"),
+                PickTarget,
+                KalpaPickable,
+                Transform { translation: vec3(2.35, 1.15, 0.1) },
+                MeshSource { kind: 1_u8, dims: vec4(0.82, 0.0, 0.0, 0.0) },
+                SurfaceParams { base_color: vec4(0.20, 0.78, 0.98, 0.14), emissive: vec4(0.06, 0.22, 0.32, 1.0), roughness: 0.2, alpha_mode: 2_u8 },
+                observe(on_target_press),
+                observe(on_target_release),
+                observe(on_target_click),
+                observe(on_target_over),
+                observe(on_target_out),
+                children [
+                    spawn {
+                        Transform { translation: vec3(0.0, -0.82, 0.0), rotation: math::quat_from_euler(vec3(0.0, -0.8, 0.0)), scale: vec3(1.5, 1.5, 1.5) },
+                        SceneSource { scene_index: 0_u32, path: "models/bronze_whale.glb" },
+                    },
+                ],
             },
         ],
     };
@@ -136,8 +183,13 @@ sys poll_input_and_audio(time: &FrameTime, input: &InputSnapshot, st: &mut Inter
 
     let trigger_boost = input.gamepad_left_trigger();
     let zoom = input.scroll_delta.y;
-    let speed = 3.0 + trigger_boost * 2.0 + clamp(zoom, -1.0, 1.0);
+    let speed = 3.2 + trigger_boost * 2.0 + clamp(zoom, -1.0, 1.0);
     let dt = time.fixed_dt;
+    let t = time.elapsed as f32;
+
+    query(uni: &mut ShaderUniforms).with<PickStage>().update(|(uni)| {
+        uni.params[0].x = t;
+    });
 
     query(tf: &mut Transform)
         .with<PickTarget>()
@@ -147,9 +199,11 @@ sys poll_input_and_audio(time: &FrameTime, input: &InputSnapshot, st: &mut Inter
                 tf.translation.x += d.x * speed * dt;
                 tf.translation.z -= d.y * speed * dt;
             }
-            if input.mouse_pressed(MouseButton::Right) {
-                tf.rotation = math::quat_from_euler(vec3(0.0, input.cursor_pos.x * 0.01, 0.0));
+            // Gently settle clicked elevation back to hover height
+            if tf.translation.y > 1.55 {
+                tf.translation.y = max(1.55, tf.translation.y - dt * 0.9);
             }
+            tf.rotation = math::quat_from_euler(vec3(0.0, t * 0.5, 0.0));
         });
 }
 

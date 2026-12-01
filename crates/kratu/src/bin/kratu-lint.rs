@@ -3,7 +3,7 @@
 //!
 //! # Intent
 //! Provide a zero-Bevy, zero-extra-dependency command-line linter that parses, semantically
-//! analyzes, and checks `.kratu` scripts for built-in warnings (`W0101`–`W0104`) and Clippy-style
+//! analyzes, and checks `.kratu` scripts for built-in warnings (`W0102`–`W0104`) and Clippy-style
 //! lints (`W0201`–`W0210`), rendering Rustc-style diagnostics to stderr.
 //!
 //! # Exit Codes

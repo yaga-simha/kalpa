@@ -1,14 +1,6 @@
 // ============================================================================
 // Feature 11: Bevy UI Layout, Focus, Gradients, Shadows, Pool & ui_badge.wesl
 // ============================================================================
-// Demonstrates `bevy_ui`, `bevy_input_focus`, and `bevy_ui_render`:
-// `UiLayout` (flex + grid), `UiBoxSpacing`, `UiGridTemplate`, `UiGridPlacement`,
-// `UiScroll`, `UiZIndex`, `UiStyle`, `UiBorderPerSide`, `UiGradient`, `UiShadow`,
-// `UiImageParams`, `UiImageAsset`, `UiTextParams`, `UiTextContent`, `UiTextSpan`,
-// `UiShaderParams`, `UiShaderAsset` (`shaders/ui_badge.wesl`), `UiComputed`,
-// `UiCursorRel`, `UiHovered`, `UiPressed`, `UiTabStop`, `UiFocusState`,
-// `UiScaleConfig`, and generational `UiPool` text/gradient/shadow handles.
-
 @meta(title: "11 - UI Layout, Styling & Focus", color: "#60a5fa")
 module features::ui_layout;
 
@@ -18,6 +10,7 @@ extern struct UiVal, UiRectVal, UiTextHandle, UiSliceHandle, UiGradientStop, UiS
 extern opaque resource UiPool;
 extern resource UiFocusState, UiScaleConfig;
 
+extern component SceneSource;
 extern component UiLayout, UiBoxSpacing, UiGridPlacement, UiGridTemplate, UiScroll, UiZIndex;
 extern component UiStyle, UiBorderPerSide, UiShadow, UiGradient, UiImageParams, UiImageAsset;
 extern component UiTextParams, UiTextContent, UiTextSpan, UiShaderParams, UiShaderAsset;
@@ -36,7 +29,7 @@ extern fn ui_pool::push_gradient_stop(pool: &mut UiPool, h: UiSliceHandle, stop:
 extern fn ui_pool::alloc_shadows(pool: &mut UiPool) -> UiSliceHandle;
 extern fn ui_pool::push_shadow(pool: &mut UiPool, h: UiSliceHandle, spec: UiShadowSpec);
 
-tag UiCardBadge, UiScrollPane, UiFocusableCard;
+tag UiCardBadge, UiScrollPane, UiFocusableCard, BackdropRelic;
 
 resource UiLayoutState {
     status_text: UiTextHandle,
@@ -50,28 +43,41 @@ resource UiLayoutState {
 sys build_ui_layout(pool: &mut UiPool, scale: &mut UiScaleConfig, st: &mut UiLayoutState) {
     scale.scale = 1.0;
 
+    // 3D studio centerpiece gleaming softly behind the frosted glass UI panel
+    spawn {
+        EntityName("ui_stage_pedestal"),
+        Transform { translation: vec3(-1.2, 0.0, -1.5), scale: vec3(1.15, 1.0, 1.15) },
+        SceneSource { scene_index: 0_u32, path: "models/nexus_pedestal.glb" },
+    };
+    spawn {
+        EntityName("ui_stage_relic"),
+        BackdropRelic,
+        Transform { translation: vec3(-1.2, 1.65, -1.5), scale: vec3(1.25, 1.25, 1.25) },
+        SceneSource { scene_index: 0_u32, path: "models/relic_crystal.glb" },
+    };
+
     let txt_h = ui_pool::alloc_text(pool);
     ui_pool::set_text(pool, txt_h, "Kalpa ");
-    ui_pool::push_str(pool, txt_h, "UI Layout");
+    ui_pool::push_str(pool, txt_h, "UI Layout Studio");
     let scratch_h = ui_pool::alloc_text(pool);
     ui_pool::set_text(pool, scratch_h, "tmp");
     ui_pool::clear_text(pool, scratch_h);
     ui_pool::free_text(pool, scratch_h);
 
     let stops_h = ui_pool::alloc_gradient_stops(pool);
-    ui_pool::push_gradient_stop(pool, stops_h, UiGradientStop { color: vec4(0.10, 0.22, 0.45, 1.0), point: 0.0, hint: 0.5 });
-    ui_pool::push_gradient_stop(pool, stops_h, UiGradientStop { color: vec4(0.22, 0.12, 0.36, 1.0), point: 1.0, hint: 0.5 });
+    ui_pool::push_gradient_stop(pool, stops_h, UiGradientStop { color: vec4(0.05, 0.11, 0.24, 0.92), point: 0.0, hint: 0.5 });
+    ui_pool::push_gradient_stop(pool, stops_h, UiGradientStop { color: vec4(0.14, 0.07, 0.24, 0.92), point: 1.0, hint: 0.5 });
 
     let sh_h = ui_pool::alloc_shadows(pool);
     ui_pool::push_shadow(
         pool,
         sh_h,
         UiShadowSpec {
-            color: vec4(0.15, 0.55, 1.0, 0.28),
+            color: vec4(0.15, 0.65, 1.0, 0.30),
             x_offset: ui::px(0.0),
-            y_offset: ui::px(2.0),
+            y_offset: ui::px(4.0),
             spread_radius: ui::px(2.0),
-            blur_radius: ui::px(12.0),
+            blur_radius: ui::px(18.0),
         },
     );
 
@@ -79,34 +85,41 @@ sys build_ui_layout(pool: &mut UiPool, scale: &mut UiScaleConfig, st: &mut UiLay
     st.grad_stops = stops_h;
     st.shadow_layers = sh_h;
 
-    let pad_12 = UiRectVal { left: ui::px(12.0), right: ui::px(12.0), top: ui::px(12.0), bottom: ui::px(12.0) };
+    let pad_14 = UiRectVal { left: ui::px(14.0), right: ui::px(14.0), top: ui::px(14.0), bottom: ui::px(14.0) };
     let border_2 = UiRectVal { left: ui::px(2.0), right: ui::px(2.0), top: ui::px(2.0), bottom: ui::px(2.0) };
+    let card_pad = UiRectVal { left: ui::px(10.0), right: ui::px(10.0), top: ui::px(10.0), bottom: ui::px(10.0) };
 
+    // Positioned cleanly in the right-center safe viewport area (zero overlap with Top Bar or Left Drawer!)
     spawn {
         EntityName("ui_layout_root"),
         UiLayout {
+            position_type: 1_u8,
             display: 1_u8,
-            width: ui::pct(92.0),
-            height: ui::px(360.0),
-            row_gap: ui::px(10.0),
-            column_gap: ui::px(10.0),
+            width: ui::px(580.0),
+            height: ui::px(380.0),
+            row_gap: ui::px(12.0),
+            column_gap: ui::px(12.0),
         },
-        UiBoxSpacing { padding: pad_12, border: border_2 },
-        UiGridTemplate { cols: "220px 1fr", rows: "auto 1fr" },
+        UiBoxSpacing {
+            padding: pad_14,
+            border: border_2,
+            inset: UiRectVal { left: ui::auto(), right: ui::px(24.0), top: ui::px(64.0), bottom: ui::auto() },
+        },
+        UiGridTemplate { cols: "240px 1fr", rows: "auto 1fr" },
         UiStyle {
-            bg_color: vec4(0.07, 0.09, 0.13, 0.94),
-            border_color: vec4(0.24, 0.32, 0.46, 1.0),
-            border_radius: vec4(10.0, 10.0, 10.0, 10.0),
-            outline_color: vec4(0.35, 0.72, 1.0, 0.4),
+            bg_color: vec4(0.05, 0.07, 0.12, 0.92),
+            border_color: vec4(0.24, 0.62, 0.92, 0.9),
+            border_radius: vec4(12.0, 12.0, 12.0, 12.0),
+            outline_color: vec4(0.32, 0.80, 1.0, 0.45),
             outline_width: 1.0,
             outline_offset: 2.0,
         },
-        UiGradient { kind: 0_u8, angle_rad: 0.8, stops_handle: stops_h, stop_count: 2_u8 },
+        UiGradient { kind: 0_u8, angle_rad: 0.78, stops_handle: stops_h, stop_count: 2_u8 },
         UiShadow {
-            color: vec4(0.0, 0.0, 0.0, 0.45),
+            color: vec4(0.0, 0.0, 0.0, 0.55),
             x_offset: ui::px(0.0),
-            y_offset: ui::px(6.0),
-            blur: ui::px(16.0),
+            y_offset: ui::px(8.0),
+            blur: ui::px(20.0),
             extra_layers: sh_h,
         },
         UiZIndex { value: 10, global: 0_u8 },
@@ -114,39 +127,40 @@ sys build_ui_layout(pool: &mut UiPool, scale: &mut UiScaleConfig, st: &mut UiLay
             spawn {
                 EntityName("ui_shader_badge"),
                 UiCardBadge,
-                UiLayout { width: ui::px(200.0), height: ui::px(48.0), justify_content: 5_u8, align_items: 5_u8 },
+                UiLayout { width: ui::pct(100.0), height: ui::px(52.0), justify_content: 5_u8, align_items: 5_u8 },
                 UiGridPlacement { col_start: 1_i16, col_span: 2_u16, row_start: 1_i16, row_span: 1_u16 },
                 UiShaderParams {
-                    color: vec4(0.14, 0.36, 0.72, 1.0),
-                    params: [0: vec4(0.0, 0.0, 0.0, 0.0), 1: vec4(0.28, 0.85, 1.0, 1.0), ..],
+                    color: vec4(0.10, 0.28, 0.62, 1.0),
+                    params: [0: vec4(0.0, 0.0, 0.0, 0.0), 1: vec4(0.24, 0.88, 1.0, 1.0), ..],
                 },
                 UiShaderAsset { frag_shader: "shaders/ui_badge.wesl" },
-                UiTextParams { color: vec4(0.96, 0.98, 1.0, 1.0), font_size: 16.0, is_px: 1_u8, justify: 1_u8 },
+                UiTextParams { color: vec4(0.96, 0.98, 1.0, 1.0), font_size: 17.0, is_px: 1_u8, justify: 1_u8 },
                 UiTextContent { pool_handle: txt_h },
             },
             spawn {
                 EntityName("ui_focus_card"),
                 UiFocusableCard,
-                UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::auto(), height: ui::px(180.0), row_gap: ui::px(6.0) },
-                UiStyle { bg_color: vec4(0.11, 0.14, 0.20, 0.95), border_radius: vec4(8.0, 8.0, 8.0, 8.0) },
+                UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::auto(), height: ui::px(270.0), row_gap: ui::px(8.0), justify_content: 4_u8 },
+                UiBoxSpacing { padding: card_pad, border: border_2 },
+                UiStyle { bg_color: vec4(0.09, 0.12, 0.19, 0.95), border_radius: vec4(10.0, 10.0, 10.0, 10.0), outline_color: vec4(0.28, 0.88, 1.0, 0.9) },
                 UiBorderPerSide {
-                    top: vec4(0.28, 0.78, 1.0, 1.0),
-                    right: vec4(0.20, 0.26, 0.36, 1.0),
-                    bottom: vec4(0.20, 0.26, 0.36, 1.0),
-                    left: vec4(0.28, 0.78, 1.0, 1.0),
+                    top: vec4(0.28, 0.85, 1.0, 1.0),
+                    right: vec4(0.18, 0.26, 0.40, 1.0),
+                    bottom: vec4(0.18, 0.26, 0.40, 1.0),
+                    left: vec4(0.28, 0.85, 1.0, 1.0),
                 },
                 UiTabStop { index: 0, group: 1_u8, modal: 0_u8 },
-                UiImageParams { tint: vec4(1.0, 1.0, 1.0, 0.85), mode: 0_u8 },
+                UiImageParams { tint: vec4(1.0, 1.0, 1.0, 0.92), mode: 0_u8 },
                 UiImageAsset { path: "textures/clm_aether.png", atlas_index: 0_u32 },
                 children [
                     spawn {
                         EntityName("ui_rich_span"),
-                        UiTextParams { color: vec4(0.88, 0.94, 1.0, 1.0), font_size: 13.0, is_px: 1_u8 },
-                        UiTextContent { text: "Tab-focusable card: " },
+                        UiTextParams { color: vec4(0.92, 0.96, 1.0, 1.0), font_size: 13.0, is_px: 1_u8 },
+                        UiTextContent { text: "Interactive Card: " },
                         children [
                             spawn {
-                                UiTextParams { color: vec4(0.35, 0.92, 0.75, 1.0), font_size: 13.0, is_px: 1_u8 },
-                                UiTextSpan { text: "hover/press tracked" },
+                                UiTextParams { color: vec4(0.32, 0.96, 0.78, 1.0), font_size: 13.0, is_px: 1_u8 },
+                                UiTextSpan { text: "hover & press live!" },
                             },
                         ],
                     },
@@ -155,9 +169,40 @@ sys build_ui_layout(pool: &mut UiPool, scale: &mut UiScaleConfig, st: &mut UiLay
             spawn {
                 EntityName("ui_scroll_pane"),
                 UiScrollPane,
-                UiLayout { display: 0_u8, flex_direction: 1_u8, overflow_y: 3_u8, height: ui::px(180.0) },
+                UiLayout { display: 0_u8, flex_direction: 1_u8, overflow_y: 3_u8, height: ui::px(270.0), row_gap: ui::px(8.0) },
+                UiBoxSpacing { padding: card_pad },
                 UiScroll { x: 0.0, y: 0.0 },
-                UiStyle { bg_color: vec4(0.09, 0.11, 0.16, 0.9), border_radius: vec4(6.0, 6.0, 6.0, 6.0) },
+                UiStyle { bg_color: vec4(0.06, 0.08, 0.14, 0.92), border_radius: vec4(10.0, 10.0, 10.0, 10.0) },
+                children [
+                    spawn {
+                        UiLayout { width: ui::pct(100.0), height: ui::px(58.0), align_items: 5_u8 },
+                        UiBoxSpacing { padding: card_pad },
+                        UiStyle { bg_color: vec4(0.10, 0.16, 0.28, 0.92), border_radius: vec4(8.0) },
+                        UiTextParams { color: vec4(0.84, 0.95, 1.0, 1.0), font_size: 13.0, is_px: 1_u8 },
+                        UiTextContent { text: "CSS Grid: 240px 1fr + auto 1fr" },
+                    },
+                    spawn {
+                        UiLayout { width: ui::pct(100.0), height: ui::px(58.0), align_items: 5_u8 },
+                        UiBoxSpacing { padding: card_pad },
+                        UiStyle { bg_color: vec4(0.14, 0.12, 0.28, 0.92), border_radius: vec4(8.0) },
+                        UiTextParams { color: vec4(0.92, 0.85, 1.0, 1.0), font_size: 13.0, is_px: 1_u8 },
+                        UiTextContent { text: "Custom @group(1) ui_badge.wesl Shader" },
+                    },
+                    spawn {
+                        UiLayout { width: ui::pct(100.0), height: ui::px(58.0), align_items: 5_u8 },
+                        UiBoxSpacing { padding: card_pad },
+                        UiStyle { bg_color: vec4(0.08, 0.20, 0.24, 0.92), border_radius: vec4(8.0) },
+                        UiTextParams { color: vec4(0.55, 0.98, 0.86, 1.0), font_size: 13.0, is_px: 1_u8 },
+                        UiTextContent { text: "UiPool Multi-Stop Gradients & Shadows" },
+                    },
+                    spawn {
+                        UiLayout { width: ui::pct(100.0), height: ui::px(58.0), align_items: 5_u8 },
+                        UiBoxSpacing { padding: card_pad },
+                        UiStyle { bg_color: vec4(0.18, 0.13, 0.10, 0.92), border_radius: vec4(8.0) },
+                        UiTextParams { color: vec4(1.0, 0.84, 0.52, 1.0), font_size: 13.0, is_px: 1_u8 },
+                        UiTextContent { text: "Scroll Wheel Moves This Pane Live!" },
+                    },
+                ],
             },
         ],
     };
@@ -166,6 +211,11 @@ sys build_ui_layout(pool: &mut UiPool, scale: &mut UiScaleConfig, st: &mut UiLay
 sys update_ui_layout(time: &FrameTime, input: &InputSnapshot, focus: &UiFocusState, st: &mut UiLayoutState) {
     let t = time.elapsed as f32;
     let _focused_e = focus.focused;
+
+    query(tf: &mut Transform).with<BackdropRelic>().update(|(tf)| {
+        tf.translation.y = 1.65 + sin(t * 2.0) * 0.20;
+        tf.rotation = math::quat_from_euler(vec3(0.0, t * 0.7, 0.0));
+    });
 
     query(sh: &mut UiShaderParams)
         .with<UiCardBadge>()
@@ -187,7 +237,7 @@ sys update_ui_layout(time: &FrameTime, input: &InputSnapshot, focus: &UiFocusSta
         .update(|(comp, rel, style, h)| {
             st.last_width = comp.size.x;
             let _norm = rel.normalized;
-            style.outline_width = if h.is_some() { 2.5 } else { 0.5 };
+            style.outline_width = if h.is_some() { 3.0 } else { 0.5 };
         });
 
     if abs(input.scroll_delta.y) > 0.01 {

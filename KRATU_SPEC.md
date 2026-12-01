@@ -4,7 +4,7 @@
 >
 > **Companion Documents:** [`SPEC.md`](SPEC.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`CONTRACTS.md`](CONTRACTS.md) · [`DECISIONS.md`](DECISIONS.md) · [`SWARM_BRIEF.md`](SWARM_BRIEF.md).
 
-**Kratu** (`.kratu`) is a statically typed, zero-allocation, guaranteed-terminating, strictly declarative Entity-Component-System (ECS) scripting language designed specifically for live-authoring Bevy `0.20.1` worlds inside **Kalpa** (`KalpaPlugin`). Kratu v0.2 is strictly additive over v0.1: all existing v0.1 syntax remains valid with identical semantics. Scripts are intentionally concise (**`> 300` lines** triggers advisory `W0101`, with `<= 1000` lines as the hard readability ceiling): heavy engines (physics, networking, spatial grids, audio DSP) and specialized math/RNG stay in native Bevy Rust or pure-function Rust helper `.cdylib`s bound via `extern fn`.
+**Kratu** (`.kratu`) is a statically typed, zero-allocation, guaranteed-terminating, strictly declarative Entity-Component-System (ECS) scripting language designed specifically for live-authoring Bevy `0.20.1` worlds inside **Kalpa** (`KalpaPlugin`). Kratu v0.2 is strictly additive over v0.1: all existing v0.1 syntax remains valid with identical semantics. Its syntax is intentionally compact and expressive, while heavy engines (physics, networking, spatial grids, audio DSP) and specialized math/RNG stay in native Bevy Rust or pure-function Rust helper `.cdylib`s bound via `extern fn`.
 
 From a single `.kratu` source file, `crates/kratu` (`#![forbid(unsafe_code)]`, **zero `bevy*` dependencies**) compiles to **two** targets with semantic/behavioral parity:
 
@@ -757,7 +757,7 @@ Every Kratu construct projects 1-to-1 to a visual editor directly from `crates/k
 
 * **Zed** is the sole external editor for `.kratu` files (`editors/tree-sitter-kratu/` + `editors/zed/` Wasm extension).
 * **`crates/kratu_lsp`** (`#![forbid(unsafe_code)]`, **zero `bevy*`, zero `tokio`, zero `salsa`**) speaks synchronous LSP over stdio (`lsp-server` + `lsp-types`), calling `kratu::parse` + `kratu::analyze` directly in **`< 1 ms`** per `didChange`/`didSave` to provide:
-  1. Live diagnostics (`E0001`–`E0405`, `W0101`–`W0104`, `W0201`–`W0210`),
+  1. Live diagnostics (`E0001`–`E0405`, `W0102`–`W0104`, `W0201`–`W0210`),
   2. Hover cards (`#[repr(C)]` POD sizes/offsets, `default_bytes`, `@immutable`, `prefab` signatures, fluent-chain column types, `state`/`fsm` transitions),
   3. Intellisense completions (host components/resources, `kalpa::prelude`, `prefab` spreads, fluent pipeline stages, `extern fn`s),
   4. Go-to-definition, and
@@ -831,7 +831,6 @@ error[E0201]: conflicting resource borrow on `ArenaScore`
 | `E0402` | Error | Invalid `debug::gizmo_*` or log macro format argument count / non-POD argument | Match `{}` placeholders to scalar/`vec`/`Entity`/`InlineStr` arguments. |
 | `E0403` | Error | Event / observer target mismatch (1-arg `trigger` on `entity event`, or 2-arg `trigger` on global `event`) | Use `entity event` with 2-arg `trigger(target, Ev)` + `on Ev(ev, target: Entity)`, and `event` with 1-arg `trigger(Ev)` + `on Ev(ev)`. |
 | `E0405` | Error | MIR verification failure (internal invariant violation) | Simplify control flow and file a minimal repro against `crates/kratu`. |
-| `W0101` | Warning | `script_length`: script exceeds `300` lines | Split into focused modules via `use` or graduate hot logic to native Rust / helper DLL. |
 | `W0102` | Warning | `unused_declaration`: unused local variable, `const`, `tag`, `component`, `resource`, `struct`, `enum`, or `fn` | Prefix intentionally unused bindings with `_` or remove dead declarations (unused `prefab`s are exempt). |
 | `W0103` | Warning | `large_inline_array`: `spawn { ... }` inside bounded `for i in 0..N` loop | Prefer `spawn_batch(0..N, |i| ...)` for single-archetype bulk placement. |
 | `W0104` | Warning | `large_component`: dense `component` exceeds `64 B` (1 cache line) | Consider separating cold metadata/paths into a companion component linked via `require(...)` or marking `@sparse`. |

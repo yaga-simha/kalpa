@@ -8,13 +8,14 @@ use kalpa::prelude;
 use multi_module_world_core;
 use multi_module_world_fx;
 
-extern struct UiVal, UiTextHandle;
+extern struct UiVal, UiRectVal, UiTextHandle;
 extern opaque resource UiPool;
 
 extern component LinearVelocity, ExternalImpulse, PostProcessParams;
-extern component UiLayout, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiSlider, UiToggleSwitch, UiProgressBar;
+extern component UiLayout, UiBoxSpacing, UiStyle, UiSlot, UiPane, UiLabel, UiButton, UiSlider, UiToggleSwitch, UiProgressBar;
 extern entity event UiActivate, UiValueChange, UiCheckedChange;
 
+extern fn ui::auto() -> UiVal;
 extern fn ui::px(v: f32) -> UiVal;
 extern fn ui_pool::alloc_text(pool: &mut UiPool) -> UiTextHandle;
 extern fn ui_pool::set_text(pool: &mut UiPool, h: UiTextHandle, text: InlineStr<128>);
@@ -55,10 +56,14 @@ sys ui_setup_hud(pool: &mut UiPool, ui_st: &mut DagUiState) {
     ui_pool::set_text(pool, h, "DAG Core+FX Telemetry");
     ui_st.hud_label_h = h;
 
+    // Right-anchored non-overlapping Feathers HUD
     spawn {
         EntityName("dag_ui_root"),
-        UiLayout { display: 0_u8, flex_direction: 1_u8, width: ui::px(270.0), row_gap: ui::px(6.0) },
-        UiStyle { bg_color: vec4(0.07, 0.08, 0.12, 0.88), border_radius: vec4(8.0) },
+        UiLayout { position_type: 1_u8, display: 0_u8, flex_direction: 1_u8, width: ui::px(254.0), row_gap: ui::px(6.0) },
+        UiBoxSpacing {
+            inset: UiRectVal { left: ui::auto(), right: ui::px(14.0), top: ui::px(56.0), bottom: ui::auto() },
+        },
+        UiStyle { bg_color: vec4(0.04, 0.06, 0.10, 0.90), border_color: vec4(0.22, 0.78, 0.96, 0.8), border_radius: vec4(10.0) },
         children [
             spawn {
                 EntityName("dag_ui_pane"),
@@ -66,8 +71,11 @@ sys ui_setup_hud(pool: &mut UiPool, ui_st: &mut DagUiState) {
                 children [
                     spawn { EntityName("dag_ui_hdr"), UiSlot { slot: 1_u8 }, UiLabel { pool_handle: h } },
                     spawn { EntityName("dag_btn_burst"), UiSlot { slot: 3_u8 }, UiButton { label: "Burst Orbs", variant: 1_u8 }, observe(on_burst_clicked) },
+                    spawn { EntityName("dag_lbl_imp"), UiSlot { slot: 3_u8 }, UiLabel { text: "Impulse Power", variant: 2_u8 } },
                     spawn { EntityName("dag_sld_imp"), UiSlot { slot: 3_u8 }, UiSlider { value: 5.5, min: 1.0, max: 14.0, step: 0.5, precision: 1_i32 }, observe(on_impulse_slider) },
+                    spawn { EntityName("dag_lbl_blm"), UiSlot { slot: 3_u8 }, UiLabel { text: "HDR Bloom", variant: 2_u8 } },
                     spawn { EntityName("dag_tgl_bloom"), UiSlot { slot: 3_u8 }, UiToggleSwitch { checked: 1_u8 }, observe(on_fx_bloom_toggle) },
+                    spawn { EntityName("dag_lbl_ke"), UiSlot { slot: 3_u8 }, UiLabel { text: "Orbital Energy", variant: 2_u8 } },
                     spawn { EntityName("dag_ke_bar"), UiSlot { slot: 3_u8 }, UiProgressBar { value: 0.0, min: 0.0, max: 1.0 } },
                 ],
             },
